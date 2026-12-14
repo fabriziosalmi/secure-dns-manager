@@ -30,6 +30,16 @@ enum Command {
     Health,
     /// Show bounded runtime cache and UDP listener statistics
     Stats,
+    /// Manage the server's recursive DNS cache
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Run controlled DNS diagnostics against the local server engine
+    Diag {
+        #[command(subcommand)]
+        command: DiagCommand,
+    },
     /// Query append-only management audit events
     Audit {
         #[command(subcommand)]
@@ -44,6 +54,31 @@ enum Command {
     Records {
         #[command(subcommand)]
         command: RecordCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommand {
+    /// Flush the entire recursive cache or all entries for one DNS name
+    Flush {
+        /// Optional canonical DNS name to flush (omit to flush the entire cache)
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DiagCommand {
+    /// Execute a bounded DNS diagnostic query against the local server engine
+    Query {
+        /// Domain name to query
+        name: String,
+        /// Record type mnemonic (defaults to A)
+        #[arg(long = "type", default_value = "A")]
+        rtype: String,
+        /// Set the EDNS0 DNSSEC OK (DO) flag
+        #[arg(long)]
+        dnssec: bool,
     },
 }
 
@@ -510,6 +545,30 @@ async fn run() -> anyhow::Result<()> {
         Command::Capabilities => (Method::GET, "/api/v1/capabilities".to_string(), None, None),
         Command::Health => (Method::GET, "/api/v1/health".to_string(), None, None),
         Command::Stats => (Method::GET, "/api/v1/runtime/stats".to_string(), None, None),
+        Command::Cache { command } => match command {
+            CacheCommand::Flush { name } => (
+                Method::POST,
+                "/api/v1/cache/flush".to_string(),
+                Some(serde_json::json!({ "name": name })),
+                None,
+            ),
+        },
+        Command::Diag { command } => match command {
+            DiagCommand::Query {
+                name,
+                rtype,
+                dnssec,
+            } => (
+                Method::POST,
+                "/api/v1/diagnostics/query".to_string(),
+                Some(serde_json::json!({
+                    "name": name,
+                    "rtype": rtype,
+                    "dnssec_ok": dnssec,
+                })),
+                None,
+            ),
+        },
         Command::Audit { .. } => {
             unreachable!("audit list is handled before generic request setup")
         }

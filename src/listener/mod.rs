@@ -10,7 +10,7 @@ pub mod udp;
 pub mod udp_batch;
 
 pub(crate) use stream_context::MAX_DNS_STREAM_CONNECTIONS;
-pub use stream_context::StreamContext;
+pub use stream_context::{PerSourceStreamLimiter, StreamContext};
 
 use crate::auth::engine::{AuthEngine, AuthResult};
 use crate::cache::CacheStore;

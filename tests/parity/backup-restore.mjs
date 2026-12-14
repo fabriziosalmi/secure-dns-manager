@@ -305,6 +305,39 @@ try {
   }
   console.log('PASS PostgreSQL backup/restore preserves A, DS, DNSKEY, and RRSIG data through database rows, authenticated REST, and authoritative UDP');
 
+  // OPS-006: verify neither REST API responses nor MCP tool catalog expose
+  // database credentials, connection URLs, or database dump endpoints.
+  for (const endpoint of ['/api/v1/health', '/api/v1/capabilities', '/api/v1/runtime/stats', '/api/v1/zones', '/api/v1/audit']) {
+    const res = await fetch(`${restoredBase}${endpoint}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(3000),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200, `GET ${endpoint} failed: ${res.status}`);
+    assert.ok(!text.includes(dbPassword), `${endpoint} leaked database password`);
+    assert.ok(!text.includes(encodeURIComponent(dbPassword)), `${endpoint} leaked URL-encoded database password`);
+    assert.ok(!/postgres(?:ql)?:\/\//i.test(text), `${endpoint} leaked PostgreSQL connection URL`);
+  }
+  const dumpEndpoint = await fetch(`${restoredBase}/api/v1/backup`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(dumpEndpoint.status, 404, 'REST API must not expose a raw database backup/dump route');
+  const mcpPath = fileURLToPath(new URL('../../mcp/rdns_mcp.py', import.meta.url));
+  const mcpList = spawnSync('python3', [mcpPath], {
+    input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`,
+    encoding: 'utf8',
+    timeout: 5000,
+    env: { ...process.env, RDNS_API_URL: restoredBase, RDNS_API_TOKEN: token },
+  });
+  assert.equal(mcpList.status, 0, `MCP tools/list failed: ${mcpList.stderr}`);
+  const mcpTools = JSON.parse(mcpList.stdout.trim()).result.tools.map(t => t.name);
+  assert.ok(
+    !mcpTools.some(name => /backup|dump|pg_dump|database_url|credentials/i.test(name)),
+    `MCP tool list must not expose database dumps or credentials: ${mcpTools.join(', ')}`,
+  );
+  console.log('PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps');
+
   docker(['exec', restoreDbName, 'createdb', '-U', 'rdns', 'rdns_migration_failure']);
   docker(['exec', restoreDbName, 'psql', '-U', 'rdns', '-d', 'rdns_migration_failure',
     '-v', 'ON_ERROR_STOP=1', '-c',

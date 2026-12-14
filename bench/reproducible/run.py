@@ -666,16 +666,18 @@ def complete_udp_counter_sample(
     return completed, errors
 
 
-def recursive_memory_snapshot(compose: list[str], env: dict[str, str]) -> tuple[dict[str, int], str | None]:
+def recursive_memory_snapshot(
+    compose: list[str], env: dict[str, str], service: str = "resolver",
+) -> tuple[dict[str, int], str | None]:
     command = (
         "printf 'memory.current '; cat /sys/fs/cgroup/memory.current; "
         "if [ -r /sys/fs/cgroup/memory.peak ]; then printf 'memory.peak '; cat /sys/fs/cgroup/memory.peak; fi; "
         "grep -E '^(anon|file) ' /sys/fs/cgroup/memory.stat; "
         "grep -E '^(VmRSS|VmHWM|RssAnon|RssFile):' /proc/1/status"
     )
-    result = run([*compose, "exec", "-T", "resolver", "sh", "-c", command], check=False, env=env)
+    result = run([*compose, "exec", "-T", service, "sh", "-c", command], check=False, env=env)
     if result.returncode:
-        return {}, result.stdout.strip() or f"memory snapshot exited {result.returncode}"
+        return {}, result.stdout.strip() or f"{service} memory snapshot exited {result.returncode}"
     return parse_recursive_memory_snapshot(result.stdout)
 
 
@@ -999,6 +1001,11 @@ def main() -> int:
                         sample_failures.append(cache_stats_error)
                     if query_counter_error:
                         sample_failures.append(query_counter_error)
+                    if memory_error:
+                        sample_failures.append(memory_error)
+                elif target == "authority":
+                    memory_stats, memory_error = recursive_memory_snapshot(compose, env, service="authority")
+                    sample.update(memory_stats)
                     if memory_error:
                         sample_failures.append(memory_error)
                 if sample_failures:

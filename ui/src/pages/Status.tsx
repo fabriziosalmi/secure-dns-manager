@@ -8,7 +8,7 @@ import { QueryErrorNotice } from '../components/ui/QueryErrorNotice';
 import { Section } from '../components/ui/Section';
 import { useI18n } from '../i18n/I18nProvider';
 import { useErrorText } from '../i18n/apiErrors';
-import { serverModeText } from '../lib/capabilityText';
+import { resolutionModeText, serverModeText } from '../lib/capabilityText';
 import { isDemoMode } from '../lib/session';
 import { CAPABILITIES_REFETCH_INTERVAL_MS, HEALTH_REFETCH_INTERVAL_MS, useCapabilities, useHealth } from '../lib/serverStatus';
 
@@ -117,10 +117,13 @@ export function Status() {
         message={`${t('capabilitiesUnavailable')} ${errorReport(capabilities.error, '')}`.trim()}
         retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={capabilities.isFetching} onRetry={() => void capabilities.refetch()} compact />}
       {capabilities.data && <>
-        <dl className="mb-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <dl className="mb-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <Fact id="server_version" label={t('serverVersion')} value={capabilities.data.server_version} />
           <Fact id="api_schema_version" label={t('apiSchemaVersion')} value={capabilities.data.api_schema_version} />
           <Fact id="mode" label={t('serverMode')} value={serverModeText(t, capabilities.data.mode)} />
+          {capabilities.data.resolution_mode && (
+            <Fact id="resolution_mode" label={t('resolutionMode')} value={resolutionModeText(t, capabilities.data.resolution_mode)} />
+          )}
           <Fact id="schema_version" label={t('capabilitySchemaVersion')} value={capabilities.data.schema_version} />
         </dl>
         <CapabilitiesTable capabilities={capabilities.data} />

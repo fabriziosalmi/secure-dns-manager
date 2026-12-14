@@ -13,5 +13,6 @@ function enumText(t: Translate, prefix: string, value: string): string {
 }
 
 export const serverModeText = (t: Translate, mode: string) => enumText(t, 'serverMode', mode);
+export const resolutionModeText = (t: Translate, mode: string) => enumText(t, 'resolutionMode', mode);
 export const capabilityStateText = (t: Translate, state: string) => enumText(t, 'capabilityState', state);
 export const capabilityImplementationText = (t: Translate, implementation: string) => enumText(t, 'capabilityImplementation', implementation);

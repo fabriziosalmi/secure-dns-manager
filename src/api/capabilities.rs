@@ -8,13 +8,16 @@ pub(super) async fn get(State(state): State<ApiState>) -> Json<Value> {
     Json((*state.capabilities).clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn payload(
     mode: &'static str,
+    resolution_mode: &'static str,
     udp_addresses: &[std::net::SocketAddr],
     tcp_addresses: &[std::net::SocketAddr],
     dot_addresses: Option<&[std::net::SocketAddr]>,
     resolver_enabled: bool,
     udp_inflight_limit: usize,
+    tcp_per_source_limit: usize,
     query_timeout_ms: u64,
 ) -> Value {
     fn listener(
@@ -78,6 +81,7 @@ pub(crate) fn payload(
         "server_version": env!("CARGO_PKG_VERSION"),
         "api_schema_version": "v1",
         "mode": mode,
+        "resolution_mode": resolution_mode,
         "transports": {
             "udp": {
                 "listener": udp_listener,
@@ -93,6 +97,7 @@ pub(crate) fn payload(
                 "limits": {
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
                     "listener_connections": 512,
+                    "per_source_connections": tcp_per_source_limit,
                     "idle_timeout_seconds": 10,
                     "frame_read_timeout_seconds": 5,
                     "query_timeout_ms": effective_query_timeout_ms,
@@ -104,6 +109,7 @@ pub(crate) fn payload(
                 "limits": {
                     "listener_connections": 256,
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+                    "per_source_connections": tcp_per_source_limit,
                     "handshake_timeout_seconds": 5,
                     "idle_timeout_seconds": 10,
                     "frame_read_timeout_seconds": 5,
@@ -132,11 +138,30 @@ mod tests {
         let udp = ["127.0.0.1:53".parse::<SocketAddr>().unwrap()];
         let tcp = ["127.0.0.1:53".parse::<SocketAddr>().unwrap()];
         let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
-        let value = payload("both", &udp, &tcp, Some(&dot), true, 4096, 0);
+        let value = payload(
+            "both",
+            "iterative",
+            &udp,
+            &tcp,
+            Some(&dot),
+            true,
+            4096,
+            64,
+            0,
+        );
 
         assert_eq!(value["server_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["api_schema_version"], "v1");
         assert_eq!(value["mode"], "both");
+        assert_eq!(value["resolution_mode"], "iterative");
+        assert_eq!(
+            value["transports"]["tcp"]["limits"]["per_source_connections"],
+            64
+        );
+        assert_eq!(
+            value["transports"]["dot"]["limits"]["per_source_connections"],
+            64
+        );
         assert_eq!(value["transports"]["udp"]["listener"]["state"], "enabled");
         assert_eq!(value["transports"]["udp"]["upstream"]["state"], "enabled");
         assert_eq!(
@@ -169,7 +194,8 @@ mod tests {
     #[test]
     fn capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode()
     {
-        let value = payload("authoritative", &[], &[], None, false, 1024, 0);
+        let value = payload("authoritative", "none", &[], &[], None, false, 1024, 64, 0);
+        assert_eq!(value["resolution_mode"], "none");
         assert_eq!(value["transports"]["udp"]["listener"]["state"], "disabled");
         assert_eq!(value["transports"]["tcp"]["listener"]["state"], "disabled");
         assert_eq!(value["transports"]["dot"]["listener"]["state"], "disabled");
@@ -182,8 +208,9 @@ mod tests {
 
     #[test]
     fn resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl() {
-        let value = payload("both", &[], &[], None, false, 1024, 0);
+        let value = payload("both", "forwarder", &[], &[], None, false, 1024, 64, 0);
         assert_eq!(value["mode"], "both");
+        assert_eq!(value["resolution_mode"], "forwarder");
         assert_eq!(
             value["transports"]["udp"]["upstream"]["implementation"],
             "implemented"
@@ -194,10 +221,14 @@ mod tests {
 
     #[test]
     fn capabilities_report_configured_resource_limits_and_query_timeout_override() {
-        let value = payload("both", &[], &[], None, true, 2048, 12_500);
+        let value = payload("both", "iterative", &[], &[], None, true, 2048, 32, 12_500);
         assert_eq!(
             value["transports"]["udp"]["limits"]["udp_max_inflight"],
             2048
+        );
+        assert_eq!(
+            value["transports"]["tcp"]["limits"]["per_source_connections"],
+            32
         );
         assert_eq!(
             value["transports"]["udp"]["limits"]["query_timeout_ms"],

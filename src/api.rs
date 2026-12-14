@@ -5,7 +5,9 @@
 
 mod audit;
 pub(crate) mod auth;
+mod cache;
 pub(crate) mod capabilities;
+mod diagnostics;
 mod error;
 mod etag;
 mod extract;
@@ -52,6 +54,9 @@ const API_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) struct ApiState {
     pub(super) pool: PgPool,
     pub(super) cache: crate::cache::CacheStore,
+    pub(super) auth: Option<crate::auth::AuthEngine>,
+    pub(super) resolver: Option<crate::resolver::Resolver>,
+    pub(super) rpz: crate::rpz::RpzEngine,
     pub(super) principals: Arc<[auth::ApiPrincipal]>,
     /// Configuration warnings. A startup probe may append to them after the
     /// API starts, so each read takes the current list.
@@ -69,6 +74,9 @@ pub async fn serve(
     principals: Vec<auth::ApiPrincipal>,
     pool: PgPool,
     cache: crate::cache::CacheStore,
+    auth: Option<crate::auth::AuthEngine>,
+    resolver: Option<crate::resolver::Resolver>,
+    rpz: crate::rpz::RpzEngine,
     health_warnings: watch::Receiver<Arc<[String]>>,
     component_health: crate::runtime::ComponentHealth,
     db_sync_health: crate::auth::database::DatabaseSyncHealth,
@@ -84,6 +92,9 @@ pub async fn serve(
     let state = ApiState {
         pool,
         cache,
+        auth,
+        resolver,
+        rpz,
         principals: Arc::from(principals),
         health_warnings,
         component_health,
@@ -137,6 +148,14 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
                 .delete(records::delete_record),
         )
         .route("/api/v1/runtime/stats", get(runtime::stats))
+        .route(
+            "/api/v1/cache/flush",
+            axum::routing::post(cache::flush_cache),
+        )
+        .route(
+            "/api/v1/diagnostics/query",
+            axum::routing::post(diagnostics::run_query),
+        )
         .route("/api/v1/audit", get(audit::list_audit_events))
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -444,6 +463,9 @@ mod error_contract_tests {
             ApiState {
                 pool,
                 cache: crate::cache::CacheStore::new(32, 60, 86400, 60),
+                auth: None,
+                resolver: None,
+                rpz: crate::rpz::RpzEngine::new(),
                 principals: Arc::from(vec![
                     auth::ApiPrincipal::new(
                         "test-admin",
@@ -728,6 +750,9 @@ mod error_contract_tests {
             ApiState {
                 pool: pool.clone(),
                 cache: crate::cache::CacheStore::new(32, 60, 86400, 60),
+                auth: None,
+                resolver: None,
+                rpz: crate::rpz::RpzEngine::new(),
                 principals: Arc::from(vec![
                     auth::ApiPrincipal::new(
                         "test-admin",

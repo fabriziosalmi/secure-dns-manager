@@ -12,6 +12,8 @@ SPEC_PATH = ROOT / "spec/openapi/api-v1.openapi.json"
 API_RS = (ROOT / "src/api.rs").read_text()
 MODELS_RS = (ROOT / "src/api/models.rs").read_text()
 AUDIT_RS = (ROOT / "src/api/audit.rs").read_text()
+CACHE_API_RS = (ROOT / "src/api/cache.rs").read_text()
+DIAGNOSTICS_RS = (ROOT / "src/api/diagnostics.rs").read_text()
 RUNTIME_RS = (ROOT / "src/api/runtime.rs").read_text()
 CACHE_RS = (ROOT / "src/cache/fast_store.rs").read_text()
 DATABASE_RS = (ROOT / "src/auth/database.rs").read_text()
@@ -137,7 +139,7 @@ def main() -> None:
             assert op_id and op_id not in seen_operation_ids, f"duplicate/missing operationId on {method} {path}"
             seen_operation_ids.add(op_id)
             assert op.get("security") == [{"bearerAuth": []}], f"{op_id} missing bearerAuth"
-            assert re.fullmatch(r"MGMT-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
+            assert re.fullmatch(r"(?:MGMT|DIAG|OPS)-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
             assert op.get("x-idempotency"), f"{op_id} missing x-idempotency"
             assert op.get("x-auth-policy"), f"{op_id} missing x-auth-policy"
             assert op.get("x-resource-limit"), f"{op_id} missing x-resource-limit"
@@ -146,7 +148,10 @@ def main() -> None:
             assert "401" in responses, f"{op_id} missing 401 response"
             assert "503" in responses, f"{op_id} missing 503 response"
 
-            is_mutation = method in {"post", "put", "patch", "delete"} and path != "/api/v1/imports/validate"
+            is_mutation = method in {"post", "put", "patch", "delete"} and path not in {
+                "/api/v1/imports/validate",
+                "/api/v1/diagnostics/query",
+            }
             if is_mutation:
                 assert "403" in responses, f"mutating {op_id} must document 403 Forbidden for readonly tokens"
                 assert "admin" in op["x-auth-policy"].lower(), f"mutating {op_id} auth policy must state admin role"
@@ -161,6 +166,11 @@ def main() -> None:
         ("ZoneExportSoa", MODELS_RS, "ZoneExportSoa"),
         ("ZoneExportRecord", MODELS_RS, "ZoneExportRecord"),
         ("AuditEventDto", AUDIT_RS, "AuditEvent"),
+        ("CacheFlushRequest", CACHE_API_RS, "CacheFlushRequest"),
+        ("CacheFlushResponse", CACHE_API_RS, "CacheFlushResponse"),
+        ("DiagnosticsQueryRequest", DIAGNOSTICS_RS, "DiagnosticsQueryRequest"),
+        ("DiagnosticsRecordDto", DIAGNOSTICS_RS, "DiagnosticsRecord"),
+        ("DiagnosticsQueryResponse", DIAGNOSTICS_RS, "DiagnosticsQueryResponse"),
         ("RuntimeStats", RUNTIME_RS, "RuntimeStats"),
         ("UdpStats", RUNTIME_RS, "UdpStats"),
         ("CacheStats", CACHE_RS, "CacheStats"),

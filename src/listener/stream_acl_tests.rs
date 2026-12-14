@@ -141,6 +141,7 @@ fn stream_context(acl: RecursionAcl, upstream: SocketAddr) -> StreamContext {
         connection_budget: Arc::new(tokio::sync::Semaphore::new(
             super::MAX_DNS_STREAM_CONNECTIONS,
         )),
+        per_source_budget: std::sync::Arc::new(crate::listener::PerSourceStreamLimiter::default()),
         telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
     }
 }

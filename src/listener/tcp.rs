@@ -113,11 +113,18 @@ pub async fn serve_listener(
                 continue;
             }
         };
+        let Some(per_source_permit) = ctx.per_source_budget.try_acquire(src.ip()) else {
+            ctx.telemetry
+                .record_stream_rejection(StreamTransport::Tcp, StreamRejectScope::PerSource);
+            tracing::debug!(%src, "TCP connection rejected: per-source capacity reached");
+            drop(stream);
+            continue;
+        };
 
         let ctx = ctx.clone();
         let recursion_allowed = ctx.acl.is_allowed(src.ip());
         connections.spawn(async move {
-            let _permits = (permit, process_permit); // held until task completes
+            let _permits = (permit, process_permit, per_source_permit); // held until task completes
             let _active = ActiveStreamGuard::new(ctx.telemetry.clone(), StreamTransport::Tcp);
             if let Err(e) = handle_connection_inner(stream, &ctx, recursion_allowed, src).await {
                 tracing::debug!(%src, error = %e, "TCP connection error");
@@ -239,6 +246,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -293,6 +303,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -379,6 +392,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -463,6 +479,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -550,6 +569,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -650,6 +672,9 @@ mod shutdown_tests {
             rate_limiter: RateLimiter::new(0),
             acl: RecursionAcl::allow_all_for_test(),
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -720,6 +745,9 @@ mod shutdown_tests {
             rate_limiter: RateLimiter::new(0),
             acl: RecursionAcl::allow_all_for_test(),
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -842,6 +870,9 @@ mod shutdown_tests {
             rate_limiter: RateLimiter::new(0),
             acl: RecursionAcl::allow_all_for_test(),
             connection_budget: budget.clone(),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -956,6 +987,9 @@ mod shutdown_tests {
             connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: std::sync::Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -984,5 +1018,90 @@ mod shutdown_tests {
             .expect("listener should shut down cleanly");
 
         assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn per_source_stream_budget_caps_single_ip_and_releases_on_close() {
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(
+            crate::listener::PerSourceStreamLimiter::default().max_per_ip(),
+            crate::config::DEFAULT_TCP_MAX_CONNECTIONS_PER_IP
+        );
+
+        let listener =
+            super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let telemetry = std::sync::Arc::new(crate::telemetry::MetricsRegistry::new());
+        let per_source = crate::listener::PerSourceStreamLimiter::new(2);
+        let ctx = StreamContext {
+            cache: CacheStore::new(32, 60, 86400, 60),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+            )),
+            per_source_budget: per_source.clone(),
+            telemetry: telemetry.clone(),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(super::serve_listener(listener, ctx, shutdown_rx));
+
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while per_source.active_for(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two connections from 127.0.0.1 should be admitted");
+
+        let mut c3 = TcpStream::connect(addr).await.unwrap();
+        let rejected = tokio::time::timeout(Duration::from_secs(1), c3.read_u8())
+            .await
+            .expect("third connection above per-source cap should close promptly");
+        assert!(
+            rejected.is_err(),
+            "third simultaneous TCP stream from the same IP must be rejected"
+        );
+        drop(c3);
+
+        // Another IP must remain unaffected when 127.0.0.1 is saturated.
+        let other_ip = std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        assert!(
+            per_source.try_acquire(other_ip).is_some(),
+            "per-source saturation on one IP must not starve another source IP"
+        );
+
+        drop(c1);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while per_source.active_for(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closing a stream must release its per-source slot");
+
+        let c4 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while per_source.active_for(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("new connection should be admitted after slot release");
+
+        drop(c2);
+        drop(c4);
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("listener should shut down")
+            .unwrap()
+            .unwrap();
     }
 }

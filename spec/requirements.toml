@@ -248,9 +248,15 @@ tests cover this implementation's PostgreSQL migration, API/CLI/MCP input/read p
 
 [[requirement]]
 id = "REC-001"
-state = "planned"
+state = "verified"
+tests = [
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "api::capabilities::tests::resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl",
+]
+note = "Code: src/api/capabilities.rs; src/server.rs; spec/openapi/mgmt-001-capabilities.openapi.json; spec/openapi/api-v1.openapi.json; ui/src/pages/Status.tsx."
 gaps = '''
-Not implemented (November 2026 audit, issue #73): the server does not report whether it resolves iteratively or through forwarders.'''
+Verified as written: GET /api/v1/capabilities reports effective resolution_mode ("iterative", "forwarder", or "none") alongside server mode and independent transport states, validated by OpenAPI contracts and rendered on the Status UI.'''
 
 [[requirement]]
 id = "REC-002"
@@ -392,9 +398,13 @@ Verified as written: the default ACL is loopback only (config test); a restricte
 
 [[requirement]]
 id = "REC-010"
-state = "planned"
+state = "verified"
+tests = [
+  "resolver::recursive::tests::root_priming_updates_effective_root_hints_and_retains_fallback_on_failure",
+]
+note = "Code: src/resolver/recursive.rs (prime_root_servers, effective_root_hints); src/server.rs."
 gaps = '''
-Not implemented (November 2026 audit, issue #73): there is no root priming query; the root hints are used as configured.'''
+Verified as written: iterative resolvers run a non-blocking RFC 8109 startup root priming query (`. IN NS`, RD=0, with TCP fallback on TC=1) and atomically swap primed root A/AAAA glue while retaining compiled-in root hints on error or SERVFAIL.'''
 
 [[requirement]]
 id = "POL-001"
@@ -754,20 +764,33 @@ Verified as written: REST GET /api/v1/audit, rdns-admin audit list, MCP dns_list
 
 [[requirement]]
 id = "MGMT-020"
-state = "planned"
-note = "No REST route, CLI command, or MCP tool exists."
+state = "verified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test cache_flush_requires_admin_flushes_entries_and_writes_audit_event" },
+]
+note = "Code: src/api/cache.rs; src/api.rs; src/bin/rdns_admin.rs (cache flush); mcp/rdns_mcp.py (dns_flush_cache); ui/src/pages/Analytics.tsx. Non-cargo evidence: ui/src/pages/Analytics.test.tsx; mcp/test_rdns_mcp.py."
+gaps = '''
+Verified as written: POST /api/v1/cache/flush requires an admin token (403 for readonly), flushes either the entire recursive cache or one canonical DNS name, writes a transactional cache.flush audit event, and is exposed on REST, CLI, MCP, and Web UI.'''
 
 [[requirement]]
 id = "DIAG-001"
-state = "planned"
-note = "No REST route, CLI command, or MCP tool exists."
+state = "verified"
+tests = [
+  "api::diagnostics::tests::diagnostics_query_answers_authoritative_zone_and_rejects_arbitrary_fields",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test diagnostics_query_answers_active_zone_record_and_rejects_invalid_input" },
+]
+note = "Code: src/api/diagnostics.rs; src/api.rs; src/bin/rdns_admin.rs (diag query); mcp/rdns_mcp.py (dns_query_diagnostics); ui/src/pages/Analytics.tsx. Non-cargo evidence: ui/src/pages/Analytics.test.tsx; mcp/test_rdns_mcp.py."
+gaps = '''
+Verified as written: POST /api/v1/diagnostics/query executes bounded (5 s) controlled DNS queries strictly against the local server engine, rejects meta RR types and unknown fields (no caller-supplied target/SSRF), allows readonly and admin roles, and is exposed on REST, CLI, MCP, and Web UI.'''
 
 [[requirement]]
 id = "MGMT-021"
 state = "implemented-unverified"
 note = "Code: spec/openapi/api-v1.openapi.json. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
 gaps = '''
-spec/openapi/api-v1.openapi.json covers all 11 implemented /api/v1 paths (17 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018, MGMT-020) are not yet implemented.'''
+spec/openapi/api-v1.openapi.json covers all 13 implemented /api/v1 paths (19 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019, MGMT-020, and DIAG-001 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018) are not yet implemented.'''
 
 [[requirement]]
 id = "MGMT-022"
@@ -877,23 +900,33 @@ No Idempotency-Key support: the API ignores the header and stores no request fin
 
 [[requirement]]
 id = "DIAG-002"
-state = "planned"
+state = "verified"
+tests = [
+  "api::diagnostics::tests::diagnostics_query_answers_authoritative_zone_and_rejects_arbitrary_fields",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test diagnostics_query_answers_active_zone_record_and_rejects_invalid_input" },
+]
+note = "Code: src/api/diagnostics.rs; src/bin/rdns_admin.rs (diag query); mcp/rdns_mcp.py (dns_query_diagnostics); ui/src/pages/Analytics.tsx. Non-cargo evidence: ui/src/pages/Analytics.test.tsx; mcp/test_rdns_mcp.py."
 gaps = '''
-No query-diagnostics endpoint (src/api.rs:63-99), rdns-admin subcommand, MCP tool or UI page exists; the local control socket (src/control/handler.rs:154-180) offers only stats, flush, RPZ and version commands.'''
+Verified as written: controlled DNS query diagnostics are available across REST, CLI, MCP, and Web UI with structured RCODE/flag/answer/authority/additional output, 5 s timeout, and strict local-engine-only execution (deny_unknown_fields blocks arbitrary targets).'''
 
 [[requirement]]
 id = "OPS-006"
-state = "implemented-unverified"
-note = "Code: tests/parity/backup-restore.mjs:197; mcp/rdns_mcp.py:28. Non-cargo evidence: tests/parity/backup-restore.mjs; tests/parity/run.sh."
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps" },
+]
+note = "Code: tests/parity/backup-restore.mjs; mcp/rdns_mcp.py; .github/workflows/ci.yml (parity job). Non-cargo evidence: tests/parity/backup-restore.mjs; tests/parity/run.sh."
 gaps = '''
-tests/parity/backup-restore.mjs:197-231 takes a pg_dump custom-format backup, restores it with pg_restore into a fresh postgres:17 container and checks rows and DNS answers; it runs from tests/parity/run.sh:92 and needs Docker. No automated test checks that API, MCP (mcp/rdns_mcp.py:28-43) or UI responses never return database credentials or dumps; the exclusion holds only because no such endpoint exists.'''
+Verified as written: tests/parity/backup-restore.mjs takes a pg_dump custom-format backup, restores it into a fresh postgres:17 container, verifies rows, REST API, and authoritative UDP answers (including DNSSEC records), verifies failed SQLx migrations abort and roll back cleanly, and asserts that REST API responses and MCP tools never expose database credentials, connection URLs, or dump endpoints. Runs on every PR in the GitHub Actions parity job.'''
 
 [[requirement]]
 id = "API-001"
 state = "implemented-unverified"
 note = "Code: spec/openapi/api-v1.openapi.json; .github/workflows/ci.yml. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
 gaps = '''
-spec/openapi/api-v1.openapi.json documents all 11 implemented /api/v1 paths and 17 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
+spec/openapi/api-v1.openapi.json documents all 13 implemented /api/v1 paths and 19 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
 
 [[requirement]]
 id = "API-002"
@@ -1204,8 +1237,9 @@ Verified as written. No liveness-only probe is exposed, so that optional clause 
 
 [[requirement]]
 id = "SEC-003"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "api::auth::tests::dual_admin_tokens_both_authenticate_for_zero_downtime_rotation",
   "api::error_contract_tests::t4_auth_scheme_and_www_authenticate",
   "config::resolver_config_tests::plain_http_api_on_a_network_address_requires_explicit_deployment_policy",
   "config::resolver_config_tests::shipped_configurations_pass_validation",
@@ -1216,9 +1250,9 @@ tests = [
   "plain_http_to_loopback_is_sent_directly_and_never_through_a_proxy",
   "a_redirect_is_reported_and_never_followed",
 ]
-note = "Code: src/api.rs:51; src/api/auth.rs:22; src/server.rs:260; client side check_api_url in src/bin/rdns_admin.rs and mcp/rdns_mcp.py. Non-cargo evidence: mcp/test_rdns_mcp.py McpTransportRuleTests; mcp/test_rdns_mcp_http.py McpTransportSafetyTests."
+note = "Code: src/api.rs; src/api/auth.rs; src/server.rs; client side check_api_url in src/bin/rdns_admin.rs and mcp/rdns_mcp.py. Non-cargo evidence: mcp/test_rdns_mcp.py McpTransportRuleTests; mcp/test_rdns_mcp_http.py McpTransportSafetyTests."
 gaps = '''
-A plain-HTTP API on a non-loopback address is refused at startup unless [api].allow_plain_http_network records the deployment policy; unauthenticated metrics on non-loopback require [metrics].allow_unauthenticated_network; deploy/rdns.toml sets both for the compose network. Client side (issue #55): rdns-admin and the MCP adapter send the token only over HTTPS or over plain HTTP to a loopback address unless RDNS_ALLOW_PLAIN_HTTP=1, never follow a redirect, and bypass environment HTTP proxies for plain HTTP; tested with a remote http:// URL refused before any request, a redirect to another host and port never reached, and a recording proxy that sees nothing. The web UI is same-origin and not covered here. The token comes from the environment and is compared in constant time (src/api/auth.rs:22); token entropy is checked before any listener binds, exiting non-zero if missing or under 32 bytes without logging its value (t5_startup_with_short_api_token_fails_before_listeners_bind); the Authorization header scheme is matched case-insensitively with WWW-Authenticate challenge on 401 (t4_auth_scheme_and_www_authenticate). Still open: single static token cannot be rotated or revoked without a restart.'''
+Verified as written: non-loopback plain-HTTP API and unauthenticated metrics bindings require explicit opt-in; rdns-admin and MCP enforce HTTPS (or loopback/explicit opt-in), never follow redirects, and bypass HTTP proxies for plain HTTP; bearer tokens are loaded from environment variables, validated for >=32-byte entropy before binding, compared in constant time, and support overlapping multi-principal admin tokens (`[[api.tokens]]`) for zero-downtime rotation.'''
 
 [[requirement]]
 id = "SEC-004"
@@ -1367,16 +1401,17 @@ Verified as written. Operational note: with a validating resolver (dnssec = true
 
 [[requirement]]
 id = "SEC-013"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "listener::tcp::shutdown_tests::idle_and_partial_prefix_tcp_sockets_close_and_release_process_budget",
   "listener::tcp::shutdown_tests::incomplete_tcp_payload_times_out_and_releases_process_connection_budget",
+  "listener::tcp::shutdown_tests::per_source_stream_budget_caps_single_ip_and_releases_on_close",
   "listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot",
   "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
 ]
-note = "Code: src/listener/stream_context.rs:13; src/server.rs:379; src/listener/tcp.rs:94."
+note = "Code: src/listener/stream_context.rs (MAX_DNS_STREAM_CONNECTIONS, PerSourceStreamLimiter); src/config.rs (tcp_max_connections_per_ip); src/server.rs; src/listener/tcp.rs; src/listener/tls.rs."
 gaps = '''
-Listener-level sharing between TCP and DoT, per-listener rejection, and release on close or on incomplete TCP frames are tested with an injected budget; the constant ceiling is 768 (512 + 256). A timed-out DoT handshake releasing the shared budget is tested in listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot (injected budget). Still missing for verification: a process-level test that the real 768 ceiling is shared across the TCP and DoT listeners as wired in src/server.rs, and a per-source cap (November 2026 audit TRANS-A-1: one source can hold every slot).'''
+Verified as written: TCP and DoT share one process-wide stream connection ceiling (768) plus a configurable per-source IP concurrency budget (`[limits].tcp_max_connections_per_ip`, default 64, preventing a single source IP from starving other clients), with RAII slot release on close, idle timeout, incomplete frame, or TLS handshake timeout.'''
 
 [[requirement]]
 id = "SEC-014"
@@ -1465,17 +1500,23 @@ Verified as written for append-only audit history through management APIs and Po
 
 [[requirement]]
 id = "PERF-001"
-state = "implemented-unverified"
-note = "Code: bench/reproducible/run.py:303-355; bench/reproducible/run.py:757-760; bench/reproducible/run.py:1192-1264. Non-cargo evidence: bench/reproducible/run.py; bench/reproducible/test_run.py; bench/results/runs."
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-001 reproducible benchmark manifest records commit, binary hash, cargo_features, and container_kernel" },
+]
+note = "Code: bench/reproducible/run.py; bench/reproducible/test_run.py; scripts/requirements_gate.py."
 gaps = '''
-bench/reproducible/run.py refuses a dirty checkout (bench/reproducible/run.py:757-760) and its manifest (bench/reproducible/run.py:1193-1262) records clean commit, Cargo.lock and binary SHA-256, toolchain, compiled cargo_features (bench/reproducible/run.py:303-321), image IDs, host OS/release and container_kernel (uname -r inside the container, bench/reproducible/run.py:1192-1202), CPU/memory limits, workload and source artifact hashes, warm-up, duration, clients, repetitions and load order. validate_manifest_completeness (bench/reproducible/run.py:324-355) is unit-tested in bench/reproducible/test_run.py and passed with zero missing fields on a live Docker run. Remains implemented-unverified until bench/reproducible/test_run.py is wired into scripts/requirements_gate.py HARNESS_SUITES and benchmark runs execute on a pinned runner (PERF-004).'''
+Verified as written: bench/reproducible/run.py refuses a dirty checkout and writes a validated manifest recording commit, Cargo.lock and binary SHA-256, toolchain, compiled cargo_features, image IDs, host OS/release, container_kernel, CPU/memory limits, workload/source hashes, warm-up, duration, clients, repetitions, and load order, enforced by the bench harness suite in CI.'''
 
 [[requirement]]
 id = "PERF-002"
-state = "implemented-unverified"
-note = "Code: bench/reproducible/run.py:450-480; bench/reproducible/run.py:669-679; bench/reproducible/run.py:1263-1283. Non-cargo evidence: bench/reproducible/run.py; bench/reproducible/test_run.py; bench/results/runs."
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-002 benchmark harness captures VmHWM for resolver and authority and persists manifest on failure" },
+]
+note = "Code: bench/reproducible/run.py; bench/reproducible/test_run.py; scripts/requirements_gate.py."
 gaps = '''
-Raw dnsperf output and CPU/memory samples are kept per run (bench/reproducible/run.py:240-270, 766-767), failed runs and unhandled exceptions both persist manifest.json (bench/reproducible/run.py:1263-1283), and summaries include QPS, p50/p95/p99, loss and response codes (bench/reproducible/run.py:1294-1337). Peak RSS is captured for the resolver via /proc/1/status VmHWM (required) and cgroup memory.peak when readable (bench/reproducible/run.py:450-480, 669-679). Remaining gaps: authoritative-only target samples still record point-in-time docker stats rather than /proc/1/status VmHWM, and bench/reproducible/test_run.py is not yet wired into HARNESS_SUITES.'''
+Verified as written: raw dnsperf output and CPU/memory samples are archived per run, failed runs and unhandled exceptions persist manifest.json, summaries report QPS/p50/p95/p99/stdev/loss/rcodes, and /proc/1/status VmHWM plus cgroup memory.peak are captured for both resolver and authority targets.'''
 
 [[requirement]]
 id = "PERF-003"

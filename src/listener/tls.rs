@@ -215,13 +215,20 @@ pub async fn serve_listener(
                 continue;
             }
         };
+        let Some(per_source_permit) = ctx.per_source_budget.try_acquire(src.ip()) else {
+            ctx.telemetry
+                .record_stream_rejection(StreamTransport::Dot, StreamRejectScope::PerSource);
+            tracing::debug!(%src, "DoT connection rejected: per-source capacity reached");
+            drop(stream);
+            continue;
+        };
 
         let acceptor = acceptor.current();
         let ctx = ctx.clone();
         let recursion_allowed = ctx.acl.is_allowed(src.ip());
 
         connections.spawn(async move {
-            let _permits = (permit, process_permit); // held until task completes
+            let _permits = (permit, process_permit, per_source_permit); // held until task completes
             let _active = ActiveStreamGuard::new(ctx.telemetry.clone(), StreamTransport::Dot);
 
             // Timeout the TLS handshake
@@ -365,6 +372,9 @@ mod shutdown_tests {
             connection_budget: Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -423,6 +433,9 @@ mod shutdown_tests {
             connection_budget: Arc::new(tokio::sync::Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

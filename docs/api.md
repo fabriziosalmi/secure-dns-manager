@@ -22,8 +22,12 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 
 | Method | Path | Result |
 |---|---|---|
-| `GET` | `/api/v1/capabilities` | Server/API versions, mode, and effective independent listener/upstream transport state |
+| `GET` | `/api/v1/capabilities` | Server/API versions, mode, `resolution_mode` (`iterative`, `forwarder`, or `none`), and effective independent listener/upstream transport state |
 | `GET` | `/api/v1/health` | Authenticated readiness: `status`, `process`, `database` and configured `warnings`. 200 when PostgreSQL answers; 503 with `status` and `database` set to `unavailable` when it does not. Error details are logged, not returned. |
+| `GET` | `/api/v1/runtime/stats` | Point-in-time snapshot of bounded cache and UDP listener counters with process boot identity |
+| `POST` | `/api/v1/cache/flush` | Flush the entire recursive cache (`{}`) or one canonical DNS name (`{"name":"..."}`); requires `admin` role and writes a transactional `cache.flush` audit event |
+| `POST` | `/api/v1/diagnostics/query` | Run a controlled DNS diagnostic query against the local server engine (`name`, optional `rtype`, optional `dnssec_ok`); allowed for `readonly` and `admin`, never queries arbitrary caller-supplied targets |
+| `GET` | `/api/v1/audit` | Paginated append-only management audit events (reverse chronological order, filterable by `zone`, `actor`, `action`) |
 | `GET` | `/api/v1/zones` | One page of zones, active and inactive (see Pagination) |
 | `POST` | `/api/v1/zones` | Create a zone |
 | `GET` | `/api/v1/zones/{zone}` | Read a zone |

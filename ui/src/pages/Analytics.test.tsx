@@ -106,4 +106,78 @@ describe('Analytics', () => {
     expect(container.querySelector('[data-runtime-boot-id]')?.textContent).toContain('boot-bbbb2222');
     expect(container.querySelector('[data-runtime-reset-notice]')?.textContent).toContain('restarted');
   });
+
+  it('submits cache flush and local DNS diagnostics queries through the API', async () => {
+    setToken('test-token');
+    const fetchMock = vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/runtime/stats')) {
+        return Promise.resolve(new Response(JSON.stringify({
+          schema_version: 1,
+          boot_id: 'boot-diag',
+          started_at_unix_ms: 1_765_000_000_000,
+          sampled_at_unix_ms: 1_765_000_060_000,
+          cache: { entries: 10, max_entries: 1000, estimated_bytes: 1024, max_estimated_bytes: 1_048_576, hits: 5, misses: 1, insertions: 10, rejected_admissions: 0, evictions: 0 },
+          udp: { inflight_rejections: 0, resolution_timeouts: 0, inflight_limit: 2048 },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.endsWith('/cache/flush') && init?.method === 'POST') {
+        return Promise.resolve(new Response(JSON.stringify({
+          scope: 'all',
+          name: null,
+          entries_before: 10,
+          entries_after: 0,
+          flushed_entries: 10,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      if (url.endsWith('/diagnostics/query') && init?.method === 'POST') {
+        return Promise.resolve(new Response(JSON.stringify({
+          name: 'www.example.com.',
+          rtype: 'A',
+          rcode: 'NOERROR',
+          authoritative: true,
+          authenticated_data: false,
+          truncated: false,
+          recursion_available: false,
+          duration_ms: 1,
+          answers: [{ name: 'www.example.com.', rtype: 'A', rclass: 'IN', ttl: 300, rdata: '192.0.2.42' }],
+          authority: [],
+          additional: [],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response('Not Found', { status: 404 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    await act(async () => root?.render(createElement(QueryClientProvider, { client },
+      createElement(I18nProvider, null, createElement(Analytics)),
+    )));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+
+    const flushForm = container.querySelector('[data-cache-flush-form]') as HTMLFormElement;
+    await act(async () => {
+      flushForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+    expect(container.querySelector('[data-cache-flush-result]')?.textContent).toContain('removed 10 entries');
+
+    const diagInput = container.querySelector('#diag-query-name') as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(diagInput, 'www.example.com');
+      diagInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const diagForm = container.querySelector('[data-diag-query-form]') as HTMLFormElement;
+    await act(async () => {
+      diagForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+    expect(container.querySelector('[data-diag-result]')?.textContent).toContain('NOERROR');
+    expect(container.querySelector('[data-diag-result]')?.textContent).toContain('192.0.2.42');
+  });
 });

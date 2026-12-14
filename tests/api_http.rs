@@ -5885,3 +5885,173 @@ async fn runtime_stats_reconcile_with_prometheus_metrics_over_interval_and_reset
         "counters must reset to 0 on process restart"
     );
 }
+
+/// MGMT-020: authenticated cache flush requires the admin role, clears cache
+/// entries, and writes a transactional `cache.flush` audit event.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn cache_flush_requires_admin_flushes_entries_and_writes_audit_event() {
+    let api = start().await;
+
+    // Read-only token must be rejected with 403 Forbidden.
+    let ro_reply = api
+        .client
+        .post(format!("{}/api/v1/cache/flush", api.base))
+        .bearer_auth(RO_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_reply.status(), StatusCode::FORBIDDEN);
+
+    // Admin token succeeds for both single-name and full flushes.
+    let name_flush = api
+        .call(
+            Method::POST,
+            "/api/v1/cache/flush",
+            Some(json!({ "name": "www.example.test" })),
+            None,
+        )
+        .await;
+    assert_eq!(name_flush.status, StatusCode::OK, "{}", name_flush.text);
+    assert_eq!(name_flush.body["scope"], "name");
+    assert_eq!(name_flush.body["name"], "www.example.test.");
+
+    let full_flush = api
+        .call(Method::POST, "/api/v1/cache/flush", Some(json!({})), None)
+        .await;
+    assert_eq!(full_flush.status, StatusCode::OK, "{}", full_flush.text);
+    assert_eq!(full_flush.body["scope"], "all");
+    assert!(full_flush.body["name"].is_null());
+
+    // Verify transactional audit event recorded for cache.flush.
+    let audit = api
+        .call(
+            Method::GET,
+            "/api/v1/audit?action=cache.flush&limit=10",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(audit.status, StatusCode::OK, "{}", audit.text);
+    let items = audit.body["items"].as_array().unwrap();
+    assert!(
+        items.len() >= 2,
+        "expected at least 2 cache.flush audit events, got {}",
+        items.len()
+    );
+    assert_eq!(items[0]["resource_type"], "cache");
+    assert_eq!(items[0]["outcome"], "committed");
+}
+
+/// DIAG-001 / DIAG-002: controlled local-engine query diagnostics are allowed
+/// for readonly and admin tokens, answer active authoritative records, and
+/// reject meta RR types and unknown (SSRF-style) fields.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn diagnostics_query_answers_active_zone_record_and_rejects_invalid_input() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("diag"));
+    let created = api.create_zone(&zone).await;
+    let mut etag = created.etag.clone().unwrap();
+    let zone_path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+
+    // Add apex NS and an A record, then activate the zone.
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("{zone_path}/records"),
+            Some(json!({
+                "name": zone,
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "ns1.example.net.",
+                "active": true
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    etag = ns.etag.unwrap();
+
+    let host = format!("app.{zone}");
+    let rec = api
+        .call(
+            Method::POST,
+            &format!("{zone_path}/records"),
+            Some(json!({
+                "name": host,
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "198.51.100.77",
+                "active": true
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(rec.status, StatusCode::CREATED, "{}", rec.text);
+    etag = rec.etag.unwrap();
+
+    let act = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK, "{}", act.text);
+
+    // Wait briefly for LISTEN/NOTIFY catalog sync, then run diagnostic query as readonly principal.
+    let mut matched = false;
+    for _ in 0..30 {
+        let diag = api
+            .client
+            .post(format!("{}/api/v1/diagnostics/query", api.base))
+            .bearer_auth(RO_TOKEN)
+            .json(&json!({ "name": host, "rtype": "A", "dnssec_ok": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diag.status(), StatusCode::OK);
+        let body: Value = diag.json().await.unwrap();
+        if body["rcode"] == "NOERROR"
+            && body["authoritative"] == true
+            && body["answers"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|r| r["rdata"] == "198.51.100.77"))
+        {
+            matched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        matched,
+        "diagnostics query did not observe synced authoritative record for {host}"
+    );
+
+    // Reject unknown SSRF-like fields (422) and meta RR types like ANY (400).
+    let ssrf = api
+        .call(
+            Method::POST,
+            "/api/v1/diagnostics/query",
+            Some(json!({ "name": host, "server": "169.254.169.254" })),
+            None,
+        )
+        .await;
+    assert_eq!(ssrf.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let meta = api
+        .call(
+            Method::POST,
+            "/api/v1/diagnostics/query",
+            Some(json!({ "name": host, "rtype": "ANY" })),
+            None,
+        )
+        .await;
+    assert_eq!(meta.status, StatusCode::BAD_REQUEST);
+    assert_eq!(meta.body["code"], "invalid_record_type");
+}
