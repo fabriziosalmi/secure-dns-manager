@@ -122,7 +122,7 @@ impl ControlServer {
 
         while connections.join_next().await.is_some() {}
         drop(listener);
-        let _ = std::fs::remove_file(socket_path);
+        let _ = tokio::fs::remove_file(socket_path).await;
         Ok(())
     }
 

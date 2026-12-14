@@ -87,7 +87,8 @@ function page<T>(items: T[], query: URLSearchParams, scope: string, idOf: (item:
 }
 
 function rejectUnknown(query: URLSearchParams, allowed: readonly string[]) {
-  for (const key of query.keys()) if (!allowed.includes(key)) throw badRequest(key, 'unknown_field', `unknown query parameter: ${key}`);
+  const allowedSet = new Set(allowed);
+  for (const key of query.keys()) if (!allowedSet.has(key)) throw badRequest(key, 'unknown_field', `unknown query parameter: ${key}`);
 }
 
 function listZones(query: URLSearchParams) {
