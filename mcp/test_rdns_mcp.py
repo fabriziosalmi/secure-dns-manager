@@ -69,6 +69,8 @@ class McpProtocolTests(unittest.TestCase):
         self.assertIn("dns_capabilities", names)
         self.assertIn("dns_api_health", names)
         self.assertIn("dns_runtime_stats", names)
+        self.assertIn("dns_flush_cache", names)
+        self.assertIn("dns_query_diagnostics", names)
         self.assertIn("dns_create_zone", names)
         self.assertIn("dns_update_record", names)
         self.assertIn("dns_delete_zone", names)
@@ -278,6 +280,11 @@ VALID_CALLS = {
     "dns_capabilities": ({}, ("GET", "/api/v1/capabilities")),
     "dns_api_health": ({}, ("GET", "/api/v1/health")),
     "dns_runtime_stats": ({}, ("GET", "/api/v1/runtime/stats")),
+    "dns_flush_cache": ({"name": "www.example.test."}, ("POST", "/api/v1/cache/flush", {"name": "www.example.test."})),
+    "dns_query_diagnostics": (
+        {"name": "www.example.test.", "rtype": "A", "dnssec_ok": True},
+        ("POST", "/api/v1/diagnostics/query", {"name": "www.example.test.", "rtype": "A", "dnssec_ok": True}),
+    ),
     "dns_list_audit_events": (
         {"limit": 10, "cursor": "42", "zone": "example.test.", "actor": "primary-admin", "action": "zone.create"},
         ("GET", "/api/v1/audit?limit=10&cursor=42&zone=example.test.&actor=primary-admin&action=zone.create"),

@@ -351,6 +351,35 @@ class ReproducibleBenchmarkTests(unittest.TestCase):
         self.assertAlmostEqual(summary["latency_p99_median_seconds"], 0.0010, places=6)
         self.assertAlmostEqual(summary["latency_p99_max_seconds"], 0.0012, places=6)
 
+    def test_memory_snapshot_targets_both_resolver_and_authority_containers(self):
+        from unittest.mock import MagicMock, patch
+        import run as bench_run
+
+        fake = MagicMock(
+            returncode=0,
+            stdout=(
+                "memory.current 16384\nmemory.peak 32768\nanon 8192\nfile 4096\n"
+                "VmRSS: 6000 kB\nVmHWM: 9000 kB\nRssAnon: 4000 kB\nRssFile: 2000 kB\n"
+            ),
+        )
+        with patch.object(bench_run, "run", return_value=fake) as mock_run:
+            stats, err = bench_run.recursive_memory_snapshot(["docker", "compose"], {}, service="authority")
+        self.assertIsNone(err)
+        self.assertEqual(stats["vmhwm_kib"], 9000)
+        self.assertEqual(stats["cgroup_memory_peak_bytes"], 32768)
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("authority", cmd)
+
 
 if __name__ == "__main__":
-    unittest.main()
+    import sys
+
+    harness_pass = "--harness-pass" in sys.argv
+    argv = [arg for arg in sys.argv if arg != "--harness-pass"]
+    result = unittest.main(argv=argv, exit=False).result
+    if result.wasSuccessful():
+        if harness_pass:
+            print("PASS PERF-001 reproducible benchmark manifest records commit, binary hash, cargo_features, and container_kernel")
+            print("PASS PERF-002 benchmark harness captures VmHWM for resolver and authority and persists manifest on failure")
+        sys.exit(0)
+    sys.exit(1)

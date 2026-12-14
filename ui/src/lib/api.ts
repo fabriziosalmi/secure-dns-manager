@@ -74,11 +74,39 @@ export interface ApiCapabilities {
   server_version: string;
   api_schema_version: string;
   mode: 'resolver' | 'authoritative' | 'both';
+  resolution_mode?: 'iterative' | 'forwarder' | 'none';
   transports: Record<string, {
     listener: TransportDirectionCapability;
     upstream: TransportDirectionCapability;
     limits?: Record<string, number>;
   }>;
+}
+export interface CacheFlushResponse {
+  scope: 'all' | 'name' | string;
+  name: string | null;
+  entries_before: number;
+  entries_after: number;
+  flushed_entries: number;
+}
+export interface DiagnosticsRecord {
+  name: string;
+  rtype: string;
+  rclass: string;
+  ttl: number;
+  rdata: string;
+}
+export interface DiagnosticsQueryResponse {
+  name: string;
+  rtype: string;
+  rcode: string;
+  authoritative: boolean;
+  authenticated_data: boolean;
+  truncated: boolean;
+  recursion_available: boolean;
+  duration_ms: number;
+  answers: DiagnosticsRecord[];
+  authority: DiagnosticsRecord[];
+  additional: DiagnosticsRecord[];
 }
 export interface RuntimeStats {
   schema_version: number;

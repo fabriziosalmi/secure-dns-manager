@@ -41,6 +41,7 @@ struct ResolverInner {
     delegation_cache: super::iterator::DelegationCache,
     forwarders: Vec<SocketAddr>,
     root_hints: Vec<SocketAddr>,
+    primed_root_hints: arc_swap::ArcSwapOption<Vec<SocketAddr>>,
     max_depth: u8,
     qname_minimization: bool,
     query_timeout: Duration,
@@ -258,6 +259,96 @@ impl Resolver {
         self.inner.dnssec_validator.is_enabled()
     }
 
+    /// Return the active root name server addresses: RFC 8109 primed hints
+    /// when a startup priming query succeeded, otherwise the configured or
+    /// compiled-in root hints.
+    pub fn effective_root_hints(&self) -> Vec<SocketAddr> {
+        if let Some(primed) = self.inner.primed_root_hints.load().as_ref()
+            && !primed.is_empty()
+        {
+            return (**primed).clone();
+        }
+        self.inner.root_hints.clone()
+    }
+
+    /// Perform an RFC 8109 root priming query (`. IN NS`) against the
+    /// configured root hints and atomically replace the active root server
+    /// set when valid NS + A/AAAA glue records are returned.
+    ///
+    /// On timeout, network error, non-NOERROR response, or missing glue, the
+    /// compiled-in root hints remain active and an error description is
+    /// returned.
+    pub async fn prime_root_servers(&self) -> Result<usize, String> {
+        if !self.inner.forwarders.is_empty() {
+            return Ok(0);
+        }
+        let hints = self.inner.root_hints.clone();
+        if hints.is_empty() {
+            return Err("no root hints configured".to_string());
+        }
+
+        let root = DnsName::root();
+        let timeout = self.inner.query_timeout.min(Duration::from_secs(3));
+        let mut last_error = String::from("no root server returned usable priming glue");
+
+        for hint in hints {
+            let response =
+                match super::iterator::query_server(&root, RecordType::NS, hint, timeout).await {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        last_error = format!("priming query to {hint} failed: {err}");
+                        continue;
+                    }
+                };
+            if response.header.rcode != Rcode::NoError {
+                last_error = format!(
+                    "priming response from {hint} returned {:?}",
+                    response.header.rcode
+                );
+                continue;
+            }
+
+            let ns_names: HashSet<DnsName> = response
+                .answers
+                .iter()
+                .filter(|rr| rr.name == root && rr.rtype == RecordType::NS)
+                .filter_map(|rr| match &rr.rdata {
+                    RData::NS(target) => Some(target.clone()),
+                    _ => None,
+                })
+                .collect();
+            if ns_names.is_empty() {
+                last_error = format!("priming response from {hint} contained no root NS records");
+                continue;
+            }
+
+            let mut primed = Vec::new();
+            let mut seen = HashSet::new();
+            for rr in &response.additional {
+                if !ns_names.contains(&rr.name) {
+                    continue;
+                }
+                let addr = match &rr.rdata {
+                    RData::A(ip) => SocketAddr::new(std::net::IpAddr::V4(*ip), 53),
+                    RData::AAAA(ip) => SocketAddr::new(std::net::IpAddr::V6(*ip), 53),
+                    _ => continue,
+                };
+                if seen.insert(addr) {
+                    primed.push(addr);
+                }
+            }
+
+            if !primed.is_empty() {
+                let count = primed.len();
+                self.inner.primed_root_hints.store(Some(Arc::new(primed)));
+                return Ok(count);
+            }
+            last_error = format!("priming response from {hint} contained no matching A/AAAA glue");
+        }
+
+        Err(last_error)
+    }
+
     fn begin_stale_refresh(&self, key: &CacheKey) -> bool {
         let now = Instant::now();
         let Ok(mut rechecks) = self.inner.stale_refresh_rechecks.lock() else {
@@ -345,6 +436,7 @@ impl Resolver {
                 delegation_cache: super::iterator::DelegationCache::default(),
                 forwarders,
                 root_hints: super::iterator::root_hints(),
+                primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
                 qname_minimization,
                 query_timeout: Duration::from_secs(5),
@@ -411,6 +503,7 @@ impl Resolver {
                 delegation_cache: super::iterator::DelegationCache::default(),
                 forwarders,
                 root_hints: super::iterator::root_hints(),
+                primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
                 qname_minimization,
                 query_timeout: Duration::from_secs(5),
@@ -659,10 +752,11 @@ impl Resolver {
         let root = DnsName::root();
         let mut config = self.iteration_config(true, false);
         config.answer_cache = None;
+        let root_hints = self.effective_root_hints();
         let response = super::iterator::iterate_with_tcp_pool(
             &root,
             RecordType::DNSKEY,
-            &self.inner.root_hints,
+            &root_hints,
             config,
             &self.inner.tcp_upstream_pool,
         )
@@ -2378,10 +2472,11 @@ impl Resolver {
         } else if !self.inner.forwarders.is_empty() {
             self.resolve_forwarded(name, rtype, true, true).await
         } else {
+            let root_hints = self.effective_root_hints();
             super::iterator::iterate_with_tcp_pool(
                 name,
                 rtype,
-                &self.inner.root_hints,
+                &root_hints,
                 self.iteration_config(true, false),
                 &self.inner.tcp_upstream_pool,
             )
@@ -2425,10 +2520,11 @@ impl Resolver {
         if bypass_answer_cache {
             iteration_config.answer_cache = None;
         }
+        let root_hints = self.effective_root_hints();
         let response = super::iterator::iterate_with_tcp_pool(
             name,
             rtype,
-            &self.inner.root_hints,
+            &root_hints,
             iteration_config,
             &self.inner.tcp_upstream_pool,
         )
@@ -2450,7 +2546,7 @@ impl Resolver {
             let cname_response = super::iterator::iterate_with_tcp_pool(
                 &cname_target,
                 rtype,
-                &self.inner.root_hints,
+                &root_hints,
                 {
                     let mut config = self.iteration_config(dnssec_ok, validate_responses);
                     if bypass_answer_cache {
@@ -15188,5 +15284,120 @@ mod tests {
             assert_eq!(fixture.upstream_queries(), 2, "both served from the cache");
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn root_priming_updates_effective_root_hints_and_retains_fallback_on_failure() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use tokio::net::UdpSocket;
+
+        // 1. Valid RFC 8109 priming response with root NS + A/AAAA glue.
+        let mock_root = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_root.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (len, from) = mock_root.recv_from(&mut buf).await.unwrap();
+            let req = Message::decode(&buf[..len]).unwrap();
+            assert_eq!(req.questions.len(), 1);
+            assert!(req.questions[0].name.is_root());
+            assert_eq!(req.questions[0].qtype, RecordType::NS);
+            assert!(!req.header.rd, "RFC 8109 priming query sends RD=0");
+
+            let mut resp = Message::servfail(&req);
+            resp.header.rcode = Rcode::NoError;
+            resp.header.aa = true;
+            let ns_a = DnsName::from_str("a.root-servers.net.").unwrap();
+            let ns_b = DnsName::from_str("b.root-servers.net.").unwrap();
+            resp.answers.push(ResourceRecord {
+                name: DnsName::root(),
+                rtype: RecordType::NS,
+                rclass: RecordClass::IN,
+                ttl: 518400,
+                rdata: RData::NS(ns_a.clone()),
+            });
+            resp.answers.push(ResourceRecord {
+                name: DnsName::root(),
+                rtype: RecordType::NS,
+                rclass: RecordClass::IN,
+                ttl: 518400,
+                rdata: RData::NS(ns_b.clone()),
+            });
+            resp.additional.push(ResourceRecord {
+                name: ns_a,
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 518400,
+                rdata: RData::A(Ipv4Addr::new(198, 41, 0, 4)),
+            });
+            resp.additional.push(ResourceRecord {
+                name: ns_b,
+                rtype: RecordType::AAAA,
+                rclass: RecordClass::IN,
+                ttl: 518400,
+                rdata: RData::AAAA(Ipv6Addr::new(0x2001, 0x503, 0xba3e, 0, 0, 0, 2, 0x30)),
+            });
+            // Unrelated glue must be ignored.
+            resp.additional.push(ResourceRecord {
+                name: DnsName::from_str("evil.example.").unwrap(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(203, 0, 113, 99)),
+            });
+            let wire = resp.encode();
+            mock_root.send_to(&wire, from).await.unwrap();
+        });
+
+        let mut resolver = Resolver::new(
+            CacheStore::new(64, 60, 86400, 60),
+            vec![],
+            16,
+            DnssecValidator::new(false),
+            true,
+            30,
+        );
+        resolver.set_root_hints(vec![mock_addr]).unwrap();
+
+        let count = resolver
+            .prime_root_servers()
+            .await
+            .expect("priming should succeed against valid mock root");
+        assert_eq!(count, 2);
+        let primed = resolver.effective_root_hints();
+        assert_eq!(
+            primed,
+            vec![
+                "198.41.0.4:53".parse::<SocketAddr>().unwrap(),
+                "[2001:503:ba3e::2:30]:53".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+        responder.await.unwrap();
+
+        // 2. Failing root responder (SERVFAIL) must retain existing compiled root hints.
+        let failing_root = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let failing_addr = failing_root.local_addr().unwrap();
+        let fail_responder = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (len, from) = failing_root.recv_from(&mut buf).await.unwrap();
+            let req = Message::decode(&buf[..len]).unwrap();
+            let resp = Message::servfail(&req);
+            let wire = resp.encode();
+            failing_root.send_to(&wire, from).await.unwrap();
+        });
+
+        let mut fallback_resolver = Resolver::new(
+            CacheStore::new(64, 60, 86400, 60),
+            vec![],
+            16,
+            DnssecValidator::new(false),
+            true,
+            30,
+        );
+        fallback_resolver
+            .set_root_hints(vec![failing_addr])
+            .unwrap();
+        assert!(fallback_resolver.prime_root_servers().await.is_err());
+        assert_eq!(fallback_resolver.effective_root_hints(), vec![failing_addr]);
+        fail_responder.await.unwrap();
     }
 }

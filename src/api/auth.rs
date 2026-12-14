@@ -161,7 +161,11 @@ fn role_allows_request(role: ApiRole, method: &Method, path: &str) -> bool {
         ApiRole::Admin => true,
         ApiRole::ReadOnly => {
             matches!(*method, Method::GET | Method::HEAD)
-                || (*method == Method::POST && path == "/api/v1/imports/validate")
+                || (*method == Method::POST
+                    && matches!(
+                        path,
+                        "/api/v1/imports/validate" | "/api/v1/diagnostics/query"
+                    ))
         }
     }
 }
@@ -183,6 +187,9 @@ mod tests {
         ApiState {
             pool,
             cache: crate::cache::CacheStore::with_memory_limit(16, 4096, 3600, 60),
+            auth: None,
+            resolver: None,
+            rpz: crate::rpz::RpzEngine::new(),
             principals: Arc::from(principals),
             health_warnings: warnings,
             component_health: crate::runtime::ComponentHealth::new(),

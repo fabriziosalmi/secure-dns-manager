@@ -4,7 +4,20 @@ import { isDemoMode } from './session';
 import { api as httpApi, apiWithEtag as httpApiWithEtag, parseHealth, readHealth as httpReadHealth, type ApiResult, type HealthReading } from './api';
 
 export { ifMatch, zonePath, recordsPath } from './api';
-export type { ApiHealth, ApiCapabilities, AuditEvent, HealthReading, RpzHealthSnapshot, RuntimeStats, Zone, DnsRecord, Page } from './api';
+export type {
+  ApiHealth,
+  ApiCapabilities,
+  AuditEvent,
+  CacheFlushResponse,
+  DiagnosticsQueryResponse,
+  DiagnosticsRecord,
+  HealthReading,
+  RpzHealthSnapshot,
+  RuntimeStats,
+  Zone,
+  DnsRecord,
+  Page,
+} from './api';
 import type { Page } from './api';
 import { listQueryString, type ListFilters } from './listQuery';
 

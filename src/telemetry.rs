@@ -306,16 +306,18 @@ impl StreamTransport {
 pub enum StreamRejectScope {
     Listener = 0,
     Process = 1,
+    PerSource = 2,
 }
 
 impl StreamRejectScope {
-    pub const COUNT: usize = 2;
-    pub const ALL: [Self; Self::COUNT] = [Self::Listener, Self::Process];
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Listener, Self::Process, Self::PerSource];
 
     pub const fn as_label(self) -> &'static str {
         match self {
             Self::Listener => "listener",
             Self::Process => "process",
+            Self::PerSource => "per_source",
         }
     }
 }

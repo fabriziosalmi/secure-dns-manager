@@ -633,6 +633,73 @@
         }
       }
     },
+    "/api/v1/cache/flush": {
+      "post": {
+        "operationId": "flushCache",
+        "summary": "Flush the entire recursive cache or every cached entry matching a single DNS name",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-020",
+        "x-idempotency": "idempotent-effect",
+        "x-auth-policy": "Requires a valid Bearer token with role admin; writes a transactional audit event.",
+        "x-resource-limit": "Maximum request body 1 MiB; at most 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CacheFlushRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Cache flushed and audited.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CacheFlushResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
+    "/api/v1/diagnostics/query": {
+      "post": {
+        "operationId": "runDiagnosticsQuery",
+        "summary": "Run a controlled DNS diagnostic query against the local server engine",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "DIAG-001",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin; executes strictly against the local engine with no caller-supplied server target.",
+        "x-resource-limit": "5 second execution ceiling; at most 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DiagnosticsQueryRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Structured DNS diagnostic response returned.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DiagnosticsQueryResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "operationId": "listAuditEvents",
@@ -769,6 +836,7 @@
           "server_version": { "type": "string", "minLength": 1 },
           "api_schema_version": { "type": "string", "const": "v1" },
           "mode": { "type": "string", "enum": ["resolver", "authoritative", "both"] },
+          "resolution_mode": { "type": "string", "enum": ["iterative", "forwarder", "none"] },
           "transports": {
             "type": "object",
             "required": ["udp", "tcp", "dot", "doh", "doq"],
@@ -1107,6 +1175,68 @@
           "udp": { "$ref": "#/components/schemas/UdpStats" }
         }
       },
+      "CacheFlushRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": ["string", "null"] }
+        }
+      },
+      "CacheFlushResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "name", "entries_before", "entries_after", "flushed_entries"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["all", "name"] },
+          "name": { "type": ["string", "null"] },
+          "entries_before": { "type": "integer", "minimum": 0 },
+          "entries_after": { "type": "integer", "minimum": 0 },
+          "flushed_entries": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "DiagnosticsQueryRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+          "rtype": { "type": "string", "minLength": 1, "maxLength": 16 },
+          "dnssec_ok": { "type": "boolean" }
+        }
+      },
+      "DiagnosticsRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "rtype", "rclass", "ttl", "rdata"],
+        "properties": {
+          "name": { "type": "string" },
+          "rtype": { "type": "string" },
+          "rclass": { "type": "string" },
+          "ttl": { "type": "integer", "minimum": 0 },
+          "rdata": { "type": "string" }
+        }
+      },
+      "DiagnosticsQueryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name", "rtype", "rcode", "authoritative", "authenticated_data",
+          "truncated", "recursion_available", "duration_ms", "answers", "authority", "additional"
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "rtype": { "type": "string" },
+          "rcode": { "type": "string" },
+          "authoritative": { "type": "boolean" },
+          "authenticated_data": { "type": "boolean" },
+          "truncated": { "type": "boolean" },
+          "recursion_available": { "type": "boolean" },
+          "duration_ms": { "type": "integer", "minimum": 0 },
+          "answers": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } },
+          "authority": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } },
+          "additional": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } }
+        }
+      },
       "AuditEvent": {
         "type": "object",
         "additionalProperties": false,
@@ -1122,7 +1252,7 @@
           "actor_role": { "type": "string", "enum": ["admin", "readonly"] },
           "action": { "type": "string", "minLength": 1 },
           "outcome": { "type": "string", "enum": ["committed", "denied"] },
-          "resource_type": { "type": "string", "enum": ["zone", "record", "import", "api"] },
+          "resource_type": { "type": "string", "enum": ["zone", "record", "import", "api", "cache"] },
           "resource_name": { "type": "string" },
           "zone_name": { "type": "string" },
           "zone_revision": { "type": ["integer", "null"], "format": "int64" },

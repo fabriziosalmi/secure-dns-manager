@@ -91,6 +91,8 @@ TOOLS = [
     {"name": "dns_capabilities", "description": "Read the effective server mode and independently reported listener/upstream transport support, including unsupported protocols.", "inputSchema": schema({})},
     {"name": "dns_api_health", "description": "Check whether the rDNS management API and PostgreSQL are reachable.", "inputSchema": schema({})},
     {"name": "dns_runtime_stats", "description": "Read a versioned point-in-time snapshot of bounded cache and UDP listener counters. Counters are process-lifetime values; fields are not an atomic cross-subsystem transaction.", "inputSchema": schema({})},
+    {"name": "dns_flush_cache", "description": "Flush the entire recursive cache or every cached entry matching a single DNS name. Requires an admin API token and writes a transactional audit event.", "inputSchema": schema({"name": STRING})},
+    {"name": "dns_query_diagnostics", "description": "Run a controlled DNS diagnostic query against the local server engine (authoritative, RPZ, cache, and configured resolver). Never queries arbitrary caller-supplied targets.", "inputSchema": schema({"name": STRING, "rtype": STRING, "dnssec_ok": BOOLEAN}, ["name"])},
     {"name": "dns_list_audit_events", "description": "List one page of append-only management audit events in reverse chronological order: {items, next_cursor}. Pass next_cursor back as cursor to page older events. limit is 1-1000 (default 100); zone, actor and action filter exact matches.", "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 1000}, "cursor": STRING, "zone": STRING, "actor": STRING, "action": STRING})},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
@@ -251,6 +253,16 @@ def call_tool(name: str, args: dict):
         return api("GET", "/api/v1/health")
     if name == "dns_runtime_stats":
         return api("GET", "/api/v1/runtime/stats")
+    if name == "dns_flush_cache":
+        payload = {"name": args["name"]} if "name" in args else {}
+        return api("POST", "/api/v1/cache/flush", payload)
+    if name == "dns_query_diagnostics":
+        payload = {"name": args["name"]}
+        if "rtype" in args:
+            payload["rtype"] = args["rtype"]
+        if "dnssec_ok" in args:
+            payload["dnssec_ok"] = args["dnssec_ok"]
+        return api("POST", "/api/v1/diagnostics/query", payload)
     if name == "dns_list_audit_events":
         params = {}
         for key in ("limit", "cursor", "zone", "actor", "action"):

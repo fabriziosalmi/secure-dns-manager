@@ -24,12 +24,21 @@ const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let recursion_acl = RecursionAcl::from_cidrs(&cfg.security.allow_recursion);
     #[cfg(feature = "postgres")]
+    let resolution_mode = if cfg.server.mode == ServerMode::Authoritative {
+        "none"
+    } else if !cfg.resolver.forwarders.is_empty() {
+        "forwarder"
+    } else {
+        "iterative"
+    };
+    #[cfg(feature = "postgres")]
     let capabilities = crate::api::capabilities::payload(
         match cfg.server.mode {
             ServerMode::Resolver => "resolver",
             ServerMode::Authoritative => "authoritative",
             ServerMode::Both => "both",
         },
+        resolution_mode,
         &cfg.listeners.udp,
         &cfg.listeners.tcp,
         cfg.listeners
@@ -38,6 +47,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .map(|tls| tls.addresses.as_slice()),
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
         cfg.limits.udp_max_inflight,
+        cfg.limits.tcp_max_connections_per_ip,
         cfg.resolver.query_timeout_ms,
     );
     #[cfg(feature = "postgres")]
@@ -291,6 +301,26 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let mut handles = Vec::new();
     if let Some(resolver) = resolver
         .as_ref()
+        .filter(|_| cfg.resolver.forwarders.is_empty())
+    {
+        let resolver = resolver.clone();
+        handles.push(tokio::spawn(async move {
+            match resolver.prime_root_servers().await {
+                Ok(count) if count > 0 => {
+                    info!(servers = count, "Primed root server hints (RFC 8109)");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "Startup root priming query failed; retaining compiled root hints"
+                    );
+                }
+            }
+        }));
+    }
+    if let Some(resolver) = resolver
+        .as_ref()
         .filter(|_| cfg.resolver.dnssec_trust_anchor_state_file.is_some())
     {
         let resolver = resolver.clone();
@@ -483,10 +513,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         bound_udp.push((*addr, listener_id, sockets));
     }
 
-    // TCP and DoT listeners share one process-wide connection ceiling.
+    // TCP and DoT listeners share one process-wide connection ceiling and
+    // one per-source concurrency budget.
     let stream_connection_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(
         listener::MAX_DNS_STREAM_CONNECTIONS,
     ));
+    let stream_per_source_budget =
+        listener::PerSourceStreamLimiter::new(cfg.limits.tcp_max_connections_per_ip);
     let mut bound_tcp = Vec::with_capacity(cfg.listeners.tcp.len());
     for addr in &cfg.listeners.tcp {
         let sock = listener::tcp::bind(*addr)
@@ -615,6 +648,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             rate_limiter: rate_limiter.clone(),
             acl: recursion_acl.clone(),
             connection_budget: stream_connection_budget.clone(),
+            per_source_budget: stream_per_source_budget.clone(),
             telemetry: telemetry.clone(),
         };
         let listener_shutdown = shutdown_rx.clone();
@@ -640,6 +674,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             rate_limiter: rate_limiter.clone(),
             acl: recursion_acl.clone(),
             connection_budget: stream_connection_budget.clone(),
+            per_source_budget: stream_per_source_budget.clone(),
             telemetry: telemetry.clone(),
         };
         let listener_shutdown = shutdown_rx.clone();
@@ -660,6 +695,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     #[cfg(feature = "postgres")]
     if let Some((listener, principals, pool, db_sync_health, address)) = bound_api {
         let runtime_cache = cache.clone();
+        let api_auth = auth_engine.clone();
+        let api_resolver = resolver.clone();
+        let api_rpz = rpz_engine.clone();
         let api_shutdown = shutdown_rx.clone();
         let health_warnings = health_warnings.clone();
         let api_component_health = component_health.clone();
@@ -673,6 +711,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 principals,
                 pool,
                 runtime_cache,
+                api_auth,
+                api_resolver,
+                api_rpz,
                 health_warnings,
                 api_component_health,
                 db_sync_health,

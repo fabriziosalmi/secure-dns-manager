@@ -606,6 +606,9 @@ async fn t7_udp_listener_minimal_response_matches_tcp() {
             connection_budget: Arc::new(Semaphore::new(
                 crate::listener::MAX_DNS_STREAM_CONNECTIONS,
             )),
+            per_source_budget: std::sync::Arc::new(
+                crate::listener::PerSourceStreamLimiter::default(),
+            ),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
         },
         tcp_rx,

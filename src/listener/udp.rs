@@ -2720,6 +2720,9 @@ mod shutdown_tests {
                 connection_budget: Arc::new(Semaphore::new(
                     crate::listener::MAX_DNS_STREAM_CONNECTIONS,
                 )),
+                per_source_budget: std::sync::Arc::new(
+                    crate::listener::PerSourceStreamLimiter::default(),
+                ),
                 telemetry: Arc::new(MetricsRegistry::new()),
             },
             tcp_shutdown_rx,

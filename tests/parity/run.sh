@@ -41,6 +41,10 @@ if config.count("rate_limit = 1000") != 1:
 # Keep the 512-connection capacity test independent from per-IP rate limiting:
 # each connection consumes tokens at accept, first query, and post-response.
 config = config.replace("rate_limit = 1000", "rate_limit = 4096")
+config = config.replace(
+    "udp_max_inflight = 4096",
+    "udp_max_inflight = 4096\ntcp_max_connections_per_ip = 512",
+)
 recursion = 'allow_recursion = ["127.0.0.0/8",'
 if config.count(recursion) != 1:
     raise SystemExit("expected exactly one deployment allow_recursion setting")

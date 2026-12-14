@@ -642,6 +642,9 @@ mod tests {
                 rate_limiter: RateLimiter::new(0),
                 acl: RecursionAcl::from_cidrs(&[]),
                 connection_budget: Arc::new(Semaphore::new(16)),
+                per_source_budget: std::sync::Arc::new(
+                    crate::listener::PerSourceStreamLimiter::default(),
+                ),
                 telemetry: telemetry.clone(),
             },
             shutdown_rx,
@@ -1046,6 +1049,9 @@ mod tests {
                 rate_limiter: RateLimiter::new(0),
                 acl: RecursionAcl::allow_all_for_test(),
                 connection_budget: Arc::new(Semaphore::new(32)),
+                per_source_budget: std::sync::Arc::new(
+                    crate::listener::PerSourceStreamLimiter::default(),
+                ),
                 telemetry: telemetry.clone(),
             },
             shutdown_rx.clone(),
@@ -1065,6 +1071,9 @@ mod tests {
                 rate_limiter: RateLimiter::new(0),
                 acl: RecursionAcl::allow_all_for_test(),
                 connection_budget: Arc::new(Semaphore::new(32)),
+                per_source_budget: std::sync::Arc::new(
+                    crate::listener::PerSourceStreamLimiter::default(),
+                ),
                 telemetry: telemetry.clone(),
             },
             shutdown_rx.clone(),

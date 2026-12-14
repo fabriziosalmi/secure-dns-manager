@@ -285,15 +285,27 @@ pub struct LimitsConfig {
     /// Maximum concurrent UDP cache-miss resolutions across all UDP listeners.
     #[serde(default = "default_udp_max_inflight")]
     pub udp_max_inflight: usize,
+
+    /// Maximum concurrent TCP/DoT stream connections accepted from a single
+    /// source IP across all stream listeners (`SEC-013`). `0` disables the
+    /// per-source cap while keeping the process-wide 768 ceiling.
+    #[serde(default = "default_tcp_max_connections_per_ip")]
+    pub tcp_max_connections_per_ip: usize,
 }
 
 pub const DEFAULT_UDP_MAX_INFLIGHT: usize = 4096;
 pub const MAX_UDP_MAX_INFLIGHT: usize = 8192;
+pub const DEFAULT_TCP_MAX_CONNECTIONS_PER_IP: usize = 64;
+
+fn default_tcp_max_connections_per_ip() -> usize {
+    DEFAULT_TCP_MAX_CONNECTIONS_PER_IP
+}
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             udp_max_inflight: default_udp_max_inflight(),
+            tcp_max_connections_per_ip: default_tcp_max_connections_per_ip(),
         }
     }
 }

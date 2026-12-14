@@ -44,7 +44,6 @@ pub fn root_hints() -> Vec<SocketAddr> {
 }
 
 /// Send a DNS query to a specific server and wait for a response.
-#[cfg(test)]
 pub async fn query_server(
     question_name: &DnsName,
     question_type: RecordType,

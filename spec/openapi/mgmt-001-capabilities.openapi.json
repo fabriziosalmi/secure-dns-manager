@@ -35,6 +35,7 @@
           "server_version": { "type": "string", "minLength": 1 },
           "api_schema_version": { "type": "string", "const": "v1" },
           "mode": { "type": "string", "enum": ["resolver", "authoritative", "both"] },
+          "resolution_mode": { "type": "string", "enum": ["iterative", "forwarder", "none"] },
           "transports": {
             "type": "object", "required": ["udp", "tcp", "dot", "doh", "doq"],
             "properties": {

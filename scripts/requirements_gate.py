@@ -47,6 +47,7 @@ ENTRY_KEYS = {"id", "state", "tests", "harness", "note", "gaps"}
 # line per passing check and exits non-zero on any failure.
 HARNESS_SUITES = {
     "api": ["sh", "tests/api/run.sh"],
+    "bench": ["python3", "bench/reproducible/test_run.py", "--harness-pass"],
     "parity": ["sh", "tests/parity/run.sh"],
     # The built UI in a browser against a mocked API: layout, keyboard,
     # focus and the axe-core WCAG 2.2 AA audit (UI-006). Needs Node and
