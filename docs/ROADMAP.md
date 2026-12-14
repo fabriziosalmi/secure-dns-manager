@@ -1,7 +1,7 @@
 # Engineering roadmap
 
 This page holds the current plan only. Per-requirement state lives in
-[`spec/requirements.toml`](../spec/requirements.toml) and is checked by
+[`spec/requirements.toml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/requirements.toml) and is checked by
 `scripts/requirements_gate.py`. RFC-level status lives in
 [`RFC_COMPLIANCE.md`](RFC_COMPLIANCE.md). The dated evidence diaries that
 used to fill this page, `RFC_COMPLIANCE.md` and `P0_A_TRACEABILITY.md` are

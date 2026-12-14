@@ -25,13 +25,10 @@ bench/results/zone-build/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Jekyll build output
-docs/_site/
-docs/.jekyll-cache/
-docs/.jekyll-metadata
-docs/vendor/
-docs/Gemfile.lock
-docs/.bundle/
+# VitePress docs build output
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 
 # Local credentials and generated frontend assets
 .env

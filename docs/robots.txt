@@ -1,4 +1,0 @@
-User-agent: *
-Allow: /
-
-Sitemap: https://zerosandonesllc.github.io/rDNS/sitemap.xml
