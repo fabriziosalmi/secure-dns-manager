@@ -308,7 +308,7 @@ try {
   // OPS-006: verify neither REST API responses nor MCP tool catalog expose
   // database credentials, connection URLs, or database dump endpoints.
   for (const endpoint of ['/api/v1/health', '/api/v1/capabilities', '/api/v1/runtime/stats', '/api/v1/zones', '/api/v1/audit']) {
-    const res = await fetch(`${restoreApiUrl}${endpoint}`, {
+    const res = await fetch(`${restoredBase}${endpoint}`, {
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
       signal: AbortSignal.timeout(3000),
     });
@@ -318,7 +318,7 @@ try {
     assert.ok(!text.includes(encodeURIComponent(dbPassword)), `${endpoint} leaked URL-encoded database password`);
     assert.ok(!/postgres(?:ql)?:\/\//i.test(text), `${endpoint} leaked PostgreSQL connection URL`);
   }
-  const dumpEndpoint = await fetch(`${restoreApiUrl}/api/v1/backup`, {
+  const dumpEndpoint = await fetch(`${restoredBase}/api/v1/backup`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
     signal: AbortSignal.timeout(3000),
   });
