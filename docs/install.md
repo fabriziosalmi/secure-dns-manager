@@ -1,6 +1,6 @@
 # Installation
 
-Single Rust binary (`rdns`), control CLI (`rdns-control`), management CLI (`rdns-admin`), and hardened Docker Compose stack with PostgreSQL and the React UI.
+Secure DNS Manager builds on the `rDNS` Rust DNS engine (`rdns`, `rdns-control`, and `rdns-admin` binaries) and ships as pre-built Linux `x86_64`/`aarch64` release archives, multi-arch GHCR OCI images, a hardened Kubernetes Helm chart, and a Docker Compose stack with PostgreSQL and the React UI.
 
 ## Quick Start
 
@@ -11,12 +11,34 @@ git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
 cp .env.example .env
-# Edit .env to set POSTGRES_PASSWORD and RDNS_API_TOKEN (at least 32 bytes)
+# Uncomment and set 32-byte random secrets for POSTGRES_PASSWORD and RDNS_API_TOKEN
 
 docker compose up --build -d
 
 # Verify DNS on loopback and UI on http://127.0.0.1:8081
 dig @127.0.0.1 example.com
+```
+
+```sh [Kubernetes (Helm)]
+git clone https://github.com/fabriziosalmi/secure-dns-manager.git
+cd secure-dns-manager
+
+# Create an external Secret containing RDNS_DATABASE_URL and RDNS_API_TOKEN
+kubectl create secret generic rdns-secrets \
+  --from-literal=RDNS_DATABASE_URL='postgres://...' \
+  --from-literal=RDNS_API_TOKEN="$(openssl rand -hex 32)"
+
+helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
+  --set existingSecret=rdns-secrets
+```
+
+```sh [Release Binaries (GHCR / GitHub)]
+# Download verified Linux archives, CycloneDX SBOMs, and SHA256SUMS from:
+# https://github.com/fabriziosalmi/secure-dns-manager/releases
+
+# Or pull signed multi-arch OCI images from GHCR:
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:1.18.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:1.18.0
 ```
 
 ```sh [Linux (systemd)]

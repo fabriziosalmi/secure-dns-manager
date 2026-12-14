@@ -1,10 +1,10 @@
 # Features and Current Limits
 
-Recursive resolution, authoritative zones, and management tooling in one Rust project, with verified capabilities and explicit boundaries documented side by side.
+Secure DNS Manager builds on the `rDNS` Rust DNS engine and combines recursive resolution, authoritative zones, and hardened four-surface management tooling in one platform, with verified capabilities and explicit boundaries documented side by side.
 
 ## Recursive Resolver
 
-Iterative resolution from root hints, CNAME chain following, and configurable recursion depth. Iterative upstream queries use bounded cold-cache QNAME minimization (RFC 9156); forwarding mode passes the original question to configured forwarders.
+Iterative resolution from root hints (with authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming and automatic fallback), CNAME chain following, and configurable recursion depth. Iterative upstream queries use bounded cold-cache QNAME minimization (RFC 9156); forwarding mode passes the original question to configured forwarders. Active resolution mode (`iterative` vs `forwarder`) is reported by `GET /api/v1/capabilities`.
 
 ```toml
 [resolver]
@@ -46,12 +46,12 @@ DoH (RFC 8484) and DoQ (RFC 9250) are currently not implemented and are explicit
 
 ## Four-Surface Management Plane
 
-All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 3.1 in `spec/openapi/api-v1.openapi.json`), strong `ETag` / `If-Match` optimistic concurrency, exact-target delete confirmation (`confirm`), and append-only PostgreSQL audit logging:
+All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 3.1 in `spec/openapi/api-v1.openapi.json`), strong `ETag` / `If-Match` optimistic concurrency, admin-only `Idempotency-Key` safe write retries (24-hour retention), exact-target delete confirmation (`confirm`), and append-only SHA-256 hash-chained PostgreSQL audit logging:
 
-- **REST API**: authenticated JSON endpoints with multi-token RBAC (`admin` and `readonly` roles), 59 documented machine-readable error codes, and `X-Request-Id` correlation.
-- **CLI (`rdns-admin`)**: scriptable JSON CLI for zones, records, imports, exports, capabilities, health, runtime stats, and audit events.
+- **REST API**: authenticated JSON endpoints with constant-time multi-token RBAC (`admin` and `readonly` roles), `POST /api/v1/cache/flush`, `POST /api/v1/diagnostics/query`, `GET /api/v1/audit/verify`, machine-readable error codes, and `X-Request-Id` correlation.
+- **CLI (`rdns-admin`)**: scriptable JSON CLI for zones, records, imports, exports, capabilities, health, runtime stats, cache flush, query diagnostics, and audit log/chain verification.
 - **MCP server (`mcp/rdns_mcp.py`)**: stdio JSON-RPC adapter with strict input schema enforcement and single-send write retry safety.
-- **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, keyboard/focus management, and automated WCAG 2.2 AA audit coverage.
+- **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, cache flush and query diagnostics panels, keyboard/focus management, and automated WCAG 2.2 AA audit coverage.
 
 ## RPZ Filtering
 
@@ -79,7 +79,8 @@ stale_answer_ttl = 30
 ## Security Hardening & Rate Limiting
 
 - Sharded Response Rate Limiting (RRL) with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions.
-- Privilege dropping after bind and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE=0` (no seccomp or Landlock); no OS sandbox on macOS.
+- Per-source concurrent TCP/DoT stream cap (`tcp_max_connections_per_ip`, aggregated by IPv4 host and IPv6 `/64` prefix) inside a shared 768-connection process budget.
+- Privilege dropping after socket bind, symlink-safe `O_NOFOLLOW` PID file creation, post-drop background task startup, and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE=0` (no seccomp or Landlock); no OS sandbox on macOS.
 - Fail-closed startup validation for API tokens (minimum 32 bytes), non-loopback metrics opt-in, and single-instance filesystem lock.
 
 ```toml
