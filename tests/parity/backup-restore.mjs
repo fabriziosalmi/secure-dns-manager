@@ -328,6 +328,7 @@ try {
     input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`,
     encoding: 'utf8',
     timeout: 5000,
+    env: { ...process.env, RDNS_API_URL: restoredBase, RDNS_API_TOKEN: token },
   });
   assert.equal(mcpList.status, 0, `MCP tools/list failed: ${mcpList.stderr}`);
   const mcpTools = JSON.parse(mcpList.stdout.trim()).result.tools.map(t => t.name);
