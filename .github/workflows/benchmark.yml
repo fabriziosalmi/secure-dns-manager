@@ -1,0 +1,63 @@
+# Dedicated Linux performance benchmark workflow (PERF-004, PERF-006).
+# Runs on scheduled weekly cadence or on-demand via workflow_dispatch on a
+# Linux runner (never a developer laptop) and uploads the reproducible
+# manifest.json and raw dnsperf outputs as workflow artifacts.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile_set:
+        description: "Benchmark profile set"
+        required: true
+        default: "smoke"
+        type: choice
+        options:
+          - smoke
+          - rdns-recursive
+          - all
+      duration:
+        description: "Seconds per measured sample"
+        required: true
+        default: "5"
+        type: string
+      repetitions:
+        description: "Repetitions per profile"
+        required: true
+        default: "2"
+        type: string
+  schedule:
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: linux-benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run reproducible Linux DNS benchmark
+        run: |
+          PROFILE_SET="${{ inputs.profile_set || 'smoke' }}"
+          DURATION="${{ inputs.duration || '5' }}"
+          REPETITIONS="${{ inputs.repetitions || '2' }}"
+          python3 bench/reproducible/run.py \
+            --profile-set "$PROFILE_SET" \
+            --duration "$DURATION" \
+            --repetitions "$REPETITIONS" \
+            --reject-developer-host \
+            --run-dir bench/results/ci-run
+      - name: Upload benchmark manifest and raw outputs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rdns-benchmark-${{ github.sha }}
+          path: bench/results/ci-run
+          retention-days: 30

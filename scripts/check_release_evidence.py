@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
@@ -16,7 +17,58 @@ from spec_requirements import SpecError, load_requirements
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 INCREMENTS = {"none", "B0", "B1", "B2", "B3"}
+WAIVER_REQUIRED_FIELDS = (
+    "reason",
+    "risk",
+    "compensating_control",
+    "approver",
+    "expires_at",
+    "release",
+)
+
+
+def validate_waiver_object(
+    waiver: dict[str, Any],
+    *,
+    req_id: str,
+    expected_release: str | None,
+    as_of_date: datetime.date,
+) -> list[str]:
+    """Validate a formal structured waiver (VER-006): fails closed when any
+    required field is missing, unapproved, expired, or bound to another release."""
+    errors: list[str] = []
+    if not isinstance(waiver, dict):
+        return [f"waiver for {req_id} must be an object"]
+    for field in WAIVER_REQUIRED_FIELDS:
+        val = waiver.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"waiver for {req_id} missing required field {field}")
+    expires_raw = waiver.get("expires_at")
+    if isinstance(expires_raw, str) and expires_raw.strip():
+        if not ISO_DATE_RE.fullmatch(expires_raw.strip()):
+            errors.append(f"waiver for {req_id} expires_at must be YYYY-MM-DD")
+        else:
+            try:
+                expires = datetime.date.fromisoformat(expires_raw.strip())
+                if expires < as_of_date:
+                    errors.append(
+                        f"waiver for {req_id} expired on {expires.isoformat()} (as of {as_of_date.isoformat()})"
+                    )
+            except ValueError:
+                errors.append(f"waiver for {req_id} expires_at is not a valid calendar date")
+    waiver_release = waiver.get("release")
+    if (
+        expected_release is not None
+        and isinstance(waiver_release, str)
+        and waiver_release.strip()
+        and waiver_release.strip() != expected_release
+    ):
+        errors.append(
+            f"waiver for {req_id} is scoped to release {waiver_release!r}, not {expected_release!r}"
+        )
+    return errors
 
 
 class EvidenceError(ValueError):
@@ -60,7 +112,9 @@ def validate_manifest(
     artifact_root: Path,
     candidate_commit: str,
     release_version: str | None = None,
+    as_of_date: datetime.date | None = None,
 ) -> list[str]:
+    today = as_of_date or datetime.date.today()
     errors: list[str] = []
     try:
         known_ids = requirement_ids(spec_path)
@@ -142,16 +196,51 @@ def validate_manifest(
             continue
         evidence_map[req_id] = item
 
-    overlap = required_set & set(incomplete_map)
+    waivers = manifest.get("waivers", [])
+    valid_waivers: set[str] = set()
+    seen_waivers: set[str] = set()
+    if not isinstance(waivers, list):
+        errors.append("waivers must be an array of structured waiver objects")
+        waivers = []
+    expected_release = release_version or (
+        manifest.get("version") if isinstance(manifest.get("version"), str) else None
+    )
+    for item in waivers:
+        if not isinstance(item, dict):
+            errors.append("each waiver must be an object")
+            continue
+        req_id = item.get("id")
+        if not isinstance(req_id, str) or req_id not in known_ids:
+            errors.append(f"waivers contains unknown or malformed ID: {req_id!r}")
+            continue
+        if req_id in seen_waivers:
+            errors.append(f"duplicate waiver for {req_id}")
+            continue
+        seen_waivers.add(req_id)
+        waiver_errors = validate_waiver_object(
+            item,
+            req_id=req_id,
+            expected_release=expected_release,
+            as_of_date=today,
+        )
+        if waiver_errors:
+            errors.extend(waiver_errors)
+        else:
+            valid_waivers.add(req_id)
+
+    overlap = (required_set & set(incomplete_map)) - valid_waivers
     if overlap:
         errors.append(f"required requirements cannot be deferred: {', '.join(sorted(overlap))}")
 
-    unaccounted = known_ids - set(incomplete_map) - set(evidence_map)
+    unaccounted = known_ids - set(incomplete_map) - set(evidence_map) - seen_waivers
     if unaccounted:
         errors.append(f"requirements missing from both evidence and incomplete list: {', '.join(sorted(unaccounted))}")
     double_accounted = set(incomplete_map) & set(evidence_map)
     if double_accounted:
         errors.append(f"requirements cannot be both incomplete and evidenced: {', '.join(sorted(double_accounted))}")
+    waived_and_evidenced = seen_waivers & set(evidence_map)
+    if waived_and_evidenced:
+        errors.append(f"requirements cannot be both waived and evidenced: {', '.join(sorted(waived_and_evidenced))}")
 
     verified_evidence: set[str] = set()
     for req_id, item in sorted(evidence_map.items()):
@@ -185,6 +274,10 @@ def validate_manifest(
         verified_evidence.add(req_id)
 
     for req_id in sorted(required_set):
+        if req_id in valid_waivers:
+            continue
+        if req_id in seen_waivers:
+            continue
         if req_id not in evidence_map:
             errors.append(f"required requirement {req_id} has no evidence")
         elif req_id not in verified_evidence:

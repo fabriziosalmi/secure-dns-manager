@@ -27,7 +27,8 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `GET` | `/api/v1/runtime/stats` | Point-in-time snapshot of bounded cache and UDP listener counters with process boot identity |
 | `POST` | `/api/v1/cache/flush` | Flush the entire recursive cache (`{}`) or one canonical DNS name (`{"name":"..."}`); requires `admin` role and writes a transactional `cache.flush` audit event |
 | `POST` | `/api/v1/diagnostics/query` | Run a controlled DNS diagnostic query against the local server engine (`name`, optional `rtype`, optional `dnssec_ok`); allowed for `readonly` and `admin`, never queries arbitrary caller-supplied targets |
-| `GET` | `/api/v1/audit` | Paginated append-only management audit events (reverse chronological order, filterable by `zone`, `actor`, `action`) |
+| `GET` | `/api/v1/audit` | Paginated append-only management audit events (reverse chronological order, filterable by `zone`, `actor`, `action`) with SHA-256 chain hashes (`prev_hash`, `event_hash`) |
+| `GET` | `/api/v1/audit/verify` | Verify the SHA-256 cryptographic hash chain across all chained audit events (`valid`, `checked_events`, `first_broken_id`, `head_hash`) |
 | `GET` | `/api/v1/zones` | One page of zones, active and inactive (see Pagination) |
 | `POST` | `/api/v1/zones` | Create a zone |
 | `GET` | `/api/v1/zones/{zone}` | Read a zone |
@@ -249,6 +250,8 @@ Status is the HTTP status the code is returned with.
 | `rrset_limit_exceeded` | 409 | An RRset exceeds its record limit. `field` is `name`, `params.max`. |
 | `zone_record_limit_exceeded` | 409 | The zone exceeds its record limit. `params.max`. |
 | `database_unavailable` | 503 | The database is temporarily unavailable; retry after the indicated duration. `Retry-After`. |
+| `invalid_idempotency_key` | 400 | The `Idempotency-Key` header is empty, overlong, or contains invalid characters. `field` is `Idempotency-Key`. |
+| `idempotency_key_conflict` | 409 | The `Idempotency-Key` was already used with a different request payload. `field` is `Idempotency-Key`. |
 <!-- error-codes:end -->
 
 The import preview (`POST /api/v1/imports/validate`) is not an error, but its `conflicts` and `warnings` are text: `conflict_codes` and `warning_codes` give one code for each, in the same order. A conflict is `zone_exists` (create mode, the zone exists) or `zone_not_found` (replace mode, the zone does not exist); a warning is `source_serial_informational` (the document's SOA serial is shown but the server applies its own effective serial).

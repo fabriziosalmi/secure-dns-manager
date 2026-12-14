@@ -64,6 +64,8 @@ jobs:
         run: python3 -m unittest discover -s bench/reproducible -p 'test_*.py'
       - name: Distribution, Helm chart, and workflow SHA-pinning tests
         run: python3 -m unittest discover -s tests/deploy -p 'test_*.py'
+      - name: Change governance controls (CHG-001, CHG-002, VER-006)
+        run: python3 scripts/check_change_governance.py
 
   api:
     name: api

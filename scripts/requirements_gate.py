@@ -19,6 +19,7 @@ candidate commit, including harness checks whose suite was not run.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
@@ -42,12 +43,15 @@ STATES = (
     "rejected",
     "unassessed",
 )
-ENTRY_KEYS = {"id", "state", "tests", "harness", "note", "gaps"}
+ENTRY_KEYS = {"id", "state", "tests", "harness", "note", "gaps", "waiver"}
+WAIVER_FIELDS = ("reason", "risk", "compensating_control", "approver", "expires_at", "release")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Harness suites the gate can run; each prints one `PASS <description>`
 # line per passing check and exits non-zero on any failure.
 HARNESS_SUITES = {
     "api": ["sh", "tests/api/run.sh"],
     "bench": ["python3", "bench/reproducible/test_run.py", "--harness-pass"],
+    "governance": ["python3", "scripts/check_change_governance.py"],
     "parity": ["sh", "tests/parity/run.sh"],
     # The built UI in a browser against a mocked API: layout, keyboard,
     # focus and the axe-core WCAG 2.2 AA audit (UI-006). Needs Node and
@@ -137,6 +141,28 @@ def check_ledger(
             harness = []
         if state == "verified" and not tests and not harness:
             errors.append(f"{rid}: a verified requirement must name at least one test or harness check")
+        if state == "waived":
+            waiver = entry.get("waiver")
+            if not isinstance(waiver, dict):
+                errors.append(f"{rid}: a waived requirement must include a structured waiver table")
+            else:
+                for field in WAIVER_FIELDS:
+                    val = waiver.get(field)
+                    if not isinstance(val, str) or not val.strip():
+                        errors.append(f"{rid}: waiver missing required field {field}")
+                expires_raw = waiver.get("expires_at")
+                if isinstance(expires_raw, str) and expires_raw.strip():
+                    if not ISO_DATE_RE.fullmatch(expires_raw.strip()):
+                        errors.append(f"{rid}: waiver expires_at must be YYYY-MM-DD")
+                    else:
+                        try:
+                            expires = datetime.date.fromisoformat(expires_raw.strip())
+                            if expires < datetime.date.today():
+                                errors.append(f"{rid}: waiver expired on {expires.isoformat()}")
+                        except ValueError:
+                            errors.append(f"{rid}: waiver expires_at is not a valid calendar date")
+        elif "waiver" in entry:
+            errors.append(f"{rid}: waiver metadata is only valid when state = \"waived\"")
         if test_names is not None:
             for name in tests:
                 if name not in test_names:

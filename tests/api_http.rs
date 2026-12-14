@@ -6055,3 +6055,126 @@ async fn diagnostics_query_answers_active_zone_record_and_rejects_invalid_input(
     assert_eq!(meta.status, StatusCode::BAD_REQUEST);
     assert_eq!(meta.body["code"], "invalid_record_type");
 }
+
+/// OPS-005: management audit events form a verifiable SHA-256 hash chain
+/// across committed and denied operations, exposed via GET /api/v1/audit/verify.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn audit_hash_chain_verifies_end_to_end() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("chain"));
+    let created = api.create_zone(&zone).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+
+    // Trigger a denied mutation with the readonly token so both committed and denied rows link.
+    let denied = api
+        .client
+        .post(format!("{}/api/v1/cache/flush", api.base))
+        .bearer_auth(RO_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let verified = api
+        .client
+        .get(format!("{}/api/v1/audit/verify", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verified.status(), StatusCode::OK);
+    let body: Value = verified.json().await.unwrap();
+    assert_eq!(
+        body["valid"], true,
+        "audit hash chain verification failed: {body}"
+    );
+    assert!(
+        body["checked_events"].as_u64().unwrap() >= 2,
+        "expected at least 2 chained audit events: {body}"
+    );
+    assert!(body["first_broken_id"].is_null());
+    assert_eq!(
+        body["head_hash"].as_str().map(str::len),
+        Some(64),
+        "head_hash must be a 64-char SHA-256 hex digest: {body}"
+    );
+}
+
+/// MGMT-029: Idempotency-Key replays an identical mutating request with the
+/// stored response without applying it twice, rejects payload mismatches with
+/// 409 idempotency_key_conflict, and rejects malformed keys with 400.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn idempotency_key_replays_identical_write_and_rejects_payload_mismatch() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("idem"));
+    let other_zone = format!("{}.example.", unique("idem-other"));
+    let key = format!("idem-key-{}", unique("req"));
+    let payload = json!({
+        "name": zone,
+        "soa_mname": format!("ns1.{zone}"),
+        "soa_rname": format!("hostmaster.{zone}"),
+    });
+
+    // Invalid key syntax returns 400 invalid_idempotency_key before creating anything.
+    let invalid = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&payload),
+            &[("Idempotency-Key", "bad key with space")],
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{}", invalid.text);
+    assert_eq!(invalid.body["code"], "invalid_idempotency_key");
+
+    // First write creates the zone (201 Created).
+    let first = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&payload),
+            &[("Idempotency-Key", &key)],
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert!(first.headers.get("idempotency-replayed").is_none());
+
+    // Exact replay with same Idempotency-Key returns the stored 201 + ETag + Idempotency-Replayed: true.
+    let replay = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&payload),
+            &[("Idempotency-Key", &key)],
+        )
+        .await;
+    assert_eq!(replay.status, StatusCode::CREATED, "{}", replay.text);
+    assert_eq!(
+        replay
+            .headers
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(replay.body["id"], first.body["id"]);
+    assert_eq!(replay.etag, first.etag);
+
+    // Reusing the same Idempotency-Key with a different payload returns 409 idempotency_key_conflict.
+    let conflict = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&json!({
+                "name": other_zone,
+                "soa_mname": format!("ns1.{other_zone}"),
+                "soa_rname": format!("hostmaster.{other_zone}"),
+            })),
+            &[("Idempotency-Key", &key)],
+        )
+        .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text);
+    assert_eq!(conflict.body["code"], "idempotency_key_conflict");
+}

@@ -166,6 +166,7 @@ def main() -> None:
         ("ZoneExportSoa", MODELS_RS, "ZoneExportSoa"),
         ("ZoneExportRecord", MODELS_RS, "ZoneExportRecord"),
         ("AuditEventDto", AUDIT_RS, "AuditEvent"),
+        ("AuditChainVerification", AUDIT_RS, "AuditChainVerification"),
         ("CacheFlushRequest", CACHE_API_RS, "CacheFlushRequest"),
         ("CacheFlushResponse", CACHE_API_RS, "CacheFlushResponse"),
         ("DiagnosticsQueryRequest", DIAGNOSTICS_RS, "DiagnosticsQueryRequest"),

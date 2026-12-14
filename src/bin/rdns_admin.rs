@@ -86,6 +86,8 @@ enum DiagCommand {
 enum AuditCommand {
     /// List append-only management audit events in reverse chronological order
     List(AuditListArgs),
+    /// Verify the cryptographic SHA-256 hash chain across all chained audit events
+    Verify,
 }
 
 #[derive(Debug, Args)]
@@ -569,7 +571,12 @@ async fn run() -> anyhow::Result<()> {
                 None,
             ),
         },
-        Command::Audit { .. } => {
+        Command::Audit {
+            command: AuditCommand::Verify,
+        } => (Method::GET, "/api/v1/audit/verify".to_string(), None, None),
+        Command::Audit {
+            command: AuditCommand::List(_),
+        } => {
             unreachable!("audit list is handled before generic request setup")
         }
         Command::Zones { command } => match command {

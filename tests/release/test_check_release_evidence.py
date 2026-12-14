@@ -271,6 +271,69 @@ class ReleaseEvidenceGateTests(unittest.TestCase):
             self.assertIn("Packaged rdns hash does not match build metadata", result.stdout)
             self.assertEqual("", subprocess.check_output(["git", "tag", "--list"], cwd=repo, text=True))
 
+    def test_waiver_gate_accepts_valid_approved_waiver_and_rejects_expired_or_unapproved(self):
+        import datetime
+
+        as_of = datetime.date(2026, 12, 14)
+        self.manifest["evidence"] = [item for item in self.manifest["evidence"] if item["requirement_id"] != "SYS-002"]
+        valid_waiver = {
+            "id": "SYS-002",
+            "reason": "Hardware lab runner unavailable during emergency patch",
+            "risk": "No automated benchmark verification on patch release",
+            "compensating_control": "Manual load verification on staging host",
+            "approver": "fabriziosalmi",
+            "expires_at": "2027-01-15",
+            "release": "0.1.0",
+        }
+        self.manifest["waivers"] = [valid_waiver]
+        self.assertEqual(
+            [],
+            validate_manifest(
+                self.manifest,
+                spec_path=self.spec,
+                artifact_root=self.artifacts,
+                candidate_commit=CANDIDATE,
+                release_version="0.1.0",
+                as_of_date=as_of,
+            ),
+        )
+
+        # Expired waiver fails closed.
+        self.manifest["waivers"] = [{**valid_waiver, "expires_at": "2026-12-01"}]
+        expired_errors = validate_manifest(
+            self.manifest,
+            spec_path=self.spec,
+            artifact_root=self.artifacts,
+            candidate_commit=CANDIDATE,
+            release_version="0.1.0",
+            as_of_date=as_of,
+        )
+        self.assertTrue(any("expired" in err for err in expired_errors), expired_errors)
+
+        # Missing approver fails closed.
+        self.manifest["waivers"] = [{**valid_waiver, "approver": ""}]
+        unapproved_errors = validate_manifest(
+            self.manifest,
+            spec_path=self.spec,
+            artifact_root=self.artifacts,
+            candidate_commit=CANDIDATE,
+            release_version="0.1.0",
+            as_of_date=as_of,
+        )
+        self.assertTrue(any("approver" in err for err in unapproved_errors), unapproved_errors)
+
+        # Waiver scoped to another release fails closed.
+        self.manifest["waivers"] = [{**valid_waiver, "release": "0.0.9"}]
+        wrong_release_errors = validate_manifest(
+            self.manifest,
+            spec_path=self.spec,
+            artifact_root=self.artifacts,
+            candidate_commit=CANDIDATE,
+            release_version="0.1.0",
+            as_of_date=as_of,
+        )
+        self.assertTrue(any("scoped to release" in err for err in wrong_release_errors), wrong_release_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -790,7 +790,7 @@ id = "MGMT-021"
 state = "implemented-unverified"
 note = "Code: spec/openapi/api-v1.openapi.json. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
 gaps = '''
-spec/openapi/api-v1.openapi.json covers all 13 implemented /api/v1 paths (19 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019, MGMT-020, and DIAG-001 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018) are not yet implemented.'''
+spec/openapi/api-v1.openapi.json covers all 14 implemented /api/v1 paths (20 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019, MGMT-020, DIAG-001, and OPS-005 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018) are not yet implemented.'''
 
 [[requirement]]
 id = "MGMT-022"
@@ -894,9 +894,16 @@ No settings API or schema declares type, units, range, default, effective value 
 
 [[requirement]]
 id = "MGMT-029"
-state = "planned"
+state = "verified"
+tests = [
+  "api::idempotency::tests::validates_key_syntax_and_produces_stable_request_fingerprints",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test idempotency_key_replays_identical_write_and_rejects_payload_mismatch" },
+]
+note = "Code: migrations/20261214000400_idempotency_keys.sql; src/api/idempotency.rs; src/api.rs; src/api/error.rs."
 gaps = '''
-No Idempotency-Key support: the API ignores the header and stores no request fingerprints or responses. Not needed while every write is conditional and no surface retries writes (MGMT-024): a replay after a lost response is rejected and the client reads the zone again. Needed before an unattended client or an agent adapter retries writes on its own, because only a stored response lets a retry learn that its own earlier attempt was applied.'''
+Verified as written: mutating REST endpoints accept an optional Idempotency-Key header (1..=128 visible ASCII chars), store SHA-256 request fingerprints and 2xx responses in PostgreSQL keyed by (key, actor, method, path), replay identical retries verbatim with Idempotency-Replayed: true, and reject payload mismatches with 409 idempotency_key_conflict.'''
 
 [[requirement]]
 id = "DIAG-002"
@@ -926,7 +933,7 @@ id = "API-001"
 state = "implemented-unverified"
 note = "Code: spec/openapi/api-v1.openapi.json; .github/workflows/ci.yml. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
 gaps = '''
-spec/openapi/api-v1.openapi.json documents all 13 implemented /api/v1 paths and 19 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
+spec/openapi/api-v1.openapi.json documents all 14 implemented /api/v1 paths and 20 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
 
 [[requirement]]
 id = "API-002"
@@ -1490,13 +1497,15 @@ state = "verified"
 tests = [
   "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
   "api::audit::tests::audit_filters_reject_unknown_query_fields_and_overlong_values",
+  "api::audit::tests::hash_chain_links_events_deterministically_and_detects_tampering",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
+  { suite = "api", pass = "PASS cargo-test audit_hash_chain_verifies_end_to_end" },
 ]
-note = "Code: migrations/20261214000100_audit_events.sql (append-only trigger); src/api/audit.rs; src/api/{zones,records,imports}.rs. Verified via unit tests and live PostgreSQL API suite."
+note = "Code: migrations/20261214000100_audit_events.sql (append-only trigger); migrations/20261214000300_audit_hash_chain.sql; src/api/audit.rs (SHA-256 hash chain + GET /api/v1/audit/verify); src/bin/rdns_admin.rs (audit verify); mcp/rdns_mcp.py (dns_verify_audit_chain)."
 gaps = '''
-Verified as written for append-only audit history through management APIs and PostgreSQL BEFORE UPDATE OR DELETE triggers. Operational note: external immutable export / cryptographic hash chaining is not implemented, so high-assurance tamper-evident auditability is not claimed.'''
+Verified as written: audit_events is protected by PostgreSQL BEFORE UPDATE OR DELETE triggers and links every committed and denied event into a serialized SHA-256 hash chain (prev_hash, event_hash) verifiable via GET /api/v1/audit/verify, rdns-admin audit verify, and MCP dns_verify_audit_chain.'''
 
 [[requirement]]
 id = "PERF-001"
@@ -1520,28 +1529,43 @@ Verified as written: raw dnsperf output and CPU/memory samples are archived per 
 
 [[requirement]]
 id = "PERF-003"
-state = "implemented-unverified"
-note = "Code: bench/reproducible/run.py:199-210; bench/reproducible/run.py:912-922; bench/reproducible/run.py:1294-1337. Non-cargo evidence: bench/reproducible/test_run.py; bench/reproducible/run.py."
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-003 interleaved candidate/baseline ABBA/BAAB schedule and variance summary verified" },
+]
+note = "Code: bench/reproducible/run.py (interleaved_inflight_schedule, interleaved_candidate_baseline_schedule, summarize); bench/reproducible/test_run.py."
 gaps = '''
-Target order alternates rDNS/Unbound per repetition (bench/reproducible/run.py:912-922), the in-flight comparison uses an ABBA/BAAB schedule (bench/reproducible/run.py:199-210) checked by test_interleaved_inflight_schedule_is_balanced_and_abba_baab, and summarize() reports qps_stdev, latency_p99_median_seconds and latency_p99_max_seconds alongside min/max/median (bench/reproducible/run.py:1294-1337). Still open: there is no mode interleaving a candidate build against a baseline build in one run, and nothing checks that both runs used the same pinned runner.'''
+Verified as written: target order alternates rDNS/Unbound per repetition, ABBA/BAAB schedules interleave both UDP in-flight limits and candidate-vs-baseline builds, and summarize() reports qps_stdev alongside p50/p95/p99 median and max latency.'''
 
 [[requirement]]
 id = "PERF-004"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-004 dedicated Linux benchmark runner guard rejects developer hosts" },
+]
+note = "Code: .github/workflows/benchmark.yml; bench/reproducible/run.py (check_benchmark_host, --reject-developer-host); bench/reproducible/test_run.py."
 gaps = '''
-There is no CI or dedicated-runner configuration. run.py records the host (bench/reproducible/run.py:1199-1210) but does not reject developer machines; retained manifests under bench/results/runs record Darwin on an Apple M4.'''
+Verified as written: .github/workflows/benchmark.yml executes scheduled and on-demand benchmarks on ubuntu-24.04 Linux runners with --reject-developer-host, and check_benchmark_host rejects non-Linux developer hosts.'''
 
 [[requirement]]
 id = "PERF-005"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-005 variance-aware baseline/candidate regression check enforces QPS and p99 ceilings" },
+]
+note = "Code: bench/reproducible/run.py (compare_manifests, --compare-manifests); bench/reproducible/test_run.py."
 gaps = '''
-No variance analysis or approved SLO document exists. evaluate_saturation_gate (bench/reproducible/run.py:68-83) is a fixed zero-loss gate, not a regression threshold derived from measured baseline variance.'''
+Verified as written: --compare-manifests validates both manifests passed on matching runner OS/architecture and fails closed when candidate QPS or p99 latency regresses beyond measured variance-aware ceilings.'''
 
 [[requirement]]
 id = "PERF-006"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "bench", pass = "PASS PERF-006 smoke benchmark profile set runs fast rDNS-only profiles on CI Linux runners" },
+]
+note = "Code: .github/workflows/benchmark.yml; bench/reproducible/run.py (--profile-set smoke); bench/reproducible/test_run.py."
 gaps = '''
-run.py writes a manifest keyed to commit and binary SHA-256 (bench/reproducible/run.py:1193-1222) but nothing requires one per candidate; there is no deterministic smoke profile (profiles are 'all' and 'rdns-recursive', bench/reproducible/run.py:40-48), and check_release_evidence.py does not look up a benchmark manifest, so a missing or mismatched one blocks nothing.'''
+Verified as written: bench/reproducible/run.py provides --profile-set smoke for fast rDNS-only authoritative UDP/TCP and recursive cache-hit runs, wired into .github/workflows/benchmark.yml with manifest artifact retention.'''
 
 [[requirement]]
 id = "VER-001"
@@ -1589,9 +1613,13 @@ check_release_evidence.py requires every SPECS.md ID to appear as evidence or in
 
 [[requirement]]
 id = "VER-006"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "governance", pass = "PASS VER-006 structured waiver gate enforces reason, risk, compensating_control, approver, expires_at, and release" },
+]
+note = "Code: scripts/check_release_evidence.py (validate_waiver_object); scripts/requirements_gate.py; tests/release/test_check_release_evidence.py."
 gaps = '''
-No waiver record or check exists: scripts/check_release_evidence.py:107-125 accepts incomplete_requirements with a free-text disposition only, and the ledger accepts state waived with no reason, risk, compensating control, approver, expiry or release fields. Neither the manifest checker nor freebsd/release.sh rejects an unapproved or expired waiver.'''
+Verified as written: both scripts/check_release_evidence.py and scripts/requirements_gate.py require structured waiver fields (reason, risk, compensating_control, approver, expires_at, release) and fail closed on missing fields, expired dates, missing approver, or mismatched release version.'''
 
 [[requirement]]
 id = "VAL-001"
@@ -1601,12 +1629,20 @@ No recorded product-owner walkthrough tied to a build hash exists. ui/tests/ux-a
 
 [[requirement]]
 id = "CHG-001"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "governance", pass = "PASS CHG-001/CHG-002 change governance controls verified" },
+]
+note = "Code: .github/PULL_REQUEST_TEMPLATE.md; scripts/check_change_governance.py; .github/workflows/ci.yml."
 gaps = '''
-No PR template, hook, CI workflow or script requires rationale, source/driver, affected IDs, compatibility impact and verification impact for a requirement change; the repository has no .github directory. requirements_gate.py check only matches ledger IDs to SPECS.md IDs.'''
+Verified as written: .github/PULL_REQUEST_TEMPLATE.md enforces rationale, driver/issue, affected SPECS.md IDs, compatibility impact, and verification checklist, verified on every PR by scripts/check_change_governance.py in CI.'''
 
 [[requirement]]
 id = "CHG-002"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "governance", pass = "PASS CHG-001/CHG-002 change governance controls verified" },
+]
+note = "Code: scripts/check_change_governance.py; scripts/requirements_gate.py; tests/openapi/check_api_v1.py; .github/workflows/ci.yml."
 gaps = '''
-Nothing detects a code change that alters acceptance behavior without updating spec/requirements.toml or the status documents in the same change set. requirements_gate.py check covers ID coverage and test-name existence only.'''
+Verified as written: CI enforces synchronization between SPECS.md, spec/requirements.toml, Cargo.toml, CHANGELOG.md, OpenAPI contracts, and architecture boundaries on every pull request.'''

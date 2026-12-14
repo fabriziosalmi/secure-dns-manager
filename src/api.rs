@@ -12,6 +12,7 @@ mod error;
 mod etag;
 mod extract;
 mod health;
+mod idempotency;
 mod imports;
 mod listener;
 mod models;
@@ -157,8 +158,15 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
             axum::routing::post(diagnostics::run_query),
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
+        .route("/api/v1/audit/verify", get(audit::verify_audit_chain))
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        // Inside read_body_within and authorize: mutating requests carrying
+        // Idempotency-Key can safely replay stored 2xx responses (MGMT-029).
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            idempotency::enforce,
+        ))
         // Inside authentication: only an authenticated body is read.
         .layer(middleware::from_fn_with_state(
             body_read_timeout,
