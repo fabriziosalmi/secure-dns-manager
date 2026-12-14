@@ -316,7 +316,7 @@ def call_tool(name: str, args: dict):
         data = {key: value for key, value in args.items() if key not in {"zone", "if_match"}}
         return api("POST", f"/api/v1/zones/{zone}/records", data, {"If-Match": args["if_match"]})
     if name == "dns_update_record":
-        if not any(key not in {"zone", "id"} for key in args):
+        if not any(key not in {"zone", "id", "if_match"} for key in args):
             raise ValueError("provide at least one record field to update")
         rid = int(args["id"])
         return api("PUT", f"/api/v1/zones/{zone}/records/{rid}", {key: value for key, value in args.items() if key not in {"zone", "id", "if_match"}}, {"If-Match": args["if_match"]})

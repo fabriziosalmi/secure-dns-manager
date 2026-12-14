@@ -11,7 +11,8 @@
 
 use super::ApiState;
 use super::auth::RequestContext;
-use super::error::{ApiError, ErrorCode};
+use super::error::{ApiError, ErrorCode, internal_cause};
+use crate::config::ApiRole;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, ETAG};
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 pub(super) const HEADER_NAME: &str = "idempotency-key";
 const REPLAYED_HEADER: HeaderName = HeaderName::from_static("idempotency-replayed");
 const MAX_KEY_LEN: usize = 128;
+const MAX_STORED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(sqlx::FromRow)]
 struct StoredIdempotencyRow {
@@ -64,11 +66,26 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn is_mutating(method: &Method) -> bool {
-    matches!(
+/// Returns `true` only for state-mutating endpoints. Side-effect-free POST
+/// endpoints permitted to `ApiRole::ReadOnly` (`/api/v1/imports/validate` and
+/// `/api/v1/diagnostics/query`) are explicitly excluded so read-only callers
+/// can never persist rows in PostgreSQL `idempotency_keys`.
+fn is_idempotent_write_route(method: &Method, path: &str) -> bool {
+    if !matches!(
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-    )
+    ) {
+        return false;
+    }
+    if *method == Method::POST
+        && matches!(
+            path,
+            "/api/v1/imports/validate" | "/api/v1/diagnostics/query"
+        )
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) async fn enforce(
@@ -76,13 +93,20 @@ pub(super) async fn enforce(
     request: Request,
     next: Next,
 ) -> Response {
-    if !is_mutating(request.method()) {
+    if !is_idempotent_write_route(request.method(), request.uri().path()) {
         return next.run(request).await;
     }
 
     let Some(raw_header) = request.headers().get(HEADER_NAME) else {
         return next.run(request).await;
     };
+
+    let Some(ctx) = request.extensions().get::<RequestContext>().cloned() else {
+        return next.run(request).await;
+    };
+    if ctx.role != ApiRole::Admin {
+        return next.run(request).await;
+    }
 
     let key = match raw_header.to_str().ok().map(validate_key) {
         Some(Ok(valid)) => valid.to_string(),
@@ -95,10 +119,6 @@ pub(super) async fn enforce(
             )
             .into_response();
         }
-    };
-
-    let Some(ctx) = request.extensions().get::<RequestContext>().cloned() else {
-        return next.run(request).await;
     };
 
     let method = request.method().clone();
@@ -127,7 +147,8 @@ pub(super) async fn enforce(
     let existing = sqlx::query_as::<_, StoredIdempotencyRow>(
         "SELECT request_sha256, status_code, response_etag, response_body \
          FROM idempotency_keys \
-         WHERE key = $1 AND actor = $2 AND method = $3 AND path = $4",
+         WHERE key = $1 AND actor = $2 AND method = $3 AND path = $4 \
+           AND created_at >= NOW() - INTERVAL '24 hours'",
     )
     .bind(&key)
     .bind(ctx.principal_id.as_ref())
@@ -182,7 +203,7 @@ pub(super) async fn enforce(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let (resp_parts, resp_body) = response.into_parts();
-    let resp_bytes = match axum::body::to_bytes(resp_body, 8 * 1024 * 1024).await {
+    let resp_bytes = match axum::body::to_bytes(resp_body, MAX_STORED_RESPONSE_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return ApiError::new(
@@ -193,6 +214,12 @@ pub(super) async fn enforce(
             .into_response();
         }
     };
+
+    // Opportunistically purge expired keys (>24h) before inserting so the table stays bounded.
+    let _ =
+        sqlx::query("DELETE FROM idempotency_keys WHERE created_at < NOW() - INTERVAL '24 hours'")
+            .execute(&state.pool)
+            .await;
 
     if let Err(error) = sqlx::query(
         "INSERT INTO idempotency_keys \
@@ -213,7 +240,7 @@ pub(super) async fn enforce(
     {
         tracing::warn!(
             request_id = %ctx.request_id,
-            error = %error,
+            cause = %internal_cause(&error),
             "failed to store Idempotency-Key response after committed write"
         );
     }
@@ -240,5 +267,36 @@ mod tests {
         assert_eq!(fp1.len(), 64);
         assert_eq!(fp1, fp2);
         assert_ne!(fp1, fp3);
+    }
+
+    #[test]
+    fn excludes_read_only_post_endpoints_from_idempotency_persistence() {
+        assert!(!is_idempotent_write_route(
+            &Method::POST,
+            "/api/v1/imports/validate"
+        ));
+        assert!(!is_idempotent_write_route(
+            &Method::POST,
+            "/api/v1/diagnostics/query"
+        ));
+        assert!(!is_idempotent_write_route(&Method::GET, "/api/v1/zones"));
+        assert!(is_idempotent_write_route(&Method::POST, "/api/v1/zones"));
+        assert!(is_idempotent_write_route(&Method::POST, "/api/v1/imports"));
+        assert!(is_idempotent_write_route(
+            &Method::POST,
+            "/api/v1/cache/flush"
+        ));
+        assert!(is_idempotent_write_route(
+            &Method::PATCH,
+            "/api/v1/zones/example.com."
+        ));
+        assert!(is_idempotent_write_route(
+            &Method::PUT,
+            "/api/v1/zones/example.com./records/1"
+        ));
+        assert!(is_idempotent_write_route(
+            &Method::DELETE,
+            "/api/v1/zones/example.com."
+        ));
     }
 }

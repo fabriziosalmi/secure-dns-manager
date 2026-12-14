@@ -43,11 +43,26 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run reproducible Linux DNS benchmark
+        env:
+          PROFILE_SET: ${{ inputs.profile_set || 'smoke' }}
+          DURATION: ${{ inputs.duration || '5' }}
+          REPETITIONS: ${{ inputs.repetitions || '2' }}
         run: |
-          PROFILE_SET="${{ inputs.profile_set || 'smoke' }}"
-          DURATION="${{ inputs.duration || '5' }}"
-          REPETITIONS="${{ inputs.repetitions || '2' }}"
+          case "$PROFILE_SET" in
+            smoke|rdns-recursive|all) ;;
+            *) echo "invalid profile_set" >&2; exit 1 ;;
+          esac
+          if ! [[ "$DURATION" =~ ^[1-9][0-9]*$ ]]; then
+            echo "duration must be a positive integer" >&2
+            exit 1
+          fi
+          if ! [[ "$REPETITIONS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "repetitions must be a positive integer" >&2
+            exit 1
+          fi
           python3 bench/reproducible/run.py \
             --profile-set "$PROFILE_SET" \
             --duration "$DURATION" \

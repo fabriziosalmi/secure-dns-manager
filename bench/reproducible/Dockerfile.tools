@@ -8,6 +8,8 @@ RUN apt-get update \
         "dnsperf=${DNSPERF_VERSION}" \
         "unbound=${UNBOUND_VERSION}" \
         python3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -s /usr/sbin/nologin bench
 
+USER bench
 ENTRYPOINT ["sleep", "infinity"]

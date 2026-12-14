@@ -343,7 +343,7 @@ pub(super) async fn record_denied(
     if let Err(error) = persisted {
         tracing::debug!(
             request_id = %request_id,
-            error = %error,
+            cause = %super::error::internal_cause(&error),
             "could not persist denied audit event to PostgreSQL"
         );
     }

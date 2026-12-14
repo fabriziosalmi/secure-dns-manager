@@ -985,7 +985,7 @@ async fn run_import_command(
             (file, mode, headers, "")
         }
     };
-    let bytes = std::fs::read(&file)?;
+    let bytes = tokio::fs::read(&file).await?;
     if bytes.len() > 1024 * 1024 {
         anyhow::bail!("import document exceeds the 1 MiB request limit");
     }

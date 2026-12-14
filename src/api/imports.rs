@@ -75,6 +75,7 @@ struct ImportRecord {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ImportModeQuery {
     mode: ImportMode,
 }

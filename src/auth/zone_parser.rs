@@ -1880,7 +1880,8 @@ fn encode_type_bitmaps(tokens: &[&str], allow_empty: bool) -> Result<Vec<u8>, St
         bitmap.resize(bitmap.len().max(octet + 1), 0);
         bitmap[octet] |= 0x80 >> (code % 8);
     }
-    let mut data = Vec::new();
+    let total_len: usize = windows.values().map(|bitmap| 2 + bitmap.len()).sum();
+    let mut data = Vec::with_capacity(total_len);
     for (window, bitmap) in windows {
         data.push(window);
         data.push(bitmap.len() as u8);

@@ -35,7 +35,10 @@ async fn readiness(
     {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(error = %error, "health: database is not ready");
+            tracing::warn!(
+                cause = %super::error::internal_cause(&error),
+                "health: database is not ready"
+            );
             false
         }
     };

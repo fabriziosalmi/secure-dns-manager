@@ -30,6 +30,38 @@ struct ForwardZone {
     servers: Vec<SocketAddr>,
 }
 
+/// Bounded RFC 8109 primed root server set with TTL expiration.
+struct PrimedRootHints {
+    servers: Vec<SocketAddr>,
+    expires_at: Instant,
+}
+
+const MAX_PRIMED_ROOT_SERVERS: usize = 32;
+const MIN_PRIMED_ROOT_TTL_SECS: u64 = 300;
+const MAX_PRIMED_ROOT_TTL_SECS: u64 = 86_400;
+
+fn is_usable_root_glue_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
+}
+
 /// The main recursive resolver.
 #[derive(Clone)]
 pub struct Resolver {
@@ -41,7 +73,7 @@ struct ResolverInner {
     delegation_cache: super::iterator::DelegationCache,
     forwarders: Vec<SocketAddr>,
     root_hints: Vec<SocketAddr>,
-    primed_root_hints: arc_swap::ArcSwapOption<Vec<SocketAddr>>,
+    primed_root_hints: arc_swap::ArcSwapOption<PrimedRootHints>,
     max_depth: u8,
     qname_minimization: bool,
     query_timeout: Duration,
@@ -260,24 +292,25 @@ impl Resolver {
     }
 
     /// Return the active root name server addresses: RFC 8109 primed hints
-    /// when a startup priming query succeeded, otherwise the configured or
-    /// compiled-in root hints.
+    /// while unexpired, otherwise the configured or compiled-in root hints.
     pub fn effective_root_hints(&self) -> Vec<SocketAddr> {
         if let Some(primed) = self.inner.primed_root_hints.load().as_ref()
-            && !primed.is_empty()
+            && !primed.servers.is_empty()
+            && Instant::now() < primed.expires_at
         {
-            return (**primed).clone();
+            return primed.servers.clone();
         }
         self.inner.root_hints.clone()
     }
 
     /// Perform an RFC 8109 root priming query (`. IN NS`) against the
-    /// configured root hints and atomically replace the active root server
-    /// set when valid NS + A/AAAA glue records are returned.
+    /// configured root hints and atomically store a bounded, TTL-expiring
+    /// root server set when an authoritative, valid (and DNSSEC-authenticated
+    /// when `dnssec = true`) response with usable A/AAAA glue is returned.
     ///
-    /// On timeout, network error, non-NOERROR response, or missing glue, the
-    /// compiled-in root hints remain active and an error description is
-    /// returned.
+    /// On timeout, network error, non-NOERROR/non-AA response, failed DNSSEC
+    /// verification, or missing usable glue, the compiled-in root hints remain
+    /// active and an error description is returned.
     pub async fn prime_root_servers(&self) -> Result<usize, String> {
         if !self.inner.forwarders.is_empty() {
             return Ok(0);
@@ -289,61 +322,136 @@ impl Resolver {
 
         let root = DnsName::root();
         let timeout = self.inner.query_timeout.min(Duration::from_secs(3));
+        let dnssec_enabled = self.inner.dnssec_validator.is_enabled();
         let mut last_error = String::from("no root server returned usable priming glue");
 
         for hint in hints {
-            let response =
-                match super::iterator::query_server(&root, RecordType::NS, hint, timeout).await {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        last_error = format!("priming query to {hint} failed: {err}");
-                        continue;
-                    }
-                };
-            if response.header.rcode != Rcode::NoError {
+            let response = match super::iterator::query_server_with_dnssec(
+                &root,
+                RecordType::NS,
+                hint,
+                timeout,
+                dnssec_enabled,
+                &self.inner.tcp_upstream_pool,
+            )
+            .await
+            {
+                Ok(msg) => msg,
+                Err(err) => {
+                    last_error = format!("priming query to {hint} failed: {err}");
+                    continue;
+                }
+            };
+            if response.rcode_value() != 0 {
                 last_error = format!(
-                    "priming response from {hint} returned {:?}",
-                    response.header.rcode
+                    "priming response from {hint} returned extended RCODE {}",
+                    response.rcode_value()
                 );
                 continue;
             }
+            if !response.header.aa {
+                last_error = format!("priming response from {hint} was not authoritative (AA=0)");
+                continue;
+            }
 
-            let ns_names: HashSet<DnsName> = response
+            let ns_rrset: Vec<ResourceRecord> = response
                 .answers
                 .iter()
-                .filter(|rr| rr.name == root && rr.rtype == RecordType::NS)
+                .filter(|rr| {
+                    rr.name == root && rr.rtype == RecordType::NS && rr.rclass == RecordClass::IN
+                })
+                .cloned()
+                .collect();
+            if ns_rrset.is_empty() {
+                last_error =
+                    format!("priming response from {hint} contained no root IN NS records");
+                continue;
+            }
+
+            if dnssec_enabled {
+                let Some(now) = unix_time() else {
+                    last_error =
+                        "system clock unavailable for root priming DNSSEC validation".to_string();
+                    continue;
+                };
+                let root_keys = match self.authenticated_zone_keys(&root, now).await {
+                    Ok(keys) => keys,
+                    Err(err) => {
+                        last_error =
+                            format!("root DNSKEY authentication failed during priming: {err}");
+                        continue;
+                    }
+                };
+                let verified = response.answers.iter().any(|rr| {
+                    rr.name == root
+                        && rr.rtype == RecordType::RRSIG
+                        && rr.rclass == RecordClass::IN
+                        && chain::verify_rrset_with_trusted_keys(
+                            &root,
+                            &ns_rrset,
+                            std::slice::from_ref(rr),
+                            &root_keys,
+                            now,
+                        )
+                        .is_ok()
+                });
+                if !verified {
+                    last_error = format!(
+                        "priming response from {hint} failed DNSSEC validation of root NS RRset"
+                    );
+                    continue;
+                }
+            }
+
+            let ns_names: HashSet<DnsName> = ns_rrset
+                .iter()
                 .filter_map(|rr| match &rr.rdata {
                     RData::NS(target) => Some(target.clone()),
                     _ => None,
                 })
                 .collect();
-            if ns_names.is_empty() {
-                last_error = format!("priming response from {hint} contained no root NS records");
-                continue;
-            }
+            let mut min_ttl = ns_rrset
+                .iter()
+                .map(|rr| u64::from(rr.ttl))
+                .min()
+                .unwrap_or(MIN_PRIMED_ROOT_TTL_SECS);
 
             let mut primed = Vec::new();
             let mut seen = HashSet::new();
             for rr in &response.additional {
-                if !ns_names.contains(&rr.name) {
+                if rr.rclass != RecordClass::IN || !ns_names.contains(&rr.name) {
                     continue;
                 }
-                let addr = match &rr.rdata {
-                    RData::A(ip) => SocketAddr::new(std::net::IpAddr::V4(*ip), 53),
-                    RData::AAAA(ip) => SocketAddr::new(std::net::IpAddr::V6(*ip), 53),
+                let ip = match &rr.rdata {
+                    RData::A(ip) => std::net::IpAddr::V4(*ip),
+                    RData::AAAA(ip) => std::net::IpAddr::V6(*ip),
                     _ => continue,
                 };
+                if !is_usable_root_glue_ip(ip) {
+                    continue;
+                }
+                let addr = SocketAddr::new(ip, 53);
                 if seen.insert(addr) {
+                    min_ttl = min_ttl.min(u64::from(rr.ttl));
                     primed.push(addr);
+                    if primed.len() >= MAX_PRIMED_ROOT_SERVERS {
+                        break;
+                    }
                 }
             }
 
             if !primed.is_empty() {
+                let ttl_secs = min_ttl.clamp(MIN_PRIMED_ROOT_TTL_SECS, MAX_PRIMED_ROOT_TTL_SECS);
                 let count = primed.len();
-                self.inner.primed_root_hints.store(Some(Arc::new(primed)));
+                self.inner
+                    .primed_root_hints
+                    .store(Some(Arc::new(PrimedRootHints {
+                        servers: primed,
+                        expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+                    })));
                 return Ok(count);
             }
-            last_error = format!("priming response from {hint} contained no matching A/AAAA glue");
+            last_error = format!("priming response from {hint} contained no usable A/AAAA glue");
         }
 
         Err(last_error)
@@ -15399,5 +15507,177 @@ mod tests {
         assert!(fallback_resolver.prime_root_servers().await.is_err());
         assert_eq!(fallback_resolver.effective_root_hints(), vec![failing_addr]);
         fail_responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_priming_rejects_unauthenticated_non_aa_bogon_glue_and_expires_to_fallback() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use tokio::net::UdpSocket;
+
+        // 1. Glue IP filter must reject loopback, unspecified, private, link-local, multicast, doc, mapped.
+        assert!(!is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 1
+        ))));
+        assert!(!is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 1, 1
+        ))));
+        assert!(!is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 1
+        ))));
+        assert!(!is_usable_root_glue_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_usable_root_glue_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_usable_root_glue_ip(
+            "::ffff:198.41.0.4".parse().unwrap()
+        ));
+        assert!(is_usable_root_glue_ip(IpAddr::V4(Ipv4Addr::new(
+            198, 41, 0, 4
+        ))));
+        assert!(is_usable_root_glue_ip(
+            "2001:503:ba3e::2:30".parse().unwrap()
+        ));
+
+        // 2. AA=0 response must be rejected even with valid public glue.
+        let non_aa_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let non_aa_addr = non_aa_sock.local_addr().unwrap();
+        let non_aa_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (len, from) = non_aa_sock.recv_from(&mut buf).await.unwrap();
+            let req = Message::decode(&buf[..len]).unwrap();
+            let mut resp = Message::servfail(&req);
+            resp.header.rcode = Rcode::NoError;
+            resp.header.aa = false;
+            let ns_a = DnsName::from_str("a.root-servers.net.").unwrap();
+            resp.answers.push(ResourceRecord {
+                name: DnsName::root(),
+                rtype: RecordType::NS,
+                rclass: RecordClass::IN,
+                ttl: 3600,
+                rdata: RData::NS(ns_a.clone()),
+            });
+            resp.additional.push(ResourceRecord {
+                name: ns_a,
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 3600,
+                rdata: RData::A(Ipv4Addr::new(198, 41, 0, 4)),
+            });
+            non_aa_sock.send_to(&resp.encode(), from).await.unwrap();
+        });
+        let mut r1 = Resolver::new(
+            CacheStore::new(64, 60, 86400, 60),
+            vec![],
+            16,
+            DnssecValidator::new(false),
+            true,
+            30,
+        );
+        r1.set_root_hints(vec![non_aa_addr]).unwrap();
+        assert!(r1.prime_root_servers().await.is_err());
+        assert_eq!(r1.effective_root_hints(), vec![non_aa_addr]);
+        non_aa_task.await.unwrap();
+
+        // 3. AA=1 with only loopback glue must be rejected.
+        let bogon_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bogon_addr = bogon_sock.local_addr().unwrap();
+        let bogon_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (len, from) = bogon_sock.recv_from(&mut buf).await.unwrap();
+            let req = Message::decode(&buf[..len]).unwrap();
+            let mut resp = Message::servfail(&req);
+            resp.header.rcode = Rcode::NoError;
+            resp.header.aa = true;
+            let ns_a = DnsName::from_str("a.root-servers.net.").unwrap();
+            resp.answers.push(ResourceRecord {
+                name: DnsName::root(),
+                rtype: RecordType::NS,
+                rclass: RecordClass::IN,
+                ttl: 3600,
+                rdata: RData::NS(ns_a.clone()),
+            });
+            resp.additional.push(ResourceRecord {
+                name: ns_a,
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 3600,
+                rdata: RData::A(Ipv4Addr::LOCALHOST),
+            });
+            bogon_sock.send_to(&resp.encode(), from).await.unwrap();
+        });
+        let mut r2 = Resolver::new(
+            CacheStore::new(64, 60, 86400, 60),
+            vec![],
+            16,
+            DnssecValidator::new(false),
+            true,
+            30,
+        );
+        r2.set_root_hints(vec![bogon_addr]).unwrap();
+        assert!(r2.prime_root_servers().await.is_err());
+        assert_eq!(r2.effective_root_hints(), vec![bogon_addr]);
+        bogon_task.await.unwrap();
+
+        // 4. Unsigned priming response must be rejected when dnssec=true.
+        let unsigned_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let unsigned_addr = unsigned_sock.local_addr().unwrap();
+        let unsigned_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            // Answer both NS and any DNSKEY query with unsigned/empty data so validation fails closed.
+            for _ in 0..2 {
+                let Ok(Ok((len, from))) =
+                    tokio::time::timeout(Duration::from_secs(2), unsigned_sock.recv_from(&mut buf))
+                        .await
+                else {
+                    break;
+                };
+                let req = Message::decode(&buf[..len]).unwrap();
+                let mut resp = Message::servfail(&req);
+                resp.header.rcode = Rcode::NoError;
+                resp.header.aa = true;
+                if req.questions[0].qtype == RecordType::NS {
+                    let ns_a = DnsName::from_str("a.root-servers.net.").unwrap();
+                    resp.answers.push(ResourceRecord {
+                        name: DnsName::root(),
+                        rtype: RecordType::NS,
+                        rclass: RecordClass::IN,
+                        ttl: 3600,
+                        rdata: RData::NS(ns_a.clone()),
+                    });
+                    resp.additional.push(ResourceRecord {
+                        name: ns_a,
+                        rtype: RecordType::A,
+                        rclass: RecordClass::IN,
+                        ttl: 3600,
+                        rdata: RData::A(Ipv4Addr::new(198, 41, 0, 4)),
+                    });
+                }
+                unsigned_sock.send_to(&resp.encode(), from).await.unwrap();
+            }
+        });
+        let mut r3 = Resolver::new(
+            CacheStore::new(64, 60, 86400, 60),
+            vec![],
+            16,
+            DnssecValidator::new(true),
+            true,
+            30,
+        );
+        r3.set_root_hints(vec![unsigned_addr]).unwrap();
+        assert!(
+            r3.prime_root_servers().await.is_err(),
+            "unsigned root priming must fail closed when dnssec=true"
+        );
+        assert_eq!(r3.effective_root_hints(), vec![unsigned_addr]);
+        unsigned_task.abort();
+
+        // 5. Expired primed hints must automatically fall back to compiled-in root_hints.
+        r1.inner
+            .primed_root_hints
+            .store(Some(Arc::new(PrimedRootHints {
+                servers: vec!["198.41.0.4:53".parse().unwrap()],
+                expires_at: Instant::now() - Duration::from_secs(1),
+            })));
+        assert_eq!(r1.effective_root_hints(), vec![non_aa_addr]);
     }
 }

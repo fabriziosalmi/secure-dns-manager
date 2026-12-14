@@ -380,6 +380,13 @@ class McpSchemaEnforcementTests(unittest.TestCase):
     def test_an_unknown_tool_is_rejected_without_a_request(self):
         self.assert_rejected_without_request("dns_drop_everything", {}, "unknown tool")
 
+    def test_update_record_requires_a_mutable_field_beyond_if_match(self):
+        self.assert_rejected_without_request(
+            "dns_update_record",
+            {"zone": "example.test.", "id": 7, "if_match": ETAG},
+            "at least one record field",
+        )
+
     def test_api_errors_name_the_code_field_and_request_id(self):
         error = rdns_mcp.ApiCallError(
             409,

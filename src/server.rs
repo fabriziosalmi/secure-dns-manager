@@ -271,64 +271,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let (health_warnings_tx, health_warnings) = watch::channel(std::sync::Arc::<[String]>::from(
         recursion_health_warnings.clone(),
     ));
-    if resolver.is_some() && cfg.resolver.dnssec {
-        tokio::spawn(async move {
-            use crate::resolver::dnssec_probe;
-            let found = if probed_forwarders.is_empty() {
-                let roots = crate::resolver::iterator::root_hints();
-                dnssec_probe::root_server_health_warning(
-                    &roots[..roots.len().min(2)],
-                    dnssec_probe::PROBE_TIMEOUT,
-                )
-                .await
-                .into_iter()
-                .collect()
-            } else {
-                dnssec_probe::forwarder_health_warnings(
-                    &probed_forwarders,
-                    dnssec_probe::PROBE_TIMEOUT,
-                )
-                .await
-            };
-            if !found.is_empty() {
-                health_warnings_tx.send_modify(|warnings| {
-                    *warnings = warnings.iter().cloned().chain(found).collect();
-                });
-            }
-        });
-    }
-
     let mut handles = Vec::new();
-    if let Some(resolver) = resolver
-        .as_ref()
-        .filter(|_| cfg.resolver.forwarders.is_empty())
-    {
-        let resolver = resolver.clone();
-        handles.push(tokio::spawn(async move {
-            match resolver.prime_root_servers().await {
-                Ok(count) if count > 0 => {
-                    info!(servers = count, "Primed root server hints (RFC 8109)");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "Startup root priming query failed; retaining compiled root hints"
-                    );
-                }
-            }
-        }));
-    }
-    if let Some(resolver) = resolver
-        .as_ref()
-        .filter(|_| cfg.resolver.dnssec_trust_anchor_state_file.is_some())
-    {
-        let resolver = resolver.clone();
-        let refresh_shutdown = shutdown_rx.clone();
-        handles.push(tokio::spawn(async move {
-            resolver.run_trust_anchor_refresh(refresh_shutdown).await;
-        }));
-    }
 
     let component_health = ComponentHealth::new();
 
@@ -518,8 +461,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let stream_connection_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(
         listener::MAX_DNS_STREAM_CONNECTIONS,
     ));
-    let stream_per_source_budget =
-        listener::PerSourceStreamLimiter::new(cfg.limits.tcp_max_connections_per_ip);
+    let stream_per_source_budget = listener::PerSourceStreamLimiter::with_ipv6_prefix_len(
+        cfg.limits.tcp_max_connections_per_ip,
+        cfg.security.rate_limit_ipv6_prefix_len,
+    );
     let mut bound_tcp = Vec::with_capacity(cfg.listeners.tcp.len());
     for addr in &cfg.listeners.tcp {
         let sock = listener::tcp::bind(*addr)
@@ -595,6 +540,65 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Enter platform sandbox — fatal when explicitly enabled
     if cfg.security.sandbox {
         crate::security::sandbox::enter_sandbox()?;
+    }
+
+    // Spawn background resolver housekeeping tasks only after privileges are
+    // dropped and the sandbox is active.
+    if resolver.is_some() && cfg.resolver.dnssec {
+        handles.push(tokio::spawn(async move {
+            use crate::resolver::dnssec_probe;
+            let found = if probed_forwarders.is_empty() {
+                let roots = crate::resolver::iterator::root_hints();
+                dnssec_probe::root_server_health_warning(
+                    &roots[..roots.len().min(2)],
+                    dnssec_probe::PROBE_TIMEOUT,
+                )
+                .await
+                .into_iter()
+                .collect()
+            } else {
+                dnssec_probe::forwarder_health_warnings(
+                    &probed_forwarders,
+                    dnssec_probe::PROBE_TIMEOUT,
+                )
+                .await
+            };
+            if !found.is_empty() {
+                health_warnings_tx.send_modify(|warnings| {
+                    *warnings = warnings.iter().cloned().chain(found).collect();
+                });
+            }
+        }));
+    }
+    if let Some(resolver) = resolver
+        .as_ref()
+        .filter(|_| cfg.resolver.forwarders.is_empty())
+    {
+        let resolver = resolver.clone();
+        handles.push(tokio::spawn(async move {
+            match resolver.prime_root_servers().await {
+                Ok(count) if count > 0 => {
+                    info!(servers = count, "Primed root server hints (RFC 8109)");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "Startup root priming query failed; retaining compiled root hints"
+                    );
+                }
+            }
+        }));
+    }
+    if let Some(resolver) = resolver
+        .as_ref()
+        .filter(|_| cfg.resolver.dnssec_trust_anchor_state_file.is_some())
+    {
+        let resolver = resolver.clone();
+        let refresh_shutdown = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            resolver.run_trust_anchor_refresh(refresh_shutdown).await;
+        }));
     }
 
     // Spawn supervised service tasks on already-bound listeners.
@@ -696,7 +700,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     if let Some((listener, principals, pool, db_sync_health, address)) = bound_api {
         let runtime_cache = cache.clone();
         let api_auth = auth_engine.clone();
-        let api_resolver = resolver.clone();
+        let api_resolver = if recursion_acl.is_configured() {
+            resolver.clone()
+        } else {
+            None
+        };
         let api_rpz = rpz_engine.clone();
         let api_shutdown = shutdown_rx.clone();
         let health_warnings = health_warnings.clone();
