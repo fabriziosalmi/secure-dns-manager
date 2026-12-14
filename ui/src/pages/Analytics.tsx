@@ -183,7 +183,7 @@ export function Analytics() {
               onChange={event => setFlushName(event.target.value)}
               placeholder={t('cacheFlushNamePlaceholder')}
               disabled={demo || flushMutation.isPending}
-              className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+              className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
             />
           </div>
           <Button
@@ -226,7 +226,7 @@ export function Analytics() {
                 onChange={event => setDiagName(event.target.value)}
                 placeholder={t('diagNamePlaceholder')}
                 disabled={demo || diagMutation.isPending}
-                className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+                className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
               />
             </div>
             <div>
@@ -236,7 +236,7 @@ export function Analytics() {
                 value={diagType}
                 onChange={event => setDiagType(event.target.value)}
                 disabled={demo || diagMutation.isPending}
-                className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus:border-accent focus:outline-none"
+                className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
               >
                 {DIAG_RECORD_TYPES.map(rtype => <option key={rtype} value={rtype}>{rtype}</option>)}
               </select>
