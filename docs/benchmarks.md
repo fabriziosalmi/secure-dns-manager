@@ -1,15 +1,23 @@
----
-layout: page
-title: Benchmarks
-heading: Historical cached-query comparison (rDNS v1.17.17).
-eyebrow: Benchmarks
-lede: Archived results compare rDNS v1.17.17 with Unbound 1.19 on the same host. The binary digest and exact source commit were not retained, so these results do not establish current-build performance.
-description: Historical rDNS v1.17.17 cached-query measurements against Unbound 1.19, with the recorded workload and environment. Not current-build performance evidence.
----
+# Benchmarks
 
-## Reproducible in-container benchmark
+## DNS/TCP Low-Latency Framing (`TCP_NODELAY` + Single-Write Coalescing)
 
-The versioned harness in [`bench/reproducible`](../bench/reproducible) builds
+Measured with `bench/reproducible/run.py` on an isolated Docker network (`authoritative-tcp`, 3,000 QPS offered cap, 3 x 10s repetitions, 32 clients, 2 threads):
+
+| Metric (`authoritative-tcp`) | Before (`1e79c2e`) | After (`f2730fd`) | Delta |
+|---|---|---|---|
+| p50 latency | 10.751 ms (3/3 reps) | 0.211 ms median (0.147 / 0.211 / 0.223 ms) | -98.0% (51x faster) |
+| Average latency | 10.725 ms median | 0.740 ms median (0.272 / 0.740 / 0.760 ms) | 14.5x-39x faster |
+| p95 latency | 12.031 ms (3/3 reps) | 2.367 ms median (0.975 / 2.367 / 2.751 ms) | 5x-12x faster |
+| Completed QPS median | 2988.07 QPS | 2999.88 QPS (`qps_stdev = 0.040`) | +11.8 QPS (0% loss) |
+
+Root cause: `src/listener/tcp.rs` and `src/listener/tls.rs` previously left `TCP_NODELAY` disabled and issued two separate writes per RFC 7766 DNS message (2-byte length prefix, then payload), triggering Nagle + Delayed ACK stalls (~10 ms/query). Coalescing prefix and payload into one write and enabling `TCP_NODELAY` eliminated the stall.
+
+Note: developer-machine runs are not release SLOs; see `PERF-004` and `PERF-005` in `SPECS.md`.
+
+## Reproducible In-Container Benchmark
+
+The versioned harness in `bench/reproducible` builds
 the exact source commit, starts authoritative rDNS, recursive rDNS, and Unbound
 on an isolated Docker network, validates response flags and A data, then runs
 paired cache-hit and forwarded-miss profiles with `dnsperf`. The fixture has no
@@ -217,148 +225,30 @@ Run the capture-tool regression suite with:
 python3 -m unittest bench/test_capture.py
 ```
 
-<section class="section">
-  <div class="container">
+## Historical Cached-Query Comparison (rDNS v1.17.17)
 
-    <h2>Head-to-head: queries per second</h2>
-    <p>Historical cached-query throughput: 10-second runs, medians of 3, both servers configured to use all 24 cores. The archived run output reports zero packet loss; no binary digest or exact tested source commit was retained. These results do not apply to the current source tree.</p>
+Archived results compare rDNS v1.17.17 with Unbound 1.19 on the same 24-core AMD64 Linux host (10-second runs, medians of 3, cached workload). Because the binary digest and exact source commit were not retained, these numbers are historical context and do not establish current-build performance.
 
-    <div class="bench-chart">
-      <div class="bench-row rdns">
-        <span class="label">rDNS, 50 clients</span>
-        <div class="track"><div class="bar" data-pct="100"></div></div>
-        <span class="value">639,581</span>
-      </div>
-      <div class="bench-row unbound">
-        <span class="label">Unbound, 50</span>
-        <div class="track"><div class="bar" data-pct="93"></div></div>
-        <span class="value">596,564</span>
-      </div>
+### Throughput (QPS) and Average Latency
 
-      <div class="bench-row rdns">
-        <span class="label">rDNS, 100</span>
-        <div class="track"><div class="bar" data-pct="97"></div></div>
-        <span class="value">621,983</span>
-      </div>
-      <div class="bench-row unbound">
-        <span class="label">Unbound, 100</span>
-        <div class="track"><div class="bar" data-pct="97"></div></div>
-        <span class="value">621,024</span>
-      </div>
+| Clients | rDNS QPS | Unbound QPS | rDNS Avg Latency | Unbound Avg Latency |
+|---|---|---|---|---|
+| 50 | 639,581 | 596,564 | 98 us | 76 us |
+| 100 | 621,983 | 621,024 | 110 us | 70 us |
+| 200 | 605,527 | 615,914 | 107 us | 74 us |
+| 500 | 565,544 | 609,617 | 116 us | 79 us |
 
-      <div class="bench-row rdns">
-        <span class="label">rDNS, 200</span>
-        <div class="track"><div class="bar" data-pct="95"></div></div>
-        <span class="value">605,527</span>
-      </div>
-      <div class="bench-row unbound">
-        <span class="label">Unbound, 200</span>
-        <div class="track"><div class="bar" data-pct="96"></div></div>
-        <span class="value">615,914</span>
-      </div>
+### Historical Environment
 
-      <div class="bench-row rdns">
-        <span class="label">rDNS, 500</span>
-        <div class="track"><div class="bar" data-pct="88"></div></div>
-        <span class="value">565,544</span>
-      </div>
-      <div class="bench-row unbound">
-        <span class="label">Unbound, 500</span>
-        <div class="track"><div class="bar" data-pct="95"></div></div>
-        <span class="value">609,617</span>
-      </div>
-    </div>
+- **CPU / RAM / OS**: 24 cores (AMD64), 32 GB RAM, Linux 6.6.87 (WSL2)
+- **rDNS**: v1.17.17, release build (`LTO fat`, `codegen-units=1`, `target-cpu=native`)
+- **Unbound**: 1.19 (`num-threads: 24`, `so-reuseport: yes`, `module-config: iterator`)
+- **Workload / Tool**: 100 unique cached queries (A, AAAA, MX, NS, TXT, NXDOMAIN); `dnsperf`, 12 sender threads, 10s runs, medians of 3
 
-    <h2>Average latency</h2>
-    <p>Under peak load, Unbound holds a latency edge; rDNS's advantage is single-client latency (see notes).</p>
-    <div class="compare-table-wrap">
-      <table class="compare-table">
-        <thead>
-          <tr><th>Clients</th><th>rDNS</th><th>Unbound</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>50</td><td>98 µs</td><td>76 µs</td></tr>
-          <tr><td>100</td><td>110 µs</td><td>70 µs</td></tr>
-          <tr><td>200</td><td>107 µs</td><td>74 µs</td></tr>
-          <tr><td>500</td><td>116 µs</td><td>79 µs</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-</section>
+### Historical Optimization Notes
 
-<section class="section">
-  <div class="container">
-    <h2>Test environment</h2>
-    <div class="compare-table-wrap">
-      <table class="compare-table">
-        <tbody>
-          <tr><th>CPU</th><td>24 cores (AMD64)</td></tr>
-          <tr><th>RAM</th><td>32 GB</td></tr>
-          <tr><th>OS</th><td>Linux 6.6.87 (WSL2)</td></tr>
-          <tr><th>rDNS</th><td>v1.17.17, release build (LTO fat, codegen-units=1, target-cpu=native)</td></tr>
-          <tr><th>Unbound</th><td>1.19, num-threads: 24, so-reuseport: yes, module-config: iterator</td></tr>
-          <tr><th>Workload</th><td>100 unique queries (A, AAAA, MX, NS, TXT, NXDOMAIN), all cached</td></tr>
-          <tr><th>Tool</th><td><code>dnsperf</code>, 12 sender threads, 10s runs, medians of 3</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>Both servers configured as forwarders to 1.1.1.1 with DNSSEC disabled, logging at error-only level.</p>
-  </div>
-</section>
-
-<section class="section">
-  <div class="container">
-    <h2>The optimization journey</h2>
-    <p>rDNS started at 29,630 QPS and reached 437,434 across five rounds, then a sixth <a href="https://github.com/ZerosAndOnesLLC/rDNS/issues/86">profiling round</a> took it to ~640,000. That sixth round is the most instructive: a fair benchmark against multi-threaded Unbound showed rDNS behind, and <code>perf</code> traced ~33% of per-query CPU to allocation and SipHash. Each round is a learning artifact for any high-performance Rust networking work.</p>
-
-    <h3>v6: kill per-query allocation and hashing (+22%)</h3>
-    <p>Cache hits were paying for a throwaway <code>Vec&lt;String&gt;</code> per name-compression probe, a double SipHash on every cache key, a deep clone of the whole cache entry, and a full re-encode (with fresh compression) of a response that never changes.</p>
-    <p><strong>Fix:</strong> borrow instead of allocating in the compression probe; a small inline FxHash for the cache and compression map (hashing the shard key once); <code>Arc</code>-shared cache entries; and — the biggest win — precompute each response's wire body once and memoize it on the entry, so hits just copy it and patch the TTL fields. Byte-identical output; retuned the recv-worker count too.</p>
-
-    <h3>v1 → v2: Concurrency (+216%)</h3>
-    <p>The original UDP listener processed queries sequentially. Each query blocked the socket while waiting for upstream resolution.</p>
-    <p><strong>Fix:</strong> Spawn a Tokio task per incoming query. Forwarder connection pool multiplexes queries over one connected UDP socket with oneshot-channel response dispatch.</p>
-
-    <h3>v2 → v3: Reduce allocations (−9%, better scaling)</h3>
-    <p>Spawning a task per query added clone overhead and full <code>Message::decode → encode</code> round trips.</p>
-    <p><strong>Fix:</strong> Sync fast-path for cache hits, authoritative answers, and RPZ blocks — inline in the recv loop. Wire-format fast parser. Direct wire encode with TTL adjustment.</p>
-
-    <h3>v3 → v4: Faster cache (+264%)</h3>
-    <p>DashMap's coarse sharding and <code>get_mut</code> write-lock-on-hit became the bottleneck.</p>
-    <p><strong>Fix:</strong> Custom 256-shard cache on <code>parking_lot::RwLock</code>. Cache hits take read locks only. LTO fat, single codegen unit, target-cpu native in the release profile.</p>
-
-    <h3>v4 → v5: Eliminate socket contention (+41%)</h3>
-    <p>Multiple workers sharing one socket caused kernel-level race on the receive buffer.</p>
-    <p><strong>Fix:</strong> <code>SO_REUSEPORT</code> — separate socket per worker on the same port. Kernel distributes packets by flow hash. <code>SO_RCVBUF</code> increased to 4 MB.</p>
-  </div>
-</section>
-
-<section class="section">
-  <div class="container">
-    <h2>Reproduce it</h2>
-    <pre><code># Build with native CPU optimizations
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-
-# Install tools
-sudo apt-get install -y dnsperf unbound
-
-# Run the benchmark suite
-bash bench/run.sh
-
-# Or manually:
-./target/release/rdns -c bench/rdns-bench.toml &
-dnsperf -s 127.0.0.1 -p 5553 -d bench/queryfile.txt -c 50 -l 10 -Q 500000</code></pre>
-
-    <h3>Notes</h3>
-    <ul>
-      <li>Unbound runs multi-threaded (<code>num-threads: 24</code>, <code>so-reuseport: yes</code>) — a fair all-cores-vs-all-cores test. Earlier revisions compared against single-threaded Unbound and are superseded by these numbers.</li>
-      <li>Single-client throughput is lower than Unbound because <code>SO_REUSEPORT</code> distributes by flow hash — one source, one worker. Not a realistic production scenario, but it means single-client latency stays very low.</li>
-      <li>Medians of 3 runs with a co-located load generator, so ±5–10% variance is expected — read the result as parity, not a precise multiplier.</li>
-      <li>These benchmarks measure cached query throughput only. Cold-cache depends on upstream latency.</li>
-      <li>Results vary by hardware, kernel, and system load.</li>
-    </ul>
-  </div>
-</section>
-
-{% include cta.html %}
+- **v1 -> v2 (+216%)**: Tokio task per query with multiplexed upstream UDP socket.
+- **v2 -> v3**: Sync fast-path for cache hits, authoritative answers, and RPZ blocks with direct wire encode and TTL patching.
+- **v3 -> v4 (+264%)**: 256-shard cache on `parking_lot::RwLock` (read locks only on hits).
+- **v4 -> v5 (+41%)**: `SO_REUSEPORT` per-worker sockets with 4 MB `SO_RCVBUF`.
+- **v5 -> v6 (+22%, [upstream issue #86](https://github.com/ZerosAndOnesLLC/rDNS/issues/86))**: Borrowed name-compression probes, inline FxHash, `Arc`-shared cache entries, and memoized wire bodies.

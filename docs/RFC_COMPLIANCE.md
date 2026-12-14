@@ -1,7 +1,7 @@
 # DNS RFC conformance status
 
 Status per RFC for the behavior rDNS implements. Requirement-level state is in
-[`spec/requirements.toml`](../spec/requirements.toml); run
+[`spec/requirements.toml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/requirements.toml); run
 `python3 scripts/requirements_gate.py status` for current counts. The dated
 evidence entries that used to precede and follow this table are in git
 history at commit `a799252`.

@@ -67,7 +67,7 @@ Metrics never attach client IPs, arbitrary QNAMEs, RDATA, bearer tokens, or othe
 `GET /api/v1/runtime/stats` reads the same atomic `CacheStore` and `MetricsRegistry` instances that feed Prometheus `/metrics`. Every response includes `boot_id` (unique per process start), `started_at_unix_ms` (matching `rdns_process_start_time_seconds`), and `sampled_at_unix_ms`. Counters are cumulative from process start and reset to zero on restart; the Analytics UI displays `boot_id` and `started_at_unix_ms` and shows an explicit counter-reset notice whenever `boot_id` changes across polls.
 - A new zone is an inactive draft. It needs at least one active apex IN NS record before activation.
 - Every mutation of an existing zone, including record mutations, requires that zone's current strong ETag. Missing preconditions return HTTP 428; stale preconditions return HTTP 412 without applying the write.
-- Record types exposed by the UI and management API are enumerated in [`../ui/src/lib/recordTypes.ts`](../ui/src/lib/recordTypes.ts). Some types have structured presentation editors; others use RFC 3597 `\\# length hex` RDATA while preserving the registered type code. Numeric `TYPE####` input follows RFC 6895 categories: data-type code ranges and private-use codes 65280-65534 are accepted for RFC 3597 data; query/meta types, code 0, OPT/41, and reserved ranges are rejected. This list is a supported subset of the IANA registry. DNSSEC record-management support does not imply that every DNSSEC operation or validation path is complete.
+- Record types exposed by the UI and management API are enumerated in [`ui/src/lib/recordTypes.ts`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/ui/src/lib/recordTypes.ts). Some types have structured presentation editors; others use RFC 3597 `\\# length hex` RDATA while preserving the registered type code. Numeric `TYPE####` input follows RFC 6895 categories: data-type code ranges and private-use codes 65280-65534 are accepted for RFC 3597 data; query/meta types, code 0, OPT/41, and reserved ranges are rejected. This list is a supported subset of the IANA registry. DNSSEC record-management support does not imply that every DNSSEC operation or validation path is complete.
 - Searching, filtering and sorting happen on the server for every surface. The UI sends the API's own `q`, `type`, `class`, `active` and `sort` parameters, shows the rows in the order the API returns them, and reads further pages with the API cursor; it does not filter or sort locally.
 
 ## Verification evidence and limits
@@ -82,15 +82,15 @@ The following suites cover parts of this matrix:
 | MCP tests | `python3 -m unittest discover -s mcp -p 'test*.py' -v` | MCP protocol, HTTP adapter, and safety behavior | Live behavior unless the explicitly gated live suite is configured |
 | API/wire integration | `python3 tests/conformance/dns_api_and_wire.py`; `tests/conformance/negative_soa_ttl_wire.py` (included in `tests/parity/run.sh`) | Authenticated REST CRUD and selected UDP/TCP DNS answers; dedicated AUTH-002 gate checks authoritative negative SOA TTLs for mismatched SOA TTL/MINIMUM | Complete UI/CLI/MCP parity or all DNS RFC cases |
 
-The parity runner prints per-surface evidence for the tested fixture and removes its temporary Compose resources on exit. The exact runtime environment, tested revision, and output must accompany release acceptance; this sampled matrix does not replace the broader release gates in [`../SPECS.md`](../SPECS.md).
+The parity runner prints per-surface evidence for the tested fixture and removes its temporary Compose resources on exit. The exact runtime environment, tested revision, and output must accompany release acceptance; this sampled matrix does not replace the broader release gates in [`SPECS.md`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/SPECS.md).
 
 On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack observed 821 ms from suppressed notification to the new authoritative UDP answer, 393 ms from forced listener-session termination to a post-reconnect answer, and 4,412 ms from repaired database data to the recovered answer. The same run confirmed that an invalid database snapshot left the previous valid answer served. These timings are a single sample from an uncommitted working tree; the runner enforces a nine-second recovery bound, and neither the sample nor that test bound is a production SLA.
 
 ## Related contracts
 
 - [REST API and validation](api.md)
-- [OpenAPI 3.1 contract](../spec/openapi/api-v1.openapi.json)
-- [CLI and MCP setup](../README.md#management-interfaces)
-- [System requirements and release gates](../SPECS.md)
+- [OpenAPI 3.1 contract](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/api-v1.openapi.json)
+- [CLI and MCP setup](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/README.md#management-interfaces)
+- [System requirements and release gates](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/SPECS.md)
 - [Current DNS conformance ledger](RFC_COMPLIANCE.md)
 - [Engineering roadmap](ROADMAP.md)
