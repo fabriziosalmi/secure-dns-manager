@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rdns.fullname" . }}-dns
+  labels:
+    {{- include "rdns.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.dnsService.type }}
+  selector:
+    {{- include "rdns.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: dns-udp
+      port: {{ .Values.dnsService.port }}
+      targetPort: dns-udp
+      protocol: UDP
+    - name: dns-tcp
+      port: {{ .Values.dnsService.port }}
+      targetPort: dns-tcp
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rdns.fullname" . }}-api
+  labels:
+    {{- include "rdns.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.apiService.type }}
+  selector:
+    {{- include "rdns.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: api
+      port: {{ .Values.apiService.port }}
+      targetPort: api
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rdns.fullname" . }}-metrics
+  labels:
+    {{- include "rdns.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.metricsService.type }}
+  selector:
+    {{- include "rdns.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.metricsService.port }}
+      targetPort: metrics
+      protocol: TCP

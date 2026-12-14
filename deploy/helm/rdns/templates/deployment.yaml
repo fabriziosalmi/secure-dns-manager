@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rdns.fullname" . }}
+  labels:
+    {{- include "rdns.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "rdns.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rdns.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "rdns.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: rdns
+          image: {{ include "rdns.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "-c"
+            - "/etc/rdns/rdns.toml"
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: dns-udp
+              containerPort: 53
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+            - name: api
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9153
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ required "existingSecret must reference a Kubernetes Secret containing RDNS_DATABASE_URL and RDNS_API_TOKEN" .Values.existingSecret }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: dns-tcp
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 2
+          volumeMounts:
+            - name: config
+              mountPath: /etc/rdns/rdns.toml
+              subPath: rdns.toml
+              readOnly: true
+            - name: run-dir
+              mountPath: /var/run/rdns
+            - name: tmp-dir
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "rdns.fullname" . }}-config
+            defaultMode: 0444
+        - name: run-dir
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp-dir
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi

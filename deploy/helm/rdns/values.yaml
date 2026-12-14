@@ -1,0 +1,122 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/fabriziosalmi/secure-dns-manager/rdns
+  tag: "1.18.0"
+  # Set digest in production (e.g. "sha256:...") for immutable deployments.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+# Secrets must be supplied via an external Kubernetes Secret (e.g., ExternalSecrets,
+# SealedSecrets, or Infisical) containing RDNS_DATABASE_URL and RDNS_API_TOKEN (>= 32 bytes).
+existingSecret: "rdns-credentials"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+dnsService:
+  type: ClusterIP
+  port: 53
+
+apiService:
+  type: ClusterIP
+  port: 8080
+
+metricsService:
+  type: ClusterIP
+  port: 9153
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  allowDnsFromNamespaces: []
+  allowApiFromPodLabels: {}
+  allowMetricsFromPodLabels: {}
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 5s
+
+# Complete rdns.toml rendered into a read-only ConfigMap.
+config: |
+  [server]
+  mode = "both"
+  user = "rdns"
+  group = "rdns"
+  pidfile = "/var/run/rdns/rdns.pid"
+
+  [limits]
+  udp_max_inflight = 4096
+
+  [listeners]
+  udp = ["0.0.0.0:53", "[::]:53"]
+  tcp = ["0.0.0.0:53", "[::]:53"]
+
+  [resolver]
+  forwarders = []
+  dnssec = true
+  qname_minimization = true
+  max_recursion_depth = 30
+
+  [cache]
+  max_entries = 1000000
+  max_bytes = 268435456
+
+  [authoritative]
+  source = "database"
+  directory = "/etc/rdns/zones"
+
+  [authoritative.database]
+  connection = "env:RDNS_DATABASE_URL"
+
+  [control]
+  socket = "/var/run/rdns/control.sock"
+
+  [metrics]
+  enabled = true
+  address = "0.0.0.0:9153"
+  allow_unauthenticated_network = true
+
+  [logging]
+  level = "info"
+  format = "json"
+
+  [security]
+  sandbox = true
+  rate_limit = 1000
+  allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+  [api]
+  enabled = true
+  address = "0.0.0.0:8080"
+  allow_plain_http_network = true
+  token_env = "RDNS_API_TOKEN"

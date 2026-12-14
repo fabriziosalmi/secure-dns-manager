@@ -1,0 +1,8 @@
+Secure DNS Manager (rDNS) {{ .Chart.AppVersion }} has been deployed.
+
+Services:
+  - DNS (UDP/TCP 53): {{ include "rdns.fullname" . }}-dns.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.dnsService.port }}
+  - Management API (HTTP 8080, terminate TLS before external exposure): {{ include "rdns.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.apiService.port }}
+  - Prometheus Metrics (HTTP 9153): {{ include "rdns.fullname" . }}-metrics.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.metricsService.port }}
+
+Verify credentials Secret '{{ .Values.existingSecret }}' contains RDNS_DATABASE_URL and RDNS_API_TOKEN (>= 32 bytes).
