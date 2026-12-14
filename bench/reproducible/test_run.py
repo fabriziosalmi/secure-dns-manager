@@ -370,6 +370,77 @@ class ReproducibleBenchmarkTests(unittest.TestCase):
         cmd = mock_run.call_args.args[0]
         self.assertIn("authority", cmd)
 
+    def test_smoke_profile_host_guard_interleaved_schedule_and_manifest_comparison(self):
+        from run import (
+            check_benchmark_host,
+            compare_manifests,
+            compose_services,
+            interleaved_candidate_baseline_schedule,
+            select_profile_specs,
+        )
+
+        # PERF-006: smoke profile set selects fast rDNS-only profiles without unbound.
+        self.assertEqual(len(select_profile_specs("smoke")), 3)
+        self.assertEqual(compose_services("smoke"), ["authority", "resolver", "loadgen"])
+
+        # PERF-004: reject developer workstation OS when dedicated Linux runner is required.
+        self.assertIsNotNone(check_benchmark_host("Darwin", True))
+        self.assertIsNone(check_benchmark_host("Linux", True))
+        self.assertIsNone(check_benchmark_host("Darwin", False))
+
+        # PERF-003: balanced ABBA/BAAB candidate vs baseline interleaving.
+        sched = interleaved_candidate_baseline_schedule(8)
+        self.assertEqual(
+            sched,
+            ["baseline", "candidate", "candidate", "baseline", "candidate", "baseline", "baseline", "candidate"],
+        )
+        with self.assertRaises(ValueError):
+            interleaved_candidate_baseline_schedule(3)
+
+        # PERF-005: variance-aware regression check accepts noise within stdev, fails real regression or runner mismatch.
+        base = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64"},
+            "summary": {
+                "authoritative-tcp/authority/tcp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 25.0,
+                    "latency_p99_median_seconds": 0.0010,
+                }
+            },
+        }
+        cand_ok = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64"},
+            "summary": {
+                "authoritative-tcp/authority/tcp": {
+                    "qps_median": 2950.0,
+                    "qps_stdev": 20.0,
+                    "latency_p99_median_seconds": 0.0011,
+                }
+            },
+        }
+        self.assertEqual(compare_manifests(base, cand_ok), [])
+
+        cand_regressed = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64"},
+            "summary": {
+                "authoritative-tcp/authority/tcp": {
+                    "qps_median": 2100.0,
+                    "qps_stdev": 10.0,
+                    "latency_p99_median_seconds": 0.0050,
+                }
+            },
+        }
+        reg_errors = compare_manifests(base, cand_regressed)
+        self.assertTrue(any("QPS regression" in e for e in reg_errors), reg_errors)
+        self.assertTrue(any("p99 latency regression" in e for e in reg_errors), reg_errors)
+
+        cand_wrong_host = {**cand_ok, "host": {"system": "Darwin", "machine": "arm64"}}
+        host_errors = compare_manifests(base, cand_wrong_host)
+        self.assertTrue(any("runner mismatch" in e for e in host_errors), host_errors)
+
 
 if __name__ == "__main__":
     import sys
@@ -381,5 +452,9 @@ if __name__ == "__main__":
         if harness_pass:
             print("PASS PERF-001 reproducible benchmark manifest records commit, binary hash, cargo_features, and container_kernel")
             print("PASS PERF-002 benchmark harness captures VmHWM for resolver and authority and persists manifest on failure")
+            print("PASS PERF-003 interleaved candidate/baseline ABBA/BAAB schedule and variance summary verified")
+            print("PASS PERF-004 dedicated Linux benchmark runner guard rejects developer hosts")
+            print("PASS PERF-005 variance-aware baseline/candidate regression check enforces QPS and p99 ceilings")
+            print("PASS PERF-006 smoke benchmark profile set runs fast rDNS-only profiles on CI Linux runners")
         sys.exit(0)
     sys.exit(1)

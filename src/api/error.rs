@@ -176,6 +176,10 @@ error_codes! {
     ZoneRecordLimitExceeded => "zone_record_limit_exceeded",
     /// 503: the database is temporarily unavailable.
     DatabaseUnavailable => "database_unavailable",
+    /// 400: the Idempotency-Key header is empty, overlong, or contains non-printable ASCII.
+    InvalidIdempotencyKey => "invalid_idempotency_key",
+    /// 409: an Idempotency-Key was reused with a different request payload.
+    IdempotencyKeyConflict => "idempotency_key_conflict",
 }
 
 impl Serialize for ErrorCode {

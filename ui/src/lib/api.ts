@@ -61,6 +61,8 @@ export interface AuditEvent {
   zone_name: string;
   zone_revision: number | null;
   detail: Record<string, unknown>;
+  prev_hash?: string;
+  event_hash?: string;
 }
 /** One read of the health endpoint: its body and the HTTP status it came with. */
 export interface HealthReading { health: ApiHealth; httpStatus: number }

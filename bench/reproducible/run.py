@@ -45,6 +45,12 @@ def select_profile_specs(profile_set: str) -> list[tuple[str, str, str]]:
             spec for spec in PROFILE_SPECS
             if spec[0].startswith("recursive-") and spec[1] == "resolver"
         ]
+    if profile_set == "smoke":
+        return [
+            ("authoritative-udp", "authority", "udp"),
+            ("authoritative-tcp", "authority", "tcp"),
+            ("recursive-cache-hit", "resolver", "udp"),
+        ]
     raise ValueError(f"unsupported profile set: {profile_set}")
 
 
@@ -52,10 +58,89 @@ def compose_services(profile_set: str) -> list[str]:
     services = ["authority", "resolver"]
     if profile_set == "all":
         services.append("unbound")
-    elif profile_set != "rdns-recursive":
+    elif profile_set not in ("rdns-recursive", "smoke"):
         raise ValueError(f"unsupported profile set: {profile_set}")
     services.append("loadgen")
     return services
+
+
+def check_benchmark_host(system_name: str, reject_developer_host: bool) -> str | None:
+    """PERF-004: reject non-Linux developer workstations when pinned runner mode is required."""
+    if reject_developer_host and system_name.lower() != "linux":
+        return (
+            f"refusing benchmark on developer host OS {system_name!r}; "
+            "run on a dedicated Linux benchmark runner"
+        )
+    return None
+
+
+def interleaved_candidate_baseline_schedule(repetitions: int) -> list[str]:
+    """PERF-003: balanced ABBA/BAAB schedule for interleaving baseline vs candidate builds."""
+    if repetitions < 4 or repetitions % 4:
+        raise ValueError("interleaved candidate/baseline comparison requires repetitions in multiples of four")
+    schedule: list[str] = []
+    for block in range(repetitions // 4):
+        schedule.extend(
+            ("baseline", "candidate", "candidate", "baseline")
+            if block % 2 == 0
+            else ("candidate", "baseline", "baseline", "candidate")
+        )
+    return schedule
+
+
+def compare_manifests(
+    baseline: dict[str, object],
+    candidate: dict[str, object],
+    *,
+    max_qps_regression_pct: float = 10.0,
+    max_p99_regression_pct: float = 25.0,
+    sigma_floor: float = 2.0,
+) -> list[str]:
+    """PERF-005: variance-aware regression check between baseline and candidate manifests."""
+    errors: list[str] = []
+    for label, manifest in (("baseline", baseline), ("candidate", candidate)):
+        if manifest.get("status") != "passed":
+            errors.append(f"{label} manifest status is {manifest.get('status')!r}, not 'passed'")
+    base_host = baseline.get("host") if isinstance(baseline.get("host"), dict) else {}
+    cand_host = candidate.get("host") if isinstance(candidate.get("host"), dict) else {}
+    for field in ("system", "machine"):
+        if base_host.get(field) != cand_host.get(field):
+            errors.append(
+                f"runner mismatch on host.{field}: baseline={base_host.get(field)!r} "
+                f"vs candidate={cand_host.get(field)!r}"
+            )
+    base_summary = baseline.get("summary") if isinstance(baseline.get("summary"), dict) else {}
+    cand_summary = candidate.get("summary") if isinstance(candidate.get("summary"), dict) else {}
+    shared = sorted(set(base_summary) & set(cand_summary))
+    if not shared:
+        errors.append("no shared benchmark profiles found between baseline and candidate manifests")
+        return errors
+
+    for key in shared:
+        b = base_summary[key]
+        c = cand_summary[key]
+        base_qps = float(b.get("qps_median", 0.0))
+        cand_qps = float(c.get("qps_median", 0.0))
+        base_sd = float(b.get("qps_stdev", 0.0))
+        cand_sd = float(c.get("qps_stdev", 0.0))
+        combined_sd = (base_sd ** 2 + cand_sd ** 2) ** 0.5
+        allowed_drop = max(base_qps * (max_qps_regression_pct / 100.0), sigma_floor * combined_sd)
+        if base_qps > 0 and (base_qps - cand_qps) > allowed_drop:
+            drop_pct = ((base_qps - cand_qps) / base_qps) * 100.0
+            errors.append(
+                f"{key}: QPS regression {base_qps:.1f} -> {cand_qps:.1f} (-{drop_pct:.1f}%, "
+                f"exceeds variance-aware ceiling {allowed_drop:.1f} QPS)"
+            )
+        base_p99 = b.get("latency_p99_median_seconds")
+        cand_p99 = c.get("latency_p99_median_seconds")
+        if isinstance(base_p99, (int, float)) and isinstance(cand_p99, (int, float)) and base_p99 > 0:
+            allowed_p99 = base_p99 * (1.0 + max_p99_regression_pct / 100.0)
+            if cand_p99 > allowed_p99 and (cand_p99 - base_p99) > 0.0002:
+                errors.append(
+                    f"{key}: p99 latency regression {base_p99 * 1000:.3f} ms -> "
+                    f"{cand_p99 * 1000:.3f} ms (ceiling {allowed_p99 * 1000:.3f} ms)"
+                )
+    return errors
 
 
 def recursive_targets(profile_set: str) -> list[str]:
@@ -708,8 +793,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, help="new result directory; default is bench/results/runs/<UTC>-<commit>")
     parser.add_argument(
-        "--profile-set", choices=("all", "rdns-recursive"), default="all",
-        help="benchmark all profiles, or isolate rDNS recursive cache-hit and forwarded-miss profiles",
+        "--profile-set", choices=("all", "rdns-recursive", "smoke"), default="all",
+        help="benchmark all profiles, rDNS recursive profiles, or CI smoke profiles",
+    )
+    parser.add_argument(
+        "--reject-developer-host", action="store_true",
+        help="refuse to run on non-Linux developer hosts (PERF-004)",
+    )
+    parser.add_argument(
+        "--compare-manifests", nargs=2, metavar=("BASELINE", "CANDIDATE"), type=Path,
+        help="compare two manifest.json files with variance-aware regression thresholds and exit (PERF-005)",
     )
     parser.add_argument("--duration", type=int, default=10, help="seconds per measured sample (default: 10)")
     parser.add_argument("--repetitions", type=int, default=3, help="paired repetitions per profile (default: 3)")
@@ -733,6 +826,19 @@ def main() -> int:
     )
     parser.add_argument("--miss-count", type=int, default=120000, help="unique QNAMEs per resolver/repetition (default: 120000)")
     args = parser.parse_args()
+    if args.compare_manifests:
+        base_manifest = json.loads(args.compare_manifests[0].read_text(encoding="utf-8"))
+        cand_manifest = json.loads(args.compare_manifests[1].read_text(encoding="utf-8"))
+        cmp_errors = compare_manifests(base_manifest, cand_manifest)
+        if cmp_errors:
+            for err in cmp_errors:
+                print(f"FAIL benchmark regression: {err}", file=sys.stderr)
+            return 1
+        print("PASS PERF-005 candidate manifest within variance-aware baseline thresholds")
+        return 0
+    host_error = check_benchmark_host(platform.system(), args.reject_developer_host)
+    if host_error:
+        parser.error(host_error)
     if min(args.duration, args.repetitions, args.clients, args.threads, args.qps_cap, args.miss_count) < 1:
         parser.error("all numeric settings must be positive")
     if args.udp_workers is not None and args.udp_workers < 1:

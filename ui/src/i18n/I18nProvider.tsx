@@ -149,7 +149,7 @@ const messages = {
     err_import_plan_stale: 'La zona è cambiata dopo l’anteprima. Genera una nuova anteprima.', err_listing_changed: 'La zona è cambiata durante il caricamento dell’elenco: riparti dalla prima pagina.', err_import_too_many_records: 'Il file contiene più di {max} record.',
     err_import_preview_too_large: 'L’anteprima dell’import supera il limite di {max_bytes} byte.', err_zone_export_too_large: 'La zona supera il limite di esportazione di {max_bytes} byte.',
     err_confirmation_required: 'È richiesta la conferma esatta del target per l’eliminazione.', err_confirmation_mismatch: 'La conferma non corrisponde al target da eliminare.',
-    err_rrset_limit_exceeded: 'L’RRset supera il limite di {max} record.', err_zone_record_limit_exceeded: 'La zona supera il limite di {max} record.', err_database_unavailable: 'Il database non è momentaneamente disponibile. Riprova tra poco.',
+    err_rrset_limit_exceeded: 'L’RRset supera il limite di {max} record.', err_zone_record_limit_exceeded: 'La zona supera il limite di {max} record.', err_database_unavailable: 'Il database non è momentaneamente disponibile. Riprova tra poco.', err_invalid_idempotency_key: 'L’header Idempotency-Key non è valido (1-128 caratteri ASCII visibili).', err_idempotency_key_conflict: 'Questa Idempotency-Key è già stata usata con una richiesta diversa.',
   },
   en: {
     language: 'Language', italian: 'Italian', english: 'English', navigation: 'Main navigation', navGroupDns: 'DNS', navGroupInsights: 'Insights', navGroupSystem: 'System', skipToContent: 'Skip to main content', importSoaChanges: 'SOA changes', or: 'or', actions: 'Actions',
@@ -295,7 +295,7 @@ const messages = {
     err_import_plan_stale: 'The zone changed after the preview. Generate a new preview.', err_listing_changed: 'The zone changed while the list was loading: start again from the first page.', err_import_too_many_records: 'The file has more than {max} records.',
     err_import_preview_too_large: 'The import preview exceeds the {max_bytes}-byte limit.', err_zone_export_too_large: 'The zone exceeds the {max_bytes}-byte export limit.',
     err_confirmation_required: 'Exact-target confirmation is required for delete.', err_confirmation_mismatch: 'The confirmation does not match the target to delete.',
-    err_rrset_limit_exceeded: 'The RRset exceeds the {max}-record limit.', err_zone_record_limit_exceeded: 'The zone exceeds the {max}-record limit.', err_database_unavailable: 'The database is temporarily unavailable. Try again shortly.',
+    err_rrset_limit_exceeded: 'The RRset exceeds the {max}-record limit.', err_zone_record_limit_exceeded: 'The zone exceeds the {max}-record limit.', err_database_unavailable: 'The database is temporarily unavailable. Try again shortly.', err_invalid_idempotency_key: 'The Idempotency-Key header is invalid (must be 1 to 128 visible ASCII characters).', err_idempotency_key_conflict: 'This Idempotency-Key was already used with a different request payload.',
   },
 } as const;
 

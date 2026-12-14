@@ -13,6 +13,13 @@ use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(super) const GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+/// Transaction-scoped PostgreSQL advisory lock serializing audit chain head
+/// reads and inserts so concurrent writers always produce a single linear chain.
+const AUDIT_CHAIN_LOCK_ID: i64 = 7_391_042_150;
 
 pub(super) struct AuditEventRecord<'a> {
     pub(super) action: &'static str,
@@ -37,6 +44,16 @@ pub(super) struct AuditEventDto {
     pub(super) zone_name: String,
     pub(super) zone_revision: Option<i64>,
     pub(super) detail: Value,
+    pub(super) prev_hash: String,
+    pub(super) event_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct AuditChainVerification {
+    pub(super) valid: bool,
+    pub(super) checked_events: usize,
+    pub(super) first_broken_id: Option<i64>,
+    pub(super) head_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -93,6 +110,86 @@ pub(super) fn extract_zone_from_path(path: &str) -> Option<String> {
     Some(format!("{}.", trimmed.to_ascii_lowercase()))
 }
 
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json(&map[*k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_event_hash(
+    prev_hash: &str,
+    request_id: &str,
+    actor: &str,
+    actor_role: &str,
+    action: &str,
+    outcome: &str,
+    resource_type: &str,
+    resource_name: &str,
+    zone_name: &str,
+    zone_revision: Option<i64>,
+    detail: &Value,
+) -> String {
+    let mut hasher = Sha256::new();
+    for field in [
+        prev_hash,
+        request_id,
+        actor,
+        actor_role,
+        action,
+        outcome,
+        resource_type,
+        resource_name,
+        zone_name,
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    let rev = zone_revision.map(|r| r.to_string()).unwrap_or_default();
+    hasher.update((rev.len() as u64).to_be_bytes());
+    hasher.update(rev.as_bytes());
+    let detail_canon = canonical_json(detail);
+    hasher.update((detail_canon.len() as u64).to_be_bytes());
+    hasher.update(detail_canon.as_bytes());
+    hex_lower(&hasher.finalize())
+}
+
 /// Insert a committed audit record inside the caller's PostgreSQL transaction
 /// and emit a structured server-side audit log line.
 pub(super) async fn record(
@@ -101,10 +198,38 @@ pub(super) async fn record(
     event: AuditEventRecord<'_>,
 ) -> Result<(), ApiError> {
     let detail = sanitize_detail(event.detail);
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUDIT_CHAIN_LOCK_ID)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let prev_hash: String = sqlx::query_scalar(
+        "SELECT event_hash FROM audit_events WHERE event_hash <> '' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let event_hash = compute_event_hash(
+        &prev_hash,
+        ctx.request_id.as_ref(),
+        ctx.principal_id.as_ref(),
+        ctx.role.as_str(),
+        event.action,
+        "committed",
+        event.resource_type,
+        event.resource_name,
+        event.zone_name,
+        event.zone_revision,
+        &detail,
+    );
+
     sqlx::query(
         "INSERT INTO audit_events \
-         (request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail) \
-         VALUES ($1, $2, $3, $4, 'committed', $5, $6, $7, $8, $9)",
+         (request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail, prev_hash, event_hash) \
+         VALUES ($1, $2, $3, $4, 'committed', $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(ctx.request_id.as_ref())
     .bind(ctx.principal_id.as_ref())
@@ -115,6 +240,8 @@ pub(super) async fn record(
     .bind(event.zone_name)
     .bind(event.zone_revision)
     .bind(&detail)
+    .bind(&prev_hash)
+    .bind(&event_hash)
     .execute(&mut **tx)
     .await
     .map_err(ApiError::internal)?;
@@ -130,6 +257,7 @@ pub(super) async fn record(
         resource_name = event.resource_name,
         zone = event.zone_name,
         zone_revision = event.zone_revision,
+        event_hash = %event_hash,
         "management audit event"
     );
     Ok(())
@@ -167,20 +295,52 @@ pub(super) async fn record_denied(
         "API request forbidden for principal role"
     );
 
-    if let Err(error) = sqlx::query(
-        "INSERT INTO audit_events \
-         (request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail) \
-         VALUES ($1, $2, $3, 'auth.denied', 'denied', 'api', $4, $5, NULL, $6)",
-    )
-    .bind(request_id)
-    .bind(principal_id)
-    .bind(role.as_str())
-    .bind(&resource_name)
-    .bind(&zone_name)
-    .bind(&detail)
-    .execute(pool)
-    .await
-    {
+    let persisted: Result<(), sqlx::Error> = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(AUDIT_CHAIN_LOCK_ID)
+            .execute(&mut *tx)
+            .await?;
+        let prev_hash: String = sqlx::query_scalar(
+            "SELECT event_hash FROM audit_events WHERE event_hash <> '' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or_else(|| GENESIS_HASH.to_string());
+        let event_hash = compute_event_hash(
+            &prev_hash,
+            request_id,
+            principal_id,
+            role.as_str(),
+            "auth.denied",
+            "denied",
+            "api",
+            &resource_name,
+            &zone_name,
+            None,
+            &detail,
+        );
+        sqlx::query(
+            "INSERT INTO audit_events \
+             (request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail, prev_hash, event_hash) \
+             VALUES ($1, $2, $3, 'auth.denied', 'denied', 'api', $4, $5, NULL, $6, $7, $8)",
+        )
+        .bind(request_id)
+        .bind(principal_id)
+        .bind(role.as_str())
+        .bind(&resource_name)
+        .bind(&zone_name)
+        .bind(&detail)
+        .bind(&prev_hash)
+        .bind(&event_hash)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = persisted {
         tracing::debug!(
             request_id = %request_id,
             error = %error,
@@ -238,7 +398,7 @@ pub(super) async fn list_audit_events(
     let mut rows = sqlx::query_as::<_, AuditEventDto>(
         "SELECT id, \
                 to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at, \
-                request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail \
+                request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail, prev_hash, event_hash \
          FROM audit_events \
          WHERE ($1::bigint IS NULL OR id < $1) \
            AND ($2::text IS NULL OR zone_name = $2) \
@@ -267,6 +427,77 @@ pub(super) async fn list_audit_events(
         items: rows,
         next_cursor,
     }))
+}
+
+#[derive(sqlx::FromRow)]
+struct AuditChainRow {
+    id: i64,
+    request_id: String,
+    actor: String,
+    actor_role: String,
+    action: String,
+    outcome: String,
+    resource_type: String,
+    resource_name: String,
+    zone_name: String,
+    zone_revision: Option<i64>,
+    detail: Value,
+    prev_hash: String,
+    event_hash: String,
+}
+
+fn verify_rows(rows: &[AuditChainRow]) -> AuditChainVerification {
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut head_hash: Option<String> = None;
+    for (idx, row) in rows.iter().enumerate() {
+        let recomputed = compute_event_hash(
+            &row.prev_hash,
+            &row.request_id,
+            &row.actor,
+            &row.actor_role,
+            &row.action,
+            &row.outcome,
+            &row.resource_type,
+            &row.resource_name,
+            &row.zone_name,
+            row.zone_revision,
+            &row.detail,
+        );
+        if row.prev_hash != expected_prev || row.event_hash != recomputed {
+            return AuditChainVerification {
+                valid: false,
+                checked_events: idx + 1,
+                first_broken_id: Some(row.id),
+                head_hash,
+            };
+        }
+        expected_prev = row.event_hash.clone();
+        head_hash = Some(row.event_hash.clone());
+    }
+    AuditChainVerification {
+        valid: true,
+        checked_events: rows.len(),
+        first_broken_id: None,
+        head_hash,
+    }
+}
+
+/// Verify the cryptographic SHA-256 hash chain across all chained audit events.
+pub(super) async fn verify_audit_chain(
+    State(state): State<ApiState>,
+) -> Result<Json<AuditChainVerification>, ApiError> {
+    let rows = sqlx::query_as::<_, AuditChainRow>(
+        "SELECT id, request_id, actor, actor_role, action, outcome, resource_type, \
+                resource_name, zone_name, zone_revision, detail, prev_hash, event_hash \
+         FROM audit_events \
+         WHERE event_hash <> '' \
+         ORDER BY id ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(verify_rows(&rows)))
 }
 
 #[cfg(test)]
@@ -341,5 +572,101 @@ mod tests {
         );
         assert_eq!(extract_zone_from_path("/api/v1/zones"), None);
         assert_eq!(extract_zone_from_path("/api/v1/imports"), None);
+    }
+
+    #[test]
+    fn hash_chain_links_events_deterministically_and_detects_tampering() {
+        use super::{AuditChainRow, GENESIS_HASH, compute_event_hash, verify_rows};
+
+        let detail1 = serde_json::json!({"b": 2, "a": 1});
+        let detail1_reordered = serde_json::json!({"a": 1, "b": 2});
+        let h1 = compute_event_hash(
+            GENESIS_HASH,
+            "req-1",
+            "admin",
+            "admin",
+            "zone.create",
+            "committed",
+            "zone",
+            "example.test.",
+            "example.test.",
+            Some(1),
+            &detail1,
+        );
+        let h1_reordered = compute_event_hash(
+            GENESIS_HASH,
+            "req-1",
+            "admin",
+            "admin",
+            "zone.create",
+            "committed",
+            "zone",
+            "example.test.",
+            "example.test.",
+            Some(1),
+            &detail1_reordered,
+        );
+        assert_eq!(h1, h1_reordered, "JSON key order must not change hash");
+        assert_eq!(h1.len(), 64);
+
+        let detail2 = serde_json::json!({"scope": "all"});
+        let h2 = compute_event_hash(
+            &h1,
+            "req-2",
+            "admin",
+            "admin",
+            "cache.flush",
+            "committed",
+            "cache",
+            "*",
+            "",
+            None,
+            &detail2,
+        );
+
+        let mut rows = vec![
+            AuditChainRow {
+                id: 1,
+                request_id: "req-1".into(),
+                actor: "admin".into(),
+                actor_role: "admin".into(),
+                action: "zone.create".into(),
+                outcome: "committed".into(),
+                resource_type: "zone".into(),
+                resource_name: "example.test.".into(),
+                zone_name: "example.test.".into(),
+                zone_revision: Some(1),
+                detail: detail1,
+                prev_hash: GENESIS_HASH.into(),
+                event_hash: h1.clone(),
+            },
+            AuditChainRow {
+                id: 2,
+                request_id: "req-2".into(),
+                actor: "admin".into(),
+                actor_role: "admin".into(),
+                action: "cache.flush".into(),
+                outcome: "committed".into(),
+                resource_type: "cache".into(),
+                resource_name: "*".into(),
+                zone_name: "".into(),
+                zone_revision: None,
+                detail: detail2,
+                prev_hash: h1,
+                event_hash: h2.clone(),
+            },
+        ];
+
+        let ok = verify_rows(&rows);
+        assert!(ok.valid);
+        assert_eq!(ok.checked_events, 2);
+        assert_eq!(ok.first_broken_id, None);
+        assert_eq!(ok.head_hash.as_deref(), Some(h2.as_str()));
+
+        // Tampering with row 1's actor must break verification at row 1.
+        rows[0].actor = "attacker".into();
+        let tampered = verify_rows(&rows);
+        assert!(!tampered.valid);
+        assert_eq!(tampered.first_broken_id, Some(1));
     }
 }

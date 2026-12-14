@@ -71,6 +71,7 @@ class McpProtocolTests(unittest.TestCase):
         self.assertIn("dns_runtime_stats", names)
         self.assertIn("dns_flush_cache", names)
         self.assertIn("dns_query_diagnostics", names)
+        self.assertIn("dns_verify_audit_chain", names)
         self.assertIn("dns_create_zone", names)
         self.assertIn("dns_update_record", names)
         self.assertIn("dns_delete_zone", names)
@@ -289,6 +290,7 @@ VALID_CALLS = {
         {"limit": 10, "cursor": "42", "zone": "example.test.", "actor": "primary-admin", "action": "zone.create"},
         ("GET", "/api/v1/audit?limit=10&cursor=42&zone=example.test.&actor=primary-admin&action=zone.create"),
     ),
+    "dns_verify_audit_chain": ({}, ("GET", "/api/v1/audit/verify")),
     "dns_list_zones": (
         {"limit": 2, "cursor": "c1", "q": "ex", "active": True, "sort": "-name"},
         ("GET", "/api/v1/zones?limit=2&cursor=c1&q=ex&active=true&sort=-name"),

@@ -94,6 +94,7 @@ TOOLS = [
     {"name": "dns_flush_cache", "description": "Flush the entire recursive cache or every cached entry matching a single DNS name. Requires an admin API token and writes a transactional audit event.", "inputSchema": schema({"name": STRING})},
     {"name": "dns_query_diagnostics", "description": "Run a controlled DNS diagnostic query against the local server engine (authoritative, RPZ, cache, and configured resolver). Never queries arbitrary caller-supplied targets.", "inputSchema": schema({"name": STRING, "rtype": STRING, "dnssec_ok": BOOLEAN}, ["name"])},
     {"name": "dns_list_audit_events", "description": "List one page of append-only management audit events in reverse chronological order: {items, next_cursor}. Pass next_cursor back as cursor to page older events. limit is 1-1000 (default 100); zone, actor and action filter exact matches.", "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 1000}, "cursor": STRING, "zone": STRING, "actor": STRING, "action": STRING})},
+    {"name": "dns_verify_audit_chain", "description": "Verify the SHA-256 cryptographic hash chain across all chained management audit events.", "inputSchema": schema({})},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
@@ -271,6 +272,8 @@ def call_tool(name: str, args: dict):
                 params[key] = str(value)
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
         return api("GET", "/api/v1/audit" + query)
+    if name == "dns_verify_audit_chain":
+        return api("GET", "/api/v1/audit/verify")
     if name == "dns_list_zones":
         return api("GET", "/api/v1/zones" + list_query(args, {}))
     if name == "dns_get_zone":

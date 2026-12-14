@@ -10,19 +10,25 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Added
 - **Four-surface enterprise management plane & OpenAPI 3.1 contract**:
-  - Canonical OpenAPI 3.1 specification (`spec/openapi/api-v1.openapi.json`) verified against Rust routes and DTOs by CI anti-drift checks (`tests/openapi/check_*.py`).
-  - Multi-token RBAC (`admin` and `readonly` roles) with fail-closed startup token validation (>= 32 bytes).
-  - Append-only PostgreSQL audit trail (`audit_events` with `BEFORE UPDATE OR DELETE` protection), recording both `committed` and `denied` (403) outcomes, recursive detail redaction, and full REST/CLI/MCP/UI parity (`MGMT-019`, `OPS-005`, `SEC-007`).
+  - Canonical OpenAPI 3.1 specification (`spec/openapi/api-v1.openapi.json`, 14 paths, 20 operations, 19 DTOs) verified against Rust routes and DTOs by CI anti-drift checks (`tests/openapi/check_*.py`).
+  - Multi-token RBAC (`admin` and `readonly` roles) with zero-downtime overlapping token rotation (`[[api.tokens]]`) and fail-closed startup token validation (>= 32 bytes, `SEC-003`, `SEC-010`).
+  - Append-only PostgreSQL audit trail (`audit_events` with `BEFORE UPDATE OR DELETE` protection) plus serialized SHA-256 cryptographic hash chaining (`prev_hash`, `event_hash`) and `GET /api/v1/audit/verify` across REST/CLI/MCP (`MGMT-019`, `OPS-005`, `SEC-007`).
+  - Optional server-side `Idempotency-Key` support on mutating REST routes (`idempotency_keys` table, verbatim 2xx replay with `Idempotency-Replayed: true`, `409 idempotency_key_conflict` on payload mismatch, `MGMT-029`).
+  - Authenticated admin-only `POST /api/v1/cache/flush` (`MGMT-020`) and bounded local-engine-only `POST /api/v1/diagnostics/query` (`DIAG-001`, `DIAG-002`) across REST, `rdns-admin`, MCP, and Analytics UI.
   - Live `GET /api/v1/runtime/stats` reconciled 1:1 with Prometheus `/metrics`, exposing `boot_id` and start timestamp with restart-reset semantics in the Analytics UI (`OPS-004`).
+- **Resolver, transport & security hardening**:
+  - Exposed effective `resolution_mode` (`iterative`, `forwarder`, or `none`) in `GET /api/v1/capabilities`, OpenAPI, and Status UI (`REC-001`), and added non-blocking RFC 8109 startup root priming (`. IN NS` with TCP fallback, `REC-010`).
+  - Enforced configurable per-source TCP/DoT stream concurrency cap (`[limits].tcp_max_connections_per_ip`, default 64) alongside the shared process-wide 768 stream budget (`SEC-013`).
+  - Sharded RRL with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions (`SEC-005`).
+  - `TCP_NODELAY` and single-write coalesced RFC 7766 framing on DNS/TCP and DoT listeners (`src/listener/{mod,tcp,tls}.rs`), reducing `authoritative-tcp` p50 latency from 10.751 ms to 0.211 ms median (51x faster) in reproducible Docker benchmarks.
 - **Observability & query logging**:
   - Opt-in redacted query logging (`query_log = false` by default, IPv4 `/24` and IPv6 `/48` client redaction, owner-only `0600` optional file, bounded `query_log_retention_days`, `OPS-002`).
   - Live HTTP `/metrics` coverage across UDP, TCP, DoT, cache, DNSSEC, and upstream errors (`OPS-001`), fixing upstream `SERVFAIL` counter accounting.
-- **Response Rate Limiting & transport performance**:
-  - Sharded RRL with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions (`SEC-005`).
-  - `TCP_NODELAY` and single-write coalesced RFC 7766 framing on DNS/TCP and DoT listeners (`src/listener/{mod,tcp,tls}.rs`), reducing `authoritative-tcp` p50 latency from 10.751 ms to 0.211 ms median (51x faster) in reproducible Docker benchmarks.
-- **Verification, CI & documentation**:
-  - Hardened reproducible benchmark harness (`bench/reproducible/run.py`): records `cargo_features`, `container_kernel`, resolver peak RSS (`VmHWM` + cgroup `memory.peak`), exception-safe failure manifests, and `qps_stdev` / p99 variance (`PERF-001`, `PERF-002`, `PERF-003`).
-  - Full four-surface Docker/PostgreSQL/Playwright parity CI job (`parity` in `.github/workflows/ci.yml`), closing `VER-001`, `VER-002`, and `VER-003` (requirement ledger: 30/141 `verified`, 64/141 with evidence).
+- **Release pipeline, governance, CI & documentation**:
+  - SHA-pinned `.github/workflows/release.yml` (Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOM, SLSA provenance) and hardened Helm chart (`deploy/helm/rdns/`).
+  - Dedicated Linux benchmark workflow (`.github/workflows/benchmark.yml`) with `--profile-set smoke`, `--reject-developer-host`, interleaved candidate/baseline scheduling, and variance-aware `--compare-manifests` regression gate (`PERF-001`..`PERF-006`).
+  - Formal structured waiver gate (`VER-006`) in `scripts/check_release_evidence.py` and `scripts/requirements_gate.py`, plus `scripts/check_change_governance.py` (`CHG-001`, `CHG-002`), `SECURITY.md`, `.github/dependabot.yml`, and `.github/PULL_REQUEST_TEMPLATE.md`.
+  - Full four-surface Docker/PostgreSQL/Playwright parity CI job (`parity` in `.github/workflows/ci.yml`), closing `VER-001`, `VER-002`, `VER-003`, and `OPS-006` (requirement ledger: 48/141 `verified`, 80/141 with evidence).
   - Migrated `docs/` to VitePress with automated SHA-pinned GitHub Pages deployment (`.github/workflows/pages.yml`).
 - A startup DNSSEC probe: with validation enabled, each forwarder (or, in
   iterative mode, two root servers) is asked once for the signed root DNSKEY
