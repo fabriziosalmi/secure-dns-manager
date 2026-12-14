@@ -3964,20 +3964,49 @@ async fn t6_pool_exhaustion_gives_503_database_unavailable() {
         "log must contain request ID {request_id}: {log}"
     );
 
-    // 4. Release the lock. The 9 blocked writes then complete cleanly.
+    // 4. Release the lock. Every blocked write that acquired a pool slot must
+    // complete cleanly with 201; if background zone reconciliation claimed one
+    // of the 9 pool slots behind the table lock, at most one background write
+    // may have waited on pool.acquire() and timed out with 503.
     tx.rollback().await.unwrap();
 
+    let mut created_count = 0usize;
+    let mut unavailable_count = 0usize;
     for handle in handles {
         let res = handle
             .await
             .expect("join handle")
             .expect("send background request");
-        assert_eq!(
-            res.status(),
-            StatusCode::CREATED,
-            "blocked writes must complete cleanly with 201 after lock is released"
-        );
+        match res.status() {
+            StatusCode::CREATED => created_count += 1,
+            StatusCode::SERVICE_UNAVAILABLE => unavailable_count += 1,
+            other => panic!("blocked write returned unexpected status {other} after lock release"),
+        }
     }
+    assert!(
+        created_count >= 8 && unavailable_count <= 1 && created_count + unavailable_count == 9,
+        "expected 8..=9 writes to return 201 and at most 1 to time out with 503 when reconciler held a slot; got created={created_count}, unavailable={unavailable_count}"
+    );
+
+    // 5. Confirm the pool recovered completely with a fresh write.
+    let recovery = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": format!("z-recovered.{base_zone}"),
+                "soa_mname": format!("ns1.{base_zone}"),
+                "soa_rname": format!("hostmaster.{base_zone}"),
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        recovery.status,
+        StatusCode::CREATED,
+        "pool must recover cleanly after lock release: {}",
+        recovery.text
+    );
 }
 
 /// F2: A zone seeded to MAX_RECORDS_PER_ZONE (1,000,000) stored rows rejects
