@@ -86,6 +86,19 @@ The parity runner prints per-surface evidence for the tested fixture and removes
 
 On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack observed 821 ms from suppressed notification to the new authoritative UDP answer, 393 ms from forced listener-session termination to a post-reconnect answer, and 4,412 ms from repaired database data to the recovered answer. The same run confirmed that an invalid database snapshot left the previous valid answer served. These timings are a single sample from an uncommitted working tree; the runner enforces a nine-second recovery bound, and neither the sample nor that test bound is a production SLA.
 
+## Production Deployment and Hardening Checklist
+
+- **Kubernetes / Helm (`deploy/helm/rdns/`)**:
+  - Supply `RDNS_DATABASE_URL` and `RDNS_API_TOKEN` (>= 32 random bytes) through an external Secret (`existingSecret`), never in `values.yaml`.
+  - Keep default pod/container security settings: `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, and `automountServiceAccountToken: false`.
+  - Pin `image.digest` (`sha256:...`) from the GHCR release image and verify its SLSA provenance attestation (`gh attestation verify`).
+  - Keep `podDisruptionBudget.enabled: true` and `networkPolicy.enabled: true` with explicit pod/namespace selectors for API (8080) and metrics (9153); terminate TLS in front of the Management API.
+- **Linux systemd (`dist/rdns.service`)**:
+  - Run as dedicated `rdns:rdns` user with `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`.
+  - Keep `/etc/rdns/rdns.toml` free of inline credentials and pass secrets through root-owned `EnvironmentFile` (`0600`).
+- **Docker Compose (`docker-compose.yml`)**:
+  - Keep all images pinned by `@sha256:` digest, `cap_drop: [ALL]`, `read_only: true`, `no-new-privileges:true`, explicit `mem_limit`/`pids_limit`, and loopback-only published ports unless explicitly placed behind network ACLs and TLS.
+
 ## Related contracts
 
 - [REST API and validation](api.md)
