@@ -376,7 +376,7 @@ impl ApiError {
 /// A cause for the server log that carries no SQL, no database message and
 /// no connection details: the sqlx error kind and, for a database error, its
 /// SQLSTATE code.
-fn internal_cause(error: &dyn std::any::Any) -> String {
+pub(super) fn internal_cause(error: &dyn std::any::Any) -> String {
     if let Some(error) = error.downcast_ref::<sqlx::Error>() {
         return match error {
             sqlx::Error::Database(database) => format!(

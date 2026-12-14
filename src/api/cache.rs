@@ -47,26 +47,18 @@ pub(super) async fn flush_cache(
     };
 
     let entries_before = state.cache.stats().entries;
-    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-
     let (scope, name_out, resource_name) = match &target {
-        Some((canonical, dns_name)) => {
-            state.cache.flush_name(dns_name);
-            (
-                "name".to_string(),
-                Some(canonical.clone()),
-                canonical.as_str(),
-            )
-        }
-        None => {
-            state.cache.flush();
-            ("all".to_string(), None, "*")
-        }
+        Some((canonical, _)) => (
+            "name".to_string(),
+            Some(canonical.clone()),
+            canonical.as_str(),
+        ),
+        None => ("all".to_string(), None, "*"),
     };
 
-    let entries_after = state.cache.stats().entries;
-    let flushed_entries = entries_before.saturating_sub(entries_after);
-
+    // Commit the PostgreSQL audit record before mutating the in-memory cache so
+    // a database failure can never produce an unaudited cache flush.
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     audit::record(
         &mut tx,
         &ctx,
@@ -80,13 +72,19 @@ pub(super) async fn flush_cache(
                 "scope": scope,
                 "name": name_out,
                 "entries_before": entries_before,
-                "entries_after": entries_after,
-                "flushed_entries": flushed_entries,
             }),
         },
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
+
+    match &target {
+        Some((_, dns_name)) => state.cache.flush_name(dns_name),
+        None => state.cache.flush(),
+    }
+
+    let entries_after = state.cache.stats().entries;
+    let flushed_entries = entries_before.saturating_sub(entries_after);
 
     Ok(Json(CacheFlushResponse {
         scope,

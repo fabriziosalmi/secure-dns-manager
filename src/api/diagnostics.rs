@@ -250,13 +250,14 @@ mod tests {
         };
         let app = super::super::router(state, 8, Duration::from_secs(5));
 
-        // Readonly token is allowed on /api/v1/diagnostics/query and gets the authoritative A record.
+        // Readonly token with Idempotency-Key must NOT touch PostgreSQL (pool points at dead port 1).
         let ok = app
             .clone()
             .oneshot(
                 axum::http::Request::post("/api/v1/diagnostics/query")
                     .header("authorization", format!("Bearer {ro_secret}"))
                     .header("content-type", "application/json")
+                    .header("idempotency-key", "ro-must-not-persist")
                     .body(axum::body::Body::from(
                         r#"{"name":"www.example.com","rtype":"A"}"#,
                     ))
@@ -265,6 +266,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+        assert!(ok.headers().get("idempotency-replayed").is_none());
         let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -272,6 +274,29 @@ mod tests {
         assert_eq!(json["rcode"], "NOERROR");
         assert_eq!(json["authoritative"], true);
         assert_eq!(json["answers"][0]["rdata"], "192.0.2.42");
+
+        // When resolver is None (authoritative-only or empty allow_recursion ACL), non-authoritative
+        // names must return REFUSED rather than recursing outbound.
+        let refused = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/api/v1/diagnostics/query")
+                    .header("authorization", format!("Bearer {ro_secret}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"name":"external.invalid.","rtype":"A"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::OK);
+        let refused_body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let refused_json: serde_json::Value = serde_json::from_slice(&refused_body).unwrap();
+        assert_eq!(refused_json["rcode"], "REFUSED");
+        assert_eq!(refused_json["recursion_available"], false);
 
         // Unknown fields (such as an SSRF "server" target) are rejected with 422.
         let ssrf = app

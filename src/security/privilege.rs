@@ -86,12 +86,30 @@ pub fn drop_privileges(_user: &str, _group: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write a PID file for service management.
+/// Write a PID file for service management without following symlinks.
 pub fn write_pidfile(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(path, format!("{}\n", std::process::id()))?;
+    let payload = format!("{}\n", std::process::id());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(payload.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, payload)?;
+    }
     tracing::debug!(path = %path.display(), pid = std::process::id(), "Wrote PID file");
     Ok(())
 }
@@ -120,6 +138,28 @@ mod tests {
 
         remove_pidfile(&path);
         assert!(!path.exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pidfile_refuses_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("rdns_test_pid_sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep-intact").unwrap();
+        let link = dir.join("rdns.pid");
+        symlink(&victim, &link).unwrap();
+
+        assert!(
+            write_pidfile(&link).is_err(),
+            "write_pidfile must refuse to follow symlinks"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-intact");
 
         std::fs::remove_dir_all(&dir).ok();
     }

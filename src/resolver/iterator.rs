@@ -44,6 +44,7 @@ pub fn root_hints() -> Vec<SocketAddr> {
 }
 
 /// Send a DNS query to a specific server and wait for a response.
+#[allow(dead_code)]
 pub async fn query_server(
     question_name: &DnsName,
     question_type: RecordType,
@@ -62,7 +63,7 @@ pub async fn query_server(
     .await
 }
 
-async fn query_server_with_dnssec(
+pub(super) async fn query_server_with_dnssec(
     question_name: &DnsName,
     question_type: RecordType,
     server: SocketAddr,

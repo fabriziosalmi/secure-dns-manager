@@ -1,6 +1,10 @@
 .git
 .env
 .env.*
+*.pem
+*.key
+*.p12
+*.pfx
 target
 fuzz/target
 fuzz/corpus

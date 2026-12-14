@@ -35,6 +35,14 @@ class Wave2DistributionTests(unittest.TestCase):
                     PINNED_SHA_RE,
                     f"{workflow.name} action {ref!r} must be pinned by full 40-char commit SHA",
                 )
+            for job_name, job in (parsed.get("jobs") or {}).items():
+                for idx, step in enumerate(job.get("steps") or []):
+                    run_block = step.get("run") or ""
+                    self.assertNotIn(
+                        "${{ inputs.",
+                        run_block,
+                        f"{workflow.name} job {job_name} step {idx} must pass inputs via env, not inline in run:",
+                    )
 
     def test_release_workflow_builds_multiarch_binaries_oci_sbom_slsa_and_checksums(self) -> None:
         release_path = REPO / ".github" / "workflows" / "release.yml"
