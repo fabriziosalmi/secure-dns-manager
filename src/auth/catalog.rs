@@ -1,0 +1,552 @@
+use super::zone::Zone;
+use super::zone_parser;
+use super::zone_tree::{ZoneSourceVersion, ZoneTree};
+use crate::protocol::name::DnsName;
+use parking_lot::RwLock;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Manages all loaded zones. Thread-safe via RwLock for read-heavy workloads.
+#[derive(Clone)]
+pub struct ZoneCatalog {
+    inner: Arc<RwLock<ZoneTree>>,
+}
+
+impl ZoneCatalog {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(ZoneTree::new())),
+        }
+    }
+
+    /// Load all zone files from a directory.
+    /// Expects files named like "example.com.zone".
+    pub fn load_directory(&self, dir: &Path) -> anyhow::Result<usize> {
+        let mut count = 0;
+
+        if !dir.exists() {
+            tracing::warn!(path = %dir.display(), "Zone directory does not exist");
+            return Ok(0);
+        }
+
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+
+            if path.extension().and_then(|e| e.to_str()) != Some("zone") {
+                continue;
+            }
+
+            // Derive origin from filename: "example.com.zone" -> "example.com"
+            let origin_str = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| anyhow::anyhow!("Invalid zone filename: {}", path.display()))?;
+
+            let origin = DnsName::from_str(origin_str)
+                .map_err(|e| anyhow::anyhow!("Invalid zone name '{}': {}", origin_str, e))?;
+
+            match zone_parser::parse_zone_file(&path, &origin) {
+                Ok(zone) => {
+                    let record_count = zone.record_count();
+                    tracing::info!(
+                        zone = %origin,
+                        records = record_count,
+                        "Loaded zone"
+                    );
+                    self.insert(zone);
+                    count += 1;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        zone = %origin,
+                        path = %path.display(),
+                        error = %e,
+                        "Failed to load zone"
+                    );
+                }
+            }
+        }
+
+        Ok(count)
+    }
+
+    /// Atomically reload all `*.zone` files from `dir`.
+    ///
+    /// Every zone file is parsed into a staging `ZoneTree` first. If `dir` is
+    /// unreadable or any zone file fails to parse, the existing live catalog is
+    /// kept untouched and an error is returned.
+    pub fn reload_directory(&self, dir: &Path) -> anyhow::Result<usize> {
+        let mut next = ZoneTree::new();
+        let mut count = 0usize;
+
+        for entry in std::fs::read_dir(dir)
+            .map_err(|e| anyhow::anyhow!("cannot read zone directory {}: {e}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("zone") {
+                continue;
+            }
+            let origin_str = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| anyhow::anyhow!("Invalid zone filename: {}", path.display()))?;
+            let origin = DnsName::from_str(origin_str)
+                .map_err(|e| anyhow::anyhow!("Invalid zone name '{}': {}", origin_str, e))?;
+            let zone = zone_parser::parse_zone_file(&path, &origin).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to parse zone '{}' from {}: {e}",
+                    origin,
+                    path.display()
+                )
+            })?;
+            next.insert(zone);
+            count += 1;
+        }
+
+        *self.inner.write() = next;
+        tracing::info!(zones = count, dir = %dir.display(), "Atomically reloaded zone files");
+        Ok(count)
+    }
+
+    /// Insert or replace a zone.
+    pub fn insert(&self, zone: Zone) {
+        let mut tree = self.inner.write();
+        tree.insert(zone);
+    }
+
+    /// Insert a PostgreSQL snapshot unless it would replace a newer revision.
+    pub fn insert_versioned(&self, mut zone: Zone, zone_id: i64, revision: i64) -> bool {
+        let mut tree = self.inner.write();
+        let incoming = ZoneSourceVersion {
+            zone_id,
+            revision,
+            active: true,
+        };
+        if let Some(current) = tree.source_version(&zone.origin) {
+            let current_generation = (current.zone_id, current.revision);
+            let incoming_generation = (zone_id, revision);
+            if current_generation > incoming_generation
+                || (current_generation == incoming_generation && !current.active)
+            {
+                return false;
+            }
+        }
+        tree.set_source_version(zone.origin.clone(), incoming);
+        zone.source_zone_id = Some(zone_id);
+        zone.source_revision = Some(revision);
+        tree.insert(zone);
+        true
+    }
+
+    /// Remove a database-backed zone while preserving its revision watermark.
+    pub fn remove_versioned(&self, origin: &DnsName, zone_id: i64, revision: i64) -> bool {
+        let mut tree = self.inner.write();
+        let incoming_generation = (zone_id, revision);
+        if tree
+            .source_version(origin)
+            .is_some_and(|current| (current.zone_id, current.revision) > incoming_generation)
+        {
+            return false;
+        }
+        tree.set_source_version(
+            origin.clone(),
+            ZoneSourceVersion {
+                zone_id,
+                revision,
+                active: false,
+            },
+        );
+        tree.remove(origin);
+        true
+    }
+
+    /// Remove an absent zone and tombstone the latest known database version.
+    pub fn remove_missing(&self, origin: &DnsName) {
+        let mut tree = self.inner.write();
+        if let Some(mut version) = tree.source_version(origin) {
+            version.active = false;
+            tree.set_source_version(origin.clone(), version);
+        }
+        tree.remove(origin);
+    }
+
+    pub fn has_database_version(&self, origin: &DnsName, zone_id: i64, revision: i64) -> bool {
+        self.inner
+            .read()
+            .source_version(origin)
+            .is_some_and(|version| {
+                version.active && version.zone_id == zone_id && version.revision == revision
+            })
+    }
+
+    /// Find the zone that is authoritative for a given name. The result is
+    /// the served snapshot itself, shared: the read lock is held only to
+    /// copy the pointer, and a reload never changes a snapshot in place.
+    pub fn find_zone(&self, name: &DnsName) -> Option<Arc<Zone>> {
+        let tree = self.inner.read();
+        tree.find_zone(name).map(Arc::clone)
+    }
+
+    /// Origin of the zone that is authoritative for a name, without cloning
+    /// the zone.
+    pub fn find_zone_origin(&self, name: &DnsName) -> Option<DnsName> {
+        let tree = self.inner.read();
+        tree.find_zone(name).map(|zone| zone.origin.clone())
+    }
+
+    /// Find the closest loaded ancestor zone, excluding an exact origin match.
+    pub fn find_parent_zone(&self, name: &DnsName) -> Option<Arc<Zone>> {
+        let tree = self.inner.read();
+        tree.find_parent_zone(name).map(Arc::clone)
+    }
+
+    /// List all zone origins.
+    pub fn zone_names(&self) -> Vec<DnsName> {
+        let tree = self.inner.read();
+        tree.zone_names().into_iter().cloned().collect()
+    }
+
+    /// Number of loaded zones.
+    pub fn zone_count(&self) -> usize {
+        let tree = self.inner.read();
+        tree.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::engine::{AuthEngine, AuthResult};
+    use crate::protocol::rdata::RData;
+    use crate::protocol::rdata::SoaData;
+    use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    fn revisioned_test_zone(revision: u32, prefix: [u8; 3]) -> Zone {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let mut zone = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns1.example.com").unwrap(),
+                rname: DnsName::from_str("admin.example.com").unwrap(),
+                serial: revision,
+                refresh: 3600,
+                retry: 900,
+                expire: 604800,
+                minimum: 300,
+            },
+            3600,
+        );
+        let owner = DnsName::from_str("www.example.com").unwrap();
+        for last_octet in [1, 2] {
+            zone.add_record(ResourceRecord {
+                name: owner.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::A(Ipv4Addr::new(prefix[0], prefix[1], prefix[2], last_octet)),
+            })
+            .unwrap();
+        }
+        zone
+    }
+
+    #[test]
+    fn concurrent_authoritative_queries_observe_only_complete_zone_rrsets() {
+        // Prediction: while 1,000 whole-zone revisions replace the served
+        // catalog entry, every authoritative A answer is exactly the old
+        // two-address RRset or the new two-address RRset. No query can see an
+        // empty or mixed RRset.
+        const READERS: usize = 4;
+        const QUERIES_PER_READER: usize = 2_500;
+        const REVISIONS: u32 = 1_000;
+        let catalog = ZoneCatalog::new();
+        assert!(catalog.insert_versioned(revisioned_test_zone(1, [192, 0, 2]), 7, 1));
+        let engine = AuthEngine::new(catalog.clone());
+        let name = DnsName::from_str("www.example.com").unwrap();
+        let barrier = Arc::new(Barrier::new(READERS + 1));
+        let old_rrset = vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];
+        let new_rrset = vec![
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(198, 51, 100, 2),
+        ];
+
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let engine = engine.clone();
+                let barrier = Arc::clone(&barrier);
+                let name = name.clone();
+                let old_rrset = old_rrset.clone();
+                let new_rrset = new_rrset.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..QUERIES_PER_READER {
+                        let AuthResult::Answer(message) =
+                            engine.query(&name, RecordType::A, RecordClass::IN, false)
+                        else {
+                            panic!("the active zone must answer the query");
+                        };
+                        let mut actual: Vec<_> = message
+                            .answers
+                            .iter()
+                            .map(|record| match &record.rdata {
+                                RData::A(address) => *address,
+                                _ => panic!("the A RRset must contain only A RDATA"),
+                            })
+                            .collect();
+                        actual.sort_unstable();
+                        assert!(
+                            actual == old_rrset || actual == new_rrset,
+                            "query observed a partial or mixed RRset: {actual:?}"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        barrier.wait();
+        for revision in 2..=(REVISIONS + 1) {
+            let prefix = if revision % 2 == 0 {
+                [198, 51, 100]
+            } else {
+                [192, 0, 2]
+            };
+            assert!(catalog.insert_versioned(
+                revisioned_test_zone(revision, prefix),
+                7,
+                i64::from(revision),
+            ));
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    /// ARCH-007 with shared snapshots: while one writer reloads ascending
+    /// revisions and another keeps offering a stale one, every reader sees
+    /// the SOA serial (equal to the revision) only move forward, and the
+    /// stale revision is never installed.
+    #[test]
+    fn reloads_while_querying_never_serve_an_older_revision() {
+        const READERS: usize = 4;
+        const QUERIES_PER_READER: usize = 2_000;
+        const REVISIONS: u32 = 500;
+        let catalog = ZoneCatalog::new();
+        assert!(catalog.insert_versioned(revisioned_test_zone(2, [192, 0, 2]), 7, 2));
+        let engine = AuthEngine::new(catalog.clone());
+        let apex = DnsName::from_str("example.com").unwrap();
+        let barrier = Arc::new(Barrier::new(READERS + 2));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let engine = engine.clone();
+                let barrier = Arc::clone(&barrier);
+                let apex = apex.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    let mut last = 0u32;
+                    for _ in 0..QUERIES_PER_READER {
+                        let AuthResult::Answer(message) =
+                            engine.query(&apex, RecordType::SOA, RecordClass::IN, false)
+                        else {
+                            panic!("the active zone must answer the query");
+                        };
+                        let RData::SOA(soa) = &message.answers[0].rdata else {
+                            panic!("the apex SOA query must return the SOA");
+                        };
+                        assert!(
+                            soa.serial >= last,
+                            "revision went backwards: {} after {last}",
+                            soa.serial
+                        );
+                        last = soa.serial;
+                    }
+                })
+            })
+            .collect();
+        let stale = {
+            let catalog = catalog.clone();
+            let barrier = Arc::clone(&barrier);
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                barrier.wait();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert!(
+                        !catalog.insert_versioned(revisioned_test_zone(1, [203, 0, 113]), 7, 1),
+                        "a stale revision must not replace a newer one"
+                    );
+                }
+            })
+        };
+
+        barrier.wait();
+        for revision in 3..=(REVISIONS + 2) {
+            assert!(catalog.insert_versioned(
+                revisioned_test_zone(revision, [198, 51, 100]),
+                7,
+                i64::from(revision),
+            ));
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        stale.join().unwrap();
+        let served = catalog.find_zone(&apex).unwrap();
+        assert_eq!(served.source_revision, Some(i64::from(REVISIONS + 2)));
+        assert_eq!(served.soa.serial, REVISIONS + 2);
+    }
+
+    #[test]
+    fn test_catalog_insert_find() {
+        let catalog = ZoneCatalog::new();
+
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns1.example.com").unwrap(),
+                rname: DnsName::from_str("admin.example.com").unwrap(),
+                serial: 1,
+                refresh: 3600,
+                retry: 900,
+                expire: 604800,
+                minimum: 300,
+            },
+            3600,
+        );
+
+        catalog.insert(zone);
+        assert_eq!(catalog.zone_count(), 1);
+
+        let found = catalog.find_zone(&DnsName::from_str("www.example.com").unwrap());
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().origin, origin);
+    }
+
+    #[test]
+    fn older_database_snapshot_cannot_replace_newer_zone_revision() {
+        let catalog = ZoneCatalog::new();
+        let origin = DnsName::from_str("example.com").unwrap();
+        let mut newer = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns1.example.com").unwrap(),
+                rname: DnsName::from_str("admin.example.com").unwrap(),
+                serial: 8,
+                refresh: 3600,
+                retry: 900,
+                expire: 604800,
+                minimum: 300,
+            },
+            3600,
+        );
+        newer.soa.mname = DnsName::from_str("new-ns.example.com").unwrap();
+        assert!(catalog.insert_versioned(newer, 42, 8));
+
+        let older = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns1.example.com").unwrap(),
+                rname: DnsName::from_str("admin.example.com").unwrap(),
+                serial: 7,
+                refresh: 3600,
+                retry: 900,
+                expire: 604800,
+                minimum: 300,
+            },
+            3600,
+        );
+        assert!(!catalog.insert_versioned(older, 42, 7));
+        let served = catalog.find_zone(&origin).unwrap();
+        assert_eq!(served.source_revision, Some(8));
+        assert_eq!(served.soa.serial, 8);
+        assert!(!catalog.remove_versioned(&origin, 42, 7));
+        assert!(catalog.remove_versioned(&origin, 42, 9));
+        assert!(catalog.find_zone(&origin).is_none());
+        assert!(!catalog.insert_versioned(
+            Zone::new(
+                origin.clone(),
+                SoaData {
+                    mname: DnsName::from_str("ns1.example.com").unwrap(),
+                    rname: DnsName::from_str("admin.example.com").unwrap(),
+                    serial: 8,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                },
+                3600,
+            ),
+            42,
+            8,
+        ));
+        assert!(catalog.insert_versioned(
+            Zone::new(
+                origin.clone(),
+                SoaData {
+                    mname: DnsName::from_str("ns1.example.com").unwrap(),
+                    rname: DnsName::from_str("admin.example.com").unwrap(),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                },
+                3600,
+            ),
+            43,
+            1,
+        ));
+    }
+
+    #[test]
+    fn reload_directory_swaps_atomically_and_preserves_last_known_good_on_error() {
+        let dir =
+            std::env::temp_dir().join(format!("rdns-catalog-reload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let zone_path = dir.join("example.com.zone");
+        std::fs::write(
+            &zone_path,
+            "$TTL 300\n@ IN SOA ns1.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns1.example.com.\nwww IN A 192.0.2.1\n",
+        )
+        .unwrap();
+
+        let catalog = ZoneCatalog::new();
+        assert_eq!(catalog.reload_directory(&dir).unwrap(), 1);
+        let origin = DnsName::from_str("example.com").unwrap();
+        assert_eq!(catalog.find_zone(&origin).unwrap().soa.serial, 1);
+
+        // Write a malformed zone file alongside a valid update: reload must reject
+        // the batch and preserve serial 1 without publishing partial updates.
+        std::fs::write(
+            &zone_path,
+            "$TTL 300\n@ IN SOA ns1.example.com. hostmaster.example.com. 2 3600 900 604800 300\n@ IN NS ns1.example.com.\nwww IN A 192.0.2.2\n",
+        )
+        .unwrap();
+        let broken_path = dir.join("broken.example.zone");
+        std::fs::write(&broken_path, "this is not a valid zone file\n").unwrap();
+
+        assert!(catalog.reload_directory(&dir).is_err());
+        assert_eq!(
+            catalog.find_zone(&origin).unwrap().soa.serial,
+            1,
+            "last-known-good zone must remain active after a failed reload"
+        );
+        assert_eq!(catalog.zone_count(), 1);
+
+        // Remove the broken file and reload: serial 2 is published atomically.
+        std::fs::remove_file(&broken_path).unwrap();
+        assert_eq!(catalog.reload_directory(&dir).unwrap(), 1);
+        assert_eq!(catalog.find_zone(&origin).unwrap().soa.serial, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

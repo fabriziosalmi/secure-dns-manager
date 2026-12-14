@@ -1,0 +1,1290 @@
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use tracing_appender::non_blocking::WorkerGuard;
+use tracing_subscriber::{EnvFilter, fmt};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub server: ServerConfig,
+
+    #[serde(default)]
+    pub listeners: ListenersConfig,
+
+    #[serde(default)]
+    pub cache: CacheConfig,
+
+    #[serde(default)]
+    pub limits: LimitsConfig,
+
+    #[serde(default)]
+    pub resolver: ResolverConfig,
+
+    #[serde(default)]
+    pub authoritative: AuthoritativeConfig,
+
+    #[serde(default)]
+    pub control: ControlConfig,
+
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+
+    #[serde(default)]
+    pub logging: LoggingConfig,
+
+    #[serde(default)]
+    pub security: SecurityConfig,
+
+    #[serde(default)]
+    pub rpz: RpzConfig,
+
+    #[serde(default)]
+    pub edns: EdnsConfig,
+
+    #[serde(default)]
+    pub api: ApiConfig,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiRole {
+    Admin,
+    ReadOnly,
+}
+
+impl ApiRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::ReadOnly => "readonly",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiTokenConfig {
+    /// Stable principal label recorded in audit events (1..=64 safe ASCII chars).
+    pub id: String,
+    /// Access level granted to this bearer token ("admin" or "readonly").
+    pub role: ApiRole,
+    /// Environment variable holding the bearer token secret (>= 32 bytes).
+    pub token_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+
+    #[serde(default = "default_api_addr")]
+    pub address: SocketAddr,
+
+    #[serde(default = "default_api_token_env")]
+    pub token_env: String,
+
+    /// Principal label recorded in audit events for the primary admin token (`SEC-010`).
+    #[serde(default = "default_api_operator_id")]
+    pub operator_id: String,
+
+    /// Additional bearer tokens for read-only consumers or zero-downtime key rotation.
+    #[serde(default)]
+    pub tokens: Vec<ApiTokenConfig>,
+
+    /// The API has no TLS. A non-loopback address carries the bearer token
+    /// in plain HTTP, so it must be acknowledged as deployment policy (for
+    /// example a container port reachable only by a TLS-terminating proxy).
+    #[serde(default)]
+    pub allow_plain_http_network: bool,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: default_api_addr(),
+            token_env: default_api_token_env(),
+            operator_id: default_api_operator_id(),
+            tokens: Vec::new(),
+            allow_plain_http_network: false,
+        }
+    }
+}
+
+fn is_valid_principal_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl ApiConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled && !self.address.ip().is_loopback() && !self.allow_plain_http_network {
+            anyhow::bail!(
+                "api.address {} is not loopback and the management API has no TLS; bind it to \
+                 loopback behind a TLS proxy, or set api.allow_plain_http_network = true when \
+                 deployment policy restricts the network (for example a container port reachable \
+                 only by the proxy)",
+                self.address
+            );
+        }
+        if !is_valid_principal_id(&self.operator_id) {
+            anyhow::bail!(
+                "api.operator_id {:?} must be 1..=64 ASCII alphanumeric, '.', '_' or '-' characters",
+                self.operator_id
+            );
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        seen_ids.insert(self.operator_id.as_str());
+        for entry in &self.tokens {
+            if !is_valid_principal_id(&entry.id) {
+                anyhow::bail!(
+                    "api.tokens id {:?} must be 1..=64 ASCII alphanumeric, '.', '_' or '-' characters",
+                    entry.id
+                );
+            }
+            if entry.token_env.trim().is_empty() {
+                anyhow::bail!(
+                    "api.tokens entry '{}' must specify a non-empty token_env",
+                    entry.id
+                );
+            }
+            if !seen_ids.insert(entry.id.as_str()) {
+                anyhow::bail!(
+                    "api.tokens id '{}' duplicates another configured principal id",
+                    entry.id
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_api_addr() -> SocketAddr {
+    "127.0.0.1:8080".parse().expect("valid default API address")
+}
+
+fn default_api_token_env() -> String {
+    "RDNS_API_TOKEN".to_string()
+}
+
+fn default_api_operator_id() -> String {
+    "admin".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EdnsConfig {
+    /// UDP payload size we advertise on OPT records — both on responses
+    /// (telling clients how big an answer they can send us over UDP) and on
+    /// outbound recursive queries (telling upstreams how big a response we
+    /// can receive). 1232 is the DNS Flag Day 2020 recommendation. Values
+    /// below 512 are clamped — RFC 6891 requires an EDNS responder to
+    /// accept at least 512.
+    #[serde(default = "default_edns_udp_payload_size")]
+    pub udp_payload_size: u16,
+}
+
+impl Default for EdnsConfig {
+    fn default() -> Self {
+        Self {
+            udp_payload_size: default_edns_udp_payload_size(),
+        }
+    }
+}
+
+fn default_edns_udp_payload_size() -> u16 {
+    crate::protocol::edns::DEFAULT_UDP_PAYLOAD_SIZE
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
+    pub mode: ServerMode,
+
+    #[serde(default = "default_user")]
+    pub user: String,
+
+    #[serde(default = "default_group")]
+    pub group: String,
+
+    #[serde(default = "default_pidfile")]
+    pub pidfile: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerMode {
+    Resolver,
+    Authoritative,
+    Both,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListenersConfig {
+    #[serde(default = "default_udp_addrs")]
+    pub udp: Vec<SocketAddr>,
+
+    #[serde(default = "default_tcp_addrs")]
+    pub tcp: Vec<SocketAddr>,
+
+    #[serde(default)]
+    pub tls: Option<TlsListenerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TlsListenerConfig {
+    pub addresses: Vec<SocketAddr>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CacheConfig {
+    #[serde(default = "default_max_entries")]
+    pub max_entries: usize,
+
+    /// Conservative aggregate retained-memory budget for recursive cache
+    /// entries. This is an accounting estimate, not a process-RSS limit.
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+
+    #[serde(default = "default_max_ttl")]
+    pub max_ttl: u32,
+
+    /// Deprecated and ignored. It used to raise short positive TTLs to this
+    /// value, which served data past the TTL its owner set. The cache now
+    /// caps TTLs at `max_ttl` (positive) and `negative_ttl` (negative) and
+    /// never raises them (RFC 1035 §4.1.3, REC-003). A nonzero value is
+    /// accepted so existing files still load, and logs a warning.
+    #[serde(default = "default_min_ttl")]
+    pub min_ttl: u32,
+
+    #[serde(default = "default_negative_ttl")]
+    pub negative_ttl: u32,
+
+    /// Serve-stale (RFC 8767): when enabled, expired cache entries are
+    /// retained for `stale_max_ttl` seconds and returned to clients when
+    /// upstream resolution fails.
+    #[serde(default = "default_true")]
+    pub serve_stale: bool,
+
+    /// How long an expired entry remains eligible for serve-stale. RFC
+    /// 8767 suggests 1-3 days.
+    #[serde(default = "default_stale_max_ttl")]
+    pub stale_max_ttl: u32,
+
+    /// TTL sent to clients on stale answers. Small values (default 30 s,
+    /// matching RFC 8767) make clients re-query soon.
+    #[serde(default = "default_stale_answer_ttl")]
+    pub stale_answer_ttl: u32,
+}
+
+/// Process-wide resource caps shared by every configured listener.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitsConfig {
+    /// Maximum concurrent UDP cache-miss resolutions across all UDP listeners.
+    #[serde(default = "default_udp_max_inflight")]
+    pub udp_max_inflight: usize,
+}
+
+pub const DEFAULT_UDP_MAX_INFLIGHT: usize = 4096;
+pub const MAX_UDP_MAX_INFLIGHT: usize = 8192;
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            udp_max_inflight: default_udp_max_inflight(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResolverConfig {
+    #[serde(default)]
+    pub forwarders: Vec<String>,
+
+    /// Enables iterative DNSSEC validation. Validation is enabled by default;
+    /// disabling this opts out of cryptographic validation.
+    #[serde(default = "default_true")]
+    pub dnssec: bool,
+
+    /// Enable persisted RFC 5011 root trust-anchor updates when set. If absent,
+    /// the resolver keeps using the packaged static trust-anchor set.
+    #[serde(default)]
+    pub dnssec_trust_anchor_state_file: Option<PathBuf>,
+
+    /// Minimize iterative upstream QNAMEs per RFC 9156. This does not change
+    /// the question sent to configured forwarding resolvers.
+    #[serde(default = "default_true")]
+    pub qname_minimization: bool,
+
+    #[serde(default = "default_max_recursion_depth")]
+    pub max_recursion_depth: u8,
+
+    /// Per-domain forwarding: queries matching a zone name are forwarded
+    /// to zone-specific upstream servers instead of the global forwarders.
+    #[serde(default)]
+    pub forward_zones: Vec<ForwardZoneConfig>,
+
+    /// DNS64 (RFC 6147): when a AAAA query yields an empty NoError answer,
+    /// re-resolve the name for A and synthesize AAAA records by embedding
+    /// the IPv4 in `dns64_prefix` (RFC 6052). Pair with a NAT64 translator
+    /// configured for the same prefix.
+    #[serde(default)]
+    pub dns64: bool,
+
+    /// Canonical IPv6 prefix used for DNS64 synthesis, `addr` or `addr/length`
+    /// form. RFC 6052 lengths are /32, /40, /48, /56, /64, and /96.
+    /// Default: the well-known prefix `64:ff9b::/96`.
+    #[serde(default = "default_dns64_prefix")]
+    pub dns64_prefix: String,
+
+    /// Additional IPv6 prefix ranges whose AAAA answers DNS64 treats as
+    /// excluded. The mandatory `::ffff:0:0/96` exclusion is always active.
+    /// Values must use canonical `network/prefix-length` notation.
+    #[serde(default)]
+    pub dns64_excluded_ipv6_prefixes: Vec<String>,
+
+    /// Wall-clock ceiling for a single client query's resolution. Applied
+    /// uniformly across UDP/TCP/DoT listeners. Zero or unset → built-in
+    /// per-transport defaults (UDP 3s, TCP/DoT 30s). Clients that time out
+    /// under this ceiling will retry — keep it shorter than the stub
+    /// resolver's first retry (5s on glibc/BSD libc) for UDP if you want
+    /// the client retry to win over the server's slow answer.
+    #[serde(default)]
+    pub query_timeout_ms: u64,
+}
+
+/// Per-domain forwarding configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForwardZoneConfig {
+    /// Domain name to match (e.g. "corp.example.com").
+    pub name: String,
+    /// Upstream DNS servers for this domain (IP or IP:port).
+    pub forwarders: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthoritativeConfig {
+    #[serde(default = "default_auth_source")]
+    pub source: AuthSource,
+
+    #[serde(default = "default_zone_dir")]
+    pub directory: PathBuf,
+
+    #[serde(default)]
+    pub database: Option<DatabaseConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthSource {
+    ZoneFiles,
+    Database,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DatabaseConfig {
+    pub connection: String,
+
+    /// Maximum PostgreSQL pool connections (`1..=200`, default `10`).
+    #[serde(default = "default_db_max_connections")]
+    pub max_connections: u32,
+
+    /// Connection pool acquire timeout in milliseconds (`100..=60000`, default `5000`).
+    #[serde(default = "default_db_acquire_timeout_ms")]
+    pub acquire_timeout_ms: u64,
+
+    /// Periodic full-catalog reconciliation interval in seconds (`1..=300`, default `5`).
+    #[serde(default = "default_db_reconcile_interval_secs")]
+    pub reconcile_interval_secs: u64,
+}
+
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+pub const MAX_DB_MAX_CONNECTIONS: u32 = 200;
+pub const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
+pub const MIN_DB_ACQUIRE_TIMEOUT_MS: u64 = 100;
+pub const MAX_DB_ACQUIRE_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_DB_RECONCILE_INTERVAL_SECS: u64 = 5;
+pub const MAX_DB_RECONCILE_INTERVAL_SECS: u64 = 300;
+
+fn default_db_max_connections() -> u32 {
+    DEFAULT_DB_MAX_CONNECTIONS
+}
+fn default_db_acquire_timeout_ms() -> u64 {
+    DEFAULT_DB_ACQUIRE_TIMEOUT_MS
+}
+fn default_db_reconcile_interval_secs() -> u64 {
+    DEFAULT_DB_RECONCILE_INTERVAL_SECS
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ControlConfig {
+    #[serde(default = "default_control_socket")]
+    pub socket: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+
+    #[serde(default = "default_metrics_addr")]
+    pub address: SocketAddr,
+
+    #[serde(default)]
+    pub allow_unauthenticated_network: bool,
+}
+
+impl MetricsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.enabled && !self.address.ip().is_loopback() && !self.allow_unauthenticated_network {
+            anyhow::bail!(
+                "metrics.address {} is not loopback and metrics have no authentication; bind it to \
+                 loopback, or set metrics.allow_unauthenticated_network = true when deployment \
+                 policy restricts the network (for example an internal container network)",
+                self.address
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+
+    #[serde(default = "default_log_format")]
+    pub format: LogFormat,
+
+    /// Emit one INFO line per resolved query (source, qname, qtype, rcode,
+    /// transport). Off by default — busy resolvers can produce a lot of
+    /// volume and operators should opt in.
+    #[serde(default)]
+    pub query_log: bool,
+
+    /// Redact client IPs (/24 IPv4, /48 IPv6, no source port) and QNAME
+    /// subdomains (registrable two-label suffix only) when `query_log = true`.
+    /// Enabled by default (OPS-002).
+    #[serde(default = "default_true")]
+    pub query_log_redact: bool,
+
+    /// Optional dedicated file path for query logs. Created with owner-only
+    /// `0600` permissions on Unix so query logs remain access-controlled
+    /// separately from general service logs.
+    #[serde(default)]
+    pub query_log_file: Option<PathBuf>,
+
+    /// Documented retention window in days (`1..=365`, default 7) enforced by
+    /// the host log rotation / journald policy when query logging is enabled.
+    #[serde(default = "default_query_log_retention_days")]
+    pub query_log_retention_days: u32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Json,
+    Text,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit: u32,
+
+    /// IPv6 aggregation prefix length for per-source rate limiting (`1..=128`, default `/64`).
+    #[serde(default = "default_rate_limit_ipv6_prefix_len")]
+    pub rate_limit_ipv6_prefix_len: u8,
+
+    /// Maximum identical UDP responses per second per public source prefix (`0` disables RRL).
+    #[serde(default = "default_rrl_responses_per_second")]
+    pub rrl_responses_per_second: u32,
+
+    /// RRL slip ratio: `0` drops all limited replies, `1` sends `TC=1` for all limited replies,
+    /// `N > 1` sends `TC=1` for every Nth limited reply and drops the rest.
+    #[serde(default = "default_rrl_slip")]
+    pub rrl_slip: u32,
+
+    /// IPv4 prefix length for RRL buckets (`1..=32`, default `/24`).
+    #[serde(default = "default_rrl_ipv4_prefix_len")]
+    pub rrl_ipv4_prefix_len: u8,
+
+    /// IPv6 prefix length for RRL buckets (`1..=128`, default `/56`).
+    #[serde(default = "default_rrl_ipv6_prefix_len")]
+    pub rrl_ipv6_prefix_len: u8,
+
+    /// CIDR ranges allowed to make recursive queries.
+    /// An empty list denies recursion; configure a universal CIDR explicitly to open it.
+    /// Example: ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]
+    #[serde(default = "default_allow_recursion")]
+    pub allow_recursion: Vec<String>,
+}
+
+// --- Defaults ---
+
+fn default_user() -> String {
+    "rdns".into()
+}
+fn default_group() -> String {
+    "rdns".into()
+}
+fn default_allow_recursion() -> Vec<String> {
+    vec!["127.0.0.0/8".into(), "::1/128".into()]
+}
+fn default_rate_limit_ipv6_prefix_len() -> u8 {
+    crate::security::rate_limit::DEFAULT_RATE_LIMIT_IPV6_PREFIX_LEN
+}
+fn default_rrl_responses_per_second() -> u32 {
+    crate::security::rrl::DEFAULT_RRL_RESPONSES_PER_SECOND
+}
+fn default_rrl_slip() -> u32 {
+    crate::security::rrl::DEFAULT_RRL_SLIP
+}
+fn default_rrl_ipv4_prefix_len() -> u8 {
+    crate::security::rrl::DEFAULT_RRL_IPV4_PREFIX_LEN
+}
+fn default_rrl_ipv6_prefix_len() -> u8 {
+    crate::security::rrl::DEFAULT_RRL_IPV6_PREFIX_LEN
+}
+fn default_pidfile() -> PathBuf {
+    "/var/run/rdns/rdns.pid".into()
+}
+fn default_udp_addrs() -> Vec<SocketAddr> {
+    vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()]
+}
+fn default_tcp_addrs() -> Vec<SocketAddr> {
+    vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()]
+}
+fn default_max_entries() -> usize {
+    1_000_000
+}
+fn default_max_bytes() -> usize {
+    crate::cache::DEFAULT_MAX_ESTIMATED_BYTES
+}
+fn default_udp_max_inflight() -> usize {
+    DEFAULT_UDP_MAX_INFLIGHT
+}
+fn default_max_ttl() -> u32 {
+    86400
+}
+fn default_min_ttl() -> u32 {
+    0
+}
+fn default_negative_ttl() -> u32 {
+    300
+}
+fn default_stale_max_ttl() -> u32 {
+    86400 // 1 day, RFC 8767 suggests 1-3
+}
+fn default_stale_answer_ttl() -> u32 {
+    30 // RFC 8767 §5
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_recursion_depth() -> u8 {
+    30
+}
+fn default_dns64_prefix() -> String {
+    "64:ff9b::/96".to_string() // RFC 6052 well-known prefix
+}
+fn default_auth_source() -> AuthSource {
+    AuthSource::None
+}
+fn default_zone_dir() -> PathBuf {
+    "/etc/rdns/zones".into()
+}
+fn default_control_socket() -> PathBuf {
+    "/var/run/rdns/control.sock".into()
+}
+fn default_metrics_addr() -> SocketAddr {
+    "127.0.0.1:9153".parse().unwrap()
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_log_format() -> LogFormat {
+    LogFormat::Json
+}
+fn default_query_log_retention_days() -> u32 {
+    7
+}
+fn default_rate_limit() -> u32 {
+    1000
+}
+
+// --- Default trait impls ---
+
+impl Default for ListenersConfig {
+    fn default() -> Self {
+        Self {
+            udp: default_udp_addrs(),
+            tcp: default_tcp_addrs(),
+            tls: None,
+        }
+    }
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: default_max_entries(),
+            max_bytes: default_max_bytes(),
+            max_ttl: default_max_ttl(),
+            min_ttl: default_min_ttl(),
+            negative_ttl: default_negative_ttl(),
+            serve_stale: true,
+            stale_max_ttl: default_stale_max_ttl(),
+            stale_answer_ttl: default_stale_answer_ttl(),
+        }
+    }
+}
+
+impl Default for ResolverConfig {
+    fn default() -> Self {
+        Self {
+            forwarders: Vec::new(),
+            dnssec: true,
+            dnssec_trust_anchor_state_file: None,
+            qname_minimization: true,
+            max_recursion_depth: 30,
+            forward_zones: Vec::new(),
+            dns64: false,
+            dns64_prefix: default_dns64_prefix(),
+            dns64_excluded_ipv6_prefixes: Vec::new(),
+            query_timeout_ms: 0,
+        }
+    }
+}
+
+impl Default for AuthoritativeConfig {
+    fn default() -> Self {
+        Self {
+            source: AuthSource::None,
+            directory: default_zone_dir(),
+            database: None,
+        }
+    }
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            socket: default_control_socket(),
+        }
+    }
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            address: default_metrics_addr(),
+            allow_unauthenticated_network: false,
+        }
+    }
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: LogFormat::Json,
+            query_log: false,
+            query_log_redact: true,
+            query_log_file: None,
+            query_log_retention_days: default_query_log_retention_days(),
+        }
+    }
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            sandbox: true,
+            rate_limit: default_rate_limit(),
+            rate_limit_ipv6_prefix_len: default_rate_limit_ipv6_prefix_len(),
+            rrl_responses_per_second: default_rrl_responses_per_second(),
+            rrl_slip: default_rrl_slip(),
+            rrl_ipv4_prefix_len: default_rrl_ipv4_prefix_len(),
+            rrl_ipv6_prefix_len: default_rrl_ipv6_prefix_len(),
+            allow_recursion: default_allow_recursion(),
+        }
+    }
+}
+
+impl SecurityConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=128).contains(&self.rate_limit_ipv6_prefix_len) {
+            anyhow::bail!("security.rate_limit_ipv6_prefix_len must be between 1 and 128");
+        }
+        if !(1..=32).contains(&self.rrl_ipv4_prefix_len) {
+            anyhow::bail!("security.rrl_ipv4_prefix_len must be between 1 and 32");
+        }
+        if !(1..=128).contains(&self.rrl_ipv6_prefix_len) {
+            anyhow::bail!("security.rrl_ipv6_prefix_len must be between 1 and 128");
+        }
+        Ok(())
+    }
+}
+
+/// Response Policy Zone configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RpzConfig {
+    /// When `true` (default), startup fails if any configured RPZ zone file
+    /// cannot be read or contains malformed policy rules. Set `false` only to
+    /// explicitly opt into fail-open startup (`POL-002`).
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+
+    /// RPZ zone files to load at startup.
+    #[serde(default)]
+    pub zones: Vec<RpzZoneConfig>,
+}
+
+impl Default for RpzConfig {
+    fn default() -> Self {
+        Self {
+            fail_closed: true,
+            zones: Vec::new(),
+        }
+    }
+}
+
+/// A single RPZ zone file reference.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RpzZoneConfig {
+    /// Policy zone name (e.g. "rpz.local").
+    pub name: String,
+    /// Path to the RPZ zone file.
+    pub file: PathBuf,
+}
+
+impl Config {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.cache.validate()?;
+        self.limits.validate()?;
+        self.security.validate()?;
+        self.authoritative.validate()?;
+        self.rpz.validate()?;
+        self.api.validate()?;
+        self.logging.validate()?;
+        self.metrics.validate()
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("Failed to read config file {}: {}", path.display(), e))?;
+        let mut config: Config = toml::from_str(&content)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+        config.validate()?;
+        if let Some(database) = config.authoritative.database.as_mut()
+            && let Some(variable) = database.connection.strip_prefix("env:")
+        {
+            database.connection = std::env::var(variable).map_err(|_| {
+                anyhow::anyhow!(
+                    "database connection references unset environment variable '{variable}'"
+                )
+            })?;
+        }
+        Ok(config)
+    }
+}
+
+impl CacheConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.serve_stale && self.stale_answer_ttl == 0 {
+            anyhow::bail!(
+                "cache.stale_answer_ttl must be greater than zero when serve_stale is enabled"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl AuthoritativeConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if let Some(db) = &self.database {
+            db.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl DatabaseConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=MAX_DB_MAX_CONNECTIONS).contains(&self.max_connections) {
+            anyhow::bail!(
+                "authoritative.database.max_connections must be between 1 and {MAX_DB_MAX_CONNECTIONS}"
+            );
+        }
+        if !(MIN_DB_ACQUIRE_TIMEOUT_MS..=MAX_DB_ACQUIRE_TIMEOUT_MS)
+            .contains(&self.acquire_timeout_ms)
+        {
+            anyhow::bail!(
+                "authoritative.database.acquire_timeout_ms must be between {MIN_DB_ACQUIRE_TIMEOUT_MS} and {MAX_DB_ACQUIRE_TIMEOUT_MS}"
+            );
+        }
+        if !(1..=MAX_DB_RECONCILE_INTERVAL_SECS).contains(&self.reconcile_interval_secs) {
+            anyhow::bail!(
+                "authoritative.database.reconcile_interval_secs must be between 1 and {MAX_DB_RECONCILE_INTERVAL_SECS}"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl RpzConfig {
+    /// Policy zone names must parse, must not be the root, and must be
+    /// unique: zones are keyed by name, so a duplicate would share one
+    /// registry entry and only one of its files would be reloaded.
+    fn validate(&self) -> anyhow::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for zone in &self.zones {
+            let name = crate::protocol::name::DnsName::from_str(&zone.name)
+                .map_err(|e| anyhow::anyhow!("rpz zone name {:?} is invalid: {e}", zone.name))?;
+            if name.labels().is_empty() {
+                anyhow::bail!("rpz zone name {:?} must not be the root", zone.name);
+            }
+            if !seen.insert(name.to_dotted().to_ascii_lowercase()) {
+                anyhow::bail!("rpz zone name {:?} is configured more than once", zone.name);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LoggingConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=365).contains(&self.query_log_retention_days) {
+            anyhow::bail!("logging.query_log_retention_days must be between 1 and 365");
+        }
+        if let Some(path) = &self.query_log_file
+            && path.as_os_str().is_empty()
+        {
+            anyhow::bail!("logging.query_log_file must not be empty");
+        }
+        Ok(())
+    }
+}
+
+/// Open or create the dedicated query-log file with owner-only `0600`
+/// permissions on Unix (OPS-002 access control).
+pub fn open_access_controlled_query_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+impl LimitsConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if !(1..=MAX_UDP_MAX_INFLIGHT).contains(&self.udp_max_inflight) {
+            anyhow::bail!("limits.udp_max_inflight must be between 1 and {MAX_UDP_MAX_INFLIGHT}");
+        }
+        Ok(())
+    }
+}
+
+/// Initialise the tracing subscriber with a non-blocking writer.
+///
+/// Every `info!`/`debug!` goes through a bounded MPSC channel drained by a
+/// dedicated background thread. When the channel fills, lines are dropped
+/// instead of blocking the caller — DNS response paths must never stall on
+/// log I/O. The returned `WorkerGuard` keeps the drain thread alive; it
+/// must be bound to a `main`-lifetime variable (drop = flush + shutdown).
+#[must_use = "drop the returned guard only when the process exits — losing it stops log output"]
+pub fn init_logging(cfg: &LoggingConfig) -> WorkerGuard {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level));
+
+    let (writer, guard) = tracing_appender::non_blocking(std::io::stdout());
+
+    match cfg.format {
+        LogFormat::Json => {
+            fmt()
+                .json()
+                .with_env_filter(filter)
+                .with_writer(writer)
+                .init();
+        }
+        LogFormat::Text => {
+            fmt().with_env_filter(filter).with_writer(writer).init();
+        }
+    }
+
+    guard
+}
+
+#[cfg(test)]
+mod resolver_config_tests {
+    use super::{
+        CacheConfig, DEFAULT_UDP_MAX_INFLIGHT, LimitsConfig, MAX_UDP_MAX_INFLIGHT, ResolverConfig,
+        SecurityConfig,
+    };
+
+    #[test]
+    fn recursion_acl_defaults_to_loopback_only_even_when_security_is_omitted() {
+        let default = SecurityConfig::default();
+        let deserialized: SecurityConfig = toml::from_str("").unwrap();
+        let expected = vec!["127.0.0.0/8".to_string(), "::1/128".to_string()];
+        assert_eq!(default.allow_recursion, expected);
+        assert_eq!(deserialized.allow_recursion, expected);
+    }
+
+    #[test]
+    fn recursion_acl_can_be_explicitly_closed() {
+        let configured: SecurityConfig = toml::from_str("allow_recursion = []").unwrap();
+        assert!(configured.allow_recursion.is_empty());
+    }
+
+    #[test]
+    fn serve_stale_requires_a_nonzero_response_ttl() {
+        let enabled = CacheConfig {
+            stale_answer_ttl: 0,
+            ..CacheConfig::default()
+        };
+        assert!(enabled.validate().is_err());
+
+        let disabled = CacheConfig {
+            serve_stale: false,
+            stale_answer_ttl: 0,
+            ..CacheConfig::default()
+        };
+        assert!(disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn cache_memory_budget_defaults_to_a_bounded_value_and_is_configurable() {
+        let defaults = CacheConfig::default();
+        assert_eq!(defaults.max_bytes, 268_435_456);
+
+        let configured: CacheConfig = toml::from_str("max_bytes = 4096").unwrap();
+        assert_eq!(configured.max_bytes, 4096);
+        assert_eq!(configured.max_entries, 1_000_000);
+    }
+
+    #[test]
+    fn udp_inflight_limit_has_bounded_default_and_accepts_maximum() {
+        assert_eq!(
+            LimitsConfig::default().udp_max_inflight,
+            DEFAULT_UDP_MAX_INFLIGHT
+        );
+        let configured: LimitsConfig = toml::from_str("udp_max_inflight = 8192").unwrap();
+        assert_eq!(configured.udp_max_inflight, MAX_UDP_MAX_INFLIGHT);
+        assert!(configured.validate().is_ok());
+    }
+
+    #[test]
+    fn shipped_configurations_pass_validation() {
+        for path in ["deploy/rdns.toml", "rdns.toml.example"] {
+            let text = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
+            )
+            .unwrap();
+            let config: super::Config =
+                toml::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+            config.validate().unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    #[test]
+    fn shipped_configurations_do_not_validate_through_docker_embedded_dns() {
+        // Docker's embedded DNS answered without RRSIG records under OrbStack
+        // (measured 2026-11-06), so validating through it fails every query.
+        for path in ["deploy/rdns.toml", "rdns.toml.example"] {
+            let text = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
+            )
+            .unwrap();
+            let config: super::Config = toml::from_str(&text).unwrap();
+            if config.resolver.dnssec {
+                assert!(
+                    !config
+                        .resolver
+                        .forwarders
+                        .iter()
+                        .any(|forwarder| forwarder.starts_with("127.0.0.11")),
+                    "{path}: dnssec = true must not forward to Docker's embedded DNS"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_http_api_on_a_network_address_requires_explicit_deployment_policy() {
+        let api = |text: &str| -> super::ApiConfig { toml::from_str(text).unwrap() };
+        assert!(api("enabled = true").validate().is_ok());
+        assert!(
+            api("enabled = true\naddress = \"[::1]:8080\"")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            api("enabled = false\naddress = \"0.0.0.0:8080\"")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            api("enabled = true\naddress = \"0.0.0.0:8080\"\nallow_plain_http_network = true")
+                .validate()
+                .is_ok()
+        );
+        for address in ["0.0.0.0:8080", "192.0.2.10:8080", "[::]:8080"] {
+            let config = api(&format!("enabled = true\naddress = \"{address}\""));
+            assert!(
+                config.validate().is_err(),
+                "accepted plain HTTP API on {address}"
+            );
+        }
+    }
+
+    #[test]
+    fn t1_unauthenticated_metrics_on_a_network_address_requires_explicit_deployment_policy() {
+        let metrics = |text: &str| -> super::MetricsConfig { toml::from_str(text).unwrap() };
+        assert!(metrics("enabled = true").validate().is_ok());
+        assert!(
+            metrics("enabled = true\naddress = \"[::1]:9153\"")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            metrics("enabled = false\naddress = \"0.0.0.0:9153\"")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            metrics(
+                "enabled = true\naddress = \"0.0.0.0:9153\"\nallow_unauthenticated_network = true"
+            )
+            .validate()
+            .is_ok()
+        );
+        for address in ["0.0.0.0:9153", "192.0.2.10:9153", "[::]:9153"] {
+            let config = metrics(&format!("enabled = true\naddress = \"{address}\""));
+            let err = config
+                .validate()
+                .expect_err(&format!("accepted unauthenticated metrics on {address}"))
+                .to_string();
+            assert!(
+                err.contains("metrics.allow_unauthenticated_network"),
+                "error message for {address} did not name metrics.allow_unauthenticated_network: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rpz_zone_names_must_be_valid_unique_and_not_the_root() {
+        let rpz = |names: &[String]| -> super::RpzConfig {
+            let zones = names
+                .iter()
+                .map(|name| format!("[[zones]]\nname = \"{name}\"\nfile = \"/dev/null\"\n"))
+                .collect::<String>();
+            toml::from_str(&zones).unwrap()
+        };
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert!(rpz(&names(&["ads.rpz", "malware.rpz."])).validate().is_ok());
+        for invalid in [
+            names(&["bad..name"]),
+            names(&["."]),
+            names(&["ads.rpz", "ADS.rpz."]),
+            vec!["a".repeat(64)],
+        ] {
+            assert!(rpz(&invalid).validate().is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn rpz_fail_closed_defaults_to_true_and_allows_explicit_opt_out() {
+        let default_cfg: super::RpzConfig = toml::from_str("").unwrap();
+        assert!(default_cfg.fail_closed);
+        assert!(super::RpzConfig::default().fail_closed);
+
+        let fail_open: super::RpzConfig = toml::from_str("fail_closed = false\n").unwrap();
+        assert!(!fail_open.fail_closed);
+    }
+
+    #[test]
+    fn database_pool_settings_default_and_enforce_bounds() {
+        let defaults: super::DatabaseConfig =
+            toml::from_str("connection = \"postgres://localhost/rdns\"\n").unwrap();
+        assert_eq!(defaults.max_connections, super::DEFAULT_DB_MAX_CONNECTIONS);
+        assert_eq!(
+            defaults.acquire_timeout_ms,
+            super::DEFAULT_DB_ACQUIRE_TIMEOUT_MS
+        );
+        assert_eq!(
+            defaults.reconcile_interval_secs,
+            super::DEFAULT_DB_RECONCILE_INTERVAL_SECS
+        );
+        assert!(defaults.validate().is_ok());
+
+        for bad in [
+            "connection = \"postgres://localhost/rdns\"\nmax_connections = 0\n",
+            "connection = \"postgres://localhost/rdns\"\nmax_connections = 201\n",
+            "connection = \"postgres://localhost/rdns\"\nacquire_timeout_ms = 50\n",
+            "connection = \"postgres://localhost/rdns\"\nacquire_timeout_ms = 60001\n",
+            "connection = \"postgres://localhost/rdns\"\nreconcile_interval_secs = 0\n",
+            "connection = \"postgres://localhost/rdns\"\nreconcile_interval_secs = 301\n",
+        ] {
+            let parsed: super::DatabaseConfig = toml::from_str(bad).unwrap();
+            assert!(parsed.validate().is_err(), "accepted invalid config: {bad}");
+        }
+    }
+
+    #[test]
+    fn api_tokens_validate_unique_safe_principal_ids_and_roles() {
+        let valid: super::ApiConfig = toml::from_str(
+            r#"
+            enabled = true
+            operator_id = "primary-ops"
+            [[tokens]]
+            id = "ci-ro"
+            role = "readonly"
+            token_env = "RDNS_RO_TOKEN"
+            [[tokens]]
+            id = "rotation-admin"
+            role = "admin"
+            token_env = "RDNS_ADMIN_NEXT"
+            "#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.tokens.len(), 2);
+        assert_eq!(valid.tokens[0].role, super::ApiRole::ReadOnly);
+        assert_eq!(valid.tokens[1].role, super::ApiRole::Admin);
+
+        for invalid in [
+            "operator_id = \"bad id with spaces\"\n",
+            "operator_id = \"\"\n",
+            "[[tokens]]\nid = \"admin\"\nrole = \"readonly\"\ntoken_env = \"T\"\n",
+            "[[tokens]]\nid = \"dup\"\nrole = \"readonly\"\ntoken_env = \"T1\"\n[[tokens]]\nid = \"dup\"\nrole = \"admin\"\ntoken_env = \"T2\"\n",
+            "[[tokens]]\nid = \"empty-env\"\nrole = \"readonly\"\ntoken_env = \"\"\n",
+        ] {
+            let parsed: super::ApiConfig = toml::from_str(invalid).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "accepted invalid api config: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_inflight_limit_rejects_zero_and_values_above_hard_maximum() {
+        for value in [0, MAX_UDP_MAX_INFLIGHT + 1] {
+            let configured: LimitsConfig =
+                toml::from_str(&format!("udp_max_inflight = {value}")).unwrap();
+            assert!(
+                configured.validate().is_err(),
+                "accepted udp_max_inflight={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_resolver_config_keeps_dnssec_enabled_by_default() {
+        let config: ResolverConfig = toml::from_str("forwarders = []").unwrap();
+        assert!(config.dnssec);
+        assert!(config.dnssec_trust_anchor_state_file.is_none());
+    }
+
+    #[test]
+    fn resolver_config_can_explicitly_disable_dnssec() {
+        let config: ResolverConfig = toml::from_str("dnssec = false").unwrap();
+        assert!(!config.dnssec);
+    }
+
+    #[test]
+    fn resolver_config_accepts_an_explicit_rfc5011_state_path() {
+        let config: ResolverConfig =
+            toml::from_str("dnssec_trust_anchor_state_file = '/var/lib/rdns/root-anchors.json'")
+                .unwrap();
+        assert_eq!(
+            config.dnssec_trust_anchor_state_file.unwrap(),
+            std::path::PathBuf::from("/var/lib/rdns/root-anchors.json")
+        );
+    }
+
+    #[test]
+    fn security_config_defaults_and_rejects_invalid_prefix_lengths() {
+        let defaults: SecurityConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.rate_limit_ipv6_prefix_len, 64);
+        assert_eq!(defaults.rrl_responses_per_second, 100);
+        assert_eq!(defaults.rrl_slip, 2);
+        assert_eq!(defaults.rrl_ipv4_prefix_len, 24);
+        assert_eq!(defaults.rrl_ipv6_prefix_len, 56);
+        assert!(defaults.validate().is_ok());
+
+        for bad in [
+            "rate_limit_ipv6_prefix_len = 0\n",
+            "rate_limit_ipv6_prefix_len = 129\n",
+            "rrl_ipv4_prefix_len = 0\n",
+            "rrl_ipv4_prefix_len = 33\n",
+            "rrl_ipv6_prefix_len = 0\n",
+            "rrl_ipv6_prefix_len = 129\n",
+        ] {
+            let parsed: SecurityConfig = toml::from_str(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "accepted invalid security config: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn logging_config_defaults_to_opt_in_redacted_query_log_with_bounded_retention() {
+        let defaults: super::LoggingConfig = toml::from_str("").unwrap();
+        assert!(!defaults.query_log);
+        assert!(defaults.query_log_redact);
+        assert_eq!(defaults.query_log_retention_days, 7);
+        assert!(defaults.query_log_file.is_none());
+        assert!(defaults.validate().is_ok());
+
+        for bad in [
+            "query_log_retention_days = 0",
+            "query_log_retention_days = 366",
+            "query_log_file = \"\"",
+        ] {
+            let parsed: super::LoggingConfig = toml::from_str(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "accepted invalid logging config: {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_log_file_is_created_with_owner_only_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "rdns-query-log-perm-test-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let file = super::open_access_controlled_query_log(&path).unwrap();
+        drop(file);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600, "query log file must be owner-only (0600)");
+    }
+}

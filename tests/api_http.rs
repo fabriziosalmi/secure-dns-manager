@@ -1,0 +1,5858 @@
+//! Management API tests over HTTP against the real `rdns` process and a
+//! PostgreSQL database. They need `RDNS_TEST_DATABASE_URL` and are ignored by
+//! a plain `cargo test`; `tests/api/run.sh` starts a disposable PostgreSQL
+//! and runs them.
+#![cfg(feature = "postgres")]
+
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "api-http-test-token-0123456789abcdef0123456789abcdef";
+const RO_TOKEN: &str = "api-http-readonly-token-fedcba9876543210fedcba9876543210";
+
+struct Api {
+    child: Child,
+    dir: PathBuf,
+    base: String,
+    client: Client,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn database_url() -> String {
+    std::env::var("RDNS_TEST_DATABASE_URL").expect(
+        "RDNS_TEST_DATABASE_URL must point at a disposable PostgreSQL; run tests/api/run.sh",
+    )
+}
+
+fn unique(prefix: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{prefix}-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+async fn start() -> Api {
+    start_listening(false).await.0
+}
+
+/// The API plus an authoritative UDP listener on a free loopback port.
+async fn start_with_dns() -> (Api, u16) {
+    start_listening(true).await
+}
+
+async fn start_listening(dns: bool) -> (Api, u16) {
+    for _ in 0..3 {
+        let dns_port = if dns {
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        } else {
+            0
+        };
+        let udp = if dns {
+            format!("\"127.0.0.1:{dns_port}\"")
+        } else {
+            String::new()
+        };
+        // The port is released before rdns binds it; readiness below
+        // detects a lost race and the loop retries with another port.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Short directory: it also holds the control socket (~104-byte limit).
+        let dir = std::env::temp_dir().join(format!(
+            "rdns-api-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = format!(
+            r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "nobody"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = [{udp}]
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[api]
+enabled = true
+address = "127.0.0.1:{port}"
+token_env = "RDNS_TEST_API_TOKEN"
+operator_id = "primary-admin"
+
+[[api.tokens]]
+id = "auditor-ro"
+role = "readonly"
+token_env = "RDNS_TEST_RO_TOKEN"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = false
+
+[logging]
+level = "warn"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+            dir = dir.display(),
+            udp = udp
+        );
+        std::fs::write(dir.join("rdns.toml"), config).unwrap();
+        // rdns logs to stdout; both streams go to rdns.log, which a test
+        // reads to match a request ID to its log line.
+        let log = std::fs::File::create(dir.join("rdns.log")).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rdns"));
+        cmd.arg("-c")
+            .arg(dir.join("rdns.toml"))
+            .env("RDNS_DATABASE_URL", database_url())
+            .env("RDNS_TEST_API_TOKEN", TOKEN)
+            .env("RDNS_TEST_RO_TOKEN", RO_TOKEN)
+            .env("RDNS_LOCK_PATH", dir.join("rdns.lock"));
+        let child = cmd
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut api = Api {
+            child,
+            dir,
+            base: format!("http://127.0.0.1:{port}"),
+            client: Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && api.child.try_wait().unwrap().is_none() {
+            if let Ok(response) = api
+                .client
+                .get(format!("{}/api/v1/health", api.base))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                && response.status() == StatusCode::OK
+            {
+                return (api, dns_port);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let log = std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+        eprintln!("rdns did not become ready on port {port}:\n{log}");
+    }
+    panic!("rdns management API did not start");
+}
+
+struct Reply {
+    status: StatusCode,
+    etag: Option<String>,
+    /// The X-Request-Id response header.
+    request_id: Option<String>,
+    headers: reqwest::header::HeaderMap,
+    body: Value,
+    text: String,
+}
+
+fn request_id_header(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-request-id")
+        .map(|value| value.to_str().unwrap().to_string())
+}
+
+/// MGMT-025: an error body carries `code`, `field` (or none) and the
+/// request ID the X-Request-Id header carries, and no other key than the
+/// documented ones.
+#[track_caller]
+fn assert_error(reply: &Reply, status: StatusCode, code: &str, field: Option<&str>) {
+    assert_eq!(reply.status, status, "{}", reply.text);
+    assert_eq!(reply.body["code"], code, "{}", reply.text);
+    assert_eq!(reply.body["field"].as_str(), field, "{}", reply.text);
+    assert!(
+        reply.body["error"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{}",
+        reply.text
+    );
+    let header = reply
+        .request_id
+        .as_deref()
+        .expect("every response carries X-Request-Id");
+    assert_eq!(reply.body["request_id"], header, "{}", reply.text);
+    for key in reply.body.as_object().unwrap().keys() {
+        assert!(
+            ["error", "code", "field", "params", "request_id"].contains(&key.as_str()),
+            "undocumented key {key}: {}",
+            reply.text
+        );
+    }
+}
+
+impl Api {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        if_match: Option<&str>,
+    ) -> Reply {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(TOKEN);
+        if let Some(etag) = if_match {
+            request = request.header("If-Match", etag);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get("etag")
+            .map(|value| value.to_str().unwrap().to_string());
+        let request_id = request_id_header(&response);
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap();
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Reply {
+            status,
+            etag,
+            request_id,
+            headers,
+            body,
+            text,
+        }
+    }
+
+    async fn create_zone(&self, name: &str) -> Reply {
+        let reply = self
+            .call(
+                Method::POST,
+                "/api/v1/zones",
+                Some(json!({"name": name, "soa_mname": format!("ns1.{name}"), "soa_rname": format!("hostmaster.{name}")})),
+                None,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+        reply
+    }
+
+    async fn zone(&self, name: &str) -> Reply {
+        let reply = self
+            .call(Method::GET, &format!("/api/v1/zones/{name}"), None, None)
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        reply
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zone_exists() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("auth"));
+    api.create_zone(&zone).await;
+    let existing = zone.trim_end_matches('.');
+    // Every route and method the API serves, for an existing and a missing
+    // zone and record.
+    let mut routes = vec![
+        (Method::GET, "/api/v1/capabilities".to_string()),
+        (Method::GET, "/api/v1/health".to_string()),
+        (Method::GET, "/api/v1/runtime/stats".to_string()),
+        (Method::GET, "/api/v1/zones".to_string()),
+        (Method::POST, "/api/v1/zones".to_string()),
+        (Method::POST, "/api/v1/imports/validate".to_string()),
+        (Method::POST, "/api/v1/imports".to_string()),
+    ];
+    for zone_path in [existing.to_string(), "missing-zone.example".to_string()] {
+        let base = format!("/api/v1/zones/{zone_path}");
+        for method in [Method::GET, Method::PATCH, Method::DELETE] {
+            routes.push((method, base.clone()));
+        }
+        routes.push((Method::GET, format!("{base}/export")));
+        routes.push((Method::GET, format!("{base}/records")));
+        routes.push((Method::POST, format!("{base}/records")));
+        for method in [Method::GET, Method::PUT, Method::DELETE] {
+            routes.push((method, format!("{base}/records/1")));
+        }
+    }
+    // An unknown route or method is answered only after authentication.
+    routes.push((Method::GET, "/api/v1/no-such-route".to_string()));
+    routes.push((Method::PATCH, "/api/v1/health".to_string()));
+    let mut bodies = std::collections::BTreeSet::new();
+    for (method, path) in routes {
+        for authorization in [
+            None,
+            Some("Bearer wrong-token-value"),
+            Some(&*format!("Basic {TOKEN}")),
+        ] {
+            let mut request = api
+                .client
+                .request(method.clone(), format!("{}{path}", api.base));
+            if let Some(value) = authorization {
+                request = request.header("Authorization", value);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} with {authorization:?}"
+            );
+            let header = request_id_header(&response).expect("401 carries X-Request-Id");
+            let mut body: Value = response.json().await.unwrap();
+            // MGMT-025: the request ID is the only part that differs, and the
+            // body holds nothing but the message, the code and that ID.
+            assert_eq!(body["request_id"], header);
+            body.as_object_mut().unwrap().remove("request_id");
+            bodies.insert(body.to_string());
+        }
+    }
+    assert_eq!(
+        bodies.into_iter().collect::<Vec<_>>(),
+        [json!({"error": "unauthorized", "code": "unauthorized"}).to_string()],
+        "unauthorized responses must not differ by route or zone"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn stale_or_missing_preconditions_change_nothing() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("stale"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let created = api.create_zone(&zone).await;
+    let first_etag = created.etag.clone().unwrap();
+
+    let updated = api
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"soa_refresh": 1800})),
+            Some(&first_etag),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    let current = api.zone(&zone).await;
+
+    let missing = api
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"soa_refresh": 1200})),
+            None,
+        )
+        .await;
+    assert_eq!(
+        missing.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        missing.text
+    );
+    let stale = api
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"soa_refresh": 1200})),
+            Some(&first_etag),
+        )
+        .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text
+    );
+    let stale_record = api
+        .call(
+            Method::POST,
+            &format!("{path}/records"),
+            Some(json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1"})),
+            Some(&first_etag),
+        )
+        .await;
+    assert_eq!(
+        stale_record.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale_record.text
+    );
+
+    let after = api.zone(&zone).await;
+    assert_eq!(
+        after.etag, current.etag,
+        "a rejected write moved the revision"
+    );
+    assert_eq!(after.body["soa_refresh"], 1800);
+    assert_eq!(after.body["soa_serial"], current.body["soa_serial"]);
+    let records = api
+        .call(Method::GET, &format!("{path}/records"), None, None)
+        .await;
+    assert_eq!(
+        records.body["items"],
+        json!([]),
+        "a rejected record write persisted"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_no_op_update_keeps_revision_and_serial() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("noop"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let created = api.create_zone(&zone).await;
+    let refresh = created.body["soa_refresh"].clone();
+
+    let same = api
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"soa_refresh": refresh})),
+            created.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.text);
+    assert_eq!(same.etag, created.etag);
+    let after = api.zone(&zone).await;
+    assert_eq!(after.etag, created.etag);
+    assert_eq!(after.body["soa_serial"], created.body["soa_serial"]);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn an_exhausted_zone_revision_fails_closed_instead_of_wrapping() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("exhausted"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("UPDATE zones SET revision = $1 WHERE name = $2")
+        .bind(i64::MAX)
+        .bind(&zone)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = api.zone(&zone).await;
+
+    let zone_write = api
+        .call(
+            Method::PATCH,
+            &path,
+            Some(json!({"soa_refresh": 1800})),
+            before.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(
+        zone_write.status,
+        StatusCode::CONFLICT,
+        "{}",
+        zone_write.text
+    );
+    let record_write = api
+        .call(
+            Method::POST,
+            &format!("{path}/records"),
+            Some(json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1"})),
+            before.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(
+        record_write.status,
+        StatusCode::CONFLICT,
+        "{}",
+        record_write.text
+    );
+
+    let after = api.zone(&zone).await;
+    assert_eq!(after.etag, before.etag, "the revision changed or wrapped");
+    assert_eq!(after.body, before.body);
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM zones WHERE name = $1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, i64::MAX);
+    let records = api
+        .call(Method::GET, &format!("{path}/records"), None, None)
+        .await;
+    assert_eq!(records.body["items"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn unknown_fields_are_rejected_and_nothing_is_written() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("unknown"));
+    let rejected = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({"name": zone, "soa_mname": format!("ns1.{zone}"), "soa_rname": format!("hostmaster.{zone}"), "actve": true})),
+            None,
+        )
+        .await;
+    assert!(
+        rejected.status.is_client_error(),
+        "{} {}",
+        rejected.status,
+        rejected.text
+    );
+    let missing = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        missing.status,
+        StatusCode::NOT_FOUND,
+        "a rejected body created the zone"
+    );
+
+    let created = api.create_zone(&zone).await;
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let record = api
+        .call(
+            Method::POST,
+            &format!("{path}/records"),
+            Some(json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1", "zone_id": 1})),
+            created.etag.as_deref(),
+        )
+        .await;
+    assert!(
+        record.status.is_client_error(),
+        "{} {}",
+        record.status,
+        record.text
+    );
+    assert_eq!(api.zone(&zone).await.etag, created.etag);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_database_failure_is_reported_without_database_details() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("dbfail"));
+    api.create_zone(&zone).await;
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("ALTER TABLE records RENAME TO records_unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failed = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    sqlx::query("ALTER TABLE records_unavailable RENAME TO records")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_error(&failed, StatusCode::INTERNAL_SERVER_ERROR, "internal", None);
+    assert_eq!(failed.body["error"], "internal server error");
+    let lowered = failed.text.to_ascii_lowercase();
+    for leak in [
+        "records",
+        "relation",
+        "does not exist",
+        "postgres",
+        "sqlx",
+        "sqlstate",
+        "42p01",
+    ] {
+        assert!(
+            !lowered.contains(leak),
+            "error body leaks {leak}: {}",
+            failed.text
+        );
+    }
+    // The server log names the same request ID and the SQLSTATE, so an
+    // operator can find the failure, and holds no SQL, database message or
+    // connection string.
+    let request_id = failed.request_id.clone().unwrap();
+    let log_path = api.dir.join("rdns.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let log = loop {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if log.contains(&request_id) || Instant::now() > deadline {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let line = log
+        .lines()
+        .find(|line| line.contains(&request_id))
+        .unwrap_or_else(|| panic!("no log line names request {request_id}"));
+    assert!(line.contains("sqlstate=42P01"), "{line}");
+    let lowered_log = log.to_ascii_lowercase();
+    for leak in [
+        "records_unavailable",
+        "relation",
+        "does not exist",
+        "select ",
+    ] {
+        assert!(!lowered_log.contains(leak), "the server log leaks {leak}");
+    }
+    let url = database_url();
+    let password = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .and_then(|(credentials, _)| credentials.split_once(':'))
+        .map(|(_, password)| password.to_string())
+        .expect("the test database URL has a password");
+    // Never printed: the assertion names the leak, not the value.
+    assert!(
+        !log.contains(&password) && !log.contains(&url),
+        "the server log contains the database password or URL"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_duplicate_zone_is_a_conflict_without_database_details() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("duplicate"));
+    api.create_zone(&zone).await;
+    let duplicate = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({"name": zone, "soa_mname": format!("ns1.{zone}"), "soa_rname": format!("hostmaster.{zone}")})),
+            None,
+        )
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT, "{}", duplicate.text);
+    assert_eq!(duplicate.body["field"], "name", "{}", duplicate.text);
+    let lowered = duplicate.text.to_ascii_lowercase();
+    for leak in [
+        "duplicate key",
+        "zones_name",
+        "constraint",
+        "postgres",
+        "sqlx",
+        "sqlstate",
+        "23505",
+    ] {
+        assert!(
+            !lowered.contains(leak),
+            "conflict body leaks {leak}: {}",
+            duplicate.text
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn zone_validation_errors_name_the_field_they_reject() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("fields"));
+    let valid = json!({"name": zone, "soa_mname": format!("ns1.{zone}"), "soa_rname": format!("hostmaster.{zone}")});
+    for (field, value) in [
+        ("name", json!("bad..name.")),
+        ("soa_mname", json!("bad..ns.")),
+        ("soa_rname", json!("bad..mail.")),
+        ("soa_serial", json!(4_294_967_296_i64)),
+        ("soa_refresh", json!(-1)),
+        ("soa_retry", json!(-1)),
+        ("soa_expire", json!(4_294_967_296_i64)),
+        ("soa_minimum", json!(-1)),
+        ("soa_ttl", json!(-1)),
+    ] {
+        let mut body = valid.clone();
+        body[field] = value;
+        let reply = api
+            .send(Method::POST, "/api/v1/zones", Some(&body), &[])
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {}",
+            reply.text
+        );
+        assert_eq!(reply.body["field"], field, "{}", reply.text);
+    }
+    let absent = api
+        .send(Method::GET, &format!("/api/v1/zones/{zone}"), None, &[])
+        .await;
+    assert_eq!(absent.status, StatusCode::NOT_FOUND, "{}", absent.text);
+
+    let created = api.create_zone(&zone).await;
+    let etag = created.etag.clone().unwrap();
+    for (field, value) in [
+        ("soa_mname", json!("bad..ns.")),
+        ("soa_rname", json!("bad..mail.")),
+        ("soa_serial", json!(-1)),
+        ("soa_refresh", json!(-1)),
+        ("soa_retry", json!(-1)),
+        ("soa_expire", json!(-1)),
+        ("soa_minimum", json!(-1)),
+        ("soa_ttl", json!(-1)),
+    ] {
+        let reply = api
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/zones/{zone}"),
+                Some(&json!({ field: value })),
+                &[("If-Match", &etag)],
+            )
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {}",
+            reply.text
+        );
+        assert_eq!(reply.body["field"], field, "{}", reply.text);
+    }
+    assert_eq!(api.zone(&zone).await.etag.as_deref(), Some(etag.as_str()));
+}
+
+impl Api {
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(TOKEN);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get("etag")
+            .map(|value| value.to_str().unwrap().to_string());
+        let request_id = request_id_header(&response);
+        let headers = response.headers().clone();
+        let text = response.text().await.unwrap();
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Reply {
+            status,
+            etag,
+            request_id,
+            headers,
+            body,
+            text,
+        }
+    }
+
+    /// Zone revision (from the ETag), SOA serial and the sorted record set.
+    async fn state(&self, zone: &str) -> (i64, i64, Vec<(String, String, String)>) {
+        let current = self.zone(zone).await;
+        let revision = current
+            .etag
+            .as_deref()
+            .and_then(|etag| etag.trim_matches('"').rsplit('-').next())
+            .and_then(|value| value.parse().ok())
+            .expect("zone ETag carries the revision");
+        let records = self
+            .call(
+                Method::GET,
+                &format!(
+                    "/api/v1/zones/{}/records?limit=1000",
+                    zone.trim_end_matches('.')
+                ),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            records.body["next_cursor"],
+            Value::Null,
+            "state() reads one page"
+        );
+        let mut set: Vec<(String, String, String)> = records.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                (
+                    record["name"].as_str().unwrap().to_string(),
+                    record["rtype"].as_str().unwrap().to_string(),
+                    record["rdata"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        set.sort();
+        (revision, current.body["soa_serial"].as_i64().unwrap(), set)
+    }
+
+    async fn export(&self, zone: &str) -> Value {
+        let reply = self
+            .call(
+                Method::GET,
+                &format!("/api/v1/zones/{}/export", zone.trim_end_matches('.')),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        reply.body
+    }
+
+    async fn preview(&self, mode: &str, document: &Value) -> Reply {
+        let reply = self
+            .send(
+                Method::POST,
+                &format!("/api/v1/imports/validate?mode={mode}"),
+                Some(document),
+                &[],
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        reply
+    }
+
+    async fn add_txt(&self, zone: &str, owner: &str, text: &str) {
+        let etag = self.zone(zone).await.etag;
+        let created = self
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+                Some(json!({"name": format!("{owner}.{zone}"), "rtype": "TXT", "rdata": format!("\"{text}\"")})),
+                etag.as_deref(),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    }
+}
+
+fn txt_records(zone: &str, count: usize, prefix: &str) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            json!({"name": format!("{prefix}{index:04}.{zone}"), "rtype": "TXT", "rclass": "IN",
+                   "ttl": 300, "rdata": format!("\"{prefix}-{index}\""), "active": true})
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_replace_import_advances_serial_and_revision_exactly_once_for_many_records() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("bulk"));
+    api.create_zone(&zone).await;
+    api.add_txt(&zone, "old", "replaced").await;
+    let (revision, serial, _) = api.state(&zone).await;
+
+    let mut document = api.export(&zone).await;
+    document["records"] = Value::Array(txt_records(&zone, 300, "bulk"));
+    let preview = api.preview("replace", &document).await;
+    assert_eq!(preview.body["creates"], 300);
+    assert_eq!(preview.body["deletes"], 1);
+    let applied = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&document),
+            &[
+                ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+            ],
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.text);
+    assert_eq!(applied.body["changed"], true);
+
+    let (after_revision, after_serial, records) = api.state(&zone).await;
+    assert_eq!(
+        after_revision,
+        revision + 1,
+        "revision must advance exactly once"
+    );
+    assert_eq!(after_serial, serial + 1, "serial must advance exactly once");
+    assert_eq!(records.len(), 300);
+    assert!(records.iter().all(|(name, _, _)| name.starts_with("bulk")));
+
+    // Importing the same content again is a no-op: nothing moves.
+    let again = api.export(&zone).await;
+    let preview = api.preview("replace", &again).await;
+    assert_eq!(
+        (
+            preview.body["creates"].as_u64(),
+            preview.body["updates"].as_u64(),
+            preview.body["deletes"].as_u64()
+        ),
+        (Some(0), Some(0), Some(0))
+    );
+    let no_op = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&again),
+            &[
+                ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+            ],
+        )
+        .await;
+    assert_eq!(no_op.status, StatusCode::OK, "{}", no_op.text);
+    assert_eq!(no_op.body["changed"], false);
+    assert_eq!(
+        api.state(&zone).await,
+        (after_revision, after_serial, records)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn failed_or_stale_imports_change_neither_serial_revision_nor_records() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("failed"));
+    api.create_zone(&zone).await;
+    for owner in ["keep-a", "keep-b", "keep-c"] {
+        api.add_txt(&zone, owner, owner).await;
+    }
+    let mut document = api.export(&zone).await;
+    let mut records = txt_records(&zone, 50, "new");
+    records.push(
+        json!({"name": format!("zzz-fail.{zone}"), "rtype": "TXT", "rclass": "IN",
+                        "ttl": 300, "rdata": "\"inject-db-failure\"", "active": true}),
+    );
+    document["records"] = Value::Array(records);
+    let preview = api.preview("replace", &document).await;
+    let plan = preview.body["plan_hash"].as_str().unwrap().to_string();
+    let base = preview.body["base_etag"].as_str().unwrap().to_string();
+    let baseline = api.state(&zone).await;
+    let apply = |headers: Vec<(&'static str, String)>| {
+        let document = document.clone();
+        let api = &api;
+        async move {
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect();
+            api.send(
+                Method::POST,
+                "/api/v1/imports?mode=replace",
+                Some(&document),
+                &headers,
+            )
+            .await
+        }
+    };
+
+    let no_plan = apply(vec![("If-Match", base.clone())]).await;
+    assert_eq!(
+        no_plan.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        no_plan.text
+    );
+    let wrong_plan = apply(vec![
+        ("If-Match", base.clone()),
+        ("X-Import-Plan", format!("sha256:{}", "0".repeat(64))),
+    ])
+    .await;
+    assert_eq!(
+        wrong_plan.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        wrong_plan.text
+    );
+    let no_match = apply(vec![("X-Import-Plan", plan.clone())]).await;
+    assert_eq!(
+        no_match.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        no_match.text
+    );
+    assert_eq!(
+        api.state(&zone).await,
+        baseline,
+        "a rejected import changed the zone"
+    );
+
+    // A database failure in the middle of the write: the three existing
+    // records are deleted and 50 inserted before the last insert fails.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    for statement in [
+        "CREATE FUNCTION rdns_test_fail_import() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         IF NEW.rdata LIKE '%inject-db-failure%' THEN RAISE EXCEPTION 'injected failure'; END IF; \
+         RETURN NEW; END $$",
+        "CREATE TRIGGER rdns_test_fail_import BEFORE INSERT ON records \
+         FOR EACH ROW EXECUTE FUNCTION rdns_test_fail_import()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let failed = apply(vec![
+        ("If-Match", base.clone()),
+        ("X-Import-Plan", plan.clone()),
+    ])
+    .await;
+    for statement in [
+        "DROP TRIGGER rdns_test_fail_import ON records",
+        "DROP FUNCTION rdns_test_fail_import()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        failed.text
+    );
+    assert_eq!(
+        api.state(&zone).await,
+        baseline,
+        "a failed import left a partial write"
+    );
+
+    // A preview made stale by a concurrent change cannot be applied.
+    let refreshed = api.zone(&zone).await;
+    let patched = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            Some(json!({"soa_refresh": 1800})),
+            refreshed.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text);
+    let after_patch = api.state(&zone).await;
+    let stale = apply(vec![
+        ("If-Match", base.clone()),
+        ("X-Import-Plan", plan.clone()),
+    ])
+    .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text
+    );
+    assert_eq!(
+        api.state(&zone).await,
+        after_patch,
+        "a stale import changed the zone"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn create_and_replace_are_separate_explicit_modes() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("modes"));
+    api.create_zone(&zone).await;
+    let document = api.export(&zone).await;
+
+    let without_mode = api
+        .send(
+            Method::POST,
+            "/api/v1/imports/validate",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert!(
+        without_mode.status.is_client_error(),
+        "{} {}",
+        without_mode.status,
+        without_mode.text
+    );
+    let preview = api.preview("create", &document).await;
+    let create_existing = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&document),
+            &[
+                ("If-None-Match", "*"),
+                (
+                    "X-Import-Plan",
+                    preview.body["plan_hash"].as_str().unwrap_or("none"),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(
+        create_existing.status,
+        StatusCode::CONFLICT,
+        "{}",
+        create_existing.text
+    );
+
+    let new_zone = format!("{}.example.", unique("modes-new"));
+    let mut fresh = document.clone();
+    fresh["zone"]["name"] = json!(new_zone);
+    fresh["zone"]["soa"]["mname"] = json!(format!("ns1.{new_zone}"));
+    fresh["zone"]["soa"]["rname"] = json!(format!("hostmaster.{new_zone}"));
+    let preview = api.preview("create", &fresh).await;
+    let plan = preview.body["plan_hash"].as_str().unwrap();
+    let missing_guard = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&fresh),
+            &[("X-Import-Plan", plan)],
+        )
+        .await;
+    assert_eq!(
+        missing_guard.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        missing_guard.text
+    );
+    let replace_missing = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&fresh),
+            &[
+                ("If-Match", "\"zone-0-revision-0\""),
+                ("X-Import-Plan", plan),
+            ],
+        )
+        .await;
+    assert_eq!(
+        replace_missing.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        replace_missing.text
+    );
+    let created = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&fresh),
+            &[("If-None-Match", "*"), ("X-Import-Plan", plan)],
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+}
+
+impl Api {
+    /// Applies a reviewed replace import and returns the apply reply.
+    async fn apply_replace(&self, document: &Value, preview: &Reply) -> Reply {
+        let applied = self
+            .send(
+                Method::POST,
+                "/api/v1/imports?mode=replace",
+                Some(document),
+                &[
+                    ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                    ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                ],
+            )
+            .await;
+        assert_eq!(applied.status, StatusCode::OK, "{}", applied.text);
+        applied
+    }
+}
+
+/// Issue #53 (IO-002, IO-003, IO-004): the record API allows an active and
+/// an inactive copy of one record, and the export carries both. That export
+/// re-imports as a no-op and round-trips, a replace document without the
+/// record deletes both rows, a document that holds only one of them deletes
+/// the other, and the preview counts equal the applied counts.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn an_active_and_an_inactive_copy_of_a_record_round_trip_and_replace_removes_both() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("twins"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    let www = |active: bool| json!({"name": format!("www.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": active});
+    api.add_record(&zone, www(true)).await;
+    api.add_record(&zone, www(false)).await;
+    api.add_record(
+        &zone,
+        json!({"name": format!("mail.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.2", "active": true}),
+    )
+    .await;
+    let www_rows = |items: &[Value]| -> Vec<bool> {
+        let mut states: Vec<bool> = items
+            .iter()
+            .filter(|item| item["name"] == format!("www.{zone}"))
+            .map(|item| item["active"].as_bool().unwrap())
+            .collect();
+        states.sort_unstable();
+        states
+    };
+
+    // The export of both copies validates and applies as a no-op, and the
+    // zone exports the same records again.
+    let exported = api.export(&zone).await;
+    assert_eq!(
+        www_rows(exported["records"].as_array().unwrap()),
+        [false, true]
+    );
+    let preview = api.preview("replace", &exported).await;
+    assert_eq!(
+        (
+            &preview.body["creates"],
+            &preview.body["updates"],
+            &preview.body["deletes"]
+        ),
+        (&json!(0), &json!(0), &json!(0)),
+        "{}",
+        preview.text
+    );
+    let applied = api.apply_replace(&exported, &preview).await;
+    assert_eq!(applied.body["changed"], false, "{}", applied.text);
+    assert_eq!(api.export(&zone).await["records"], exported["records"]);
+
+    // Only the inactive copy, with another TTL: one update, one delete.
+    let mut inactive_only = exported.clone();
+    inactive_only["records"] = Value::Array(
+        exported["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["name"] != format!("www.{zone}") || record["active"] == false)
+            .map(|record| {
+                let mut record = record.clone();
+                if record["name"] == format!("www.{zone}") {
+                    record["ttl"] = json!(600);
+                }
+                record
+            })
+            .collect(),
+    );
+    let preview = api.preview("replace", &inactive_only).await;
+    assert_eq!(
+        (&preview.body["updates"], &preview.body["deletes"]),
+        (&json!(1), &json!(1)),
+        "{}",
+        preview.text
+    );
+    let applied = api.apply_replace(&inactive_only, &preview).await;
+    for count in ["creates", "updates", "deletes"] {
+        assert_eq!(applied.body[count], preview.body[count], "{count}");
+    }
+    let listed = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await;
+    let items = listed.body["items"].as_array().unwrap();
+    assert_eq!(www_rows(items), [false]);
+    assert!(
+        items
+            .iter()
+            .any(|item| item["name"] == format!("www.{zone}") && item["ttl"] == 600)
+    );
+
+    // Put both copies back, then replace with a document without them: both
+    // rows are deleted, and the preview said so.
+    let preview = api.preview("replace", &exported).await;
+    assert_eq!(
+        (
+            &preview.body["creates"],
+            &preview.body["updates"],
+            &preview.body["deletes"]
+        ),
+        (&json!(1), &json!(1), &json!(0)),
+        "{}",
+        preview.text
+    );
+    api.apply_replace(&exported, &preview).await;
+    let mut without = exported.clone();
+    without["records"] = Value::Array(
+        exported["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["name"] != format!("www.{zone}"))
+            .cloned()
+            .collect(),
+    );
+    let preview = api.preview("replace", &without).await;
+    assert_eq!(preview.body["deletes"], 2, "{}", preview.text);
+    let applied = api.apply_replace(&without, &preview).await;
+    assert_eq!(applied.body["deletes"], 2, "{}", applied.text);
+    let listed = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await;
+    assert_eq!(
+        www_rows(listed.body["items"].as_array().unwrap()),
+        Vec::<bool>::new()
+    );
+    assert_eq!(api.export(&zone).await["records"], without["records"]);
+}
+
+/// MGMT-024 retry policy: every write is conditional, so a client that
+/// replays a write after an unknown outcome can never apply it twice.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn replaying_a_successful_write_never_applies_it_twice() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("replay"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let records = format!("{path}/records");
+
+    // Each step: send the write, then replay the identical request.
+    async fn twice(
+        api: &Api,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> (Reply, Reply) {
+        let first = api.send(method.clone(), path, body, headers).await;
+        let replay = api.send(method, path, body, headers).await;
+        (first, replay)
+    }
+
+    let create = json!({"name": zone, "soa_mname": format!("ns1.{zone}"), "soa_rname": format!("hostmaster.{zone}")});
+    let (first, replay) = twice(&api, Method::POST, "/api/v1/zones", Some(&create), &[]).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert_eq!(replay.status, StatusCode::CONFLICT, "{}", replay.text);
+    let after = api.state(&zone).await;
+    assert_eq!(after.0, 1, "a replayed zone creation changed the zone");
+
+    let etag = api.zone(&zone).await.etag.unwrap();
+    let record = json!({"name": format!("www.{zone}"), "rtype": "TXT", "rdata": "\"replay\""});
+    let (first, replay) = twice(
+        &api,
+        Method::POST,
+        &records,
+        Some(&record),
+        &[("If-Match", &etag)],
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert_eq!(
+        replay.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        replay.text
+    );
+    let after = api.state(&zone).await;
+    assert_eq!(
+        after.2.len(),
+        1,
+        "a replayed record creation added a second record"
+    );
+    let record_id = first.body["id"].as_i64().unwrap();
+    let record_path = format!("{records}/{record_id}");
+    let record_delete_path = format!("{record_path}?confirm={record_id}");
+
+    let checks: [(Method, &str, Option<Value>); 3] = [
+        (Method::PUT, &record_path, Some(json!({"ttl": 600}))),
+        (Method::PATCH, &path, Some(json!({"soa_refresh": 1800}))),
+        (Method::DELETE, &record_delete_path, None),
+    ];
+    for (method, target, body) in checks {
+        let etag = api.zone(&zone).await.etag.unwrap();
+        let before = api.state(&zone).await;
+        let (first, replay) = twice(
+            &api,
+            method.clone(),
+            target,
+            body.as_ref(),
+            &[("If-Match", &etag)],
+        )
+        .await;
+        assert!(
+            first.status.is_success(),
+            "{method} {target}: {} {}",
+            first.status,
+            first.text
+        );
+        assert_eq!(
+            replay.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{method} {target}: {}",
+            replay.text
+        );
+        let after = api.state(&zone).await;
+        assert_eq!(
+            (after.0, after.1),
+            (before.0 + 1, before.1 + 1),
+            "{method} {target} applied more than once"
+        );
+        // The write, the zone, the record collection and a record read all
+        // expose the same new zone revision.
+        let current = api.zone(&zone).await.etag;
+        assert_eq!(
+            first.etag, current,
+            "{method} {target} returned a stale or no ETag"
+        );
+        let listed = api.call(Method::GET, &records, None, None).await;
+        assert_eq!(listed.etag, current, "record collection ETag");
+        if method != Method::DELETE {
+            let read = api.call(Method::GET, &record_path, None, None).await;
+            assert_eq!(read.etag, current, "record read ETag");
+        }
+    }
+
+    let mut document = api.export(&zone).await;
+    document["records"] = Value::Array(txt_records(&zone, 3, "import"));
+    let preview = api.preview("replace", &document).await;
+    let before = api.state(&zone).await;
+    let (first, replay) = twice(
+        &api,
+        Method::POST,
+        "/api/v1/imports?mode=replace",
+        Some(&document),
+        &[
+            ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+            ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(
+        replay.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        replay.text
+    );
+    let after = api.state(&zone).await;
+    assert_eq!(
+        (after.0, after.1),
+        (before.0 + 1, before.1 + 1),
+        "a replayed import applied twice"
+    );
+
+    let copy = format!("{}.example.", unique("replay-copy"));
+    let mut fresh = document.clone();
+    fresh["zone"]["name"] = json!(copy);
+    fresh["records"] = Value::Array(txt_records(&copy, 3, "import"));
+    let preview = api.preview("create", &fresh).await;
+    let (first, replay) = twice(
+        &api,
+        Method::POST,
+        "/api/v1/imports?mode=create",
+        Some(&fresh),
+        &[
+            ("If-None-Match", "*"),
+            ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert_eq!(replay.status, StatusCode::CONFLICT, "{}", replay.text);
+    let created = api.state(&copy).await;
+    assert_eq!(
+        (created.0, created.2.len()),
+        (1, 3),
+        "a replayed create import changed the new zone"
+    );
+
+    let etag = api.zone(&copy).await.etag.unwrap();
+    let copy_name = copy.trim_end_matches('.');
+    let copy_path = format!("/api/v1/zones/{copy_name}?confirm={copy_name}");
+    let (first, replay) = twice(
+        &api,
+        Method::DELETE,
+        &copy_path,
+        None,
+        &[("If-Match", &etag)],
+    )
+    .await;
+    assert!(first.status.is_success(), "{} {}", first.status, first.text);
+    assert_eq!(replay.status, StatusCode::NOT_FOUND, "{}", replay.text);
+}
+
+impl Api {
+    /// Replaces the zone's records through a reviewed import.
+    async fn replace_records(&self, zone: &str, records: Vec<Value>) {
+        let mut document = self.export(zone).await;
+        document["records"] = Value::Array(records);
+        let preview = self.preview("replace", &document).await;
+        let applied = self
+            .send(
+                Method::POST,
+                "/api/v1/imports?mode=replace",
+                Some(&document),
+                &[
+                    ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                    ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                ],
+            )
+            .await;
+        assert_eq!(applied.status, StatusCode::OK, "{}", applied.text);
+    }
+
+    /// Follows `next_cursor` from `path` (which already has a query string)
+    /// and returns every page.
+    async fn pages(&self, path: &str) -> Vec<Vec<Value>> {
+        let mut pages = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let url = match &cursor {
+                Some(cursor) => format!("{path}&cursor={cursor}"),
+                None => path.to_string(),
+            };
+            let page = self.call(Method::GET, &url, None, None).await;
+            assert_eq!(page.status, StatusCode::OK, "{url}: {}", page.text);
+            pages.push(page.body["items"].as_array().unwrap().clone());
+            match page.body["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_string()),
+                None => return pages,
+            }
+            assert!(pages.len() <= 2000, "listing does not terminate");
+        }
+    }
+}
+
+fn ids(items: &[Value]) -> Vec<i64> {
+    items
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn record_and_zone_collections_page_in_a_stable_total_order_with_bounded_size() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("pages"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.replace_records(&zone, txt_records(&zone, 250, "page"))
+        .await;
+
+    let all = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await;
+    let all = all.body["items"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 250);
+    let order: Vec<(String, String, String, i64)> = all
+        .iter()
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["rtype"].as_str().unwrap().to_string(),
+                r["rdata"].as_str().unwrap().to_string(),
+                r["id"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(
+        order, sorted,
+        "records are not in (name, type, rdata, id) order"
+    );
+
+    let default = api.call(Method::GET, &records, None, None).await;
+    assert_eq!(default.body["items"].as_array().unwrap().len(), 100);
+    assert!(default.body["next_cursor"].is_string());
+
+    let pages = api.pages(&format!("{records}?limit=7")).await;
+    assert_eq!(pages.len(), 36);
+    assert!(pages.iter().all(|page| page.len() <= 7));
+    assert_eq!(
+        ids(&pages.concat()),
+        ids(&all),
+        "paged listing differs from the full listing"
+    );
+    // A collection that ends exactly on a page boundary has no empty page.
+    assert_eq!(api.pages(&format!("{records}?limit=125")).await.len(), 2);
+    assert_eq!(api.pages(&format!("{records}?limit=250")).await.len(), 1);
+
+    for bad in [
+        "limit=0",
+        "limit=1001",
+        "limit=-1",
+        "limit=ten",
+        "page=2",
+        "sort=size",
+        "order=name",
+    ] {
+        let reply = api
+            .call(Method::GET, &format!("{records}?{bad}"), None, None)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            reply.text
+        );
+        let reply = api
+            .call(Method::GET, &format!("/api/v1/zones?{bad}"), None, None)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "zones {bad}: {}",
+            reply.text
+        );
+    }
+
+    let prefix = unique("zpage");
+    let mut names = Vec::new();
+    for index in 0..5 {
+        let name = format!("{prefix}-{index}.example.");
+        api.create_zone(&name).await;
+        names.push(name);
+    }
+    let pages = api
+        .pages(&format!("/api/v1/zones?limit=2&q={prefix}"))
+        .await;
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    let listed: Vec<String> = pages
+        .concat()
+        .iter()
+        .map(|zone| zone["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(listed, names, "zones are not listed in name order");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn list_order_is_bytewise_whatever_the_database_collation() {
+    let api = start().await;
+    // tests/api/run.sh uses an ICU en-US database, where "_" sorts before
+    // digits and lower case before upper case; bytewise order is the reverse.
+    let tag = unique("collate");
+    let zones = [format!("0{tag}.example."), format!("_{tag}.example.")];
+    for zone in &zones {
+        api.create_zone(zone).await;
+    }
+    let listed: Vec<String> = api
+        .pages(&format!("/api/v1/zones?q={tag}&limit=1"))
+        .await
+        .concat()
+        .iter()
+        .map(|zone| zone["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut bytewise = zones.to_vec();
+    bytewise.sort();
+    assert_eq!(listed, bytewise, "zones are not in bytewise name order");
+
+    let zone = &zones[0];
+    let txt = |name: &str, text: &str| json!({"name": name, "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": format!("\"{text}\""), "active": true});
+    api.replace_records(
+        zone,
+        vec![
+            txt(&format!("_a.{zone}"), "a"),
+            txt(&format!("0a.{zone}"), "a"),
+            txt(&format!("b.{zone}"), "a"),
+            txt(&format!("b.{zone}"), "B"),
+        ],
+    )
+    .await;
+    let path = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    let keys = |page: &[Value]| -> Vec<(String, String, String)> {
+        page.iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap().to_string(),
+                    r["rtype"].as_str().unwrap().to_string(),
+                    r["rdata"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let listed = keys(&api.pages(&format!("{path}?limit=1")).await.concat());
+    let mut bytewise = listed.clone();
+    bytewise.sort();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed, bytewise, "records are not in bytewise order");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_record_listing_that_spans_a_write_fails_instead_of_mixing_revisions() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("spans"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.replace_records(&zone, txt_records(&zone, 30, "span"))
+        .await;
+
+    let first = api
+        .call(Method::GET, &format!("{records}?limit=10"), None, None)
+        .await;
+    assert_eq!(
+        first.etag,
+        api.zone(&zone).await.etag,
+        "page carries the zone revision"
+    );
+    let cursor = first.body["next_cursor"].as_str().unwrap().to_string();
+    api.add_txt(&zone, "inserted", "between pages").await;
+    let next = api
+        .call(
+            Method::GET,
+            &format!("{records}?limit=10&cursor={cursor}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        next.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        next.text
+    );
+    let restarted = api.pages(&format!("{records}?limit=10")).await;
+    assert_eq!(restarted.concat().len(), 31);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn cursors_are_bound_to_their_collection_zone_and_filters() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("bound"));
+    let other = format!("{}.example.", unique("bound-other"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    let other_records = format!("/api/v1/zones/{}/records", other.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.create_zone(&other).await;
+    api.replace_records(&zone, txt_records(&zone, 5, "bound"))
+        .await;
+    api.replace_records(&other, txt_records(&other, 5, "bound"))
+        .await;
+
+    let page = api
+        .call(
+            Method::GET,
+            &format!("{records}?limit=2&q=bound"),
+            None,
+            None,
+        )
+        .await;
+    let cursor = page.body["next_cursor"].as_str().unwrap().to_string();
+    let zones = api
+        .call(Method::GET, "/api/v1/zones?limit=1", None, None)
+        .await;
+    let zone_cursor = zones.body["next_cursor"].as_str().unwrap().to_string();
+    for (label, url) in [
+        (
+            "other zone",
+            format!("{other_records}?limit=2&q=bound&cursor={cursor}"),
+        ),
+        (
+            "changed filter",
+            format!("{records}?limit=2&q=boun&cursor={cursor}"),
+        ),
+        (
+            "dropped filter",
+            format!("{records}?limit=2&cursor={cursor}"),
+        ),
+        (
+            "record cursor on zones",
+            format!("/api/v1/zones?limit=2&cursor={cursor}"),
+        ),
+        (
+            "zone cursor on records",
+            format!("{records}?limit=2&cursor={zone_cursor}"),
+        ),
+        ("garbage", format!("{records}?limit=2&cursor=not-a-cursor")),
+    ] {
+        let reply = api.call(Method::GET, &url, None, None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            reply.text
+        );
+    }
+    // The same cursor with the same filters and a different page size is fine.
+    let next = api
+        .call(
+            Method::GET,
+            &format!("{records}?limit=3&q=bound&cursor={cursor}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.text);
+    assert_eq!(next.body["items"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn list_filters_match_the_documented_semantics() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("filters"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    let record = |name: &str, rtype: &str, rdata: &str, active: bool| json!({"name": format!("{name}.{zone}"), "rtype": rtype, "rclass": "IN", "ttl": 300, "rdata": rdata, "active": active});
+    api.replace_records(
+        &zone,
+        vec![
+            record("www", "A", "192.0.2.1", true),
+            record("www", "AAAA", "2001:db8::1", true),
+            record("mail", "A", "192.0.2.2", false),
+            record("note", "TXT", "\"MixedCase marker\"", true),
+            record("WwwUpper", "TXT", "\"plain\"", false),
+            record("other", "TXT", "\"nothing\"", true),
+        ],
+    )
+    .await;
+    let all = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await;
+    let all = all.body["items"].as_array().unwrap().clone();
+
+    // The documented predicate: q is an ASCII case-insensitive substring of
+    // name, type, class or RDATA; type, class and active match exactly.
+    let expect = |q: Option<&str>, rtype: Option<&str>, active: Option<bool>| -> Vec<i64> {
+        ids(&all
+            .iter()
+            .filter(|r| {
+                q.is_none_or(|q| {
+                    let q = q.to_ascii_lowercase();
+                    ["name", "rtype", "rclass", "rdata"].iter().any(|field| {
+                        r[*field]
+                            .as_str()
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains(&q)
+                    })
+                }) && rtype.is_none_or(|t| r["rtype"] == t)
+                    && active.is_none_or(|a| r["active"] == a)
+            })
+            .cloned()
+            .collect::<Vec<_>>())
+    };
+    for (query, q, rtype, active, count) in [
+        ("q=WWW", Some("WWW"), None, None, 3),
+        ("q=mixedcase", Some("mixedcase"), None, None, 1),
+        ("q=aaaa", Some("aaaa"), None, None, 1),
+        ("q=in", Some("in"), None, None, 6),
+        ("type=txt", None, Some("TXT"), None, 3),
+        ("active=false", None, None, Some(false), 2),
+        (
+            "q=www&type=TXT&active=false",
+            Some("www"),
+            Some("TXT"),
+            Some(false),
+            1,
+        ),
+        ("q=%20%20", None, None, None, 6),
+    ] {
+        let pages = api.pages(&format!("{records}?limit=1&{query}")).await;
+        let listed = ids(&pages.concat());
+        assert_eq!(listed, expect(q, rtype, active), "{query}");
+        assert_eq!(listed.len(), count, "{query}");
+    }
+    let by_class = api
+        .call(
+            Method::GET,
+            &format!("{records}?limit=1000&class=ch"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(by_class.body["items"], json!([]));
+    for bad in ["q=caf%C3%A9", "type=A%3BB", "type=", "active=maybe"] {
+        let reply = api
+            .call(Method::GET, &format!("{records}?{bad}"), None, None)
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            reply.text
+        );
+    }
+
+    let active_zones = api
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/zones?limit=1000&active=true&q={}",
+                zone.trim_end_matches('.')
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        active_zones.body["items"],
+        json!([]),
+        "a new zone is an inactive draft"
+    );
+    let drafts = api
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/zones?limit=1000&active=false&q={}",
+                zone.to_uppercase()
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(drafts.body["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rdns_admin_pages_and_filters_like_the_api() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("cli-pages"));
+    api.create_zone(&zone).await;
+    api.replace_records(&zone, txt_records(&zone, 23, "cli"))
+        .await;
+    let full = api
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/zones/{}/records?limit=1000",
+                zone.trim_end_matches('.')
+            ),
+            None,
+            None,
+        )
+        .await;
+    let admin = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rdns-admin"))
+            .args(["--url", &api.base, "--timeout", "10"])
+            .args(args)
+            .env("RDNS_API_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let all = admin(&["records", "list", &zone, "--limit", "4", "--all"]);
+    assert_eq!(
+        all["items"], full.body["items"],
+        "--all differs from the full listing"
+    );
+    assert_eq!(all["next_cursor"], Value::Null);
+
+    let first = admin(&["records", "list", &zone, "--limit", "20"]);
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = admin(&[
+        "records", "list", &zone, "--limit", "20", "--cursor", cursor,
+    ]);
+    assert_eq!(second["items"].as_array().unwrap().len(), 3);
+    assert_eq!(second["next_cursor"], Value::Null);
+
+    let filtered = admin(&[
+        "records", "list", &zone, "--all", "--q", "CLI-7", "--type", "txt",
+    ]);
+    let names: Vec<&str> = filtered["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec![format!("cli0007.{zone}")], "{filtered}");
+    let zones = admin(&["zones", "list", "--all", "--q", &zone, "--active", "false"]);
+    assert_eq!(zones["items"].as_array().unwrap().len(), 1);
+
+    // --sort reaches the API and --all follows the cursors with it.
+    let descending = api
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/zones/{}/records?limit=1000&sort=-name",
+                zone.trim_end_matches('.')
+            ),
+            None,
+            None,
+        )
+        .await;
+    let sorted = admin(&[
+        "records", "list", &zone, "--all", "--limit", "4", "--sort", "-name",
+    ]);
+    assert_eq!(sorted["items"], descending.body["items"]);
+    assert_ne!(sorted["items"], full.body["items"]);
+}
+
+// Sorting (UI-007, MGMT-023): each `sort` value is a documented total order,
+// restated here independently of the server. Text is bytewise; a descending
+// sort reverses the whole tuple, so it is the ascending listing reversed.
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Bool(bool),
+    Int(i64),
+    // Rust compares strings by their UTF-8 bytes, as COLLATE "C" does.
+    Text(String),
+}
+
+fn documented_order(items: &[Value], sort: &str) -> Vec<i64> {
+    let (descending, key) = match sort.strip_prefix('-') {
+        Some(key) => (true, key),
+        None => (false, sort),
+    };
+    let text = |item: &Value, field: &str| SortKey::Text(item[field].as_str().unwrap().into());
+    let mut keyed: Vec<(Vec<SortKey>, i64)> = items
+        .iter()
+        .map(|item| {
+            let id = item["id"].as_i64().unwrap();
+            let mut tuple = match key {
+                // A zone name is unique, so (name) and (active, name) are total.
+                "zone-name" => vec![text(item, "name")],
+                "zone-active" => vec![
+                    SortKey::Bool(item["active"].as_bool().unwrap()),
+                    text(item, "name"),
+                ],
+                "name" => vec![text(item, "name"), text(item, "rtype"), text(item, "rdata")],
+                "type" => vec![text(item, "rtype"), text(item, "name"), text(item, "rdata")],
+                "ttl" => vec![
+                    SortKey::Int(item["ttl"].as_i64().unwrap()),
+                    text(item, "name"),
+                    text(item, "rtype"),
+                    text(item, "rdata"),
+                ],
+                "active" => vec![
+                    SortKey::Bool(item["active"].as_bool().unwrap()),
+                    text(item, "name"),
+                    text(item, "rtype"),
+                    text(item, "rdata"),
+                ],
+                other => panic!("no documented order for {other}"),
+            };
+            if !key.starts_with("zone-") {
+                tuple.push(SortKey::Int(id));
+            }
+            (tuple, id)
+        })
+        .collect();
+    keyed.sort();
+    for pair in keyed.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "the order is not total: {pair:?}");
+    }
+    if descending {
+        keyed.reverse();
+    }
+    keyed.into_iter().map(|(_, id)| id).collect()
+}
+
+const RECORD_SORTS: [&str; 8] = [
+    "name", "-name", "type", "-type", "ttl", "-ttl", "active", "-active",
+];
+const ZONE_SORTS: [&str; 4] = ["name", "-name", "active", "-active"];
+
+impl Api {
+    async fn add_record(&self, zone: &str, record: Value) {
+        let etag = self.zone(zone).await.etag;
+        let created = self
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+                Some(record),
+                etag.as_deref(),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    }
+
+    /// Every page of `path` (with a query string) as one list, checking that
+    /// no item appears twice.
+    async fn paged_ids(&self, path: &str) -> Vec<i64> {
+        let listed = ids(&self.pages(path).await.concat());
+        let mut unique = listed.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), listed.len(), "{path} repeats an item");
+        listed
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn every_record_sort_lists_the_documented_bytewise_order_and_pages_without_repeats_or_gaps() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("rsort"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    // Under the ICU en-US test database "_" sorts before digits and "a"
+    // before "B"; bytewise it is "0" < "B" < "_" < "a". Ties on the first
+    // key (TTL 60 and 300, one owner and type, an active and an inactive
+    // copy of one record) are broken by the later keys, the last by id.
+    let record = |owner: &str, rtype: &str, ttl: i64, rdata: &str, active: bool| {
+        let name = if owner.is_empty() {
+            zone.clone()
+        } else {
+            format!("{owner}.{zone}")
+        };
+        json!({"name": name, "rtype": rtype, "rclass": "IN", "ttl": ttl, "rdata": rdata, "active": active})
+    };
+    for spec in [
+        record("", "NS", 3600, "ns1.example.net.", true),
+        record("_a", "TXT", 300, "\"a\"", true),
+        record("_a", "TXT", 300, "\"a\"", false),
+        record("0a", "TXT", 300, "\"a\"", true),
+        record("0a", "MX", 900, &format!("10 mail.{zone}"), true),
+        record("a0", "AAAA", 300, "2001:db8::1", true),
+        record("a_", "A", 300, "192.0.2.1", true),
+        record("b", "TXT", 60, "\"a\"", true),
+        record("b", "TXT", 60, "\"B\"", true),
+        record("b", "TXT", 60, "\"_\"", true),
+        record("b", "TXT", 60, "\"0\"", true),
+        record("b", "TXT", 3600, "\"a\"", false),
+        record("b", "A", 60, "192.0.2.10", false),
+        record("b0", "TXT", 300, "\"x\"", true),
+    ] {
+        api.add_record(&zone, spec).await;
+    }
+    let all = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await
+        .body["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(all.len(), 14);
+
+    let mut orders = Vec::new();
+    for sort in RECORD_SORTS {
+        let expected = documented_order(&all, sort);
+        let listed = api
+            .call(
+                Method::GET,
+                &format!("{records}?limit=1000&sort={sort}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(listed.status, StatusCode::OK, "{sort}: {}", listed.text);
+        assert_eq!(
+            ids(listed.body["items"].as_array().unwrap()),
+            expected,
+            "sort={sort} is not the documented bytewise order"
+        );
+        for limit in [1, 2, 3, 5] {
+            assert_eq!(
+                api.paged_ids(&format!("{records}?limit={limit}&sort={sort}"))
+                    .await,
+                expected,
+                "sort={sort} limit={limit}: pages differ from the full listing"
+            );
+        }
+        // A filter keeps the sort: the active subset in the same order.
+        let active: Vec<i64> = expected
+            .iter()
+            .copied()
+            .filter(|id| all.iter().any(|r| r["id"] == *id && r["active"] == true))
+            .collect();
+        assert_eq!(
+            api.paged_ids(&format!("{records}?limit=2&active=true&sort={sort}"))
+                .await,
+            active,
+            "sort={sort} with active=true"
+        );
+        orders.push(expected);
+    }
+    // No two sorts give the same order on this data, so a sort that is
+    // ignored, or a direction that is not applied, is caught.
+    for (index, order) in orders.iter().enumerate() {
+        assert!(
+            !orders[index + 1..].contains(order),
+            "{} gives the order of another sort",
+            RECORD_SORTS[index]
+        );
+    }
+    // The default is name.
+    assert_eq!(
+        api.paged_ids(&format!("{records}?limit=3")).await,
+        documented_order(&all, "name")
+    );
+}
+
+/// Issue #52 (API-002): a record cursor carries the last record's id and the
+/// zone revision, not its RDATA, so a record with about 60 KB of TXT RDATA at
+/// any page boundary does not stall a listing in any sort, every cursor stays
+/// short, and a cursor of the former shape or for a record that is not in the
+/// zone fails with `invalid_cursor`.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_record_with_large_rdata_at_a_page_boundary_does_not_stall_any_sort() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let api = start().await;
+    let zone = format!("{}.example.", unique("bigrdata"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    // 250 character-strings of 240 octets: about 60 KB of RDATA, near the
+    // 65,535-octet RDATA maximum.
+    let big = |fill: char| {
+        (0..250)
+            .map(|_| format!("\"{}\"", fill.to_string().repeat(240)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let record = |owner: &str, rtype: &str, ttl: i64, rdata: &str, active: bool| json!({"name": format!("{owner}.{zone}"), "rtype": rtype, "rclass": "IN", "ttl": ttl, "rdata": rdata, "active": active});
+    // 13 strings of 240 octets (about 3.1 KB) first in name order: the
+    // cursor that used to carry this RDATA was just over the 4096-character
+    // decode limit, so the server rejected it.
+    let medium = (0..13)
+        .map(|_| format!("\"{}\"", "0".repeat(240)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for spec in [
+        record("0", "TXT", 300, &medium, true),
+        record("a", "TXT", 300, &big('a'), true),
+        record("a", "TXT", 300, &big('a'), false),
+        record("a", "A", 300, "192.0.2.1", true),
+        record("b", "TXT", 60, &big('b'), true),
+        record("c", "TXT", 3600, "\"c\"", true),
+        record("d", "TXT", 3600, &big('d'), false),
+    ] {
+        api.add_record(&zone, spec).await;
+    }
+    let all = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await
+        .body["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(all.len(), 7);
+    assert!(
+        all.iter()
+            .any(|item| item["rdata"].as_str().unwrap().len() > 60_000)
+    );
+
+    for sort in RECORD_SORTS {
+        let expected = documented_order(&all, sort);
+        for limit in [1, 2] {
+            // Every page boundary falls on a large record in some sort.
+            let mut listed = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut longest_cursor = 0;
+            loop {
+                let url = match &cursor {
+                    Some(cursor) => format!("{records}?limit={limit}&sort={sort}&cursor={cursor}"),
+                    None => format!("{records}?limit={limit}&sort={sort}"),
+                };
+                let page = api.call(Method::GET, &url, None, None).await;
+                assert_eq!(
+                    page.status,
+                    StatusCode::OK,
+                    "sort={sort} limit={limit} after {} items: {:.300}",
+                    listed.len(),
+                    page.text
+                );
+                listed.extend(ids(page.body["items"].as_array().unwrap()));
+                match page.body["next_cursor"].as_str() {
+                    Some(next) => {
+                        longest_cursor = longest_cursor.max(next.len());
+                        cursor = Some(next.to_string());
+                    }
+                    None => break,
+                }
+                assert!(listed.len() <= all.len(), "listing does not terminate");
+            }
+            assert_eq!(listed, expected, "sort={sort} limit={limit}");
+            assert!(
+                longest_cursor <= 1024,
+                "sort={sort} limit={limit}: a {longest_cursor}-character cursor"
+            );
+        }
+    }
+
+    let zone_reply = api.zone(&zone).await;
+    let (zone_id, revision) = (
+        zone_reply.body["id"].as_i64().unwrap(),
+        zone_reply.body["revision"].as_i64().unwrap(),
+    );
+    let filters = r#"{"q":null,"rtype":null,"rclass":null,"active":null}"#;
+    let forged = |json: String| URL_SAFE_NO_PAD.encode(json);
+    let missing_id = forged(format!(
+        r#"{{"records.v3":{{"zone_id":{zone_id},"revision":{revision},"filters":{filters},"sort":"name","id":{}}}}}"#,
+        i64::MAX
+    ));
+    let v2 = forged(format!(
+        r#"{{"records.v2":{{"zone_id":{zone_id},"revision":{revision},"filters":{filters},"sort":"name","name":"a.{zone}","rtype":"A","rdata":"192.0.2.1","ttl":300,"active":true,"id":{}}}}}"#,
+        ids(&all)[0]
+    ));
+    for cursor in [missing_id, v2] {
+        let reply = api
+            .call(
+                Method::GET,
+                &format!("{records}?limit=1&cursor={cursor}"),
+                None,
+                None,
+            )
+            .await;
+        assert_error(
+            &reply,
+            StatusCode::BAD_REQUEST,
+            "invalid_cursor",
+            Some("cursor"),
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn every_zone_sort_lists_the_documented_bytewise_order_and_pages_without_repeats_or_gaps() {
+    let api = start().await;
+    let tag = unique("zsort");
+    let zones = [
+        format!("0{tag}.example."),
+        format!("_{tag}.example."),
+        format!("a{tag}.example."),
+        format!("a-{tag}.example."),
+        format!("b{tag}.example."),
+    ];
+    for zone in &zones {
+        api.create_zone(zone).await;
+    }
+    // Activate two of them (an active zone needs an active apex NS), so the
+    // status sort has both states, and ties broken by a name the ICU test
+    // database orders differently ("_" before "0").
+    for zone in [&zones[0], &zones[1]] {
+        api.add_record(zone, json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}))
+            .await;
+        let etag = api.zone(zone).await.etag;
+        let activated = api
+            .call(
+                Method::PATCH,
+                &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+                Some(json!({"active": true})),
+                etag.as_deref(),
+            )
+            .await;
+        assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+    }
+    let all = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones?limit=1000&q={tag}"),
+            None,
+            None,
+        )
+        .await
+        .body["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(all.len(), zones.len());
+    let mut orders = Vec::new();
+    for sort in ZONE_SORTS {
+        let restated = if let Some(key) = sort.strip_prefix('-') {
+            format!("-zone-{key}")
+        } else {
+            format!("zone-{sort}")
+        };
+        let expected = documented_order(&all, &restated);
+        for limit in [1, 2, 1000] {
+            assert_eq!(
+                api.paged_ids(&format!("/api/v1/zones?limit={limit}&q={tag}&sort={sort}"))
+                    .await,
+                expected,
+                "zones sort={sort} limit={limit}"
+            );
+        }
+        orders.push(expected);
+    }
+    for (index, order) in orders.iter().enumerate() {
+        assert!(
+            !orders[index + 1..].contains(order),
+            "zones {} gives the order of another sort",
+            ZONE_SORTS[index]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_cursor_is_bound_to_its_sort_and_an_unknown_sort_is_rejected() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("sortbound"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.replace_records(&zone, txt_records(&zone, 6, "sortbound"))
+        .await;
+    for zone_suffix in ["x", "y", "z"] {
+        api.create_zone(&format!("{}-{zone_suffix}.example.", unique("sortbound")))
+            .await;
+    }
+
+    for (path, sorts) in [
+        (records.as_str(), &RECORD_SORTS[..]),
+        ("/api/v1/zones", &ZONE_SORTS[..]),
+    ] {
+        for sort in sorts {
+            let first = api
+                .call(
+                    Method::GET,
+                    &format!("{path}?limit=1&q=sortbound&sort={sort}"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+            let cursor = first.body["next_cursor"].as_str().unwrap().to_string();
+            // The same sort continues; any other sort, or none, is a 400.
+            let next = api
+                .call(
+                    Method::GET,
+                    &format!("{path}?limit=1&q=sortbound&sort={sort}&cursor={cursor}"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(next.status, StatusCode::OK, "{sort}: {}", next.text);
+            let others = sorts
+                .iter()
+                .filter(|other| *other != sort)
+                .map(|other| format!("&sort={other}"))
+                .chain((*sort != "name").then(String::new));
+            for other in others {
+                let reply = api
+                    .call(
+                        Method::GET,
+                        &format!("{path}?limit=1&q=sortbound{other}&cursor={cursor}"),
+                        None,
+                        None,
+                    )
+                    .await;
+                assert_eq!(
+                    (reply.status, reply.body["field"].as_str()),
+                    (StatusCode::BAD_REQUEST, Some("cursor")),
+                    "{path} cursor of {sort} used with '{other}': {}",
+                    reply.text
+                );
+            }
+        }
+        for bad in [
+            "size", "", "NAME", "%2Bname", "--name", "-", "id", "name,ttl", "rdata",
+        ] {
+            let reply = api
+                .call(Method::GET, &format!("{path}?sort={bad}"), None, None)
+                .await;
+            assert_eq!(
+                (reply.status, reply.body["field"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("sort")),
+                "{path} sort={bad}: {}",
+                reply.text
+            );
+        }
+    }
+    // Zones have no type or TTL sort.
+    for bad in ["type", "-type", "ttl", "-ttl"] {
+        let reply = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/zones?sort={bad}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            (reply.status, reply.body["field"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("sort")),
+            "zones sort={bad}: {}",
+            reply.text
+        );
+    }
+}
+
+/// A UDP DNS query against the test server: the answer section as
+/// (owner wire, type, RDATA) plus the RCODE and AA flag.
+#[allow(clippy::type_complexity)]
+fn dns_answers(port: u16, name: &str, qtype: u16) -> (Vec<(Vec<u8>, u16, Vec<u8>)>, u8, bool) {
+    fn name_wire(name: &str) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.push(0);
+        wire
+    }
+    fn read_name(packet: &[u8], mut offset: usize) -> (Vec<u8>, usize) {
+        let mut wire = Vec::new();
+        let mut end = None;
+        loop {
+            let length = packet[offset];
+            if length & 0xc0 == 0xc0 {
+                end.get_or_insert(offset + 2);
+                offset = (usize::from(length & 0x3f) << 8) | usize::from(packet[offset + 1]);
+                continue;
+            }
+            wire.push(length);
+            if length == 0 {
+                return (wire, end.unwrap_or(offset + 1));
+            }
+            wire.extend_from_slice(&packet[offset + 1..offset + 1 + usize::from(length)]);
+            offset += 1 + usize::from(length);
+        }
+    }
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut query = vec![0x7a, 0x11, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.extend_from_slice(&name_wire(name));
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&[0, 1]);
+    socket.send_to(&query, ("127.0.0.1", port)).unwrap();
+    let mut packet = vec![0; 65535];
+    let length = socket.recv(&mut packet).unwrap();
+    packet.truncate(length);
+    assert_eq!(&packet[..2], &[0x7a, 0x11]);
+    let answers = u16::from_be_bytes([packet[6], packet[7]]);
+    let mut offset = read_name(&packet, 12).1 + 4;
+    let mut records = Vec::new();
+    for _ in 0..answers {
+        let (owner, next) = read_name(&packet, offset);
+        let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let rdlength = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+        // A CNAME target may be compressed (RFC 1035 §4.1.4): expand it so
+        // callers compare names, not pointer offsets.
+        let rdata = if rtype == 5 {
+            read_name(&packet, next + 10).0
+        } else {
+            packet[next + 10..next + 10 + rdlength].to_vec()
+        };
+        records.push((owner, rtype, rdata));
+        offset = next + 10 + rdlength;
+    }
+    (records, packet[3] & 0x0f, packet[2] & 0x04 != 0)
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn txt_with_several_character_strings_is_stored_canonically_and_served_exactly() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("txt"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.add_record(
+        &zone,
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}),
+    )
+    .await;
+    let etag = api.zone(&zone).await.etag;
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            Some(json!({"active": true})),
+            etag.as_deref(),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+
+    // A 300-octet DKIM-like value as two character-strings (255 + 45).
+    let value = format!("v=DKIM1; k=rsa; p={}", "M".repeat(282));
+    let dkim = format!("\"{}\" \"{}\"", &value[..255], &value[255..]);
+    let dkim_name = format!("selector._domainkey.{zone}");
+    let created = api
+        .call(
+            Method::POST,
+            &records,
+            Some(json!({"name": dkim_name, "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": format!("  \"{}\"   \"{}\"  ", &value[..255], &value[255..]), "active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["rdata"], dkim, "stored in the canonical form");
+
+    // One unquoted word is canonicalized; ambiguous or oversized text is refused.
+    let word = api
+        .call(
+            Method::POST,
+            &records,
+            Some(json!({"name": format!("word.{zone}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": "verification=value", "active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(word.status, StatusCode::CREATED, "{}", word.text);
+    assert_eq!(word.body["rdata"], "\"verification=value\"");
+    for invalid in [
+        "v=spf1 mx -all".to_string(),
+        format!("\"{}\"", "x".repeat(256)),
+        "\"bad\\256\"".to_string(),
+    ] {
+        let refused = api
+            .call(
+                Method::POST,
+                &records,
+                Some(json!({"name": format!("bad.{zone}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": invalid, "active": true})),
+                api.zone(&zone).await.etag.as_deref(),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{invalid}: {}",
+            refused.text
+        );
+        assert_eq!(refused.body["field"], "rdata", "{invalid}");
+    }
+
+    // A row written before canonical TXT (unquoted words, one string) reads
+    // back canonical and an update that leaves rdata out keeps its strings.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let legacy_id: i64 = sqlx::query_scalar(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) SELECT id, $2, 'TXT', 'IN', 300, 'v=spf1 mx -all', TRUE FROM zones WHERE name = $1 RETURNING id",
+    )
+    .bind(&zone)
+    .bind(format!("legacy.{zone}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let legacy_path = format!("{records}/{legacy_id}");
+    let legacy = api.call(Method::GET, &legacy_path, None, None).await;
+    assert_eq!(
+        legacy.body["rdata"], "\"v=spf1 mx -all\"",
+        "{}",
+        legacy.text
+    );
+    let listed = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await;
+    let listed_legacy = listed.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == legacy_id)
+        .unwrap();
+    assert_eq!(listed_legacy["rdata"], "\"v=spf1 mx -all\"");
+    let updated = api
+        .call(
+            Method::PUT,
+            &legacy_path,
+            Some(json!({"ttl": 600})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    assert_eq!(updated.body["rdata"], "\"v=spf1 mx -all\"");
+    assert_eq!(updated.body["ttl"], 600);
+
+    // The export carries the canonical text, which imports back unchanged.
+    let export = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}/export", zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text);
+    let exported: Vec<&str> = export.body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["rtype"] == "TXT")
+        .map(|record| record["rdata"].as_str().unwrap())
+        .collect();
+    assert!(exported.contains(&dkim.as_str()), "{exported:?}");
+    assert!(exported.contains(&"\"v=spf1 mx -all\""), "{exported:?}");
+
+    // The served wire carries each character-string with its own length.
+    let mut dkim_wire = vec![255];
+    dkim_wire.extend_from_slice(&value.as_bytes()[..255]);
+    dkim_wire.push(45);
+    dkim_wire.extend_from_slice(&value.as_bytes()[255..]);
+    let mut legacy_wire = vec![14];
+    legacy_wire.extend_from_slice(b"v=spf1 mx -all");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (dkim_answers, dkim_rcode, aa) = dns_answers(dns_port, &dkim_name, 16);
+        let (legacy_answers, _, _) = dns_answers(dns_port, &format!("legacy.{zone}"), 16);
+        let served = dkim_rcode == 0
+            && aa
+            && dkim_answers
+                .iter()
+                .any(|(_, rtype, rdata)| *rtype == 16 && *rdata == dkim_wire)
+            && legacy_answers
+                .iter()
+                .any(|(_, rtype, rdata)| *rtype == 16 && *rdata == legacy_wire);
+        if served {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TXT wire was not served exactly: {dkim_answers:?} / {legacy_answers:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Issue #36, ARCH-004: rows written to PostgreSQL outside the API that break
+/// a serving rule (a CNAME beside other data or a second CNAME, RFC 2181
+/// §10.1; no active apex NS, AUTH-009; data below a DNAME, RFC 6672 §2.4)
+/// make the loader refuse the snapshot, and the last good version keeps
+/// answering on the wire. Each bad snapshot also changes the A RRset of
+/// `www`; once the rule is repaired, that change is served, which shows the
+/// earlier snapshot was read and refused, not missed.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("rules"));
+    api.create_zone(&zone).await;
+    api.add_record(
+        &zone,
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}),
+    )
+    .await;
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            Some(json!({"active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+    let www = format!("www.{zone}");
+    api.add_record(
+        &zone,
+        json!({"name": www, "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.40", "active": true}),
+    )
+    .await;
+    let served = |octet: u8| {
+        let (answers, rcode, aa) = dns_answers(dns_port, &www, 1);
+        rcode == 0 && aa && answers.len() == 1 && answers[0].2 == [192, 0, 2, octet]
+    };
+    let wait_for = |octet: u8, what: String| async move {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !served(octet) {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: 192.0.2.{octet} was not served"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    wait_for(40, "initial zone".to_string()).await;
+
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let zone_id = format!("(SELECT id FROM zones WHERE name = '{zone}')");
+    let insert = |owner: &str, rtype: &str, rdata: &str| {
+        format!(
+            "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) SELECT id, '{owner}{zone}', '{rtype}', 'IN', 300, '{rdata}', TRUE FROM zones WHERE name = '{zone}'"
+        )
+    };
+    let delete = |owner: &str, rtype: &str| {
+        format!(
+            "DELETE FROM records WHERE zone_id = {zone_id} AND name = '{owner}{zone}' AND rtype = '{rtype}'"
+        )
+    };
+    let apex_ns = |active: bool| {
+        format!(
+            "UPDATE records SET active = {active} WHERE zone_id = {zone_id} AND name = '{zone}' AND rtype = 'NS'"
+        )
+    };
+    let cases = [
+        (
+            "CNAME beside A",
+            vec![insert("www.", "CNAME", "target.example.net.")],
+            vec![delete("www.", "CNAME")],
+        ),
+        (
+            "two CNAMEs at one owner",
+            vec![
+                insert("alias.", "CNAME", "a.example.net."),
+                insert("alias.", "CNAME", "b.example.net."),
+            ],
+            vec![delete("alias.", "CNAME")],
+        ),
+        (
+            "no active apex NS",
+            vec![apex_ns(false)],
+            vec![apex_ns(true)],
+        ),
+        (
+            "data below a DNAME",
+            vec![
+                insert("d.", "DNAME", "t.example.net."),
+                insert("x.d.", "A", "192.0.2.9"),
+            ],
+            vec![delete("x.d.", "A")],
+        ),
+    ];
+    let bump = format!(
+        "UPDATE zones SET revision = revision + 1, soa_serial = MOD(soa_serial + 1, 4294967296) WHERE name = '{zone}'"
+    );
+    let mut good = 40u8;
+    for (index, (label, bad, repair)) in cases.into_iter().enumerate() {
+        let marker = 41 + index as u8;
+        let mut tx = pool.begin().await.unwrap();
+        // Every interpolated value is generated by this test (the unique
+        // zone name and fixed literals), so the statements are injection-safe.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE records SET rdata = '192.0.2.{marker}' WHERE zone_id = {zone_id} AND name = '{www}' AND rtype = 'A'"
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for statement in bad.iter().chain(std::iter::once(&bump)) {
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        // The NOTIFY reload runs at once; one reconciliation (5 s) more.
+        let observe_until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < observe_until {
+            assert!(
+                served(good),
+                "{label}: the refused snapshot replaced the last good zone"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut tx = pool.begin().await.unwrap();
+        for statement in repair.iter().chain(std::iter::once(&bump)) {
+            sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        wait_for(marker, format!("{label} repaired")).await;
+        good = marker;
+    }
+}
+
+/// AUTH-001 / RFC 6672: over the real DNS listener a name below a DNAME is
+/// answered with the DNAME, the CNAME synthesized from it and the in-zone
+/// target (§3.2 step C). The API refuses data below an active DNAME owner,
+/// a DNAME above active data and a second DNAME at one owner (§2.4) with
+/// 409 dname_conflict, a CNAME beside a DNAME with cname_conflict, and an
+/// import with data below a DNAME with 400 dname_conflict.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn dname_is_substituted_on_the_wire_and_data_below_it_is_refused() {
+    fn wire(name: &str) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label.as_bytes());
+        }
+        wire.push(0);
+        wire
+    }
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("dname"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.add_record(
+        &zone,
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}),
+    )
+    .await;
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            Some(json!({"active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+    let owner = format!("d.{zone}");
+    let target = format!("target.{zone}");
+    api.add_record(
+        &zone,
+        json!({"name": format!("www.{target}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.89", "active": true}),
+    )
+    .await;
+    api.add_record(
+        &zone,
+        json!({"name": owner, "rtype": "DNAME", "rclass": "IN", "ttl": 600, "rdata": target, "active": true}),
+    )
+    .await;
+
+    let expected = vec![
+        (wire(&owner), 39, wire(&target)),
+        (
+            wire(&format!("www.{owner}")),
+            5,
+            wire(&format!("www.{target}")),
+        ),
+        (wire(&format!("www.{target}")), 1, vec![192, 0, 2, 89]),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (answers, rcode, aa) = dns_answers(dns_port, &format!("www.{owner}"), 1);
+        if answers == expected && rcode == 0 && aa {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DNAME substitution was not served: rcode={rcode} aa={aa} {answers:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let post = |body: Value| {
+        let api = &api;
+        let records = records.clone();
+        let zone = zone.clone();
+        async move {
+            let etag = api.zone(&zone).await.etag;
+            api.call(Method::POST, &records, Some(body), etag.as_deref())
+                .await
+        }
+    };
+    for (body, status, code) in [
+        (
+            json!({"name": format!("x.{owner}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
+        (
+            json!({"name": format!("deep.x.{owner}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": "\"x\"", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
+        (
+            json!({"name": owner, "rtype": "DNAME", "rclass": "IN", "ttl": 600, "rdata": "other.example.net.", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
+        (
+            json!({"name": target, "rtype": "DNAME", "rclass": "IN", "ttl": 600, "rdata": "other.example.net.", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
+        (
+            json!({"name": owner, "rtype": "CNAME", "rclass": "IN", "ttl": 600, "rdata": "other.example.net.", "active": true}),
+            StatusCode::CONFLICT,
+            "cname_conflict",
+        ),
+    ] {
+        let reply = post(body).await;
+        assert_error(&reply, status, code, Some("name"));
+    }
+    // Data at the owner itself is allowed; an inactive record below it is
+    // stored but cannot be activated.
+    let at_owner = post(json!({"name": owner, "rtype": "TXT", "rclass": "IN", "ttl": 600, "rdata": "\"owner data\"", "active": true})).await;
+    assert_eq!(at_owner.status, StatusCode::CREATED, "{}", at_owner.text);
+    let inactive = post(json!({"name": format!("x.{owner}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": false})).await;
+    assert_eq!(inactive.status, StatusCode::CREATED, "{}", inactive.text);
+    let activate = api
+        .call(
+            Method::PUT,
+            &format!("{records}/{}", inactive.body["id"]),
+            Some(json!({"active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_error(
+        &activate,
+        StatusCode::CONFLICT,
+        "dname_conflict",
+        Some("name"),
+    );
+    let names: Vec<String> = api
+        .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+        .await
+        .body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["active"] == true)
+        .map(|item| item["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.ends_with(&format!(".{owner}"))),
+        "no active record below the DNAME was written: {names:?}"
+    );
+
+    let mut document = api.export(&zone).await;
+    document["records"] = json!([
+        {"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true},
+        {"name": owner, "rtype": "DNAME", "rclass": "IN", "ttl": 600, "rdata": target, "active": true},
+        {"name": format!("x.{owner}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": true},
+    ]);
+    let import = api
+        .send(
+            Method::POST,
+            "/api/v1/imports/validate?mode=replace",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert_error(
+        &import,
+        StatusCode::BAD_REQUEST,
+        "dname_conflict",
+        Some("records"),
+    );
+}
+
+/// MGMT-025: every error category the API returns over HTTP carries a
+/// stable code, the field it names and the request ID of the response.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn every_error_category_carries_a_stable_code_field_and_request_id() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("codes"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let records = format!("{path}/records");
+    let created = api.create_zone(&zone).await;
+    let etag = created.etag.clone().unwrap();
+
+    // Transport: route, method, media type, body size, JSON shape.
+    let route = api
+        .send(Method::GET, "/api/v1/no-such-route", None, &[])
+        .await;
+    assert_error(&route, StatusCode::NOT_FOUND, "route_not_found", None);
+    let method = api.send(Method::PUT, &path, None, &[]).await;
+    assert_error(
+        &method,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        None,
+    );
+    let media = api
+        .client
+        .post(format!("{}/api/v1/zones", api.base))
+        .bearer_auth(TOKEN)
+        .body(r#"{"name":"x.example."}"#)
+        .send()
+        .await
+        .unwrap();
+    let media = Reply {
+        status: media.status(),
+        etag: None,
+        request_id: request_id_header(&media),
+        headers: media.headers().clone(),
+        text: String::new(),
+        body: media.json().await.unwrap(),
+    };
+    assert_error(
+        &media,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unsupported_media_type",
+        None,
+    );
+    let large = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&json!({"name": "a".repeat(1024 * 1024)})),
+            &[],
+        )
+        .await;
+    assert_error(
+        &large,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        None,
+    );
+    assert_eq!(large.body["params"]["max_bytes"], 1024 * 1024);
+    let unknown = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1", "zone_id": 1})),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_error(
+        &unknown,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unknown_field",
+        Some("zone_id"),
+    );
+    let path_param = api
+        .send(Method::GET, &format!("{records}/abc"), None, &[])
+        .await;
+    assert_error(
+        &path_param,
+        StatusCode::BAD_REQUEST,
+        "invalid_path_parameter",
+        Some("record_id"),
+    );
+
+    // Not found.
+    let missing_zone = api
+        .send(
+            Method::GET,
+            "/api/v1/zones/missing-codes.example",
+            None,
+            &[],
+        )
+        .await;
+    assert_error(&missing_zone, StatusCode::NOT_FOUND, "zone_not_found", None);
+    let missing_record = api
+        .send(Method::GET, &format!("{records}/999999999"), None, &[])
+        .await;
+    assert_error(
+        &missing_record,
+        StatusCode::NOT_FOUND,
+        "record_not_found",
+        None,
+    );
+
+    // Preconditions.
+    let required = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1"})),
+            &[],
+        )
+        .await;
+    assert_error(
+        &required,
+        StatusCode::PRECONDITION_REQUIRED,
+        "precondition_required",
+        None,
+    );
+    assert_eq!(required.body["params"]["header"], "If-Match");
+    let stale = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "192.0.2.1"})),
+            &[("If-Match", "\"zone-1-revision-0\"")],
+        )
+        .await;
+    assert_error(
+        &stale,
+        StatusCode::PRECONDITION_FAILED,
+        "precondition_failed",
+        None,
+    );
+
+    // Record validation, one code per kind, under the field it names.
+    for (record, code, field) in [
+        (
+            json!({"name": "www.elsewhere.example.", "rtype": "A", "rdata": "192.0.2.1"}),
+            "name_outside_zone",
+            "name",
+        ),
+        (
+            json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "not-an-address"}),
+            "invalid_rdata",
+            "rdata",
+        ),
+        (
+            json!({"name": format!("www.{zone}"), "rtype": "CNAME", "rdata": "target.example"}),
+            "fqdn_required",
+            "rdata",
+        ),
+        (
+            json!({"name": format!("www.{zone}"), "rtype": "BOGUS", "rdata": "x"}),
+            "invalid_record_type",
+            "rtype",
+        ),
+        (
+            json!({"name": format!("www.{zone}"), "rtype": "A", "rclass": "CH", "rdata": "192.0.2.1"}),
+            "record_class_not_supported",
+            "rclass",
+        ),
+        (
+            json!({"name": format!("www.{zone}"), "rtype": "A", "ttl": -1, "rdata": "192.0.2.1"}),
+            "value_out_of_range",
+            "ttl",
+        ),
+    ] {
+        let reply = api
+            .send(
+                Method::POST,
+                &records,
+                Some(&record),
+                &[("If-Match", &etag)],
+            )
+            .await;
+        assert_error(&reply, StatusCode::BAD_REQUEST, code, Some(field));
+    }
+    let rdata = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&json!({"name": format!("www.{zone}"), "rtype": "A", "rdata": "not-an-address"})),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert!(
+        rdata.body["params"]["detail"]
+            .as_str()
+            .is_some_and(|detail| !detail.is_empty()),
+        "{}",
+        rdata.text
+    );
+
+    // Conflicts.
+    let add = |name: String, rtype: &str, ttl: i32, rdata: &str| json!({"name": name, "rtype": rtype, "ttl": ttl, "rdata": rdata});
+    let first = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&add(format!("www.{zone}"), "A", 300, "192.0.2.1")),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    let etag = first.etag.unwrap();
+    for (record, code, field) in [
+        (
+            add(format!("www.{zone}"), "A", 300, "192.0.2.1"),
+            "record_exists",
+            None,
+        ),
+        (
+            add(format!("www.{zone}"), "CNAME", 300, "target.example."),
+            "cname_conflict",
+            Some("name"),
+        ),
+        (
+            add(format!("www.{zone}"), "A", 600, "192.0.2.2"),
+            "rrset_ttl_mismatch",
+            Some("ttl"),
+        ),
+    ] {
+        let reply = api
+            .send(
+                Method::POST,
+                &records,
+                Some(&record),
+                &[("If-Match", &etag)],
+            )
+            .await;
+        assert_error(&reply, StatusCode::CONFLICT, code, field);
+    }
+    let duplicate_zone = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&json!({"name": zone, "soa_mname": format!("ns1.{zone}"), "soa_rname": format!("hostmaster.{zone}")})),
+            &[],
+        )
+        .await;
+    assert_error(
+        &duplicate_zone,
+        StatusCode::CONFLICT,
+        "zone_exists",
+        Some("name"),
+    );
+    let activate = api
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&json!({"active": true})),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_error(
+        &activate,
+        StatusCode::CONFLICT,
+        "zone_requires_apex_ns",
+        None,
+    );
+    let empty = api
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&json!({})),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_error(&empty, StatusCode::BAD_REQUEST, "empty_update", None);
+    let serial = api
+        .send(
+            Method::PATCH,
+            &path,
+            Some(&json!({"soa_serial": 0, "soa_refresh": 1234})),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_error(
+        &serial,
+        StatusCode::BAD_REQUEST,
+        "soa_serial_not_newer",
+        Some("soa_serial"),
+    );
+
+    // Listing: the zone changes between two pages of its records.
+    api.add_txt(&zone, "more", "one").await;
+    let first_page = api
+        .send(Method::GET, &format!("{records}?limit=1"), None, &[])
+        .await;
+    let cursor = first_page.body["next_cursor"]
+        .as_str()
+        .expect("a second page exists")
+        .to_string();
+    api.add_txt(&zone, "changed", "two").await;
+    let changed = api
+        .send(
+            Method::GET,
+            &format!("{records}?limit=1&cursor={cursor}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_error(
+        &changed,
+        StatusCode::PRECONDITION_FAILED,
+        "listing_changed",
+        None,
+    );
+
+    // Import: a bad record keeps its code and names its position.
+    let mut document = api.export(&zone).await;
+    document["records"] = json!([
+        {"name": format!("ok.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.9", "active": true},
+        {"name": format!("bad.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "999.0.2.9", "active": true},
+    ]);
+    let invalid = api
+        .send(
+            Method::POST,
+            "/api/v1/imports/validate?mode=replace",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert_error(
+        &invalid,
+        StatusCode::BAD_REQUEST,
+        "invalid_rdata",
+        Some("records"),
+    );
+    assert_eq!(invalid.body["params"]["record"], 2, "{}", invalid.text);
+    assert_eq!(invalid.body["params"]["record_field"], "rdata");
+    document["records"] = json!([]);
+    let preview = api.preview("create", &document).await;
+    assert_eq!(preview.body["conflict_codes"], json!(["zone_exists"]));
+    let current = api.zone(&zone).await.etag.unwrap();
+    let preview = api.preview("replace", &document).await;
+    assert_eq!(preview.body["conflict_codes"], json!([]));
+    let stale_plan = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&document),
+            &[
+                ("If-Match", &current),
+                ("X-Import-Plan", &format!("sha256:{}", "0".repeat(64))),
+            ],
+        )
+        .await;
+    assert_error(
+        &stale_plan,
+        StatusCode::PRECONDITION_FAILED,
+        "import_plan_stale",
+        None,
+    );
+    let no_guard = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert_error(
+        &no_guard,
+        StatusCode::PRECONDITION_REQUIRED,
+        "precondition_required",
+        None,
+    );
+    assert_eq!(no_guard.body["params"]["header"], "If-None-Match");
+    let exists = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&document),
+            &[("If-None-Match", "*")],
+        )
+        .await;
+    assert_error(&exists, StatusCode::CONFLICT, "zone_exists", None);
+}
+
+/// MGMT-025: a client-supplied safe X-Request-Id comes back in the header
+/// and in the error body; an unsafe one is replaced; a success carries one.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn the_request_id_round_trips_over_http_and_an_unsafe_one_is_replaced() {
+    let api = start().await;
+    let missing = "/api/v1/zones/missing-request-id.example";
+    let echoed = api
+        .send(
+            Method::GET,
+            missing,
+            None,
+            &[("X-Request-Id", "ui-7f3a.1:x")],
+        )
+        .await;
+    assert_error(&echoed, StatusCode::NOT_FOUND, "zone_not_found", None);
+    assert_eq!(echoed.request_id.as_deref(), Some("ui-7f3a.1:x"));
+    assert_eq!(echoed.body["request_id"], "ui-7f3a.1:x");
+    for unsafe_id in ["two words", "<script>", &"x".repeat(65)] {
+        let replaced = api
+            .send(Method::GET, missing, None, &[("X-Request-Id", unsafe_id)])
+            .await;
+        let id = replaced.request_id.clone().unwrap();
+        assert_ne!(id, unsafe_id);
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+        assert_eq!(replaced.body["request_id"], id.as_str());
+        assert!(!replaced.text.contains(unsafe_id), "{}", replaced.text);
+    }
+    let ok = api.send(Method::GET, "/api/v1/zones", None, &[]).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    assert!(ok.request_id.is_some_and(|id| id.len() == 32));
+}
+
+/// MGMT-025 through rdns-admin against the real API: a failed command
+/// prints the server's code and the request ID the server assigned.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rdns_admin_prints_the_server_code_and_request_id() {
+    let api = start().await;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rdns-admin"))
+        .args(["--url", &api.base, "--timeout", "10"])
+        .args(["zones", "get", "missing-cli-errors.example"])
+        .env("RDNS_API_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.starts_with("rdns-admin: API returned HTTP 404 Not Found: zone not found (code: zone_not_found, request_id: "),
+        "{stderr}"
+    );
+    let id = stderr
+        .trim()
+        .rsplit("request_id: ")
+        .next()
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap();
+    assert_eq!(id.len(), 32, "{stderr}");
+    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{stderr}");
+}
+
+/// T1 (api_http, PostgreSQL): exact-target confirmation is required for zone deletion.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn t1_zone_delete_requires_exact_confirmation() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("t1-zone"));
+    api.create_zone(&zone).await;
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let etag = api.zone(&zone).await.etag.unwrap();
+    let before = api.state(&zone).await;
+
+    // 1. DELETE with valid If-Match and no confirm gives 428 confirmation_required
+    let no_confirm = api.call(Method::DELETE, &path, None, Some(&etag)).await;
+    assert_eq!(
+        no_confirm.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        no_confirm.text
+    );
+    assert_eq!(no_confirm.body["code"], "confirmation_required");
+    assert_eq!(no_confirm.body["field"], "confirm");
+
+    // 2. DELETE with confirm=other.example gives 400 confirmation_mismatch
+    let wrong_confirm = api
+        .call(
+            Method::DELETE,
+            &format!("{path}?confirm=other.example"),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(
+        wrong_confirm.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        wrong_confirm.text
+    );
+    assert_eq!(wrong_confirm.body["code"], "confirmation_mismatch");
+    assert_eq!(wrong_confirm.body["field"], "confirm");
+
+    // 3. Zone and records still exist, revision unchanged
+    let after_refused = api.state(&zone).await;
+    assert_eq!(
+        after_refused, before,
+        "refused deletes must not change zone revision or records"
+    );
+
+    // 4. DELETE with exact confirm and If-Match gives 204
+    let right_confirm = api
+        .call(
+            Method::DELETE,
+            &format!("{path}?confirm={}", zone.trim_end_matches('.')),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(
+        right_confirm.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        right_confirm.text
+    );
+
+    // Verify zone is gone
+    let check = api.call(Method::GET, &path, None, None).await;
+    assert_eq!(check.status, StatusCode::NOT_FOUND);
+}
+
+/// T2 (api_http, PostgreSQL): exact-target confirmation is required for record deletion.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn t2_record_delete_requires_exact_confirmation() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("t2-record"));
+    api.create_zone(&zone).await;
+    let records_url = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    let rec_res = api
+        .call(
+            Method::POST,
+            &records_url,
+            Some(json!({
+                "name": format!("www.{zone}"),
+                "rtype": "A",
+                "rdata": "192.0.2.1",
+                "ttl": 300,
+                "active": true
+            })),
+            Some(&api.zone(&zone).await.etag.unwrap()),
+        )
+        .await;
+    assert_eq!(rec_res.status, StatusCode::CREATED, "{}", rec_res.text);
+    let record_id = rec_res.body["id"].as_i64().unwrap();
+    let rec_path = format!("{records_url}/{record_id}");
+    let etag = api.zone(&zone).await.etag.unwrap();
+    let before = api.state(&zone).await;
+
+    // 1. DELETE with valid If-Match and no confirm gives 428 confirmation_required
+    let no_confirm = api.call(Method::DELETE, &rec_path, None, Some(&etag)).await;
+    assert_eq!(
+        no_confirm.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        no_confirm.text
+    );
+    assert_eq!(no_confirm.body["code"], "confirmation_required");
+    assert_eq!(no_confirm.body["field"], "confirm");
+
+    // 2. DELETE with wrong id gives 400 confirmation_mismatch
+    let wrong_confirm = api
+        .call(
+            Method::DELETE,
+            &format!("{rec_path}?confirm={}", record_id + 999),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(
+        wrong_confirm.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        wrong_confirm.text
+    );
+    assert_eq!(wrong_confirm.body["code"], "confirmation_mismatch");
+    assert_eq!(wrong_confirm.body["field"], "confirm");
+
+    // 3. Zone revision and SOA serial do not change on refused requests
+    let after_refused = api.state(&zone).await;
+    assert_eq!(
+        after_refused.0, before.0,
+        "zone revision must not change on refused delete"
+    );
+    assert_eq!(
+        after_refused.1, before.1,
+        "SOA serial must not change on refused delete"
+    );
+
+    // 4. DELETE with exact record id confirm gives 204
+    let right_confirm = api
+        .call(
+            Method::DELETE,
+            &format!("{rec_path}?confirm={record_id}"),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(
+        right_confirm.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        right_confirm.text
+    );
+
+    // Verify record is gone
+    let check = api.call(Method::GET, &rec_path, None, None).await;
+    assert_eq!(check.status, StatusCode::NOT_FOUND);
+}
+
+/// T1 (MGMT-A-10, SEC-005): In an active zone, 1,000 active x TXT records;
+/// the 1,001st POST gives 409 rrset_limit_exceeded with field "name",
+/// and the count stays 1,000.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn t1_rrset_limit_exceeded_on_post_record() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("t1-rrset"));
+    api.create_zone(&zone).await;
+
+    // Connect to PostgreSQL database for fast bulk insert and inspection
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let zone_id: i64 = sqlx::query_scalar("SELECT id FROM zones WHERE name=$1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Add apex NS
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let ns_reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": &zone,
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "ns1.example.com.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(ns_reply.status, StatusCode::CREATED, "{}", ns_reply.text);
+
+    // Activate the zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let act_reply = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone}"),
+            Some(json!({ "active": true })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(act_reply.status, StatusCode::OK, "{}", act_reply.text);
+
+    // Bulk insert exactly 1,000 active x TXT records via SQL in one statement
+    let owner = format!("x.{zone}");
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         SELECT $1, $2, 'TXT', 'IN', 300, format('\"val-%s\"', g), true \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .bind(zone_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM records WHERE zone_id=$1 AND name=$2 AND rtype='TXT'",
+    )
+    .bind(zone_id)
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1000);
+
+    // The 1,001st POST gives 409 rrset_limit_exceeded with field "name"
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": &owner,
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"val-1001\"",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "rrset_limit_exceeded");
+    assert_eq!(reply.body["field"], "name");
+    assert_eq!(reply.body["params"]["max"], 1000);
+
+    // Count stays 1,000
+    let count_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM records WHERE zone_id=$1 AND name=$2 AND rtype='TXT'",
+    )
+    .bind(zone_id)
+    .bind(&owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(count_after, 1000);
+}
+
+/// T2 (MGMT-A-10, SEC-005): Inactive RRset in an inactive zone: the 1,001st gives
+/// 409 rrset_limit_exceeded. Activation of a zone whose rows were inserted over
+/// the limit directly by SQL gives 409, not 500.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn t2_inactive_rrset_limit_and_activation_conflict() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("t2-inactive-rrset"));
+    api.create_zone(&zone).await;
+
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let zone_id: i64 = sqlx::query_scalar("SELECT id FROM zones WHERE name=$1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Add apex NS directly via SQL so activation prerequisite is satisfied later
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, $2, 'NS', 'IN', 300, 'ns1.example.com.', true)",
+    )
+    .bind(zone_id)
+    .bind(&zone)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Bulk insert exactly 1,000 INACTIVE x TXT records via SQL
+    let owner = format!("x.{zone}");
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         SELECT $1, $2, 'TXT', 'IN', 300, format('\"val-%s\"', g), false \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .bind(zone_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1,001st inactive record POST gives 409 rrset_limit_exceeded
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": &owner,
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"val-1001\"",
+                "active": false
+            })),
+            Some(&z_etag),
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "rrset_limit_exceeded");
+    assert_eq!(reply.body["field"], "name");
+    assert_eq!(reply.body["params"]["max"], 1000);
+
+    // Insert 1,001st row directly via SQL (bypassing API)
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, $2, 'TXT', 'IN', 300, '\"val-1001\"', false)",
+    )
+    .bind(zone_id)
+    .bind(&owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Activating this zone whose stored rows exceed the RRset limit gives 409, never 500
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let act_reply = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone}"),
+            Some(json!({ "active": true })),
+            Some(&z_etag),
+        )
+        .await;
+
+    assert_eq!(act_reply.status, StatusCode::CONFLICT, "{}", act_reply.text);
+    assert_eq!(act_reply.body["code"], "rrset_limit_exceeded");
+    assert_eq!(act_reply.body["field"], "name");
+    assert_eq!(act_reply.body["params"]["max"], 1000);
+}
+
+/// F1 (Rev. 2 F5): When the production database connection pool (10 connections,
+/// 5 s acquire timeout) is exhausted by concurrent writes blocked on a database
+/// lock, an 11th API write fails after the acquire timeout with 503
+/// database_unavailable and Retry-After: 1. The server log records the pool
+/// timeout with the request ID, and releasing the lock allows the blocked writes
+/// to finish cleanly without data corruption.
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t6_pool_exhaustion_gives_503_database_unavailable() {
+    let api = start().await;
+
+    // 1. Open a separate SQL connection and start a transaction that takes
+    // ACCESS EXCLUSIVE lock on `zones`.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE zones IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    // 2. The rdns server pool has max_connections = 10. One connection is held
+    // permanently by PgListener (listen_for_changes), leaving exactly 9
+    // connections available for API requests.
+    // Send 9 concurrent API writes. Each takes a pool connection and blocks
+    // on the lock.
+    let base_zone = format!("{}.example.", unique("exh"));
+    let mname = format!("ns1.{base_zone}");
+    let rname = format!("hostmaster.{base_zone}");
+    let mut handles = Vec::new();
+    for i in 0..9 {
+        let url = format!("{}/api/v1/zones", api.base);
+        let zone_name = format!("z{i}.{base_zone}");
+        let soa_mname = mname.clone();
+        let soa_rname = rname.clone();
+        handles.push(tokio::spawn(async move {
+            let client = Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap();
+            client
+                .post(url)
+                .bearer_auth(TOKEN)
+                .json(&json!({
+                    "name": zone_name,
+                    "soa_mname": soa_mname,
+                    "soa_rname": soa_rname,
+                }))
+                .send()
+                .await
+        }));
+    }
+
+    // 3. Poll PostgreSQL locks until all 9 remaining rdns pool connections are
+    // waiting on the zones table lock (1 listener + 9 blocked workers = 10 pool
+    // connections). Background zone reconciliation may claim one of those 9
+    // slots with AccessShareLock behind our ACCESS EXCLUSIVE lock, which still
+    // exhausts the pool identically.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count: (i64,) = sqlx::query_as(
+            "SELECT count(*)::bigint FROM pg_locks \
+             WHERE relation = 'zones'::regclass \
+               AND mode IN ('RowExclusiveLock', 'AccessShareLock') \
+               AND NOT granted",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+
+        if count.0 >= 9 {
+            break;
+        }
+        if Instant::now() > deadline {
+            let log = std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+            panic!(
+                "timed out waiting for 9 backends waiting on lock; saw {}\n=== RDNS LOG ===\n{}",
+                count.0, log
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Send the next write while the pool is fully exhausted (1 listener + 9 blocked writes = 10 conns).
+    // It must wait for the acquire timeout (~5 s) and return 503 database_unavailable
+    // with Retry-After: 1.
+    let reply = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": format!("z-exhausted.{base_zone}"),
+                "soa_mname": format!("ns1.{base_zone}"),
+                "soa_rname": format!("hostmaster.{base_zone}"),
+            })),
+            None,
+        )
+        .await;
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text
+    );
+    assert_eq!(reply.body["code"], "database_unavailable", "{}", reply.text);
+    assert_eq!(
+        reply
+            .headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "{}",
+        reply.text
+    );
+
+    let request_id = reply
+        .request_id
+        .clone()
+        .expect("response must carry X-Request-Id");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let log = loop {
+        let log = std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+        if (log.contains("database pool timed out") && log.contains(&request_id))
+            || Instant::now() > deadline
+        {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        log.contains("database pool timed out"),
+        "log must contain 'database pool timed out': {log}"
+    );
+    assert!(
+        log.contains(&request_id),
+        "log must contain request ID {request_id}: {log}"
+    );
+
+    // 4. Release the lock. The 9 blocked writes then complete cleanly.
+    tx.rollback().await.unwrap();
+
+    for handle in handles {
+        let res = handle
+            .await
+            .expect("join handle")
+            .expect("send background request");
+        assert_eq!(
+            res.status(),
+            StatusCode::CREATED,
+            "blocked writes must complete cleanly with 201 after lock is released"
+        );
+    }
+}
+
+/// F2: A zone seeded to MAX_RECORDS_PER_ZONE (1,000,000) stored rows rejects
+/// a new record with 409 zone_record_limit_exceeded, returning max: 1000000
+/// and leaving stored count unchanged.
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t3_zone_record_limit_exceeded_on_post_record() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("zonelimit"));
+    api.create_zone(&zone).await;
+
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let zone_id: i64 = sqlx::query_scalar("SELECT id FROM zones WHERE name = $1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let start_seed = Instant::now();
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         SELECT $1, 'r' || s || '.' || $2, 'TXT', 'IN', 300, '\"val\"', true \
+         FROM generate_series(1, 1000000) AS s",
+    )
+    .bind(zone_id)
+    .bind(&zone)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let seed_duration = start_seed.elapsed();
+    eprintln!(
+        "Seeded 1,000,000 records for zone {zone} in {:.3}s",
+        seed_duration.as_secs_f64()
+    );
+
+    let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE zone_id = $1")
+        .bind(zone_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count_before, 1_000_000);
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("extra.{zone}"),
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"extra\"",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "zone_record_limit_exceeded");
+    assert_eq!(reply.body["params"]["max"], 1_000_000);
+
+    let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE zone_id = $1")
+        .bind(zone_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count_after, 1_000_000);
+}
+
+/// F3: An RRset of 1,000 records rejects a PUT that moves a record from another
+/// owner into the full RRset, giving 409 rrset_limit_exceeded and leaving the
+/// record unchanged.
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t3_rrset_limit_exceeded_on_put_record() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("rrputlimit"));
+    api.create_zone(&zone).await;
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let ns_reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": &zone,
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("ns1.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(ns_reply.status, StatusCode::CREATED, "{}", ns_reply.text);
+
+    let target_owner = format!("target.{zone}");
+    let full_owner = format!("full.{zone}");
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let target_reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": &target_owner,
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"target-initial\"",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(
+        target_reply.status,
+        StatusCode::CREATED,
+        "{}",
+        target_reply.text
+    );
+    let target_id = target_reply.body["id"].as_i64().unwrap();
+
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let zone_id: i64 = sqlx::query_scalar("SELECT id FROM zones WHERE name = $1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         SELECT $1, $2, 'TXT', 'IN', 300, format('\"full-%s\"', g), true \
+         FROM generate_series(1, 1000) AS g",
+    )
+    .bind(zone_id)
+    .bind(&full_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let put_reply = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/records/{target_id}"),
+            Some(json!({
+                "name": &full_owner,
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"target-initial\"",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+
+    assert_eq!(put_reply.status, StatusCode::CONFLICT, "{}", put_reply.text);
+    assert_eq!(put_reply.body["code"], "rrset_limit_exceeded");
+    assert_eq!(put_reply.body["field"], "name");
+    assert_eq!(put_reply.body["params"]["max"], 1000);
+
+    let (stored_name, stored_rdata): (String, String) =
+        sqlx::query_as("SELECT name, rdata FROM records WHERE id = $1")
+            .bind(target_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_name, target_owner);
+    assert_eq!(stored_rdata, "\"target-initial\"");
+}
+
+/// T1 (MGMT-A-19, SEC-005): Creating an A record in a zone with N = 20,000
+/// active records reads only the records needed for validation, with
+/// pg_stat_statements rows sum strictly below 1,000.
+///
+/// NOTE on change triggers: records_change_trigger and zones_change_trigger
+/// are disabled during this test to isolate the synchronous API validation
+/// statements from the background daemon's asynchronous zone catalog reload
+/// on NOTIFY (which re-reads the full zone snapshot O(N) in the background).
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t1_srv_target_validation_row_read_count() {
+    let api = start().await;
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+
+    // Ensure pg_stat_statements extension is available
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Clean up any records/zones left by earlier tests so background
+    // reconciliation cannot reload them while we measure.
+    sqlx::query("DELETE FROM records")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM zones")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let zone = format!("{}.example.", unique("srvt1"));
+    api.create_zone(&zone).await;
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": zone.clone(),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": format!("ns1.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone}"),
+            Some(json!({ "active": true })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+
+    let (zone_id,): (i64,) = sqlx::query_as("SELECT id FROM zones WHERE name = $1")
+        .bind(&zone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("ALTER TABLE records DISABLE TRIGGER records_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE zones DISABLE TRIGGER zones_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Seed 20,000 active non-SRV records in one SQL insert
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         SELECT $1, format('h%s.%s', g, $2::text), 'A', 'IN', 300, '192.0.2.1', true \
+         FROM generate_series(1, 20000) AS g",
+    )
+    .bind(zone_id)
+    .bind(&zone)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("VACUUM (ANALYZE) records")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Prepare zone ETag for create_record precondition
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+
+    // Reset pg_stat_statements synchronously right before the API call
+    sqlx::query("SELECT pg_stat_statements_reset()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Do one record create through the API (an A record at a new name)
+    let create_reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("single-a.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.100",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(
+        create_reply.status,
+        StatusCode::CREATED,
+        "{}",
+        create_reply.text
+    );
+
+    // Sum rows retrieved/affected and buffer block reads for statements touching records
+    let (rows_read, blks): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(rows), 0)::BIGINT, COALESCE(SUM(shared_blks_hit + shared_blks_read), 0)::BIGINT \
+         FROM pg_stat_statements \
+         WHERE query ILIKE '%records%' AND query NOT ILIKE '%pg_stat_statements%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("ALTER TABLE records ENABLE TRIGGER records_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE zones ENABLE TRIGGER zones_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    eprintln!("T1 STATS: rows={rows_read}, shared_blks={blks}");
+    assert!(
+        rows_read < 1000,
+        "expected statement rows < 1000 on record create in 20,000-row zone, saw {rows_read}"
+    );
+}
+
+/// T2 (MGMT-A-19, SEC-005): In an active zone, SRV target validation enforces
+/// address presence and alias absence on in-zone non-delegated targets, while
+/// accepting delegations, out-of-zone targets, and root target.
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t2_srv_target_validation_rules() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("srvt2"));
+    api.create_zone(&zone).await;
+
+    // Add apex NS
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": zone.clone(),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": format!("ns1.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Activate zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone}"),
+            Some(json!({ "active": true })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+
+    // Case 1: an SRV whose in-zone target has no address gives 409 srv_target_missing_address
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c1.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 noaddr.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_missing_address");
+
+    // Case 2: an SRV whose target has a CNAME gives 409 srv_target_alias
+    // First, add an active CNAME at alias.zone pointing outside
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("alias.{zone}"),
+                "rtype": "CNAME",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "ext.example.org.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Now try to add SRV pointing to alias.zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c2.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 alias.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_alias");
+
+    // Setup for Case 3, 4, 5, 6: create an active target with one A record, and an active SRV pointing to it
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("target-a.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.1",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let target_a_id = reply.body["id"].as_i64().unwrap();
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c3.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 target-a.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Case 5: changing the owner of the only A of a target (update) gives 409 srv_target_missing_address
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/records/{target_a_id}"),
+            Some(json!({
+                "name": format!("moved-a.{zone}")
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_missing_address");
+
+    // Case 6: deactivating that A gives 409 srv_target_missing_address
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/records/{target_a_id}"),
+            Some(json!({
+                "active": false
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_missing_address");
+
+    // Case 4: adding a CNAME at a used SRV target gives 409 srv_target_alias (via updating the target record to CNAME)
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/records/{target_a_id}"),
+            Some(json!({
+                "rtype": "CNAME",
+                "rdata": "ext.example.org."
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_alias");
+
+    // Case 3: deleting the only A of a used SRV target gives 409 srv_target_missing_address
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/zones/{zone}/records/{target_a_id}?confirm={target_a_id}"),
+            None,
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text);
+    assert_eq!(reply.body["code"], "srv_target_missing_address");
+
+    // Accepted cases:
+    // Case 7: an SRV whose target is below a delegation (NS at a child name) must be accepted
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("deleg.child.{zone}"),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": "ns1.external.org.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let deleg_child_ns_id = reply.body["id"].as_i64().unwrap();
+
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c7.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 srv.deleg.child.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Case 8: an SRV whose target is outside the zone must be accepted
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c8.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "10 60 5060 server.outside.net.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Case 9: an SRV whose target is . must be accepted
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c9.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "10 60 5060 .",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Case 10: deleting the NS of a delegation that an SRV target sits below,
+    // when the target then has an address in the zone, must be accepted
+    // First, create child2 delegation
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("child2.{zone}"),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": "ns2.external.org.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let child2_ns_id = reply.body["id"].as_i64().unwrap();
+
+    // Create an address record at srv.child2.zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("srv.child2.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.200",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Create SRV targeting srv.child2.zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.c10.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 srv.child2.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+
+    // Now delete the NS at child2.zone. The target srv.child2.zone has an A record, so it must be accepted!
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/zones/{zone}/records/{child2_ns_id}?confirm={child2_ns_id}"),
+            None,
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text);
+
+    // Case 11 (F2): updating a delegating NS record when an SRV target sits below it
+    // without an address must be accepted (delegation is provided by new record state).
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone}/records/{deleg_child_ns_id}"),
+            Some(json!({
+                "ttl": 7200,
+                "rdata": "ns2.external.org."
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+}
+
+/// T3 (MGMT-A-19, SEC-005): Oracle test comparing targeted SRV validation
+/// against Zone::validate_srv_targets over 500+ writes.
+#[tokio::test]
+#[ignore = "needs a running PostgreSQL database"]
+async fn t3_srv_target_validation_oracle() {
+    use rdns_server::auth::zone::{Zone, ZoneRecordError};
+    use rdns_server::protocol::name::DnsName;
+    use rdns_server::protocol::rdata::{RData, SoaData, SrvData};
+    use rdns_server::protocol::record::{RecordClass, RecordType, ResourceRecord};
+
+    #[derive(Clone, Debug)]
+    struct StoredRec {
+        id: i64,
+        name: String,
+        rtype: String,
+        rdata: String,
+        active: bool,
+    }
+
+    fn make_rr(name: &str, rtype: &str, rdata: &str) -> ResourceRecord {
+        let dname = DnsName::from_str(name).unwrap();
+        let (rec_type, rdata_obj) = match rtype {
+            "A" => (RecordType::A, RData::A(rdata.parse().unwrap())),
+            "AAAA" => (RecordType::AAAA, RData::AAAA(rdata.parse().unwrap())),
+            "CNAME" => (
+                RecordType::CNAME,
+                RData::CNAME(DnsName::from_str(rdata).unwrap()),
+            ),
+            "NS" => (RecordType::NS, RData::NS(DnsName::from_str(rdata).unwrap())),
+            "SRV" => {
+                let parts: Vec<&str> = rdata.split_whitespace().collect();
+                let priority: u16 = parts[0].parse().unwrap();
+                let weight: u16 = parts[1].parse().unwrap();
+                let port: u16 = parts[2].parse().unwrap();
+                let target = DnsName::from_str(parts[3]).unwrap();
+                (
+                    RecordType::SRV,
+                    RData::SRV(SrvData {
+                        priority,
+                        weight,
+                        port,
+                        target,
+                    }),
+                )
+            }
+            _ => panic!("unsupported type in test"),
+        };
+        ResourceRecord {
+            name: dname,
+            rtype: rec_type,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: rdata_obj,
+        }
+    }
+
+    fn validate_oracle(zone_name: &str, records: &[StoredRec]) -> Result<(), ZoneRecordError> {
+        let origin = DnsName::from_str(zone_name).unwrap();
+        let soa = SoaData {
+            mname: origin.clone(),
+            rname: origin.clone(),
+            serial: 1,
+            refresh: 3600,
+            retry: 900,
+            expire: 604800,
+            minimum: 300,
+        };
+        let mut z = Zone::new(origin, soa, 3600);
+        for r in records {
+            if r.active {
+                let rr = make_rr(&r.name, &r.rtype, &r.rdata);
+                let _ = z.add_record(rr);
+            }
+        }
+        z.validate_srv_targets()
+    }
+
+    struct SimpleRng {
+        state: u64,
+    }
+    impl SimpleRng {
+        fn new(seed: u64) -> Self {
+            Self { state: seed }
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.state = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+        fn gen_range(&mut self, max: usize) -> usize {
+            (self.next_u64() as usize) % max
+        }
+    }
+
+    let seed: u64 = 0x52565f54415247;
+    let mut rng = SimpleRng::new(seed);
+
+    let api = start().await;
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+
+    let zone = format!("{}.example.", unique("srvt3"));
+    api.create_zone(&zone).await;
+
+    // Add apex NS
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": zone.clone(),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": format!("ns1.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let apex_ns_id = reply.body["id"].as_i64().unwrap();
+
+    // Activate zone
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone}"),
+            Some(json!({ "active": true })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+
+    // Add child delegation NS
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("child.{zone}"),
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 3600,
+                "rdata": "ns2.example.org.",
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let child_ns_id = reply.body["id"].as_i64().unwrap();
+
+    // Add SRV under child delegation without address
+    let z_etag = api.zone(&zone).await.etag.unwrap();
+    let reply = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(json!({
+                "name": format!("_sip._tcp.child.{zone}"),
+                "rtype": "SRV",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("10 60 5060 srv.child.{zone}"),
+                "active": true
+            })),
+            Some(&z_etag),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text);
+    let child_srv_id = reply.body["id"].as_i64().unwrap();
+
+    // Disable triggers during T3 loop so background daemon does not reload 500 times
+    sqlx::query("ALTER TABLE records DISABLE TRIGGER records_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE zones DISABLE TRIGGER zones_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let names = [
+        format!("h1.{zone}"),
+        format!("child.{zone}"),
+        format!("srv.child.{zone}"),
+        format!("_sip._tcp.{zone}"),
+        format!("_web._tcp.{zone}"),
+        format!("noaddr.{zone}"),
+    ];
+
+    let templates = [
+        ("A", "192.0.2.1".to_string()),
+        ("A", "192.0.2.2".to_string()),
+        ("AAAA", "2001:db8::1".to_string()),
+        ("CNAME", "outside.example.net.".to_string()),
+        ("NS", "ns2.example.org.".to_string()),
+        ("SRV", format!("10 60 5060 h1.{zone}")),
+        ("SRV", format!("10 60 5060 srv.child.{zone}")),
+        ("SRV", "10 60 5060 outside.example.net.".to_string()),
+        ("SRV", "10 60 5060 .".to_string()),
+        ("SRV", format!("10 60 5060 noaddr.{zone}")),
+    ];
+
+    let mut records = vec![
+        StoredRec {
+            id: apex_ns_id,
+            name: zone.clone(),
+            rtype: "NS".to_string(),
+            rdata: format!("ns1.{zone}"),
+            active: true,
+        },
+        StoredRec {
+            id: child_ns_id,
+            name: format!("child.{zone}"),
+            rtype: "NS".to_string(),
+            rdata: "ns2.example.org.".to_string(),
+            active: true,
+        },
+        StoredRec {
+            id: child_srv_id,
+            name: format!("_sip._tcp.child.{zone}"),
+            rtype: "SRV".to_string(),
+            rdata: format!("10 60 5060 srv.child.{zone}"),
+            active: true,
+        },
+    ];
+
+    let steps = 550;
+    for step in 1..=steps {
+        let action = if records.len() < 3 {
+            0 // create
+        } else {
+            rng.gen_range(3) // 0: create, 1: update, 2: delete
+        };
+
+        match action {
+            0 => {
+                // Create
+                let name = &names[rng.gen_range(names.len())];
+                let (rtype, rdata) = &templates[rng.gen_range(templates.len())];
+                let active = rng.gen_range(10) < 8; // 80% active
+
+                let mut hypothetical = records.clone();
+                hypothetical.push(StoredRec {
+                    id: -1,
+                    name: name.clone(),
+                    rtype: rtype.to_string(),
+                    rdata: rdata.clone(),
+                    active,
+                });
+                let oracle_res = validate_oracle(&zone, &hypothetical);
+
+                let z_etag = api.zone(&zone).await.etag.unwrap();
+                let reply = api
+                    .call(
+                        Method::POST,
+                        &format!("/api/v1/zones/{zone}/records"),
+                        Some(json!({
+                            "name": name,
+                            "rtype": rtype,
+                            "rclass": "IN",
+                            "ttl": 300,
+                            "rdata": rdata,
+                            "active": active
+                        })),
+                        Some(&z_etag),
+                    )
+                    .await;
+
+                if reply.status.is_success() {
+                    assert!(
+                        oracle_res.is_ok(),
+                        "Mismatch at step {step} with seed {seed}: targeted accepted create, but oracle returned {:?}",
+                        oracle_res
+                    );
+                    let new_id = reply.body["id"].as_i64().unwrap();
+                    records.push(StoredRec {
+                        id: new_id,
+                        name: name.clone(),
+                        rtype: rtype.to_string(),
+                        rdata: rdata.clone(),
+                        active,
+                    });
+                } else if reply.status == StatusCode::CONFLICT {
+                    let code = reply.body["code"].as_str().unwrap_or("");
+                    if code == "srv_target_missing_address" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetMissingAddress),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected with srv_target_missing_address, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    } else if code == "srv_target_alias" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetAlias),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected with srv_target_alias, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    }
+                }
+            }
+            1 => {
+                // Update
+                // Pick a record (skip apex NS id)
+                let non_apex_indices: Vec<usize> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.id != apex_ns_id && r.id != child_srv_id)
+                    .map(|(i, _)| i)
+                    .collect();
+                if non_apex_indices.is_empty() {
+                    continue;
+                }
+
+                // Prioritize updating delegating NS records when present to exercise is_delegated_by_new
+                let deleg_ns_idx = non_apex_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| records[i].rtype == "NS" && records[i].active);
+                let idx = if let Some(dni) = deleg_ns_idx
+                    && rng.gen_range(4) == 0
+                {
+                    dni
+                } else {
+                    non_apex_indices[rng.gen_range(non_apex_indices.len())]
+                };
+                let target_rec = &records[idx];
+
+                // Mutate active flag, rdata, or ttl
+                let mut new_active = target_rec.active;
+                let mut new_rdata = target_rec.rdata.clone();
+                let update_kind = rng.gen_range(3);
+                let update_json = if update_kind == 0 {
+                    // Mutate active
+                    new_active = !target_rec.active;
+                    json!({ "active": new_active })
+                } else if update_kind == 1 && target_rec.rtype == "NS" {
+                    // Mutate NS RDATA (exercise is_delegated_by_new at child delegation points)
+                    new_rdata = if target_rec.rdata == "ns2.example.org." {
+                        "ns3.example.org.".to_string()
+                    } else {
+                        "ns2.example.org.".to_string()
+                    };
+                    json!({ "rdata": new_rdata })
+                } else if update_kind == 2 && target_rec.rtype == "NS" {
+                    // Mutate NS TTL (exercises delegating NS update with active=true)
+                    json!({ "ttl": 7200 })
+                } else {
+                    new_active = !target_rec.active;
+                    json!({ "active": new_active })
+                };
+
+                let mut hypothetical = records.clone();
+                hypothetical[idx].active = new_active;
+                hypothetical[idx].rdata = new_rdata.clone();
+                let oracle_res = validate_oracle(&zone, &hypothetical);
+
+                let z_etag = api.zone(&zone).await.etag.unwrap();
+                let reply = api
+                    .call(
+                        Method::PUT,
+                        &format!("/api/v1/zones/{zone}/records/{}", target_rec.id),
+                        Some(update_json),
+                        Some(&z_etag),
+                    )
+                    .await;
+
+                if reply.status.is_success() {
+                    assert!(
+                        oracle_res.is_ok(),
+                        "Mismatch at step {step} with seed {seed}: targeted accepted update, but oracle returned {:?}",
+                        oracle_res
+                    );
+                    records[idx].active = new_active;
+                    records[idx].rdata = new_rdata;
+                } else if reply.status == StatusCode::CONFLICT {
+                    let code = reply.body["code"].as_str().unwrap_or("");
+                    if code == "srv_target_missing_address" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetMissingAddress),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected update with srv_target_missing_address, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    } else if code == "srv_target_alias" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetAlias),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected update with srv_target_alias, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    }
+                }
+            }
+            2 => {
+                // Delete
+                let non_apex_indices: Vec<usize> = records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.id != apex_ns_id && r.id != child_srv_id)
+                    .map(|(i, _)| i)
+                    .collect();
+                if non_apex_indices.is_empty() {
+                    continue;
+                }
+                let idx = non_apex_indices[rng.gen_range(non_apex_indices.len())];
+                let target_id = records[idx].id;
+
+                let mut hypothetical = records.clone();
+                hypothetical.remove(idx);
+                let oracle_res = validate_oracle(&zone, &hypothetical);
+
+                let z_etag = api.zone(&zone).await.etag.unwrap();
+                let reply = api
+                    .call(
+                        Method::DELETE,
+                        &format!("/api/v1/zones/{zone}/records/{target_id}?confirm={target_id}"),
+                        None,
+                        Some(&z_etag),
+                    )
+                    .await;
+
+                if reply.status == StatusCode::NO_CONTENT {
+                    assert!(
+                        oracle_res.is_ok(),
+                        "Mismatch at step {step} with seed {seed}: targeted accepted delete, but oracle returned {:?}",
+                        oracle_res
+                    );
+                    records.remove(idx);
+                } else if reply.status == StatusCode::CONFLICT {
+                    let code = reply.body["code"].as_str().unwrap_or("");
+                    if code == "srv_target_missing_address" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetMissingAddress),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected delete with srv_target_missing_address, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    } else if code == "srv_target_alias" {
+                        assert_eq!(
+                            oracle_res,
+                            Err(ZoneRecordError::SrvTargetAlias),
+                            "Mismatch at step {step} with seed {seed}: targeted rejected delete with srv_target_alias, but oracle returned {:?}",
+                            oracle_res
+                        );
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    sqlx::query("ALTER TABLE records ENABLE TRIGGER records_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE zones ENABLE TRIGGER zones_change_trigger")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("audit"));
+    let zone_path = zone.trim_end_matches('.');
+
+    // Read-only principal can read zones and audit log, but cannot create a zone.
+    let ro_read = api
+        .client
+        .get(format!("{}/api/v1/zones", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_read.status(), StatusCode::OK);
+    assert!(ro_read.headers().get("x-request-id").is_some());
+
+    let ro_write = api
+        .client
+        .post(format!("{}/api/v1/zones", api.base))
+        .bearer_auth(RO_TOKEN)
+        .header("x-request-id", "audit-denied-1")
+        .json(&json!({
+            "name": zone,
+            "soa_mname": format!("ns1.{zone}"),
+            "soa_rname": format!("hostmaster.{zone}")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_write.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        ro_write.headers().get("x-request-id").unwrap(),
+        "audit-denied-1"
+    );
+
+    // Denied mutation by authenticated readonly principal is recorded with outcome = "denied".
+    let denied_res = api
+        .client
+        .get(format!(
+            "{}/api/v1/audit?actor=auditor-ro&action=auth.denied&limit=10",
+            api.base
+        ))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_res.status(), StatusCode::OK);
+    let denied_text = denied_res.text().await.unwrap();
+    assert!(!denied_text.contains(RO_TOKEN), "audit leaked RO_TOKEN");
+    assert!(!denied_text.contains(TOKEN), "audit leaked admin TOKEN");
+    let denied_page: Value = serde_json::from_str(&denied_text).unwrap();
+    let denied_event = denied_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["request_id"] == "audit-denied-1")
+        .unwrap_or_else(|| panic!("expected denied audit row for audit-denied-1: {denied_page}"));
+    assert_eq!(denied_event["outcome"], "denied");
+    assert_eq!(denied_event["actor"], "auditor-ro");
+    assert_eq!(denied_event["actor_role"], "readonly");
+    assert_eq!(denied_event["action"], "auth.denied");
+    assert!(denied_event["zone_revision"].is_null());
+
+    // Admin creates zone with an explicit X-Request-Id, adds apex NS, activates, then fails a stale write.
+    let created = api
+        .client
+        .post(format!("{}/api/v1/zones", api.base))
+        .bearer_auth(TOKEN)
+        .header("x-request-id", "audit-create-1")
+        .json(&json!({
+            "name": zone,
+            "soa_mname": format!("ns1.{zone}"),
+            "soa_rname": format!("hostmaster.{zone}")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(
+        created.headers().get("x-request-id").unwrap(),
+        "audit-create-1"
+    );
+    let etag1 = created
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let rec = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({
+                "name": zone,
+                "type": "NS",
+                "ttl": 300,
+                "rdata": format!("ns1.{zone}")
+            })),
+            Some(&etag1),
+        )
+        .await;
+    assert_eq!(rec.status, StatusCode::CREATED, "{}", rec.text);
+    let etag2 = rec.etag.unwrap();
+
+    // Failed write with stale ETag must NOT emit an audit event.
+    let stale = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_path}"),
+            Some(json!({ "active": true })),
+            Some(&etag1),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
+
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_path}"),
+            Some(json!({ "active": true })),
+            Some(&etag2),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+    let etag3 = activated.etag.unwrap();
+
+    // Add a TXT record containing sensitive RDATA; SEC-007 requires it never leaks into audit_events.
+    let txt_probe = "rdns-txt-rdata-must-stay-redacted";
+    let txt_rec = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({
+                "name": format!("probe.{zone}"),
+                "type": "TXT",
+                "ttl": 300,
+                "rdata": format!("\"{txt_probe}\"")
+            })),
+            Some(&etag3),
+        )
+        .await;
+    assert_eq!(txt_rec.status, StatusCode::CREATED, "{}", txt_rec.text);
+
+    // Read-only principal reads the audit trail with keyset pagination (limit=2).
+    let page1_res = api
+        .client
+        .get(format!("{}/api/v1/audit?zone={zone}&limit=2", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page1_res.status(), StatusCode::OK);
+    let page1_text = page1_res.text().await.unwrap();
+    assert!(
+        !page1_text.contains(txt_probe),
+        "SEC-007 violated: sensitive TXT RDATA leaked into audit response: {page1_text}"
+    );
+    assert!(!page1_text.contains(TOKEN), "audit leaked admin TOKEN");
+    assert!(!page1_text.contains(RO_TOKEN), "audit leaked RO_TOKEN");
+    let page1: Value = serde_json::from_str(&page1_text).unwrap();
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(
+        items1.len(),
+        2,
+        "expected 2 newest events on page 1: {page1}"
+    );
+    assert_eq!(items1[0]["action"], "record.create");
+    assert_eq!(items1[0]["outcome"], "committed");
+    assert_eq!(items1[0]["actor"], "primary-admin");
+    assert_eq!(items1[0]["actor_role"], "admin");
+    assert_eq!(items1[1]["action"], "zone.update");
+    assert_eq!(items1[1]["outcome"], "committed");
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor expected");
+
+    let page2_res = api
+        .client
+        .get(format!(
+            "{}/api/v1/audit?zone={zone}&limit=2&cursor={cursor}",
+            api.base
+        ))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page2_res.status(), StatusCode::OK);
+    let page2: Value = page2_res.json().await.unwrap();
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(
+        items2.len(),
+        2,
+        "expected 2 remaining events on page 2: {page2}"
+    );
+    assert_eq!(items2[0]["action"], "record.create");
+    assert_eq!(items2[0]["outcome"], "committed");
+    assert_eq!(items2[1]["action"], "zone.create");
+    assert_eq!(items2[1]["outcome"], "committed");
+    assert_eq!(items2[1]["request_id"], "audit-create-1");
+    assert!(page2["next_cursor"].is_null());
+
+    // Append-only guarantee: PostgreSQL trigger must reject UPDATE and DELETE on audit_events.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let audit_id = items2[1]["id"].as_i64().unwrap();
+    let upd_err = sqlx::query("UPDATE audit_events SET actor = 'tampered' WHERE id = $1")
+        .bind(audit_id)
+        .execute(&pool)
+        .await
+        .expect_err("UPDATE on audit_events must be rejected by append-only trigger");
+    assert!(
+        upd_err.to_string().contains("audit_events is append-only"),
+        "unexpected UPDATE error: {upd_err}"
+    );
+    let del_err = sqlx::query("DELETE FROM audit_events WHERE id = $1")
+        .bind(audit_id)
+        .execute(&pool)
+        .await
+        .expect_err("DELETE on audit_events must be rejected by append-only trigger");
+    assert!(
+        del_err.to_string().contains("audit_events is append-only"),
+        "unexpected DELETE error: {del_err}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn corrupted_zone_load_surfaces_load_state_error_and_recovers_without_leaking_credentials() {
+    let api = start().await;
+    let zone = format!("{}.test.", unique("ops003"));
+    let zone_path = zone.trim_end_matches('.');
+
+    // Create zone, add apex NS, and activate it so DatabaseBackend loads it into the catalog.
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}")
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let zone_id = created.body["id"].as_i64().unwrap();
+    let etag1 = created.etag.unwrap();
+
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({
+                "name": zone,
+                "type": "NS",
+                "ttl": 300,
+                "rdata": format!("ns1.{zone}")
+            })),
+            Some(&etag1),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    let etag2 = ns.etag.unwrap();
+
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_path}"),
+            Some(json!({ "active": true })),
+            Some(&etag2),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+
+    // Wait for initial successful catalog load to appear in load_state.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/zones/{zone_path}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(got.status, StatusCode::OK);
+        if got.body["load_state"]["last_loaded_at_unix_ms"]
+            .as_u64()
+            .is_some()
+            && got.body["load_state"]["last_error"].is_null()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial zone load_state: {}",
+            got.text
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Inject a corrupted record directly into PostgreSQL (bypassing API validation).
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url())
+        .await
+        .unwrap();
+    let bad_record_id: i64 = sqlx::query_scalar(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, $2, 'A', 'IN', 300, 'not-an-ipv4', true) RETURNING id",
+    )
+    .bind(zone_id)
+    .bind(format!("bad.{zone}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Poll until load_state.last_error and health.zone_sync.errored_zones surface the failure.
+    let db_url = database_url();
+    let db_password = db_url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('@').next())
+        .and_then(|creds| creds.split(':').nth(1))
+        .unwrap_or("");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/zones/{zone_path}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(got.status, StatusCode::OK);
+        if let Some(err_text) = got.body["load_state"]["last_error"].as_str() {
+            assert!(!err_text.is_empty());
+            if !db_password.is_empty() {
+                assert!(
+                    !got.text.contains(db_password),
+                    "zone load_state leaked DB credentials"
+                );
+            }
+            assert!(
+                got.body["load_state"]["last_error_at_unix_ms"]
+                    .as_u64()
+                    .is_some()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for load_state.last_error: {}",
+            got.text
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let health = api.call(Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert!(
+        health.body["zone_sync"]["errored_zones"].as_u64().unwrap() >= 1,
+        "expected errored_zones >= 1 in health: {}",
+        health.text
+    );
+    assert_eq!(health.body["rpz"]["status"], "ok");
+
+    // Repair the corrupted row and confirm load_state.last_error clears.
+    sqlx::query("DELETE FROM records WHERE id = $1")
+        .bind(bad_record_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/zones/{zone_path}"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(got.status, StatusCode::OK);
+        if got.body["load_state"]["last_error"].is_null() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for load_state recovery: {}",
+            got.text
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let recovered_health = api.call(Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(recovered_health.status, StatusCode::OK);
+    assert_eq!(recovered_health.body["zone_sync"]["errored_zones"], 0);
+}
+
+async fn start_with_dns_and_metrics() -> (Api, u16, u16) {
+    for _ in 0..5 {
+        let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let metrics_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        static NEXT_M: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rdns-ops004-{}-{}",
+            std::process::id(),
+            NEXT_M.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = format!(
+            r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "nobody"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = ["127.0.0.1:{dns_port}"]
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[api]
+enabled = true
+address = "127.0.0.1:{port}"
+token_env = "RDNS_TEST_API_TOKEN"
+operator_id = "primary-admin"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = true
+address = "127.0.0.1:{metrics_port}"
+
+[logging]
+level = "warn"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+            dir = dir.display()
+        );
+        std::fs::write(dir.join("rdns.toml"), config).unwrap();
+        let log = std::fs::File::create(dir.join("rdns.log")).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("-c")
+            .arg(dir.join("rdns.toml"))
+            .env("RDNS_DATABASE_URL", database_url())
+            .env("RDNS_TEST_API_TOKEN", TOKEN)
+            .env("RDNS_LOCK_PATH", dir.join("rdns.lock"))
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut api = Api {
+            child,
+            dir,
+            base: format!("http://127.0.0.1:{port}"),
+            client: Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && api.child.try_wait().unwrap().is_none() {
+            if let Ok(response) = api
+                .client
+                .get(format!("{}/api/v1/health", api.base))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                && response.status() == StatusCode::OK
+            {
+                return (api, dns_port, metrics_port);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    panic!("rdns with metrics did not start");
+}
+
+fn parse_prom_metric(body: &str, key: &str) -> f64 {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix(key)
+            && let Some(v) = rest.strip_prefix(' ')
+        {
+            return v
+                .trim()
+                .parse::<f64>()
+                .unwrap_or_else(|e| panic!("bad metric {key}={v:?}: {e}"));
+        }
+    }
+    panic!("metric {key} not found in Prometheus scrape:\n{body}");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn runtime_stats_reconcile_with_prometheus_metrics_over_interval_and_reset_on_restart() {
+    let (api1, dns_port1, metrics_port1) = start_with_dns_and_metrics().await;
+
+    // Seed an active authoritative zone and wait for catalog load.
+    let zone = format!("{}.test.", unique("ops004"));
+    let zone_path = zone.trim_end_matches('.');
+    let created = api1
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}")
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let etag1 = created.etag.unwrap();
+    let ns = api1
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({
+                "name": zone,
+                "type": "NS",
+                "ttl": 300,
+                "rdata": format!("ns1.{zone}")
+            })),
+            Some(&etag1),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    let etag2 = ns.etag.unwrap();
+    let a_rec = api1
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({
+                "name": format!("www.{zone}"),
+                "type": "A",
+                "ttl": 300,
+                "rdata": "192.0.2.44"
+            })),
+            Some(&etag2),
+        )
+        .await;
+    assert_eq!(a_rec.status, StatusCode::CREATED, "{}", a_rec.text);
+    let etag3 = a_rec.etag.unwrap();
+    let active = api1
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_path}"),
+            Some(json!({ "active": true })),
+            Some(&etag3),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.text);
+
+    // Wait until UDP serves www.{zone} A.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (answers, rcode, aa) = dns_answers(dns_port1, &format!("www.{zone}"), 1);
+        if rcode == 0 && aa && !answers.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "zone did not load on UDP");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Send a fixed burst of 5 UDP queries over the test interval.
+    for _ in 0..5 {
+        let (_answers, rcode, aa) = dns_answers(dns_port1, &format!("www.{zone}"), 1);
+        assert_eq!(rcode, 0);
+        assert!(aa);
+    }
+
+    // Reconcile GET /api/v1/runtime/stats against HTTP GET /metrics.
+    let stats1 = api1
+        .call(Method::GET, "/api/v1/runtime/stats", None, None)
+        .await;
+    assert_eq!(stats1.status, StatusCode::OK);
+    let prom1 = api1
+        .client
+        .get(format!("http://127.0.0.1:{metrics_port1}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stats1.body["cache"]["entries"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_entries")
+    );
+    assert_eq!(
+        stats1.body["cache"]["max_entries"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_max_entries")
+    );
+    assert_eq!(
+        stats1.body["cache"]["estimated_bytes"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_estimated_bytes")
+    );
+    assert_eq!(
+        stats1.body["cache"]["max_estimated_bytes"]
+            .as_u64()
+            .unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_max_estimated_bytes")
+    );
+    assert_eq!(
+        stats1.body["cache"]["hits"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_hits_total")
+    );
+    assert_eq!(
+        stats1.body["cache"]["misses"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_misses_total")
+    );
+    assert_eq!(
+        stats1.body["cache"]["insertions"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_insertions_total")
+    );
+    assert_eq!(
+        stats1.body["cache"]["rejected_admissions"]
+            .as_u64()
+            .unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_admission_rejections_total")
+    );
+    assert_eq!(
+        stats1.body["cache"]["evictions"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_cache_evictions_total")
+    );
+    assert_eq!(
+        stats1.body["udp"]["inflight_rejections"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_udp_inflight_rejections_total")
+    );
+    assert_eq!(
+        stats1.body["udp"]["resolution_timeouts"].as_u64().unwrap() as f64,
+        parse_prom_metric(&prom1, "rdns_udp_resolution_timeouts_total")
+    );
+    let boot_id_1 = stats1.body["boot_id"].as_str().unwrap().to_string();
+    let started_1 = stats1.body["started_at_unix_ms"].as_u64().unwrap();
+    let prom_start_1 = parse_prom_metric(&prom1, "rdns_process_start_time_seconds");
+    assert!(
+        ((started_1 as f64 / 1000.0) - prom_start_1).abs() < 0.01,
+        "started_at_unix_ms ({started_1}) does not reconcile with rdns_process_start_time_seconds ({prom_start_1})"
+    );
+    assert!(
+        parse_prom_metric(
+            &prom1,
+            "rdns_queries_total{transport=\"udp\",rcode=\"NOERROR\"}"
+        ) >= 6.0
+    );
+
+    // Restart rDNS process and confirm boot_id changes, start time advances, and counters reset to 0.
+    drop(api1);
+    let (api2, _dns_port2, metrics_port2) = start_with_dns_and_metrics().await;
+    let stats2 = api2
+        .call(Method::GET, "/api/v1/runtime/stats", None, None)
+        .await;
+    assert_eq!(stats2.status, StatusCode::OK);
+    let prom2 = api2
+        .client
+        .get(format!("http://127.0.0.1:{metrics_port2}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let boot_id_2 = stats2.body["boot_id"].as_str().unwrap().to_string();
+    let started_2 = stats2.body["started_at_unix_ms"].as_u64().unwrap();
+    assert_ne!(boot_id_1, boot_id_2, "restart must produce a fresh boot_id");
+    assert!(
+        started_2 >= started_1,
+        "restarted process start timestamp must not go backwards"
+    );
+    assert_eq!(
+        parse_prom_metric(
+            &prom2,
+            "rdns_queries_total{transport=\"udp\",rcode=\"NOERROR\"}"
+        ),
+        0.0,
+        "counters must reset to 0 on process restart"
+    );
+}

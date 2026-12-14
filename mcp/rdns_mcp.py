@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""MCP stdio client for the rDNS management REST API (stdlib only)."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API_URL = os.environ.get("RDNS_API_URL", "http://127.0.0.1:8080").rstrip("/")
+TOKEN = os.environ.get("RDNS_API_TOKEN", "")
+ZONE_ETAGS: dict[str, str] = {}
+
+
+class TransportRefused(RuntimeError):
+    """The adapter will not send the bearer token on this request (SEC-003)."""
+
+
+def is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_api_url(url: str) -> bool:
+    """SEC-003, client side: the token goes over HTTPS, or over plain HTTP
+    only to a loopback address unless RDNS_ALLOW_PLAIN_HTTP=1 records that
+    the network is trusted. Returns whether the URL is plain HTTP. Raises
+    TransportRefused before any connection is made."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if scheme not in {"http", "https"} or not host:
+        raise TransportRefused("RDNS_API_URL must be an http:// or https:// URL with a host")
+    if scheme == "https":
+        return False
+    if not is_loopback_host(host) and os.environ.get("RDNS_ALLOW_PLAIN_HTTP") != "1":
+        raise TransportRefused(
+            f"refusing to send the API token over plain HTTP to {host}: use https://, "
+            "a loopback address, or set RDNS_ALLOW_PLAIN_HTTP=1 for a trusted network"
+        )
+    return True
+
+
+class RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib copies every request header, the bearer
+    token included, into the request to the redirect target, whatever its
+    host, port or scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise TransportRefused(
+            f"API answered HTTP {code} with a redirect; the adapter does not follow redirects, "
+            "so the token was not sent to the new location. Set RDNS_API_URL to the API address itself."
+        )
+
+
+# A plain-HTTP URL (loopback, or an opted-in trusted network) is used
+# directly: an HTTP proxy from the environment would receive the token in
+# clear. HTTPS keeps the environment's proxy settings, which tunnel TLS.
+HTTPS_OPENER = urllib.request.build_opener(RefuseRedirects)
+PLAIN_HTTP_OPENER = urllib.request.build_opener(RefuseRedirects, urllib.request.ProxyHandler({}))
+
+
+def schema(properties: dict, required: list[str] | None = None) -> dict:
+    return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
+
+
+STRING = {"type": "string"}
+INTEGER = {"type": "integer", "minimum": 0}
+BOOLEAN = {"type": "boolean"}
+# One page of a collection: the result carries next_cursor, null on the last page.
+PAGE = {
+    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "cursor": STRING,
+    "q": STRING,
+    "active": BOOLEAN,
+}
+# The API's sort values (docs/api.md, Pagination); a leading "-" reverses the order.
+ZONE_SORTS = ["name", "-name", "active", "-active"]
+RECORD_SORTS = ["name", "-name", "type", "-type", "ttl", "-ttl", "active", "-active"]
+
+TOOLS = [
+    {"name": "dns_capabilities", "description": "Read the effective server mode and independently reported listener/upstream transport support, including unsupported protocols.", "inputSchema": schema({})},
+    {"name": "dns_api_health", "description": "Check whether the rDNS management API and PostgreSQL are reachable.", "inputSchema": schema({})},
+    {"name": "dns_runtime_stats", "description": "Read a versioned point-in-time snapshot of bounded cache and UDP listener counters. Counters are process-lifetime values; fields are not an atomic cross-subsystem transaction.", "inputSchema": schema({})},
+    {"name": "dns_list_audit_events", "description": "List one page of append-only management audit events in reverse chronological order: {items, next_cursor}. Pass next_cursor back as cursor to page older events. limit is 1-1000 (default 100); zone, actor and action filter exact matches.", "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 1000}, "cursor": STRING, "zone": STRING, "actor": STRING, "action": STRING})},
+    {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
+    {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
+    {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
+    {"name": "dns_validate_import", "description": "Validate a canonical JSON zone export without side effects and return its complete diff, conflicts, warnings, base ETag, and reviewed plan hash. Modes: create or replace.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}}, ["document", "mode"])},
+    {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan hash; replace also requires the preview base ETag. Create uses If-None-Match semantics.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "if_match": STRING}, ["document", "mode", "plan_hash"])},
+    {"name": "dns_create_zone", "description": "Create an authoritative zone. SOA fields use DNS dotted names.", "inputSchema": schema({"name": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER}, ["name", "soa_mname", "soa_rname"])},
+    {"name": "dns_update_zone", "description": "Update SOA settings or activate/deactivate a zone. Requires the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "if_match": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER, "active": BOOLEAN}, ["name", "if_match"])},
+    {"name": "dns_delete_zone", "description": "Delete a zone and all its records. Requires exact-name confirmation (verified by the server) and the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "confirm_name": STRING, "if_match": STRING}, ["name", "confirm_name", "if_match"])},
+    {"name": "dns_list_records", "description": "List one page of a zone's records: {items, next_cursor, etag}. sort is name (name, type, rdata, id; the default), type (type, name, rdata, id), ttl (ttl, name, type, rdata, id) or active (active, name, type, rdata, id, inactive first); a leading - reverses every key. Text compares bytewise. Pass next_cursor back as cursor, with the same sort and filters, until it is null; if the zone changes between pages the call fails with HTTP 412 and the listing must start again. limit is 1-1000 (default 100); q is a case-insensitive substring of name, type, class or rdata; rtype, rclass and active match exactly.", "inputSchema": schema({"zone": STRING, **PAGE, "rtype": STRING, "rclass": STRING, "sort": {"type": "string", "enum": RECORD_SORTS}}, ["zone"])},
+    {"name": "dns_get_record", "description": "Get one record by ID from a zone.", "inputSchema": schema({"zone": STRING, "id": INTEGER}, ["zone", "id"])},
+    {"name": "dns_create_record", "description": "Create an active or inactive record in a zone (active defaults to true) using the current etag from dns_get_zone or dns_list_records. RDATA uses DNS master-file presentation syntax; unknown types use RFC 3597. NS, CNAME, PTR, MX and SRV targets must be fully qualified with a trailing dot. SVCB and HTTPS use priority, target, then space-separated SvcParams; the target may be a fully qualified name or dot.", "inputSchema": schema({"zone": STRING, "if_match": STRING, "name": STRING, "rtype": STRING, "rclass": STRING, "ttl": INTEGER, "rdata": STRING, "active": BOOLEAN}, ["zone", "if_match", "name", "rtype", "rdata"])},
+    {"name": "dns_update_record", "description": "Update a record by id using the current etag from dns_get_zone or dns_list_records. RDATA uses DNS master-file presentation syntax; unknown types use RFC 3597. SVCB and HTTPS use priority, target, then space-separated SvcParams; the target may be a fully qualified name or dot.", "inputSchema": schema({"zone": STRING, "id": INTEGER, "if_match": STRING, "name": STRING, "rtype": STRING, "rclass": STRING, "ttl": INTEGER, "rdata": STRING, "active": BOOLEAN}, ["zone", "id", "if_match"])},
+    {"name": "dns_delete_record", "description": "Delete a record using the current etag. Requires confirm_id to equal id (verified by the server).", "inputSchema": schema({"zone": STRING, "id": INTEGER, "confirm_id": INTEGER, "if_match": STRING}, ["zone", "id", "confirm_id", "if_match"])},
+]
+LATEST_PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", LATEST_PROTOCOL_VERSION}
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo"
+
+
+def segment(value: str) -> str:
+    return urllib.parse.quote(value.rstrip("."), safe="-._~")
+
+
+class ApiCallError(RuntimeError):
+    """A failed API call (MGMT-025): the HTTP status, the server's message,
+    and the stable code, field and request ID the error body carries. The
+    text names all of them, so a tool error can be matched to the server log
+    by its request ID."""
+
+    def __init__(self, status: int, body: bytes, header_request_id: str | None = None):
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+        parsed = parsed if isinstance(parsed, dict) else {}
+
+        def text(key: str) -> str | None:
+            value = parsed.get(key)
+            return value if isinstance(value, str) and value else None
+
+        self.status = status
+        self.message = text("error") or "request failed"
+        self.code = text("code")
+        self.field = text("field")
+        self.request_id = text("request_id") or header_request_id
+        details = [
+            f"{name}: {value}"
+            for name, value in (("code", self.code), ("field", self.field), ("request_id", self.request_id))
+            if value
+        ]
+        suffix = f" ({', '.join(details)})" if details else ""
+        super().__init__(f"API HTTP {status}: {self.message}{suffix}")
+
+
+def api(method: str, path: str, data: dict | None = None, headers: dict | None = None):
+    if not TOKEN:
+        raise RuntimeError("RDNS_API_TOKEN is not set")
+    opener = PLAIN_HTTP_OPENER if check_api_url(API_URL) else HTTPS_OPENER
+    body = None if data is None else json.dumps(data).encode()
+    request = urllib.request.Request(
+        API_URL + path,
+        data=body,
+        method=method,
+        headers={"Authorization": "Bearer " + TOKEN, "Accept": "application/json", "Content-Type": "application/json", **(headers or {})},
+    )
+    try:
+        with opener.open(request, timeout=20) as response:
+            raw = response.read()
+            result = None if not raw else json.loads(raw)
+            etag = response.headers.get("ETag")
+        if path.startswith("/api/v1/zones/"):
+            zone_path = path[len("/api/v1"):].split("/records", 1)[0].split("/export", 1)[0]
+            if etag:
+                ZONE_ETAGS[zone_path] = etag
+        if method == "POST" and path == "/api/v1/zones" and isinstance(result, dict):
+            zone_path = "/zones/" + result["name"].rstrip(".")
+            if etag:
+                ZONE_ETAGS[zone_path] = etag
+        if method == "GET" and path.split("?", 1)[0] == "/api/v1/zones" and isinstance(result, dict):
+            for zone_data in result.get("items", []):
+                ZONE_ETAGS[f"/zones/{zone_data['name'].rstrip('.')}"] = zone_data["etag"]
+                zone_data["etag"] = ZONE_ETAGS[f"/zones/{zone_data['name'].rstrip('.')}"]
+        if etag and isinstance(result, dict) and not path.endswith("/export") and path != "/api/v1/imports":
+            result["etag"] = etag
+        if result is None and etag:
+            result = {"etag": etag}
+        return result
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read()
+        except Exception:
+            body = b""
+        raise ApiCallError(error.code, body, error.headers.get("X-Request-Id") if error.headers else None) from None
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"API unavailable: {error.reason}") from None
+
+
+TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+# The JSON Schema types the tool schemas declare, mapped to the Python type
+# json.loads produces for each. bool is an int subclass, so "integer"
+# excludes it explicitly.
+JSON_TYPES = {"string": str, "integer": int, "boolean": bool, "object": dict}
+
+
+def validate_arguments(name: str, args) -> None:
+    """Enforce a tool's declared inputSchema before any request is built, so an
+    argument is rejected, never dropped or coerced (MGMT-023). Understands the
+    keywords the schemas use: type, minimum, maximum, enum, required and
+    additionalProperties."""
+    tool_schema = TOOL_SCHEMAS.get(name)
+    if tool_schema is None:
+        raise ValueError(f"unknown tool: {name}")
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be a JSON object")
+    properties = tool_schema["properties"]
+    if tool_schema.get("additionalProperties") is False:
+        unknown = sorted(set(args) - set(properties))
+        if unknown:
+            raise ValueError(f"unknown arguments: {', '.join(unknown)}")
+    missing = [key for key in tool_schema["required"] if key not in args]
+    if missing:
+        raise ValueError(f"missing required arguments: {', '.join(missing)}")
+    for key, value in args.items():
+        rule = properties.get(key)
+        if rule is None:
+            continue
+        expected = rule["type"]
+        if not isinstance(value, JSON_TYPES[expected]) or (expected == "integer" and isinstance(value, bool)):
+            raise ValueError(f"{key} must be of type {expected}")
+        if "minimum" in rule and value < rule["minimum"]:
+            raise ValueError(f"{key} must be at least {rule['minimum']}")
+        if "maximum" in rule and value > rule["maximum"]:
+            raise ValueError(f"{key} must be at most {rule['maximum']}")
+        if "enum" in rule and value not in rule["enum"]:
+            raise ValueError(f"{key} must be one of: {', '.join(rule['enum'])}")
+
+
+def list_query(args: dict, extra: dict[str, str]) -> str:
+    """Query string for one collection page, built from arguments that
+    validate_arguments has already checked against the tool schema."""
+    names = {"limit": "limit", "cursor": "cursor", "q": "q", "active": "active", "sort": "sort", **extra}
+    params = {}
+    for arg, param in names.items():
+        value = args.get(arg)
+        if value is not None:
+            params[param] = str(value).lower() if isinstance(value, bool) else str(value)
+    return "?" + urllib.parse.urlencode(params) if params else ""
+
+
+def call_tool(name: str, args: dict):
+    validate_arguments(name, args)
+    zone = segment(args.get("zone", args.get("name", "")))
+    if name == "dns_capabilities":
+        return api("GET", "/api/v1/capabilities")
+    if name == "dns_api_health":
+        return api("GET", "/api/v1/health")
+    if name == "dns_runtime_stats":
+        return api("GET", "/api/v1/runtime/stats")
+    if name == "dns_list_audit_events":
+        params = {}
+        for key in ("limit", "cursor", "zone", "actor", "action"):
+            value = args.get(key)
+            if value is not None:
+                params[key] = str(value)
+        query = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return api("GET", "/api/v1/audit" + query)
+    if name == "dns_list_zones":
+        return api("GET", "/api/v1/zones" + list_query(args, {}))
+    if name == "dns_get_zone":
+        return api("GET", f"/api/v1/zones/{zone}")
+    if name == "dns_export_zone":
+        return api("GET", f"/api/v1/zones/{zone}/export")
+    if name == "dns_validate_import":
+        query = urllib.parse.urlencode({"mode": args["mode"]})
+        return api("POST", f"/api/v1/imports/validate?{query}", args["document"])
+    if name == "dns_start_import":
+        mode = args["mode"]
+        if not args["plan_hash"].startswith("sha256:"):
+            raise ValueError("plan_hash from dns_validate_import is required")
+        headers = {"X-Import-Plan": args["plan_hash"]}
+        if mode == "create":
+            headers["If-None-Match"] = "*"
+        else:
+            if not args.get("if_match"):
+                raise ValueError("if_match from the reviewed preview is required for replace mode")
+            headers["If-Match"] = args["if_match"]
+        return api("POST", f"/api/v1/imports?{urllib.parse.urlencode({'mode': mode})}", args["document"], headers)
+    if name == "dns_create_zone":
+        data = {key: value for key, value in args.items() if key != "name"}
+        data["name"] = args["name"]
+        return api("POST", "/api/v1/zones", data)
+    if name == "dns_update_zone":
+        if not any(key not in {"name", "if_match"} for key in args):
+            raise ValueError("provide at least one zone field to update")
+        return api("PATCH", f"/api/v1/zones/{zone}", {key: value for key, value in args.items() if key not in {"name", "if_match"}}, {"If-Match": args["if_match"]})
+    if name == "dns_delete_zone":
+        if args.get("confirm_name") != args.get("name"):
+            raise ValueError("confirm_name must exactly match name")
+        query = urllib.parse.urlencode({"confirm": args["confirm_name"]})
+        return api("DELETE", f"/api/v1/zones/{zone}?{query}", headers={"If-Match": args["if_match"]})
+    if name == "dns_list_records":
+        return api("GET", f"/api/v1/zones/{zone}/records" + list_query(args, {"rtype": "type", "rclass": "class"}))
+    if name == "dns_get_record":
+        return api("GET", f"/api/v1/zones/{zone}/records/{int(args['id'])}")
+    if name == "dns_create_record":
+        data = {key: value for key, value in args.items() if key not in {"zone", "if_match"}}
+        return api("POST", f"/api/v1/zones/{zone}/records", data, {"If-Match": args["if_match"]})
+    if name == "dns_update_record":
+        if not any(key not in {"zone", "id"} for key in args):
+            raise ValueError("provide at least one record field to update")
+        rid = int(args["id"])
+        return api("PUT", f"/api/v1/zones/{zone}/records/{rid}", {key: value for key, value in args.items() if key not in {"zone", "id", "if_match"}}, {"If-Match": args["if_match"]})
+    if name == "dns_delete_record":
+        if args.get("confirm_id") != args.get("id"):
+            raise ValueError("confirm_id must equal id")
+        query = urllib.parse.urlencode({"confirm": str(args["confirm_id"])})
+        return api("DELETE", f"/api/v1/zones/{zone}/records/{int(args['id'])}?{query}", headers={"If-Match": args["if_match"]})
+    raise ValueError(f"unknown tool: {name}")
+
+
+def reply(request_id, result=None, error=None):
+    response = {"jsonrpc": "2.0", "id": request_id}
+    response["error" if error else "result"] = error if error else result
+    sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def handle(message: dict):
+    method = message.get("method")
+    request_id = message.get("id")
+    params = message.get("params") or {}
+    if method == "notifications/initialized" or method == "notifications/cancelled":
+        return
+    request_meta = params.get("_meta") or {}
+    if method == "server/discover":
+        reply(request_id, {
+            "resultType": "complete",
+            "supportedVersions": sorted([*SUPPORTED_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION]),
+            "capabilities": {"tools": {}},
+            "ttlMs": 0,
+            "cacheScope": "private",
+            "_meta": {SERVER_INFO_META_KEY: {"name": "rdns-management", "version": "1.0.0"}},
+        })
+        return
+    modern_request = request_meta.get("io.modelcontextprotocol/protocolVersion") == MODERN_PROTOCOL_VERSION
+    if modern_request and method in {"initialize", "ping"}:
+        reply(request_id, error={"code": -32601, "message": f"Method not found: {method}"})
+        return
+    if method == "initialize":
+        requested_version = params.get("protocolVersion")
+        negotiated_version = requested_version if requested_version in SUPPORTED_PROTOCOL_VERSIONS else LATEST_PROTOCOL_VERSION
+        reply(request_id, {"protocolVersion": negotiated_version, "capabilities": {"tools": {}}, "serverInfo": {"name": "rdns-management", "version": "1.0.0"}})
+    elif method == "ping":
+        reply(request_id, {})
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+        if modern_request:
+            result.update({"resultType": "complete", "ttlMs": 0, "cacheScope": "private", "_meta": {SERVER_INFO_META_KEY: {"name": "rdns-management", "version": "1.0.0"}}})
+        reply(request_id, result)
+    elif method == "tools/call":
+        try:
+            result = call_tool(params.get("name", ""), params.get("arguments") or {})
+            text = "Request completed" if result is None else json.dumps(result, indent=2)
+            result = {"content": [{"type": "text", "text": text}], "isError": False}
+            if modern_request:
+                result.update({"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: {"name": "rdns-management", "version": "1.0.0"}}})
+            reply(request_id, result)
+        except Exception as error:
+            result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
+            if modern_request:
+                result.update({"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: {"name": "rdns-management", "version": "1.0.0"}}})
+            reply(request_id, result)
+    elif request_id is not None:
+        reply(request_id, error={"code": -32601, "message": f"Method not found: {method}"})
+
+
+def main():
+    if not TOKEN:
+        sys.stderr.write("rdns-mcp: RDNS_API_TOKEN is required\n")
+        return 2
+    try:
+        check_api_url(API_URL)
+    except TransportRefused as error:
+        sys.stderr.write(f"rdns-mcp: {error}\n")
+        return 2
+    for line in sys.stdin:
+        try:
+            handle(json.loads(line))
+        except Exception as error:
+            sys.stderr.write(f"rdns-mcp: invalid message: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

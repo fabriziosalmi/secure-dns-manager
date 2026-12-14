@@ -1,0 +1,6 @@
+$ORIGIN bench.example.com.
+$TTL 60
+@ IN SOA ns.bench.example.com. hostmaster.bench.example.com. 1 3600 600 86400 60
+@ IN NS ns.bench.example.com.
+ns IN A 192.0.2.53
+* IN A 192.0.2.80

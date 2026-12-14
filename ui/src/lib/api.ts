@@ -1,0 +1,252 @@
+import { ApiError, UiError } from './errors';
+import { getToken, setToken } from './session';
+import { markSessionExpired } from './sessionState';
+
+export interface Zone {
+  id: number;
+  name: string;
+  soa_mname: string;
+  soa_rname: string;
+  soa_serial: number;
+  soa_refresh: number;
+  soa_retry: number;
+  soa_expire: number;
+  soa_minimum: number;
+  soa_ttl: number;
+  active: boolean;
+  revision: number;
+  etag: string;
+}
+export interface DnsRecord {
+  id: number;
+  zone_id: number;
+  name: string;
+  rtype: string;
+  rclass: string;
+  ttl: number;
+  rdata: string;
+  active: boolean;
+}
+
+/**
+ * GET /api/v1/health (src/api/health.rs). The server answers 200 with every
+ * component "ok", or 503 with the same shape and the degraded component
+ * "unavailable". Older servers may omit `listeners`.
+ */
+export interface RpzHealthSnapshot {
+  status: string;
+  last_reload_ok_at_unix_ms?: number;
+  last_reload_error?: string;
+  last_reload_error_at_unix_ms?: number;
+}
+export interface ApiHealth {
+  status: string;
+  process: string;
+  database: string;
+  listeners?: string;
+  rpz?: RpzHealthSnapshot;
+  /** Persistent operator warnings, such as explicitly open recursion (REC-009). */
+  warnings: string[];
+}
+export interface AuditEvent {
+  id: number;
+  occurred_at: string;
+  request_id: string;
+  actor: string;
+  actor_role: string;
+  action: string;
+  outcome: 'committed' | 'denied' | string;
+  resource_type: string;
+  resource_name: string;
+  zone_name: string;
+  zone_revision: number | null;
+  detail: Record<string, unknown>;
+}
+/** One read of the health endpoint: its body and the HTTP status it came with. */
+export interface HealthReading { health: ApiHealth; httpStatus: number }
+export interface TransportDirectionCapability {
+  implementation: 'implemented' | 'partially_supported' | 'unsupported';
+  state: 'enabled' | 'disabled';
+  addresses?: string[];
+}
+export interface ApiCapabilities {
+  schema_version: number;
+  server_version: string;
+  api_schema_version: string;
+  mode: 'resolver' | 'authoritative' | 'both';
+  transports: Record<string, {
+    listener: TransportDirectionCapability;
+    upstream: TransportDirectionCapability;
+    limits?: Record<string, number>;
+  }>;
+}
+export interface RuntimeStats {
+  schema_version: number;
+  boot_id?: string;
+  started_at_unix_ms?: number;
+  sampled_at_unix_ms: number;
+  cache: {
+    entries: number;
+    max_entries: number;
+    estimated_bytes: number;
+    max_estimated_bytes: number;
+    hits: number;
+    misses: number;
+    insertions: number;
+    rejected_admissions: number;
+    evictions: number;
+  };
+  udp: {
+    inflight_rejections: number;
+    resolution_timeouts: number;
+    inflight_limit: number;
+  };
+}
+
+/** One page of a collection; `next_cursor` is null on the last page (API-002). */
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+const API_ROOT = `${(import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''}/api/v1`;
+export { ApiError };
+export { getToken, setToken } from './session';
+
+/** A response body together with the zone ETag the same response carried, if any. */
+export interface ApiResult<T> { data: T; etag: string | null }
+
+/**
+ * fetch, with a network failure (no response at all) turned into an
+ * ApiError with the client code `network_unavailable`, so the UI can say so
+ * in its own language instead of showing the browser's message.
+ */
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    throw new ApiError(error instanceof Error ? error.message : String(error), 0, undefined, undefined, { code: 'network_unavailable' });
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return (await apiWithEtag<T>(path, init)).data;
+}
+
+/**
+ * The If-Match header that pins a write to one version of its zone (MGMT-024):
+ * the ETag that came with the data the operator was shown in the dialog or
+ * confirmation that sends the write. Without one the header is left out, and
+ * the server answers 428; it is never filled in from another response.
+ */
+export const ifMatch = (etag: string | null | undefined): HeadersInit | undefined => etag ? { 'If-Match': etag } : undefined;
+
+/**
+ * Like `api`, but also returns the response ETag, so a caller can pin a later
+ * write to exactly the version it showed. A request carries only the headers
+ * its caller passed: no write is given an If-Match the caller did not choose,
+ * so a write is never re-based on a newer version that some other read of the
+ * same zone happened to return (`ifMatch`).
+ */
+export async function apiWithEtag<T>(path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
+  const headers = new Headers(init.headers);
+  const token = getToken();
+  headers.set('Accept', 'application/json');
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body !== undefined) headers.set('Content-Type', 'application/json');
+  const response = await send(`${API_ROOT}${path}`, { ...init, headers, credentials: 'same-origin' });
+  if (response.status === 401) {
+    // The token is no longer accepted. The session is marked expired, not torn
+    // down here: an open dialog keeps its draft and offers to sign in again.
+    setToken('');
+    markSessionExpired();
+    window.dispatchEvent(new Event('rdns-auth-invalid'));
+  }
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    let field: string | undefined;
+    let body: unknown;
+    try {
+      body = await response.json();
+      const parsed = body as { error?: string; field?: string } | null;
+      message = parsed?.error ?? message;
+      field = parsed?.field;
+    } catch { /* use status fallback */ }
+    throw new ApiError(message, response.status, field, body, { requestId: response.headers.get('X-Request-Id') });
+  }
+  const etag = response.headers.get('ETag');
+  if (response.status === 204) return { data: undefined as T, etag };
+  return { data: await response.json() as T, etag };
+}
+
+/**
+ * Checks a health body and keeps every field the server sent, warnings
+ * included. A body that is not a health payload throws, so a malformed answer
+ * is never shown as a reading.
+ */
+export function parseHealth(value: unknown): ApiHealth {
+  const body = value as Partial<Record<keyof ApiHealth, unknown>> | null;
+  if (!body || typeof body !== 'object'
+    || typeof body.status !== 'string' || typeof body.process !== 'string' || typeof body.database !== 'string') {
+    throw new UiError('errHealthPayload', 'The health response is not a health payload');
+  }
+  if (body.listeners !== undefined && typeof body.listeners !== 'string') {
+    throw new Error('The health response has a malformed listeners field');
+  }
+  if (body.warnings !== undefined && !(Array.isArray(body.warnings) && body.warnings.every(item => typeof item === 'string'))) {
+    throw new UiError('errHealthPayload', 'The health response has malformed warnings');
+  }
+  const rpzRaw = body.rpz as Partial<RpzHealthSnapshot> | undefined;
+  const rpz = rpzRaw && typeof rpzRaw === 'object' && typeof rpzRaw.status === 'string'
+    ? {
+      status: rpzRaw.status,
+      ...(typeof rpzRaw.last_reload_ok_at_unix_ms === 'number' ? { last_reload_ok_at_unix_ms: rpzRaw.last_reload_ok_at_unix_ms } : {}),
+      ...(typeof rpzRaw.last_reload_error === 'string' ? { last_reload_error: rpzRaw.last_reload_error } : {}),
+      ...(typeof rpzRaw.last_reload_error_at_unix_ms === 'number' ? { last_reload_error_at_unix_ms: rpzRaw.last_reload_error_at_unix_ms } : {}),
+    }
+    : undefined;
+  return {
+    status: body.status,
+    process: body.process,
+    database: body.database,
+    ...(body.listeners !== undefined ? { listeners: body.listeners } : {}),
+    ...(rpz !== undefined ? { rpz } : {}),
+    warnings: [...(body.warnings ?? [])] as string[],
+  };
+}
+
+/**
+ * Reads GET /health. A 503 that carries the per-component body is a reading
+ * (the process answers, the database does not), not a failure: it resolves
+ * with httpStatus 503. Anything else that is not 200 still throws.
+ */
+export async function readHealth(): Promise<HealthReading> {
+  try {
+    return { health: parseHealth(await api<unknown>('/health')), httpStatus: 200 };
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 503 && error.body !== undefined) {
+      return { health: parseHealth(error.body), httpStatus: 503 };
+    }
+    throw error;
+  }
+}
+
+/** The server rejected the token: the session expired (lib/sessionState). */
+export const isSessionExpiredError = (error: unknown) => error instanceof ApiError && error.status === 401;
+
+export const zonePath = (name: string) => `/zones/${encodeURIComponent(name.replace(/\.$/, ''))}`;
+export const recordsPath = (name: string) => `${zonePath(name)}/records`;
+
+export async function verifyToken(token: string): Promise<void> {
+  const response = await send(`${API_ROOT}/zones`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    let body: unknown;
+    try {
+      body = await response.json();
+      message = (body as { error?: string } | null)?.error ?? message;
+    } catch { /* status fallback */ }
+    throw new ApiError(message, response.status, undefined, body, { requestId: response.headers.get('X-Request-Id') });
+  }
+}

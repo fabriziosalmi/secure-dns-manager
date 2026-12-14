@@ -1,0 +1,141 @@
+# rDNS Configuration
+# Copy this file to /etc/rdns/rdns.toml and adjust as needed.
+
+[server]
+# "resolver" - recursive resolver / forwarder only
+# "authoritative" - authoritative server only
+# "both" - recursive resolver + authoritative
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+
+[limits]
+# Process-wide concurrent UDP cache-miss resolutions shared by all UDP listeners.
+# Valid range: 1..8192. Increasing this can increase memory use under load.
+udp_max_inflight = 4096
+
+[listeners]
+udp = ["0.0.0.0:53", "[::]:53"]
+tcp = ["0.0.0.0:53", "[::]:53"]
+
+# Uncomment to enable DNS-over-TLS
+# [listeners.tls]
+# addresses = ["0.0.0.0:853", "[::]:853"]
+# cert = "/etc/rdns/tls/cert.pem"
+# key = "/etc/rdns/tls/key.pem"
+
+[cache]
+max_entries = 1_000_000
+max_ttl = 86400
+negative_ttl = 300
+# Serve-stale (RFC 8767): when upstream resolution fails, serve expired
+# cache entries with a short TTL instead of SERVFAIL. Recovers user-facing
+# continuity during brief upstream outages.
+serve_stale = true
+stale_max_ttl = 86400       # keep expired entries usable for this long
+stale_answer_ttl = 30       # TTL sent to clients on stale answers
+
+[resolver]
+# Empty = full recursive resolution from root hints
+# Set to upstream servers for forwarder mode
+forwarders = []
+# forwarders = ["1.1.1.1", "8.8.8.8"]
+# DNSSEC validation is enabled by default; set false only to opt out.
+# dnssec = false
+# RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.
+qname_minimization = true
+max_recursion_depth = 30
+# DNS64 (RFC 6147): synthesize AAAA from A records for v6-only clients
+# behind a NAT64 translator. dns64_prefix must match the translator's
+# prefix; RFC 6052 allows /32, /40, /48, /56, /64, and /96
+# (default: the well-known 64:ff9b::/96).
+# dns64 = true
+# dns64_prefix = "64:ff9b::/96"
+# Additional canonical IPv6 CIDR ranges treated as excluded AAAA data.
+# The mandatory ::ffff:0:0/96 range is always excluded automatically.
+# dns64_excluded_ipv6_prefixes = ["2001:db8:dead::/48", "fd00::/8"]
+
+[authoritative]
+# "zone-files" | "database" | "none"
+source = "none"
+directory = "/etc/rdns/zones"
+
+# Uncomment for PostgreSQL backend (ISP/enterprise scale)
+# [authoritative.database]
+# connection = "postgresql://rdns:password@localhost:5432/rdns"
+# Or keep the connection string in the environment:
+# connection = "env:RDNS_DATABASE_URL"
+# max_connections = 10            # 1..=200
+# acquire_timeout_ms = 5000       # 100..=60000
+# reconcile_interval_secs = 5     # 1..=300
+
+# Management API: enable only for PostgreSQL-backed authoritative zones.
+# Keep the API on loopback unless it is protected by a trusted TLS proxy.
+# The token must be at least 32 bytes and is read from the named environment
+# variable; it is never stored in this configuration file.
+# [api]
+# enabled = true
+# address = "127.0.0.1:8080"
+# token_env = "RDNS_API_TOKEN"
+# operator_id = "admin"
+# Additional principals for read-only automation or zero-downtime key rotation:
+# [[api.tokens]]
+# id = "monitoring-ro"
+# role = "readonly"
+# token_env = "RDNS_API_TOKEN_RO"
+# The API has no TLS. A non-loopback address is refused unless deployment
+# policy restricts the network and this is set:
+# allow_plain_http_network = false
+
+# Uncomment to enable RPZ filtering
+# [rpz]
+# fail_closed = true  # default: abort startup if any RPZ zone file fails to load
+# [[rpz.zones]]
+# name = "rpz.local"
+# file = "/etc/rdns/rpz/blocklist.rpz"
+
+[control]
+socket = "/var/run/rdns/control.sock"
+
+[metrics]
+enabled = false
+address = "127.0.0.1:9153"
+# allow_unauthenticated_network = false  # Set to true when metrics bind to a non-loopback address on a restricted network
+
+[logging]
+level = "info"
+# "json" | "text"
+format = "json"
+# Per-query logging is opt-in (OPS-002). When enabled, client IPs are masked
+# (/24 IPv4, /48 IPv6, no source port) and subdomains are redacted by default.
+query_log = false
+query_log_redact = true
+# Optional dedicated query-log file opened with owner-only 0600 permissions:
+# query_log_file = "/var/log/rdns/queries.jsonl"
+# Retention window (1..=365 days) enforced by host logrotate / journald policy:
+query_log_retention_days = 7
+
+[security]
+sandbox = true
+rate_limit = 1000
+# Aggregate IPv6 sources by /64 so a subscriber cannot bypass per-source limits
+# by rotating host IDs within one allocation (1..=128).
+rate_limit_ipv6_prefix_len = 64
+# UDP Response Rate Limiting (RRL) for public sources; 0 disables RRL.
+rrl_responses_per_second = 100
+# Slip ratio for rate-limited replies: 0 = drop all, 1 = TC=1 on all, N = TC=1 on every Nth.
+rrl_slip = 2
+rrl_ipv4_prefix_len = 24
+rrl_ipv6_prefix_len = 56
+# Recursive access defaults to loopback only. Add trusted client networks explicitly.
+allow_recursion = ["127.0.0.0/8", "::1/128"]
+# Public/open recursion is an explicit choice; if enabled, health reports a warning.
+# allow_recursion = ["0.0.0.0/0", "::/0"]
+
+[edns]
+# UDP payload size we advertise on OPT records. 1232 follows DNS Flag Day
+# 2020 — stay comfortably under the ~1500 B Ethernet MTU minus IPv6 + UDP
+# headers to avoid IP fragmentation. Values below 512 are clamped up to
+# 512 per RFC 6891.
+udp_payload_size = 1232

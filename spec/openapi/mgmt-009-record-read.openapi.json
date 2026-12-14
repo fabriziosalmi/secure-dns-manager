@@ -1,0 +1,116 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Secure DNS Manager API operation contract",
+    "version": "1.0.0",
+    "description": "Reviewed operation contract for SPECS.md MGMT-009. This fragment is not the complete API-001 document."
+  },
+  "paths": {
+    "/api/v1/zones/{zone}/records/{record_id}": {
+      "parameters": [
+        {
+          "name": "zone",
+          "in": "path",
+          "required": true,
+          "description": "Managed DNS zone name. The server canonicalizes the DNS name before lookup.",
+          "schema": { "type": "string", "minLength": 1, "maxLength": 254 }
+        },
+        {
+          "name": "record_id",
+          "in": "path",
+          "required": true,
+          "description": "Positive database identifier of a record belonging to the named zone.",
+          "schema": { "type": "integer", "format": "int64", "minimum": 1 }
+        }
+      ],
+      "get": {
+        "operationId": "getZoneRecord",
+        "summary": "Get one managed record",
+        "description": "Read one record and the current zone revision. The zone share lock keeps the record and returned ETag consistent with concurrent zone mutations.",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-009",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "A valid API Bearer token is required.",
+        "x-resource-limit": "At most 64 management requests may be in flight per process; excess requests fail fast with 503 and Retry-After: 1.",
+        "responses": {
+          "200": {
+            "description": "Record read successfully. ETag contains the current strong zone revision validator used by subsequent writes.",
+            "headers": {
+              "ETag": {
+                "required": true,
+                "description": "Strong validator for the containing zone revision.",
+                "schema": { "type": "string", "pattern": "^\\\"[^\\\"]+\\\"$" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Record" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "Record": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "zone_id", "name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "minimum": 1 },
+          "zone_id": { "type": "integer", "format": "int64", "minimum": 1 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
+          "rtype": { "type": "string", "minLength": 1, "maxLength": 9 },
+          "rclass": { "type": "string", "const": "IN" },
+          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+          "rdata": { "type": "string" },
+          "active": { "type": "boolean" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code", "request_id"],
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*[a-z0-9]$" },
+          "field": { "type": "string" },
+          "params": { "type": "object" },
+          "request_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid zone name or non-positive record identifier.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Unauthorized": {
+        "description": "Bearer token is missing or invalid.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "Zone or record does not exist in the named zone.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Overloaded": {
+        "description": "The process-wide management request limit is full. Retry after the indicated interval.",
+        "headers": {
+          "Retry-After": {
+            "required": true,
+            "schema": { "type": "integer", "const": 1 }
+          }
+        }
+      }
+    }
+  }
+}

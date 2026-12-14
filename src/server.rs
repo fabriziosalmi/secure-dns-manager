@@ -1,0 +1,917 @@
+use crate::auth::{AuthEngine, ZoneCatalog};
+use crate::cache::CacheStore;
+use crate::config::{AuthSource, Config, ServerMode};
+use crate::dnssec::DnssecValidator;
+use crate::dnssec::anchor_update::PersistentTrustAnchorStore;
+use crate::listener;
+use crate::resolver::Resolver;
+use crate::resolver::recursive::{Dns64ExclusionPrefix, Dns64Prefix};
+use crate::rpz::RpzEngine;
+use crate::runtime::{ComponentHealth, ReloadCoordinator, RuntimeIdentity, ServiceExit};
+use crate::security::acl::RecursionAcl;
+use crate::security::rate_limit::RateLimiter;
+use crate::security::rrl::{ResponseRateLimiter, RrlConfig};
+use crate::telemetry::MetricsRegistry;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::signal;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tracing::info;
+
+const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    let recursion_acl = RecursionAcl::from_cidrs(&cfg.security.allow_recursion);
+    #[cfg(feature = "postgres")]
+    let capabilities = crate::api::capabilities::payload(
+        match cfg.server.mode {
+            ServerMode::Resolver => "resolver",
+            ServerMode::Authoritative => "authoritative",
+            ServerMode::Both => "both",
+        },
+        &cfg.listeners.udp,
+        &cfg.listeners.tcp,
+        cfg.listeners
+            .tls
+            .as_ref()
+            .map(|tls| tls.addresses.as_slice()),
+        cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
+        cfg.limits.udp_max_inflight,
+        cfg.resolver.query_timeout_ms,
+    );
+    #[cfg(feature = "postgres")]
+    let api_principals = if cfg.api.enabled {
+        if cfg.server.mode == ServerMode::Resolver {
+            anyhow::bail!("[api].enabled requires authoritative or both server mode");
+        }
+        let primary_token = std::env::var(&cfg.api.token_env).map_err(|_| {
+            anyhow::anyhow!(
+                "API enabled but environment variable '{}' is not set",
+                cfg.api.token_env
+            )
+        })?;
+        let mut principals = Vec::with_capacity(1 + cfg.api.tokens.len());
+        principals.push(
+            crate::api::auth::ApiPrincipal::new(
+                cfg.api.operator_id.as_str(),
+                crate::config::ApiRole::Admin,
+                primary_token,
+            )
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "API enabled but environment variable '{}' is invalid: {err}",
+                    cfg.api.token_env
+                )
+            })?,
+        );
+        for extra in &cfg.api.tokens {
+            let secret = std::env::var(&extra.token_env).map_err(|_| {
+                anyhow::anyhow!(
+                    "API token '{}' references unset environment variable '{}'",
+                    extra.id,
+                    extra.token_env
+                )
+            })?;
+            principals.push(
+                crate::api::auth::ApiPrincipal::new(extra.id.as_str(), extra.role, secret)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "API token '{}' environment variable '{}' is invalid: {err}",
+                            extra.id,
+                            extra.token_env
+                        )
+                    })?,
+            );
+        }
+        Some(principals)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "postgres"))]
+    if cfg.api.enabled && cfg.server.mode == ServerMode::Resolver {
+        anyhow::bail!("[api].enabled requires authoritative or both server mode");
+    }
+    let recursion_health_warnings = recursion_acl.health_warnings();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    #[cfg(not(feature = "postgres"))]
+    if cfg.api.enabled || cfg.authoritative.source == AuthSource::Database {
+        anyhow::bail!(
+            "PostgreSQL zones and the management API require building with --features postgres"
+        );
+    }
+
+    // Install EDNS runtime before any listener or resolver starts — they
+    // read it lazily and the first read wins forever.
+    crate::protocol::edns::install_runtime(crate::protocol::edns::EdnsRuntime::from_config(
+        cfg.edns.udp_payload_size,
+    ));
+
+    // Initialize cache
+    if cfg.cache.min_ttl != 0 {
+        tracing::warn!(
+            min_ttl = cfg.cache.min_ttl,
+            "cache.min_ttl is ignored: the cache never raises a received TTL (RFC 1035 section 4.1.3); remove the setting"
+        );
+    }
+    let cache = CacheStore::with_memory_limit(
+        cfg.cache.max_entries,
+        cfg.cache.max_bytes,
+        cfg.cache.max_ttl,
+        cfg.cache.negative_ttl,
+    );
+    if cfg.cache.serve_stale {
+        cache.set_stale_window(cfg.cache.stale_max_ttl);
+        info!(
+            stale_max_ttl = cfg.cache.stale_max_ttl,
+            stale_answer_ttl = cfg.cache.stale_answer_ttl,
+            "Serve-stale enabled (RFC 8767)"
+        );
+    }
+
+    // Spawn cache expiry background task (sweep every 60s)
+    let _expiry_handle = cache.clone().spawn_expiry_task(Duration::from_secs(60));
+
+    // Parse forwarder addresses
+    let forwarders: Vec<SocketAddr> = cfg
+        .resolver
+        .forwarders
+        .iter()
+        .filter_map(|s| {
+            if s.contains(':') {
+                s.parse().ok()
+            } else {
+                format!("{}:53", s).parse().ok()
+            }
+        })
+        .collect();
+
+    // Create DNSSEC validator
+    let dnssec_validator = DnssecValidator::new(cfg.resolver.dnssec);
+
+    let trust_anchor_store = match &cfg.resolver.dnssec_trust_anchor_state_file {
+        Some(path) => {
+            if !cfg.resolver.dnssec {
+                anyhow::bail!(
+                    "[resolver].dnssec_trust_anchor_state_file requires [resolver].dnssec = true"
+                );
+            }
+            if cfg.server.mode == ServerMode::Authoritative {
+                anyhow::bail!(
+                    "[resolver].dnssec_trust_anchor_state_file requires resolver or both server mode"
+                );
+            }
+            Some(std::sync::Arc::new(
+                PersistentTrustAnchorStore::open(path).map_err(|error| {
+                    anyhow::anyhow!("could not open RFC 5011 trust-anchor state: {error}")
+                })?,
+            ))
+        }
+        None => None,
+    };
+
+    // Resolver uses the cache's stale-answer TTL regardless of whether
+    // serve-stale is on — if the cache has no stale entries, the resolver
+    // never reaches the stale-response builder.
+    let stale_answer_ttl = cfg.cache.stale_answer_ttl;
+
+    // Shared runtime identity and lock-free telemetry registry injected across
+    // resolver, listeners, reload coordinator, API, control socket and metrics.
+    let runtime_identity = RuntimeIdentity::new();
+    let telemetry = std::sync::Arc::new(MetricsRegistry::with_udp_inflight_limit(
+        cfg.limits.udp_max_inflight,
+    ));
+
+    // Create resolver (used in resolver and both modes)
+    let probed_forwarders = forwarders.clone();
+    let resolver = match cfg.server.mode {
+        ServerMode::Resolver | ServerMode::Both => {
+            let mut resolver = if cfg.resolver.forward_zones.is_empty() {
+                Resolver::new(
+                    cache.clone(),
+                    forwarders,
+                    cfg.resolver.max_recursion_depth,
+                    dnssec_validator,
+                    cfg.resolver.qname_minimization,
+                    stale_answer_ttl,
+                )
+            } else {
+                Resolver::with_forward_zones(
+                    cache.clone(),
+                    forwarders,
+                    cfg.resolver.max_recursion_depth,
+                    dnssec_validator,
+                    cfg.resolver.qname_minimization,
+                    stale_answer_ttl,
+                    &cfg.resolver.forward_zones,
+                )
+            };
+            resolver = resolver.with_telemetry(telemetry.clone());
+            if cfg.resolver.query_timeout_ms != 0 {
+                resolver.set_query_timeout(Duration::from_millis(cfg.resolver.query_timeout_ms))?;
+            }
+            Some(resolver)
+        }
+        ServerMode::Authoritative => None,
+    };
+
+    let resolver = match (resolver, trust_anchor_store) {
+        (Some(resolver), Some(store)) => Some(resolver.with_trust_anchor_store(store)),
+        (resolver, None) => resolver,
+        (None, Some(_)) => unreachable!("RFC 5011 store rejected in authoritative-only mode"),
+    };
+
+    // DNS64 (RFC 6147): enable AAAA synthesis when configured. An invalid
+    // prefix logs an error and leaves DNS64 off rather than failing boot —
+    // the resolver still answers, just without synthesis.
+    let resolver = match (resolver, cfg.resolver.dns64) {
+        (Some(r), true) => match (
+            parse_dns64_prefix(&cfg.resolver.dns64_prefix),
+            parse_dns64_exclusions(&cfg.resolver.dns64_excluded_ipv6_prefixes),
+        ) {
+            (Some(prefix), Some(exclusions)) => {
+                Some(r.with_dns64(prefix).with_dns64_exclusions(exclusions))
+            }
+            (prefix, exclusions) => {
+                tracing::error!(
+                    prefix = %cfg.resolver.dns64_prefix,
+                    invalid_exclusions = ?cfg.resolver.dns64_excluded_ipv6_prefixes
+                        .iter()
+                        .filter(|value| Dns64ExclusionPrefix::parse(value).is_none())
+                        .collect::<Vec<_>>(),
+                    prefix_valid = prefix.is_some(),
+                    exclusions_valid = exclusions.is_some(),
+                    "invalid DNS64 configuration; DNS64 disabled"
+                );
+                Some(r)
+            }
+        },
+        (r, _) => r,
+    };
+
+    // In forwarder mode the validator fetches the whole chain of trust
+    // through the global forwarders. One that strips RRSIGs or refuses
+    // DNSKEY/DS queries makes every recursive answer fail validation, which
+    // is correct but looks like an outage: probe each forwarder once and keep
+    // a persistent health warning that names the configuration to change.
+    // Iterative mode fetches the root keys from the root servers: probe two.
+    // The probe runs in the background so it never delays the listeners.
+    // Without the management API the probe's log lines are the only signal.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
+    let (health_warnings_tx, health_warnings) = watch::channel(std::sync::Arc::<[String]>::from(
+        recursion_health_warnings.clone(),
+    ));
+    if resolver.is_some() && cfg.resolver.dnssec {
+        tokio::spawn(async move {
+            use crate::resolver::dnssec_probe;
+            let found = if probed_forwarders.is_empty() {
+                let roots = crate::resolver::iterator::root_hints();
+                dnssec_probe::root_server_health_warning(
+                    &roots[..roots.len().min(2)],
+                    dnssec_probe::PROBE_TIMEOUT,
+                )
+                .await
+                .into_iter()
+                .collect()
+            } else {
+                dnssec_probe::forwarder_health_warnings(
+                    &probed_forwarders,
+                    dnssec_probe::PROBE_TIMEOUT,
+                )
+                .await
+            };
+            if !found.is_empty() {
+                health_warnings_tx.send_modify(|warnings| {
+                    *warnings = warnings.iter().cloned().chain(found).collect();
+                });
+            }
+        });
+    }
+
+    let mut handles = Vec::new();
+    if let Some(resolver) = resolver
+        .as_ref()
+        .filter(|_| cfg.resolver.dnssec_trust_anchor_state_file.is_some())
+    {
+        let resolver = resolver.clone();
+        let refresh_shutdown = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            resolver.run_trust_anchor_refresh(refresh_shutdown).await;
+        }));
+    }
+
+    let component_health = ComponentHealth::new();
+
+    // Create authoritative engine (used in authoritative and both modes)
+    #[cfg(feature = "postgres")]
+    let mut bound_api: Option<(
+        tokio::net::TcpListener,
+        Vec<crate::api::auth::ApiPrincipal>,
+        sqlx::PgPool,
+        crate::auth::database::DatabaseSyncHealth,
+        SocketAddr,
+    )> = None;
+    let mut reloadable_zone_files: Option<(ZoneCatalog, std::path::PathBuf)> = None;
+    let auth_engine = match cfg.server.mode {
+        ServerMode::Authoritative | ServerMode::Both => {
+            let catalog = ZoneCatalog::new();
+
+            #[cfg(feature = "postgres")]
+            let mut database_backend = None;
+
+            match cfg.authoritative.source {
+                AuthSource::ZoneFiles => {
+                    let count = catalog.load_directory(&cfg.authoritative.directory)?;
+                    info!(zones = count, "Loaded zone files");
+                    reloadable_zone_files =
+                        Some((catalog.clone(), cfg.authoritative.directory.clone()));
+                }
+                AuthSource::Database => {
+                    if let Some(ref db_cfg) = cfg.authoritative.database {
+                        #[cfg(feature = "postgres")]
+                        {
+                            let backend = std::sync::Arc::new(
+                                crate::auth::database::DatabaseBackend::connect_with_config(
+                                    db_cfg,
+                                    catalog.clone(),
+                                )
+                                .await?,
+                            );
+                            backend.migrate().await?;
+                            let loaded = backend.load_all_zones().await?;
+                            info!(zones = loaded, "Loaded PostgreSQL zones");
+                            database_backend = Some(backend);
+                        }
+                        #[cfg(not(feature = "postgres"))]
+                        {
+                            let _ = db_cfg;
+                            anyhow::bail!(
+                                "authoritative.source='database' requires building with --features postgres"
+                            );
+                        }
+                    } else {
+                        anyhow::bail!(
+                            "authoritative.source='database' requires [authoritative.database].connection"
+                        );
+                    }
+                }
+                AuthSource::None => {}
+            }
+
+            #[cfg(feature = "postgres")]
+            if cfg.api.enabled && database_backend.is_none() {
+                anyhow::bail!(
+                    "[api].enabled requires authoritative.source='database' and an active authoritative server mode"
+                );
+            }
+
+            #[cfg(feature = "postgres")]
+            if let Some(backend) = database_backend.clone() {
+                let listener_backend = backend.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Err(error) = listener_backend.listen_for_changes().await {
+                        tracing::error!(error = %error, "PostgreSQL zone listener stopped");
+                    }
+                }));
+
+                if let Some(principals) = api_principals {
+                    let address = cfg.api.address;
+                    let listener = tokio::net::TcpListener::bind(address).await?;
+                    bound_api = Some((
+                        listener,
+                        principals,
+                        backend.pool(),
+                        backend.sync_health(),
+                        address,
+                    ));
+                }
+            }
+
+            Some(AuthEngine::new(catalog))
+        }
+        ServerMode::Resolver => None,
+    };
+
+    // Create RPZ engine, attach event sink for live block streaming, then load
+    // policy zones from config. Fail closed by default (`[rpz].fail_closed = true`)
+    // so a broken or missing policy file refuses startup instead of running unprotected.
+    let rpz_engine = RpzEngine::new();
+    let block_events = crate::rpz::BlockEvents::new();
+    rpz_engine.set_event_sink(block_events.clone());
+    for zone_cfg in &cfg.rpz.zones {
+        let zone_name = crate::protocol::name::DnsName::from_str(&zone_cfg.name)
+            .map_err(|e| anyhow::anyhow!("rpz zone name {:?} is invalid: {e}", zone_cfg.name))?;
+        match rpz_engine.load_zone_file(&zone_cfg.file, &zone_name) {
+            Ok(count) => {
+                info!(zone = %zone_cfg.name, rules = count, "RPZ zone loaded");
+                component_health.record_rpz_reload_ok();
+            }
+            Err(e) if cfg.rpz.fail_closed => {
+                anyhow::bail!(
+                    "RPZ zone '{}' ({}) failed to load with fail_closed=true: {e}",
+                    zone_cfg.name,
+                    zone_cfg.file.display()
+                );
+            }
+            Err(e) => {
+                component_health.record_rpz_reload_error(format!("{}: {e}", zone_cfg.name));
+                tracing::error!(
+                    zone = %zone_cfg.name,
+                    path = %zone_cfg.file.display(),
+                    error = %e,
+                    "Failed to load RPZ zone (continuing because [rpz].fail_closed = false)"
+                );
+            }
+        }
+    }
+    let rpz_engine_arc = std::sync::Arc::new(rpz_engine.clone());
+
+    // Create rate limiter and UDP RRL
+    let rate_limiter = RateLimiter::with_ipv6_prefix_len(
+        cfg.security.rate_limit,
+        cfg.security.rate_limit_ipv6_prefix_len,
+    );
+    if cfg.security.rate_limit > 0 {
+        info!(
+            rate_limit = cfg.security.rate_limit,
+            ipv6_prefix_len = cfg.security.rate_limit_ipv6_prefix_len,
+            "Per-source rate limiting enforced"
+        );
+        handles.push(rate_limiter.clone().spawn_cleanup_task());
+    }
+    let rrl = ResponseRateLimiter::from_config(RrlConfig {
+        responses_per_second: cfg.security.rrl_responses_per_second,
+        slip: cfg.security.rrl_slip,
+        ipv4_prefix_len: cfg.security.rrl_ipv4_prefix_len,
+        ipv6_prefix_len: cfg.security.rrl_ipv6_prefix_len,
+    });
+    if cfg.security.rrl_responses_per_second > 0 {
+        info!(
+            responses_per_second = cfg.security.rrl_responses_per_second,
+            slip = cfg.security.rrl_slip,
+            ipv4_prefix_len = cfg.security.rrl_ipv4_prefix_len,
+            ipv6_prefix_len = cfg.security.rrl_ipv6_prefix_len,
+            "UDP response rate limiting (RRL) enabled"
+        );
+    }
+
+    // Fail closed on an empty ACL. Public recursion is an explicit
+    // configuration choice and must remain visible in health diagnostics.
+    if !recursion_health_warnings.is_empty() {
+        for warning in &recursion_health_warnings {
+            tracing::warn!(security_warning = %warning, "Explicitly configured open recursion");
+        }
+    } else if recursion_acl.is_configured() {
+        info!(
+            entries = cfg.security.allow_recursion.len(),
+            "Recursion ACL enforced"
+        );
+    } else {
+        info!("Recursion denied to all clients: no allow_recursion ACL entries configured");
+    }
+
+    // Pre-bind every configured socket synchronously before dropping privileges
+    // and entering the platform sandbox. A bind conflict or permission error
+    // therefore aborts startup immediately instead of racing privilege drop.
+    let udp_inflight =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(cfg.limits.udp_max_inflight));
+    let mut bound_udp = Vec::with_capacity(cfg.listeners.udp.len());
+    for addr in &cfg.listeners.udp {
+        let sockets = listener::udp::bind(*addr)
+            .map_err(|e| anyhow::anyhow!("failed to bind UDP listener {addr}: {e}"))?;
+        let listener_id = component_health.register_listener("udp", *addr);
+        bound_udp.push((*addr, listener_id, sockets));
+    }
+
+    // TCP and DoT listeners share one process-wide connection ceiling.
+    let stream_connection_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        listener::MAX_DNS_STREAM_CONNECTIONS,
+    ));
+    let mut bound_tcp = Vec::with_capacity(cfg.listeners.tcp.len());
+    for addr in &cfg.listeners.tcp {
+        let sock = listener::tcp::bind(*addr)
+            .map_err(|e| anyhow::anyhow!("failed to bind TCP listener {addr}: {e}"))?;
+        let listener_id = component_health.register_listener("tcp", *addr);
+        bound_tcp.push((*addr, listener_id, sock));
+    }
+
+    let mut bound_dot = Vec::new();
+    let mut reloadable_tls = None;
+    if let Some(ref tls_cfg) = cfg.listeners.tls {
+        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files(
+            tls_cfg.cert.clone(),
+            tls_cfg.key.clone(),
+        )?;
+        reloadable_tls = Some(acceptor.clone());
+        for addr in &tls_cfg.addresses {
+            let sock = listener::tls::bind(*addr)
+                .map_err(|e| anyhow::anyhow!("failed to bind DoT listener {addr}: {e}"))?;
+            let listener_id = component_health.register_listener("dot", *addr);
+            bound_dot.push((*addr, listener_id, sock, acceptor.clone()));
+        }
+    }
+
+    let mut reload_coordinator = ReloadCoordinator::new()
+        .with_rpz(rpz_engine_arc.clone())
+        .with_telemetry(telemetry.clone())
+        .with_component_health(component_health.clone());
+    if let Some(tls) = reloadable_tls {
+        reload_coordinator = reload_coordinator.with_tls(tls);
+    }
+    if let Some((catalog, dir)) = reloadable_zone_files {
+        reload_coordinator = reload_coordinator.with_zone_files(catalog, dir);
+    }
+
+    // Pre-bind control socket before privilege drop / sandbox entry.
+    let control = crate::control::ControlServer::new(cache.clone())
+        .with_rpz(rpz_engine_arc.clone())
+        .with_events(block_events.clone())
+        .with_reload(reload_coordinator.clone())
+        .with_telemetry(telemetry.clone());
+    let bound_control = control.bind(&cfg.control.socket).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to bind control socket {}: {e}",
+            cfg.control.socket.display()
+        )
+    })?;
+
+    // Pre-bind Prometheus metrics listener when enabled.
+    let bound_metrics = if cfg.metrics.enabled {
+        let addr = cfg.metrics.address;
+        let sock = crate::metrics::bind(addr)
+            .map_err(|e| anyhow::anyhow!("failed to bind metrics listener {addr}: {e}"))?;
+        Some((addr, sock))
+    } else {
+        None
+    };
+
+    // Write PID file
+    crate::security::privilege::write_pidfile(&cfg.server.pidfile)?;
+
+    // Drop privileges after all sockets are bound.
+    // When running as root, failure is fatal to avoid running the server with full privileges.
+    if let Err(e) = crate::security::privilege::drop_privileges(&cfg.server.user, &cfg.server.group)
+    {
+        #[cfg(unix)]
+        if nix::unistd::Uid::effective().is_root() {
+            anyhow::bail!("Running as root but failed to drop privileges: {}", e);
+        }
+        tracing::warn!(error = %e, "Could not drop privileges (not running as root)");
+    }
+
+    // Enter platform sandbox — fatal when explicitly enabled
+    if cfg.security.sandbox {
+        crate::security::sandbox::enter_sandbox()?;
+    }
+
+    // Spawn supervised service tasks on already-bound listeners.
+    let mut services: JoinSet<ServiceExit> = JoinSet::new();
+
+    for (addr, listener_id, sockets) in bound_udp {
+        let resolver = resolver.clone();
+        let cache = cache.clone();
+        let auth = auth_engine.clone();
+        let rpz = rpz_engine.clone();
+        let rl = rate_limiter.clone();
+        let acl = recursion_acl.clone();
+        let inflight = udp_inflight.clone();
+        let telemetry = telemetry.clone();
+        let rrl = rrl.clone();
+        let listener_shutdown = shutdown_rx.clone();
+        component_health.mark_ready(listener_id);
+        services.spawn(async move {
+            let result = listener::udp::serve_sockets(
+                sockets,
+                listener::udp::UdpListenerContext {
+                    cache,
+                    resolver,
+                    auth,
+                    rpz,
+                    rate_limiter: rl,
+                    rrl,
+                    acl,
+                    inflight,
+                    telemetry,
+                },
+                listener_shutdown,
+            )
+            .await;
+            ServiceExit {
+                name: format!("udp:{addr}"),
+                listener_id: Some(listener_id),
+                essential: true,
+                result,
+            }
+        });
+        info!(%addr, "UDP listener started");
+    }
+
+    for (addr, listener_id, sock) in bound_tcp {
+        let ctx = listener::StreamContext {
+            cache: cache.clone(),
+            resolver: resolver.clone(),
+            auth: auth_engine.clone(),
+            rpz: rpz_engine.clone(),
+            rate_limiter: rate_limiter.clone(),
+            acl: recursion_acl.clone(),
+            connection_budget: stream_connection_budget.clone(),
+            telemetry: telemetry.clone(),
+        };
+        let listener_shutdown = shutdown_rx.clone();
+        component_health.mark_ready(listener_id);
+        services.spawn(async move {
+            let result = listener::tcp::serve_listener(sock, ctx, listener_shutdown).await;
+            ServiceExit {
+                name: format!("tcp:{addr}"),
+                listener_id: Some(listener_id),
+                essential: true,
+                result,
+            }
+        });
+        info!(%addr, "TCP listener started");
+    }
+
+    for (addr, listener_id, sock, acceptor) in bound_dot {
+        let ctx = listener::StreamContext {
+            cache: cache.clone(),
+            resolver: resolver.clone(),
+            auth: auth_engine.clone(),
+            rpz: rpz_engine.clone(),
+            rate_limiter: rate_limiter.clone(),
+            acl: recursion_acl.clone(),
+            connection_budget: stream_connection_budget.clone(),
+            telemetry: telemetry.clone(),
+        };
+        let listener_shutdown = shutdown_rx.clone();
+        component_health.mark_ready(listener_id);
+        services.spawn(async move {
+            let result =
+                listener::tls::serve_listener(sock, acceptor, ctx, listener_shutdown).await;
+            ServiceExit {
+                name: format!("dot:{addr}"),
+                listener_id: Some(listener_id),
+                essential: true,
+                result,
+            }
+        });
+        info!(%addr, "DNS-over-TLS listener started");
+    }
+
+    #[cfg(feature = "postgres")]
+    if let Some((listener, principals, pool, db_sync_health, address)) = bound_api {
+        let runtime_cache = cache.clone();
+        let api_shutdown = shutdown_rx.clone();
+        let health_warnings = health_warnings.clone();
+        let api_component_health = component_health.clone();
+        let api_identity = runtime_identity.clone();
+        let api_telemetry = telemetry.clone();
+        let api_capabilities = capabilities.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        services.spawn(async move {
+            let result = crate::api::serve(
+                listener,
+                principals,
+                pool,
+                runtime_cache,
+                health_warnings,
+                api_component_health,
+                db_sync_health,
+                api_identity,
+                api_telemetry,
+                api_capabilities,
+                api_shutdown,
+                Some(started_tx),
+            )
+            .await;
+            ServiceExit {
+                name: format!("api:{address}"),
+                listener_id: None,
+                essential: true,
+                result,
+            }
+        });
+        if started_rx.await.is_ok() {
+            info!(%address, "DNS management API started");
+        }
+    }
+
+    {
+        let socket_path = cfg.control.socket.clone();
+        let listener_shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            let result = control
+                .serve_listener(bound_control, &socket_path, listener_shutdown)
+                .await;
+            ServiceExit {
+                name: "control-socket".into(),
+                listener_id: None,
+                essential: false,
+                result,
+            }
+        });
+        info!(path = %cfg.control.socket.display(), "Control socket started");
+    }
+
+    // SIGHUP handler: hot-reload RPZ, DoT TLS certificates, and file-backed zones.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let reload_for_sighup = reload_coordinator.clone();
+        if let Ok(mut hup) = signal(SignalKind::hangup()) {
+            handles.push(tokio::spawn(async move {
+                while hup.recv().await.is_some() {
+                    let report = reload_for_sighup.reload_all();
+                    for item in &report.components {
+                        if item.ok {
+                            info!(
+                                component = item.component,
+                                count = item.count,
+                                "SIGHUP: component reloaded"
+                            );
+                        } else {
+                            tracing::error!(
+                                component = item.component,
+                                error = item.error.as_deref().unwrap_or("unknown error"),
+                                "SIGHUP: component reload failed; keeping last-known-good state"
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+    }
+
+    if let Some((addr, sock)) = bound_metrics {
+        let cache = cache.clone();
+        let metrics_telemetry = telemetry.clone();
+        let metrics_identity = runtime_identity.clone();
+        let metrics_rpz = Some(rpz_engine_arc.clone());
+        let listener_shutdown = shutdown_rx.clone();
+        services.spawn(async move {
+            let result = crate::metrics::serve_listener(
+                sock,
+                cache,
+                metrics_telemetry,
+                metrics_identity,
+                metrics_rpz,
+                listener_shutdown,
+            )
+            .await;
+            ServiceExit {
+                name: format!("metrics:{addr}"),
+                listener_id: None,
+                essential: false,
+                result,
+            }
+        });
+        info!(%addr, "Prometheus metrics endpoint started");
+    }
+
+    info!("rDNS ready");
+
+    let supervision_result = crate::runtime::supervise_services(
+        services,
+        &component_health,
+        &shutdown_tx,
+        API_SHUTDOWN_TIMEOUT,
+        shutdown_signal(),
+    )
+    .await;
+
+    info!("Shutting down");
+    crate::security::privilege::remove_pidfile(&cfg.server.pidfile);
+
+    // Housekeeping tasks without a cooperative shutdown path stop here.
+    for handle in handles {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    supervision_result
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = signal::ctrl_c();
+    #[cfg(unix)]
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+
+    #[cfg(unix)]
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = sigterm.recv() => {},
+    }
+
+    #[cfg(not(unix))]
+    ctrl_c.await.ok();
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use crate::runtime::{ComponentHealth, ServiceExit, supervise_services};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::watch;
+    use tokio::task::JoinSet;
+
+    struct DropSignal(Arc<AtomicBool>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn service_that_exceeds_shutdown_deadline_is_aborted_and_joined() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = dropped.clone();
+        let health = ComponentHealth::new();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut services = JoinSet::new();
+        services.spawn(async move {
+            let _signal = DropSignal(task_dropped);
+            std::future::pending::<()>().await;
+            ServiceExit {
+                name: "stuck".into(),
+                listener_id: None,
+                essential: true,
+                result: Ok(()),
+            }
+        });
+
+        supervise_services(
+            services,
+            &health,
+            &shutdown_tx,
+            Duration::from_millis(10),
+            std::future::ready(()),
+        )
+        .await
+        .expect("signal shutdown should complete after aborting stuck services");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "aborted task must be joined"
+        );
+    }
+}
+
+/// Parse a canonical RFC 6052 prefix, defaulting a bare address to /96.
+fn parse_dns64_prefix(s: &str) -> Option<Dns64Prefix> {
+    Dns64Prefix::parse(s)
+}
+
+fn parse_dns64_exclusions(values: &[String]) -> Option<Vec<Dns64ExclusionPrefix>> {
+    values
+        .iter()
+        .map(|value| Dns64ExclusionPrefix::parse(value))
+        .collect()
+}
+
+#[cfg(test)]
+mod dns64_config_tests {
+    use super::{Dns64Prefix, parse_dns64_exclusions, parse_dns64_prefix};
+
+    #[test]
+    fn parses_valid_prefixes_and_rejects_others() {
+        assert_eq!(
+            parse_dns64_prefix("64:ff9b::/96"),
+            Dns64Prefix::parse("64:ff9b::/96")
+        );
+        assert_eq!(
+            parse_dns64_prefix("2001:db8:2::"),
+            Dns64Prefix::parse("2001:db8:2::/96")
+        );
+        for prefix_len in [32, 40, 48, 56, 64, 96] {
+            assert!(parse_dns64_prefix(&format!("2001:db8::/{prefix_len}")).is_some());
+        }
+        assert_eq!(parse_dns64_prefix("64:ff9b::/72"), None);
+        assert_eq!(parse_dns64_prefix("2001:db8::1/96"), None);
+        assert_eq!(parse_dns64_prefix("not-an-ip"), None);
+        assert_eq!(parse_dns64_prefix("10.0.0.1/96"), None);
+    }
+
+    #[test]
+    fn parses_canonical_dns64_exclusion_ranges() {
+        assert_eq!(parse_dns64_exclusions(&[]), Some(Vec::new()));
+        assert!(
+            parse_dns64_exclusions(&[
+                "2001:db8:abcd::/48".to_string(),
+                "fd00::/8".to_string(),
+                "2001:db8::1/128".to_string(),
+            ])
+            .is_some()
+        );
+        assert_eq!(
+            parse_dns64_exclusions(&["2001:db8::1/64".to_string()]),
+            None,
+            "host bits must be zero in canonical CIDR configuration"
+        );
+        assert_eq!(
+            parse_dns64_exclusions(&["2001:db8::/129".to_string()]),
+            None
+        );
+        assert_eq!(parse_dns64_exclusions(&["192.0.2.0/24".to_string()]), None);
+    }
+}

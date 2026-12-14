@@ -1,0 +1,1306 @@
+//! Side-effect-free canonical JSON import previews and revision-bound apply.
+
+use super::ApiState;
+use super::audit::{self, AuditEventRecord};
+use super::auth::RequestContext;
+use super::error::{ApiError, ErrorCode};
+use super::extract::{ApiJson, ApiQuery};
+use super::models::{CreateRecord, RecordDto, ZoneDto};
+use super::validation::{
+    canonical_dns_name, canonical_rdata_wire, invalid_rdata, name_error, next_serial,
+    present_stored_rdata, validate_record, validate_soa, zone_record_error,
+};
+use axum::Json;
+use axum::extract::{Extension, State};
+use axum::http::header::{CONTENT_TYPE, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Digest;
+use sqlx::{Postgres, QueryBuilder, Transaction};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const MAX_IMPORT_RECORDS: usize = 10_000;
+const MAX_IMPORT_PLAN_BYTES: usize = 8 * 1024 * 1024;
+const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ImportMode {
+    Create,
+    Replace,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImportDocument {
+    format: String,
+    version: u8,
+    exported_at: String,
+    zone: ImportZone,
+    records: Vec<ImportRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ImportZone {
+    name: String,
+    active: bool,
+    soa: ImportSoa,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ImportSoa {
+    mname: String,
+    rname: String,
+    serial: i64,
+    refresh: i64,
+    retry: i64,
+    expire: i64,
+    minimum: i64,
+    ttl: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ImportRecord {
+    name: String,
+    rtype: String,
+    rclass: String,
+    ttl: i32,
+    rdata: String,
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ImportModeQuery {
+    mode: ImportMode,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct RecordChange {
+    action: &'static str,
+    before: Option<ImportRecord>,
+    after: Option<ImportRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct FieldChange {
+    field: &'static str,
+    current: Value,
+    imported: Value,
+    effective: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ImportPlanCore {
+    schema_version: u8,
+    mode: ImportMode,
+    zone: String,
+    base_etag: Option<String>,
+    source_serial: i64,
+    effective_serial: i64,
+    creates: usize,
+    updates: usize,
+    deletes: usize,
+    record_changes: Vec<RecordChange>,
+    soa_changes: Vec<FieldChange>,
+    conflicts: Vec<String>,
+    /// One stable code per conflict, in the same order (MGMT-025), so a
+    /// client can show the conflict in its own language.
+    conflict_codes: Vec<&'static str>,
+    warnings: Vec<String>,
+    /// One stable code per warning, in the same order.
+    warning_codes: Vec<&'static str>,
+}
+
+/// The preview warning for a replaced zone whose document serial differs
+/// from the serial the server will apply.
+const SOURCE_SERIAL_INFORMATIONAL: &str = "source_serial_informational";
+
+#[derive(Debug, Serialize)]
+pub(super) struct ImportPreview {
+    #[serde(flatten)]
+    core: ImportPlanCore,
+    plan_hash: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ImportResult {
+    schema_version: u8,
+    mode: ImportMode,
+    zone: ZoneDto,
+    changed: bool,
+    creates: usize,
+    updates: usize,
+    deletes: usize,
+    source_serial: i64,
+    effective_serial: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordKey {
+    name: String,
+    rtype: String,
+    rclass: String,
+    rdata_wire: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct PreparedDocument {
+    zone: ImportZone,
+    records: Vec<ImportRecord>,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    zone: Option<ZoneDto>,
+    records: Vec<RecordDto>,
+}
+
+pub(super) async fn validate_import(
+    State(state): State<ApiState>,
+    ApiQuery(query): ApiQuery<ImportModeQuery>,
+    ApiJson(document): ApiJson<ImportDocument>,
+) -> Result<Json<ImportPreview>, ApiError> {
+    let prepared = prepare_document(document)?;
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+    let snapshot = load_snapshot(&mut tx, &prepared.zone.name, false).await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    let preview = make_preview(query.mode, &prepared, &snapshot)?;
+    check_plan_size(&preview)?;
+    Ok(Json(preview))
+}
+
+pub(super) async fn apply_import(
+    State(state): State<ApiState>,
+    Extension(ctx): Extension<RequestContext>,
+    ApiQuery(query): ApiQuery<ImportModeQuery>,
+    headers: HeaderMap,
+    ApiJson(document): ApiJson<ImportDocument>,
+) -> Result<Response, ApiError> {
+    let prepared = prepare_document(document)?;
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let snapshot = load_snapshot(&mut tx, &prepared.zone.name, true).await?;
+    check_precondition(&headers, query.mode, snapshot.zone.as_ref())?;
+    let preview = make_preview(query.mode, &prepared, &snapshot)?;
+    if !preview.core.conflicts.is_empty() {
+        return Err(ApiError::conflict(
+            ErrorCode::ImportConflict,
+            preview.core.conflicts.join("; "),
+        ));
+    }
+    let supplied_plan = headers
+        .get("x-import-plan")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::precondition_required(
+                "X-Import-Plan",
+                "X-Import-Plan from the reviewed preview is required",
+            )
+        })?;
+    if supplied_plan != preview.plan_hash {
+        return Err(ApiError::precondition_failed(
+            ErrorCode::ImportPlanStale,
+            "the import plan changed since the preview; validate the document again",
+        )
+        .with_param("header", "X-Import-Plan"));
+    }
+
+    let (zone, changed) = match query.mode {
+        ImportMode::Create => {
+            let zone = insert_zone(&mut tx, &prepared.zone).await?;
+            insert_records(&mut tx, zone.id, &prepared.records).await?;
+            (zone, true)
+        }
+        ImportMode::Replace => {
+            let current = snapshot
+                .zone
+                .as_ref()
+                .expect("replace conflicts are rejected before apply");
+            if preview.core.creates + preview.core.updates + preview.core.deletes == 0
+                && preview.core.soa_changes.is_empty()
+            {
+                tx.rollback().await.map_err(ApiError::internal)?;
+                let result = ImportResult {
+                    schema_version: 1,
+                    mode: query.mode,
+                    zone: current.clone(),
+                    changed: false,
+                    creates: 0,
+                    updates: 0,
+                    deletes: 0,
+                    source_serial: prepared.zone.soa.serial,
+                    effective_serial: current.soa_serial,
+                };
+                return Ok(super::etag::response(
+                    Json(result),
+                    current.id,
+                    current.revision,
+                ));
+            }
+            let serial = next_serial(current.soa_serial)?;
+            apply_record_diff(&mut tx, current.id, &snapshot.records, &prepared.records).await?;
+            let revision = current.revision.checked_add(1).ok_or_else(|| {
+                ApiError::conflict(
+                    ErrorCode::ZoneRevisionExhausted,
+                    "zone management revision is exhausted",
+                )
+            })?;
+            let zone = update_zone(&mut tx, current.id, revision, serial, &prepared.zone).await?;
+            (zone, true)
+        }
+    };
+    audit::record(
+        &mut tx,
+        &ctx,
+        AuditEventRecord {
+            action: match query.mode {
+                ImportMode::Create => "import.create",
+                ImportMode::Replace => "import.replace",
+            },
+            resource_type: "import",
+            resource_name: &zone.name,
+            zone_name: &zone.name,
+            zone_revision: Some(zone.revision),
+            detail: serde_json::json!({
+                "zone_id": zone.id,
+                "creates": preview.core.creates,
+                "updates": preview.core.updates,
+                "deletes": preview.core.deletes,
+                "effective_serial": zone.soa_serial,
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+    let result = ImportResult {
+        schema_version: 1,
+        mode: query.mode,
+        zone: zone.clone(),
+        changed,
+        creates: preview.core.creates,
+        updates: preview.core.updates,
+        deletes: preview.core.deletes,
+        source_serial: prepared.zone.soa.serial,
+        effective_serial: zone.soa_serial,
+    };
+    let status = if query.mode == ImportMode::Create {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let mut response = super::etag::response((status, Json(result)), zone.id, zone.revision);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    Ok(response)
+}
+
+fn check_precondition(
+    headers: &HeaderMap,
+    mode: ImportMode,
+    current: Option<&ZoneDto>,
+) -> Result<(), ApiError> {
+    match mode {
+        ImportMode::Create => {
+            let supplied = headers
+                .get(IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok());
+            if supplied != Some("*") {
+                return Err(ApiError::precondition_required(
+                    "If-None-Match",
+                    "If-None-Match: * is required to create an imported zone",
+                ));
+            }
+            if current.is_some() {
+                return Err(ApiError::conflict(
+                    ErrorCode::ZoneExists,
+                    "zone already exists; choose replace and review its preview",
+                ));
+            }
+        }
+        ImportMode::Replace => {
+            let zone = current.ok_or_else(|| {
+                ApiError::not_found(ErrorCode::ZoneNotFound, "zone to replace not found")
+            })?;
+            super::etag::require_match(headers, zone.id, zone.revision)?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiError> {
+    if document.format != IMPORT_FORMAT || document.version != 1 {
+        return Err(ApiError::bad_request(
+            ErrorCode::UnsupportedImportFormat,
+            "unsupported import format or version; expected secure-dns-manager.zone-export v1",
+        ));
+    }
+    if !is_export_timestamp(&document.exported_at) {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::InvalidTimestamp,
+            "exported_at",
+            "must be an RFC 3339 timestamp",
+        ));
+    }
+    if document.records.len() > MAX_IMPORT_RECORDS {
+        return Err(ApiError::payload_too_large(
+            ErrorCode::ImportTooManyRecords,
+            format!("import exceeds the {MAX_IMPORT_RECORDS} record limit"),
+        )
+        .with_param("max", MAX_IMPORT_RECORDS));
+    }
+    let mut zone = document.zone;
+    zone.name =
+        canonical_dns_name(&zone.name, true).map_err(|error| error.with_field("zone.name"))?;
+    zone.soa.mname = canonical_dns_name(&zone.soa.mname, false)
+        .map_err(|error| error.with_field("zone.soa.mname"))?;
+    zone.soa.rname = canonical_dns_name(&zone.soa.rname, false)
+        .map_err(|error| error.with_field("zone.soa.rname"))?;
+    validate_soa(
+        &zone.soa.serial,
+        &zone.soa.refresh,
+        &zone.soa.retry,
+        &zone.soa.expire,
+        &zone.soa.minimum,
+        &zone.soa.ttl,
+    )?;
+
+    let mut records = Vec::with_capacity(document.records.len());
+    let mut identities = BTreeSet::new();
+    for (index, record) in document.records.into_iter().enumerate() {
+        // An export document carries stored rows; read their TXT text the way
+        // the server serves it, so exports made before canonical TXT restore
+        // the same character-strings.
+        let rdata = present_stored_rdata(&record.rtype, record.rdata);
+        let input = validate_record(
+            CreateRecord {
+                name: record.name,
+                rtype: record.rtype,
+                rclass: record.rclass,
+                ttl: record.ttl,
+                rdata,
+                active: record.active,
+            },
+            &zone.name,
+        )
+        .map_err(|error| error.in_import_record(index))?;
+        let record = ImportRecord {
+            name: input.name,
+            rtype: input.rtype,
+            rclass: input.rclass,
+            ttl: input.ttl,
+            rdata: input.rdata,
+            active: input.active,
+        };
+        // The record API keeps one active and one inactive copy of a record
+        // apart (it checks duplicates per state), and an export carries
+        // both, so a document may too; two copies in the same state are a
+        // duplicate.
+        let key = record_key(&record).map_err(|error| error.in_import_record(index))?;
+        if !identities.insert((key, record.active)) {
+            return Err(ApiError::bad_request(
+                ErrorCode::DuplicateRecord,
+                "duplicates the canonical RDATA and active state of another record",
+            )
+            .in_import_record(index));
+        }
+        records.push(record);
+    }
+    records.sort_by_key(|record| {
+        (
+            record_key(record).expect("records were validated"),
+            record.active,
+        )
+    });
+    validate_complete_zone(&zone, &records)?;
+    Ok(PreparedDocument { zone, records })
+}
+
+fn validate_complete_zone(zone: &ImportZone, records: &[ImportRecord]) -> Result<(), ApiError> {
+    let origin = crate::protocol::name::DnsName::from_str(&zone.name)
+        .map_err(|error| name_error(error).with_field("zone.name"))?;
+    let mname = crate::protocol::name::DnsName::from_str(&zone.soa.mname)
+        .map_err(|error| name_error(error).with_field("zone.soa.mname"))?;
+    let rname = crate::protocol::name::DnsName::from_str(&zone.soa.rname)
+        .map_err(|error| name_error(error).with_field("zone.soa.rname"))?;
+    let soa = crate::protocol::rdata::SoaData {
+        mname,
+        rname,
+        serial: zone.soa.serial as u32,
+        refresh: zone.soa.refresh as u32,
+        retry: zone.soa.retry as u32,
+        expire: zone.soa.expire as u32,
+        minimum: zone.soa.minimum as u32,
+    };
+    let mut serving = crate::auth::zone::Zone::new(origin.clone(), soa, zone.soa.ttl as u32);
+    let mut active_types: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut rrset_counts: HashMap<(String, String, String), usize> = HashMap::new();
+    for record in records {
+        *rrset_counts
+            .entry((
+                record.name.clone(),
+                record.rtype.clone(),
+                record.rclass.clone(),
+            ))
+            .or_default() += 1;
+        if rrset_counts[&(
+            record.name.clone(),
+            record.rtype.clone(),
+            record.rclass.clone(),
+        )] > 1_000
+        {
+            return Err(ApiError::bad_request_field(
+                ErrorCode::ImportRrsetTooLarge,
+                "records",
+                "RRset exceeds the 1000 record import limit",
+            )
+            .with_param("max", 1_000));
+        }
+        if !record.active {
+            continue;
+        }
+        active_types
+            .entry(record.name.clone())
+            .or_default()
+            .insert(record.rtype.clone());
+        let rtype =
+            crate::auth::database::parse_rtype(&record.rtype).map_err(ApiError::internal)?;
+        let rclass =
+            crate::auth::database::parse_rclass(&record.rclass).map_err(ApiError::internal)?;
+        let rdata =
+            crate::auth::database::parse_rdata_str(rtype, &record.rdata).map_err(|error| {
+                invalid_rdata(format!("invalid RDATA: {error}"), error).with_field("records")
+            })?;
+        serving
+            .add_record(crate::protocol::record::ResourceRecord {
+                name: crate::protocol::name::DnsName::from_str(&record.name)
+                    .map_err(ApiError::internal)?,
+                rtype,
+                rclass,
+                ttl: record.ttl as u32,
+                rdata,
+            })
+            .map_err(|error| zone_record_error(error).with_field("records"))?;
+    }
+    for (owner, types) in &active_types {
+        if types.contains("CNAME")
+            && types
+                .iter()
+                .any(|rtype| !matches!(rtype.as_str(), "CNAME" | "RRSIG" | "NSEC"))
+        {
+            return Err(ApiError::bad_request_field(
+                ErrorCode::CnameConflict,
+                "records",
+                format!("active CNAME at {owner} conflicts with other data"),
+            )
+            .with_param("owner", owner.clone()));
+        }
+    }
+    serving.validate_dname_owners().map_err(|error| {
+        ApiError::bad_request_field(ErrorCode::DnameConflict, "records", error.to_string())
+    })?;
+    if zone.active {
+        let apex_has_ns = records.iter().any(|record| {
+            record.active
+                && record.name == zone.name
+                && record.rtype == "NS"
+                && record.rclass == "IN"
+        });
+        if !apex_has_ns {
+            return Err(ApiError::conflict(
+                ErrorCode::ZoneRequiresApexNs,
+                "an active imported zone requires an active IN NS record at its apex",
+            ));
+        }
+        serving
+            .validate_srv_targets()
+            .map_err(|error| zone_record_error(error).with_field("records"))?;
+    }
+    Ok(())
+}
+
+fn make_preview(
+    mode: ImportMode,
+    prepared: &PreparedDocument,
+    snapshot: &Snapshot,
+) -> Result<ImportPreview, ApiError> {
+    let current = snapshot.zone.as_ref();
+    let mut conflicts = Vec::new();
+    let mut conflict_codes = Vec::new();
+    match (mode, current) {
+        (ImportMode::Create, Some(_)) => {
+            conflicts
+                .push("zone already exists; select replace to review synchronization".to_string());
+            conflict_codes.push(ErrorCode::ZoneExists.as_str());
+        }
+        (ImportMode::Replace, None) => {
+            conflicts.push(
+                "zone to replace does not exist; select create to import a new zone".to_string(),
+            );
+            conflict_codes.push(ErrorCode::ZoneNotFound.as_str());
+        }
+        _ => {}
+    }
+    let old = stored_records(&snapshot.records)?;
+    let mut record_changes = Vec::new();
+    let mut creates = 0;
+    let mut updates = 0;
+    let mut deletes = 0;
+    for change in diff_records(&old, &prepared.records)? {
+        match change {
+            RecordDiff::Create(new) => {
+                if mode == ImportMode::Create || current.is_some() {
+                    creates += 1;
+                    record_changes.push(RecordChange {
+                        action: "create",
+                        before: None,
+                        after: Some(new.clone()),
+                    });
+                }
+            }
+            RecordDiff::Update { before, after, .. } => {
+                updates += 1;
+                record_changes.push(RecordChange {
+                    action: "update",
+                    before: Some(before.clone()),
+                    after: Some(after.clone()),
+                });
+            }
+            RecordDiff::Delete { before, .. } => {
+                if current.is_some() {
+                    deletes += 1;
+                    record_changes.push(RecordChange {
+                        action: "delete",
+                        before: Some(before.clone()),
+                        after: None,
+                    });
+                }
+            }
+        }
+    }
+    record_changes.sort_by_key(change_sort_key);
+
+    let mut soa_changes = Vec::new();
+    if let Some(current) = current {
+        add_field_change(
+            &mut soa_changes,
+            "mname",
+            &current.soa_mname,
+            &prepared.zone.soa.mname,
+            &prepared.zone.soa.mname,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "rname",
+            &current.soa_rname,
+            &prepared.zone.soa.rname,
+            &prepared.zone.soa.rname,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "refresh",
+            current.soa_refresh,
+            prepared.zone.soa.refresh,
+            prepared.zone.soa.refresh,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "retry",
+            current.soa_retry,
+            prepared.zone.soa.retry,
+            prepared.zone.soa.retry,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "expire",
+            current.soa_expire,
+            prepared.zone.soa.expire,
+            prepared.zone.soa.expire,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "minimum",
+            current.soa_minimum,
+            prepared.zone.soa.minimum,
+            prepared.zone.soa.minimum,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "ttl",
+            current.soa_ttl,
+            prepared.zone.soa.ttl,
+            prepared.zone.soa.ttl,
+        );
+        add_field_change(
+            &mut soa_changes,
+            "active",
+            current.active,
+            prepared.zone.active,
+            prepared.zone.active,
+        );
+    }
+    let changed = creates + updates + deletes > 0 || !soa_changes.is_empty();
+    let effective_serial = match current {
+        None => prepared.zone.soa.serial,
+        Some(current) if changed => next_serial(current.soa_serial)?,
+        Some(current) => current.soa_serial,
+    };
+    let mut warnings = Vec::new();
+    let mut warning_codes = Vec::new();
+    if let Some(current) = current
+        && current.soa_serial != prepared.zone.soa.serial
+    {
+        warnings.push(format!(
+            "source SOA serial {} is informational; the effective serial will be {}",
+            prepared.zone.soa.serial, effective_serial
+        ));
+        warning_codes.push(SOURCE_SERIAL_INFORMATIONAL);
+    }
+    let core = ImportPlanCore {
+        schema_version: 1,
+        mode,
+        zone: prepared.zone.name.clone(),
+        base_etag: current.map(|zone| zone.etag.clone()),
+        source_serial: prepared.zone.soa.serial,
+        effective_serial,
+        creates,
+        updates,
+        deletes,
+        record_changes,
+        soa_changes,
+        conflicts,
+        conflict_codes,
+        warnings,
+        warning_codes,
+    };
+    let canonical = serde_json::to_vec(&(&core, &prepared.zone, &prepared.records))
+        .map_err(ApiError::internal)?;
+    let digest = sha2::Sha256::digest(canonical);
+    let plan_hash = format!(
+        "sha256:{}",
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    Ok(ImportPreview { core, plan_hash })
+}
+
+fn add_field_change<T: Serialize + PartialEq>(
+    changes: &mut Vec<FieldChange>,
+    field: &'static str,
+    current: T,
+    imported: T,
+    effective: T,
+) {
+    if current != imported {
+        changes.push(FieldChange {
+            field,
+            current: serde_json::to_value(current).expect("serializable value"),
+            imported: serde_json::to_value(imported).expect("serializable value"),
+            effective: serde_json::to_value(effective).expect("serializable value"),
+        });
+    }
+}
+
+fn is_export_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 27
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'.'
+        && bytes[26] == b'Z'
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 26) || byte.is_ascii_digit()
+        })
+}
+
+fn change_sort_key(change: &RecordChange) -> (RecordKey, bool) {
+    let record = change
+        .after
+        .as_ref()
+        .or(change.before.as_ref())
+        .expect("change has a record");
+    (
+        record_key(record).expect("validated record has canonical wire data"),
+        record.active,
+    )
+}
+
+/// One step that turns the stored records of a zone into the records of an
+/// import document. Stored records carry their row id.
+#[derive(Debug, PartialEq)]
+enum RecordDiff<'a> {
+    Create(&'a ImportRecord),
+    Update {
+        id: i64,
+        before: &'a ImportRecord,
+        after: &'a ImportRecord,
+    },
+    Delete {
+        id: i64,
+        before: &'a ImportRecord,
+    },
+}
+
+/// The stored records with their row ids, in the form the diff compares.
+fn stored_records(records: &[RecordDto]) -> Result<Vec<(i64, ImportRecord)>, ApiError> {
+    records
+        .iter()
+        .map(|record| Ok((record.id, import_record_from_dto(record)?)))
+        .collect()
+}
+
+/// The changes from `old` (stored rows) to `new` (the document), shared by
+/// the preview and the apply so their counts are the same (IO-002, IO-003).
+///
+/// A record's identity is its owner, type, class and canonical wire RDATA. A
+/// zone may hold an active and an inactive copy of one identity, so within
+/// an identity a document record first matches a stored row in the same
+/// state (unchanged, or a TTL update). A document record left without one
+/// takes a remaining stored row of the other state, which is a state change
+/// (an update), or is created. Every stored row left over is deleted, so a
+/// replace leaves exactly the document's records, including when the zone
+/// holds two rows of one identity and state. Stored rows are taken in id
+/// order, so the plan is deterministic.
+fn diff_records<'a>(
+    old: &'a [(i64, ImportRecord)],
+    new: &'a [ImportRecord],
+) -> Result<Vec<RecordDiff<'a>>, ApiError> {
+    type Group<'a> = (Vec<(i64, &'a ImportRecord)>, Vec<&'a ImportRecord>);
+    let mut groups: BTreeMap<RecordKey, Group<'a>> = BTreeMap::new();
+    for (id, record) in old {
+        groups
+            .entry(record_key(record)?)
+            .or_default()
+            .0
+            .push((*id, record));
+    }
+    for record in new {
+        groups
+            .entry(record_key(record)?)
+            .or_default()
+            .1
+            .push(record);
+    }
+    let mut changes = Vec::new();
+    for (mut stored, documented) in groups.into_values() {
+        stored.sort_by_key(|(id, _)| *id);
+        let mut unmatched = Vec::new();
+        for after in documented {
+            match stored
+                .iter()
+                .position(|(_, before)| before.active == after.active)
+            {
+                Some(index) => {
+                    let (id, before) = stored.remove(index);
+                    if before.ttl != after.ttl {
+                        changes.push(RecordDiff::Update { id, before, after });
+                    }
+                }
+                None => unmatched.push(after),
+            }
+        }
+        for after in unmatched {
+            if stored.is_empty() {
+                changes.push(RecordDiff::Create(after));
+            } else {
+                let (id, before) = stored.remove(0);
+                changes.push(RecordDiff::Update { id, before, after });
+            }
+        }
+        changes.extend(
+            stored
+                .into_iter()
+                .map(|(id, before)| RecordDiff::Delete { id, before }),
+        );
+    }
+    Ok(changes)
+}
+
+fn record_key(record: &ImportRecord) -> Result<RecordKey, ApiError> {
+    Ok(RecordKey {
+        name: record.name.clone(),
+        rtype: record.rtype.clone(),
+        rclass: record.rclass.clone(),
+        rdata_wire: canonical_rdata_wire(&record.rtype, &record.rdata)?,
+    })
+}
+
+fn import_record_from_dto(record: &RecordDto) -> Result<ImportRecord, ApiError> {
+    Ok(ImportRecord {
+        name: record.name.clone(),
+        rtype: record.rtype.clone(),
+        rclass: record.rclass.clone(),
+        ttl: record.ttl,
+        rdata: present_stored_rdata(&record.rtype, record.rdata.clone()),
+        active: record.active,
+    })
+}
+
+async fn load_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    name: &str,
+    for_update: bool,
+) -> Result<Snapshot, ApiError> {
+    let query = if for_update {
+        r#"SELECT id, name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active, revision, format('"zone-%s-revision-%s"', id, revision) AS etag FROM zones WHERE name=$1 FOR UPDATE"#
+    } else {
+        r#"SELECT id, name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active, revision, format('"zone-%s-revision-%s"', id, revision) AS etag FROM zones WHERE name=$1"#
+    };
+    let zone = sqlx::query_as::<_, ZoneDto>(query)
+        .bind(name)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    let records = if let Some(zone) = &zone {
+        sqlx::query_as::<_, RecordDto>(
+            "SELECT id, zone_id, name, rtype, rclass, ttl, rdata, active FROM records WHERE zone_id=$1 ORDER BY lower(name) COLLATE \"C\", name COLLATE \"C\", rtype COLLATE \"C\", rclass COLLATE \"C\", ttl, rdata COLLATE \"C\", active",
+        )
+        .bind(zone.id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?
+    } else {
+        Vec::new()
+    };
+    Ok(Snapshot { zone, records })
+}
+
+fn check_plan_size(preview: &ImportPreview) -> Result<(), ApiError> {
+    let bytes = serde_json::to_vec(preview)
+        .map_err(ApiError::internal)?
+        .len();
+    if bytes > MAX_IMPORT_PLAN_BYTES {
+        return Err(ApiError::payload_too_large(
+            ErrorCode::ImportPreviewTooLarge,
+            format!("import preview exceeds the {MAX_IMPORT_PLAN_BYTES} byte response limit"),
+        )
+        .with_param("max_bytes", MAX_IMPORT_PLAN_BYTES));
+    }
+    Ok(())
+}
+
+async fn insert_zone(
+    tx: &mut Transaction<'_, Postgres>,
+    zone: &ImportZone,
+) -> Result<ZoneDto, ApiError> {
+    sqlx::query_as::<_, ZoneDto>(
+        r#"INSERT INTO zones (name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active, revision, format('"zone-%s-revision-%s"', id, revision) AS etag"#,
+    )
+    .bind(&zone.name)
+    .bind(&zone.soa.mname)
+    .bind(&zone.soa.rname)
+    .bind(zone.soa.serial)
+    .bind(zone.soa.refresh)
+    .bind(zone.soa.retry)
+    .bind(zone.soa.expire)
+    .bind(zone.soa.minimum)
+    .bind(zone.soa.ttl)
+    .bind(zone.active)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_import_write_error)
+}
+
+async fn update_zone(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i64,
+    revision: i64,
+    serial: i64,
+    zone: &ImportZone,
+) -> Result<ZoneDto, ApiError> {
+    sqlx::query_as::<_, ZoneDto>(
+        r#"UPDATE zones SET soa_mname=$2, soa_rname=$3, soa_serial=$4, soa_refresh=$5, soa_retry=$6, soa_expire=$7, soa_minimum=$8, soa_ttl=$9, active=$10, revision=$11, updated_at=NOW() WHERE id=$1 RETURNING id, name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active, revision, format('"zone-%s-revision-%s"', id, revision) AS etag"#,
+    )
+    .bind(id)
+    .bind(&zone.soa.mname)
+    .bind(&zone.soa.rname)
+    .bind(serial)
+    .bind(zone.soa.refresh)
+    .bind(zone.soa.retry)
+    .bind(zone.soa.expire)
+    .bind(zone.soa.minimum)
+    .bind(zone.soa.ttl)
+    .bind(zone.active)
+    .bind(revision)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)
+}
+
+async fn insert_records(
+    tx: &mut Transaction<'_, Postgres>,
+    zone_id: i64,
+    records: &[ImportRecord],
+) -> Result<(), ApiError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    for batch in records.chunks(8_000) {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "INSERT INTO records (zone_id,name,rtype,rclass,ttl,rdata,active) ",
+        );
+        query.push_values(batch, |mut row, record| {
+            row.push_bind(zone_id)
+                .push_bind(&record.name)
+                .push_bind(&record.rtype)
+                .push_bind(&record.rclass)
+                .push_bind(record.ttl)
+                .push_bind(&record.rdata)
+                .push_bind(record.active);
+        });
+        query
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(map_import_write_error)?;
+    }
+    Ok(())
+}
+
+async fn apply_record_diff(
+    tx: &mut Transaction<'_, Postgres>,
+    zone_id: i64,
+    old_records: &[RecordDto],
+    new_records: &[ImportRecord],
+) -> Result<(), ApiError> {
+    let old = stored_records(old_records)?;
+    let mut deleted = Vec::new();
+    let mut updates = Vec::new();
+    let mut inserts = Vec::new();
+    for change in diff_records(&old, new_records)? {
+        match change {
+            RecordDiff::Create(record) => inserts.push(record.clone()),
+            RecordDiff::Update { id, after, .. } => updates.push((id, after.ttl, after.active)),
+            RecordDiff::Delete { id, .. } => deleted.push(id),
+        }
+    }
+    if !deleted.is_empty() {
+        sqlx::query("DELETE FROM records WHERE zone_id=$1 AND id=ANY($2)")
+            .bind(zone_id)
+            .bind(deleted)
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    if !updates.is_empty() {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "UPDATE records AS r SET ttl=v.ttl, active=v.active FROM (",
+        );
+        query.push_values(&updates, |mut row, (id, ttl, active)| {
+            row.push_bind(id).push_bind(ttl).push_bind(active);
+        });
+        query.push(") AS v(id, ttl, active) WHERE r.id=v.id AND r.zone_id=");
+        query.push_bind(zone_id);
+        query
+            .build()
+            .execute(&mut **tx)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    if !inserts.is_empty() {
+        insert_records(tx, zone_id, &inserts).await?;
+    }
+    Ok(())
+}
+
+fn map_import_write_error(error: sqlx::Error) -> ApiError {
+    if let sqlx::Error::Database(database) = &error
+        && database.code().as_deref() == Some("23505")
+    {
+        return ApiError::conflict(
+            ErrorCode::ImportConflict,
+            "zone already exists or import contains duplicate data",
+        );
+    }
+    ApiError::internal(error)
+}
+
+#[cfg(test)]
+mod demo_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(records: Vec<ImportRecord>) -> PreparedDocument {
+        PreparedDocument {
+            zone: ImportZone {
+                name: "example.test.".into(),
+                active: false,
+                soa: ImportSoa {
+                    mname: "ns1.example.test.".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 42,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records,
+        }
+    }
+
+    fn record(rdata: &str, ttl: i32, active: bool) -> ImportRecord {
+        ImportRecord {
+            name: "www.example.test.".into(),
+            rtype: "A".into(),
+            rclass: "IN".into(),
+            ttl,
+            rdata: rdata.into(),
+            active,
+        }
+    }
+
+    #[test]
+    fn preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial() {
+        let zone = ZoneDto {
+            id: 2,
+            name: "example.test.".into(),
+            soa_mname: "ns1.example.test.".into(),
+            soa_rname: "hostmaster.example.test.".into(),
+            soa_serial: 41,
+            soa_refresh: 3600,
+            soa_retry: 900,
+            soa_expire: 604800,
+            soa_minimum: 300,
+            soa_ttl: 3600,
+            active: false,
+            revision: 7,
+            etag: super::super::etag::value(2, 7),
+            load_state: None,
+        };
+        let item = record("192.0.2.1", 300, true);
+        let snapshot = Snapshot {
+            zone: Some(zone),
+            records: vec![],
+        };
+        let prepared = document(vec![item.clone()]);
+        let preview = make_preview(ImportMode::Replace, &prepared, &snapshot).unwrap();
+        assert_eq!(preview.core.creates, 1);
+        assert_eq!(preview.core.effective_serial, 42);
+        assert!(preview.core.base_etag.is_some());
+        let create = make_preview(ImportMode::Create, &prepared, &snapshot).unwrap();
+        assert_ne!(preview.plan_hash, create.plan_hash);
+        assert_eq!(create.core.conflicts.len(), 1);
+        assert_eq!(create.core.conflict_codes, ["zone_exists"]);
+    }
+
+    fn stored(id: i64, record: &ImportRecord) -> RecordDto {
+        RecordDto {
+            id,
+            zone_id: 2,
+            name: record.name.clone(),
+            rtype: record.rtype.clone(),
+            rclass: record.rclass.clone(),
+            ttl: record.ttl,
+            rdata: record.rdata.clone(),
+            active: record.active,
+        }
+    }
+
+    fn existing_zone() -> ZoneDto {
+        ZoneDto {
+            id: 2,
+            name: "example.test.".into(),
+            soa_mname: "ns1.example.test.".into(),
+            soa_rname: "hostmaster.example.test.".into(),
+            soa_serial: 42,
+            soa_refresh: 3600,
+            soa_retry: 900,
+            soa_expire: 604800,
+            soa_minimum: 300,
+            soa_ttl: 3600,
+            active: false,
+            revision: 7,
+            etag: super::super::etag::value(2, 7),
+            load_state: None,
+        }
+    }
+
+    /// Issue #53: an active and an inactive copy of one record are two
+    /// identities. Matching is per state first, a leftover pair of opposite
+    /// states is one update, and every stored row the document does not
+    /// account for is deleted, including a second row of one identity and
+    /// state.
+    #[test]
+    fn the_diff_matches_records_per_identity_and_state() {
+        let active = record("192.0.2.1", 300, true);
+        let inactive = record("192.0.2.1", 300, false);
+        let twins = [(1, active.clone()), (2, inactive.clone())];
+        let ids = |changes: Vec<RecordDiff>| -> Vec<String> {
+            changes
+                .into_iter()
+                .map(|change| match change {
+                    RecordDiff::Create(after) => format!("create {}", after.active),
+                    RecordDiff::Update { id, after, .. } => {
+                        format!("update {id} to {} {}", after.active, after.ttl)
+                    }
+                    RecordDiff::Delete { id, .. } => format!("delete {id}"),
+                })
+                .collect()
+        };
+        // The export of a zone holding both copies imports unchanged.
+        let both = [active.clone(), inactive.clone()];
+        assert_eq!(
+            ids(diff_records(&twins, &both).unwrap()),
+            Vec::<String>::new()
+        );
+        // A document without the record deletes both rows.
+        assert_eq!(
+            ids(diff_records(&twins, &[]).unwrap()),
+            ["delete 1", "delete 2"]
+        );
+        // Only the inactive copy, with a new TTL: the inactive row is updated
+        // and the active one deleted.
+        let inactive_600 = record("192.0.2.1", 600, false);
+        assert_eq!(
+            ids(diff_records(&twins, std::slice::from_ref(&inactive_600)).unwrap()),
+            ["update 2 to false 600", "delete 1"]
+        );
+        // A state change of a single copy is one update, not a delete and a
+        // create.
+        assert_eq!(
+            ids(diff_records(&twins[..1], std::slice::from_ref(&inactive)).unwrap()),
+            ["update 1 to false 300"]
+        );
+        // Adding the other copy is one create.
+        assert_eq!(
+            ids(diff_records(&twins[..1], &both).unwrap()),
+            ["create false"]
+        );
+        // Two stored rows of one identity and state: the lower id is kept.
+        let duplicated = [(5, active.clone()), (3, active.clone())];
+        assert_eq!(
+            ids(diff_records(&duplicated, std::slice::from_ref(&active)).unwrap()),
+            ["delete 5"]
+        );
+    }
+
+    /// Issue #53 through the preview: the counts cover both copies, and the
+    /// plan does not depend on the document's record order.
+    #[test]
+    fn a_replace_preview_counts_both_copies_of_a_record() {
+        let active = record("192.0.2.1", 300, true);
+        let inactive = record("192.0.2.1", 300, false);
+        let other = record("192.0.2.2", 300, true);
+        let snapshot = Snapshot {
+            zone: Some(existing_zone()),
+            records: vec![stored(1, &active), stored(2, &inactive), stored(3, &other)],
+        };
+        let unchanged = make_preview(
+            ImportMode::Replace,
+            &document(vec![active.clone(), inactive.clone(), other.clone()]),
+            &snapshot,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                unchanged.core.creates,
+                unchanged.core.updates,
+                unchanged.core.deletes
+            ),
+            (0, 0, 0)
+        );
+        let without = make_preview(
+            ImportMode::Replace,
+            &document(vec![other.clone()]),
+            &snapshot,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                without.core.creates,
+                without.core.updates,
+                without.core.deletes
+            ),
+            (0, 0, 2)
+        );
+        let deleted: Vec<bool> = without
+            .core
+            .record_changes
+            .iter()
+            .map(|change| change.before.as_ref().unwrap().active)
+            .collect();
+        assert_eq!(deleted, [false, true]);
+    }
+
+    /// Issue #53: a document may hold an active and an inactive copy of one
+    /// record; two copies in the same state are a duplicate. The prepared
+    /// order is canonical, so the plan hash does not depend on it.
+    #[test]
+    fn a_document_may_hold_both_states_of_a_record_but_not_one_state_twice() {
+        let parse = |records: Value| {
+            prepare_document(
+                serde_json::from_value(serde_json::json!({
+                    "format": "secure-dns-manager.zone-export",
+                    "version": 1,
+                    "exported_at": "2026-11-07T00:00:00.000000Z",
+                    "zone": {"name": "example.test.", "active": false, "soa": {
+                        "mname": "ns1.example.test.", "rname": "hostmaster.example.test.",
+                        "serial": 42, "refresh": 3600, "retry": 900, "expire": 604800,
+                        "minimum": 300, "ttl": 3600}},
+                    "records": records,
+                }))
+                .unwrap(),
+            )
+        };
+        let www = |active: bool, rdata: &str| serde_json::json!({"name": "www.example.test.", "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": rdata, "active": active});
+        let forward = parse(serde_json::json!([
+            www(true, "192.0.2.1"),
+            www(false, "192.0.2.1")
+        ]))
+        .unwrap();
+        let backward = parse(serde_json::json!([
+            www(false, "192.0.2.1"),
+            www(true, "192.0.2.1")
+        ]))
+        .unwrap();
+        assert_eq!(forward.records, backward.records);
+        assert_eq!(forward.records.len(), 2);
+        let snapshot = Snapshot {
+            zone: Some(existing_zone()),
+            records: vec![],
+        };
+        assert_eq!(
+            make_preview(ImportMode::Replace, &forward, &snapshot)
+                .unwrap()
+                .plan_hash,
+            make_preview(ImportMode::Replace, &backward, &snapshot)
+                .unwrap()
+                .plan_hash
+        );
+        let Err(error) = parse(serde_json::json!([
+            www(true, "192.0.2.1"),
+            www(true, "192.0.2.1")
+        ])) else {
+            panic!("two active copies of one record were accepted");
+        };
+        assert_eq!(error.code(), ErrorCode::DuplicateRecord);
+        assert_eq!(error.param("record"), Some(&serde_json::json!(2)));
+    }
+
+    #[test]
+    fn semantic_rdata_is_used_for_deterministic_diff_keys() {
+        let first = record("192.0.2.1", 300, true);
+        let second = record("192.0.2.1", 300, true);
+        assert_eq!(record_key(&first).unwrap(), record_key(&second).unwrap());
+        let different = record("192.0.2.2", 300, true);
+        assert_ne!(record_key(&first).unwrap(), record_key(&different).unwrap());
+    }
+}

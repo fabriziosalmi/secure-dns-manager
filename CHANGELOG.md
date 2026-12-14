@@ -1,0 +1,348 @@
+# Changelog
+
+All notable changes to rDNS are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/), and this project adheres to
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- A startup DNSSEC probe: with validation enabled, each forwarder (or, in
+  iterative mode, two root servers) is asked once for the signed root DNSKEY
+  RRset. A forwarder that strips RRSIGs or refuses the query is logged as an
+  error and reported as a persistent health warning, instead of surfacing only
+  as SERVFAIL for every recursive query. The probe runs in the background and
+  does not delay the listeners.
+- Strong ETag and zone-revision preconditions for management writes, preventing
+  stale zone and record edits from silently overwriting concurrent changes.
+- A reproducible Compose parity runner for authenticated zone and record CRUD
+  through REST, CLI, MCP, and UI against one disposable PostgreSQL fixture;
+  selected authoritative UDP and catalog recovery checks share the same fixture.
+- Periodic database catalog reconciliation as a recovery path for missed
+  PostgreSQL notifications.
+- RFC 3597 numeric record-type input in the management UI, with explicit
+  rejection of DNS meta-types that cannot be stored as zone data.
+- DNS64 now supports every RFC 6052 prefix length (`/32`, `/40`, `/48`,
+  `/56`, `/64`, and `/96`) and rejects unsupported or non-canonical prefixes.
+  DNS64 only processes IN queries, filters IPv4-mapped AAAA answers, and applies
+  RFC 6147 synthetic-TTL bounds from SOA data (or the 600-second fallback).
+  AAAA SERVFAIL and transport timeouts now trigger an A lookup, preserving
+  stale-cache precedence and synthesizing AAAA when A data is available. A-query
+  NXDOMAIN, NODATA, and SERVFAIL are propagated with their authority data.
+  Operators can configure additional canonical IPv6 exclusion prefixes; the
+  IPv4-mapped range remains excluded by default. PTR queries for matching
+  synthesized IPv6 reverse addresses follow a CNAME to the IPv4 reverse tree
+  when that target has PTR data. Synthesized AAAA replies retain the final A
+  lookup Additional section unchanged. CD+DO clients bypass resolver caches,
+  receive no DNS64 synthesis, and preserve both bits to configured forwarders;
+  nested DNS64 A lookups retain DO. With resolver validation enabled, DNS64
+  validates the AAAA proof and A/CNAME data before synthesis and fails closed
+  on invalid or indeterminate validation results. DNS64 now follows a DNAME
+  target even when the upstream response omits the synthesized CNAME, and
+  returns the DNAME/CNAME chain with synthesized terminal AAAA data. A
+  validating resolver refuses synthesis after any non-NXDOMAIN error RCODE
+  or AAAA timeout because neither provides an authenticated denial.
+
+### Changed
+- **Operational change:** Configuring metrics on a non-loopback address now requires `metrics.allow_unauthenticated_network = true` in configuration, failing startup before listeners bind if absent (MGMT-A-20, #61, OPS-002, SEC-003). The `/metrics` HTTP endpoint answers `GET` and `HEAD` (with identical headers and empty body) and returns `405 Method Not Allowed` with `Allow: GET, HEAD` for all other methods. The sample Docker Compose stack and parity test stack are hardened across all services with `cap_drop: [ALL]`, `security_opt: ["no-new-privileges:true"]`, `read_only: true` with tmpfs mounts, memory limits sized from configured cache bounds and active zone footprint (`${RDNS_MEM_LIMIT:-1g}` for rdns, `${POSTGRES_MEM_LIMIT:-512m}` for postgres), PID limits, and pinned image digests (MGMT-A-21, #61). The UI container runs nginx as an unprivileged non-root user (`nginx`) listening on port 8080 (mapped to host `127.0.0.1:8081:8080`).
+- **Documentation and citation verification:** Documentation accurately reflects platform-specific sandboxing: FreeBSD applies Capsicum capability mode; Linux applies `PR_SET_NO_NEW_PRIVS` and non-dumpable (no seccomp or Landlock); macOS and others implement no sandboxing (MGMT-A-22, #61). `scripts/requirements_gate.py check` now validates all `file:line` and `file:start-end` citations in ledger `note` and `gaps` against real repository files and line counts (MGMT-A-23, #61, VER-005).
+- **Targeted SRV target validation on record writes:** Record create, update, and delete in active zones no longer perform an $O(N)$ full zone scan and in-memory rebuild to validate RFC 2782 SRV target constraints. SRV target validation now uses targeted lookups backed by the `idx_records_zone_active_rtype` index, reading only affected SRV records and their target addresses/aliases, while zone activation and imports retain the complete zone check (MGMT-A-19, #62, SEC-005).
+- **Breaking operational change:** When the API is enabled, the API token (configured via `api.token_env`) is validated before any DNS or API listener binds. A missing token or one shorter than 32 bytes now causes the process to exit immediately with a non-zero status and an error message naming the environment variable (without revealing its value), instead of running the DNS server without an API (MGMT-A-12, #60, SEC-003).
+- **API limit and auth error semantics:**
+  - Record limits are enforced on every write for active and inactive records alike: at most 1,000 records per RRset (`rrset_limit_exceeded`, HTTP 409 Conflict, naming field `name` and param `max`) and 1,000,000 records per zone (`zone_record_limit_exceeded`, HTTP 409 Conflict, param `max`). Activating a zone whose stored rows exceed either limit returns 409 rather than an internal server error (MGMT-A-10, #60, SEC-005).
+  - API authorization matches the `Bearer` scheme case-insensitively with one or more spaces before the token (RFC 9110 §11.1). Unauthenticated responses (HTTP 401 Unauthorized) include `WWW-Authenticate: Bearer realm="rdns"`, and include `error="invalid_token"` when an invalid token was supplied (RFC 6750 §3, MGMT-A-11, #60, SEC-003).
+  - Database pool exhaustion and timeout (`sqlx::Error::PoolTimedOut` and `PoolClosed`) return HTTP `503 Service Unavailable` with code `database_unavailable` and `Retry-After: 1`, logging the cause and request ID at error level without leaking database details (MGMT-A-13, #60, SEC-006).
+  - Every API response includes `Cache-Control: no-store` to prevent caching of management responses (MGMT-A-15, #60).
+- **Breaking API change:** `DELETE /api/v1/zones/{zone}` and `DELETE /api/v1/zones/{zone}/records/{id}`
+  now require exact-target confirmation via the `confirm` query parameter. A delete request without
+  `confirm` or with an empty parameter fails with HTTP `428 Precondition Required` and error code
+  `confirmation_required`. A delete request where `confirm` does not match the canonical target
+  (canonical zone name for zone delete, or string record ID for record delete) fails with HTTP
+  `400 Bad Request` and error code `confirmation_mismatch`. Deletions still require `If-Match`.
+  The `rdns-admin` CLI inspects the target and pins the ETag it showed before prompting the operator
+  (or accepts `--yes` and an optional `--if-match`), the MCP server forwards `confirm_name` and
+  `confirm_id` to the API for server-side verification, and the Web UI supplies the exact target
+  parameter.
+- **Behaviour change:** Positive authoritative answers no longer carry the apex
+  NS RRset (or its covering RRSIGs) in the authority section (AUTH-A-9, #37),
+  reducing response size and avoiding needless truncation. UDP truncation now
+  sets the TC bit only when required data is cut (answer RRsets, DO=1 answer
+  RRSIGs, negative SOA and proofs including alias chain negatives, wildcard
+  closer-match proofs with DO=1, referral delegation NS and in-domain glue);
+  dropping optional additional data or non-required authority records leaves
+  TC=0 (RFC 2181 §9, WIRE-A-7, #100). Truncation operates at whole-RRset
+  granularity (RFC 2181 §5), never emitting partial RRsets or fragmented bytes,
+  and uses linear wire-sizing with bounded batch refinement.
+- Every management API error now carries a stable machine-readable `code`
+  (one documented table, 59 codes), server values in `params`, and the
+  `request_id` that the `X-Request-Id` response header also returns; a safe
+  client `X-Request-Id` is reused. `error` and `field` are unchanged, so the
+  change is additive. Framework rejections (malformed JSON, bad path or
+  query parameters, unknown routes, wrong methods, the body limit and the
+  overload response) now use the same JSON body instead of plain text or an
+  empty body, and unknown routes are answered only after authentication.
+  rdns-admin, the MCP adapter and the UI show the code and the request ID;
+  the UI translates errors by code.
+- TXT records keep every character-string from the management API to the
+  wire. The API accepts one or more quoted strings with RFC 1035 escapes (or a
+  single unquoted word), stores them in one canonical quoted form, and rejects
+  text it cannot store exactly. **Breaking:** unquoted text with several words,
+  such as `v=spf1 mx -all`, now returns 400 with `field: "rdata"`; send it
+  quoted (`"v=spf1 mx -all"`). Values longer than 255 octets, such as DKIM
+  keys, are sent as several quoted strings. Rows stored before this change are
+  served exactly as before.
+- Authoritative answers follow CNAMEs inside the answering zone to the target
+  RRset (RFC 1034 4.3.2), at most 8 restarts with loop detection; a chain that
+  ends at a missing name returns NXDOMAIN (RFC 6604).
+- The sample Compose configuration (`deploy/rdns.toml`) resolves iteratively
+  from the root hints instead of forwarding to Docker's embedded DNS, which
+  returned answers without RRSIG records under OrbStack and therefore made
+  every validated recursive query fail with SERVFAIL.
+- A server without a recursive resolver answers a query for a name outside
+  every served zone, or for a class no zone serves, with REFUSED (AA=0, RA=0)
+  instead of SERVFAIL (RFC 1035 §4.1.1): the server refuses by policy, it has
+  not failed.
+- Zone files and PostgreSQL zone snapshots are loaded only when the apex has
+  an NS RRset, every CNAME owner holds one CNAME and no data other than RRSIG
+  and NSEC (never at the apex), and no data sits below a DNAME. A zone that
+  breaks a rule is refused with a diagnostic; from PostgreSQL, the last good
+  version keeps serving. **Breaking:** zone files without an apex NS RRset,
+  or with a CNAME beside other data, no longer load.
+- New database-backed zones are created inactive and require an active apex NS
+  record before activation.
+- Managed zones and their management interfaces now consistently enforce the
+  IN class.
+- Record active state can be selected through the UI, CLI, and MCP create
+  operations, with a consistent default of active.
+- SOA edits in the UI omit an unchanged serial so the API can advance it
+  automatically; explicitly edited serials remain subject to RFC 1982 checks.
+- Documentation now distinguishes implemented behavior, historical benchmark
+  data, and release gates that still require live integration evidence.
+
+### Fixed
+- Signed authoritative answers carry the DNSSEC proofs validators need. An
+  answer expanded from a wildcard has the wildcard's RRSIG under the query
+  name (labels field unchanged) and the NSEC or NSEC3 proving no closer match
+  exists, also through a wildcard CNAME that is chased (RFC 4035 §3.1.3.3,
+  RFC 5155 §7.2.6). NSEC3 name errors under Opt-Out, wildcard NODATA and DS
+  absence below an Opt-Out span carry their closest encloser proof (RFC 5155
+  §7.2). NSEC and NSEC3 records and their RRSIGs are returned with the TTL
+  min(SOA TTL, SOA MINIMUM) (RFC 9077). An RRset of several records carries
+  its RRSIG once.
+- A wildcard that exists only as an empty non-terminal (for example above
+  `sub.*.example.com`) answers NODATA instead of NXDOMAIN (RFC 4592 §4.9),
+  with an NSEC or NSEC3 proof that the validator accepts.
+- A validating resolver answers a cache hit with the validation state stored
+  when the entry was validated, instead of validating the cached copy again.
+  A hit within the entry's TTL (capped by its signatures) sends no upstream
+  query and verifies no signature: before, every hit on a name below an
+  insecure delegation sent one DS query upstream, and a hit on a Secure
+  wildcard or NSEC3 NXDOMAIN answer was fetched again because the cached copy
+  had lost its proof. An entry whose RRSIG has expired, or that was stored for
+  a CD=1 client, is fetched and validated again (RD=0 queries get REFUSED, so
+  they never cause an upstream query).
+- Validated wildcard and negative cache entries keep their NSEC or NSEC3
+  proof, so a DO=1 client receives it on a cache hit as on the first answer.
+- A cached NXDOMAIN makes every name below it NXDOMAIN without an upstream
+  query, for any QTYPE (RFC 8020), in forwarding and iterative mode. A
+  validating client gets the cut only from a validated NXDOMAIN, with its AD
+  state. NXDOMAIN answers to minimised queries are cached under the name-wide
+  key, validated first when DNSSEC is on; before, they were cached only with
+  validation off and under a key no later query read.
+- The UDP cache fast path of a non-validating resolver copies the CD bit
+  (RFC 4035 section 3.1.6), removes DNSSEC records for DO=0 clients, and no
+  longer answers a DO=1 client from an entry fetched without DO: the data is
+  fetched again with DO.
+- Iterative resolution (the default, `forwarders = []`) resolves name
+  servers named without in-bailiwick glue, bounded to 5 names per zone cut,
+  16 per request and nesting depth 3. Before, such delegations returned the
+  referral itself as the answer.
+- Iterative resolution moves to the next server after a timeout, an error
+  RCODE, a lame or an out-of-bailiwick reply, and returns SERVFAIL only when
+  every server failed. An authority's REFUSED, NOTIMP or FORMERR no longer
+  reaches clients. One server attempt is capped at 1 s, and servers are
+  ranked by measured round-trip time with random order among peers.
+- Answers from authorities are scrubbed to the zone the server was asked
+  about (RFC 2181 §5.4.1): out-of-zone CNAME targets are resolved from their
+  own servers, and additional data is no longer relayed. Final answers must
+  carry AA.
+- The cache no longer raises short positive TTLs to 60 s. `cache.min_ttl` is
+  ignored and logs a warning when set.
+- Each forwarded query uses a new random source port and query ID (RFC 5452
+  §9.2) instead of four ports fixed for the process lifetime, and a dead
+  forwarder fails over to the next one after 1 s instead of 10 s.
+- Forward zones match on label boundaries: `notexample.com` no longer goes to
+  the forwarders of `example.com`.
+- Queries without RD are answered from the cache or REFUSED and never start
+  recursion (RFC 1034 §4.3.1).
+- PostgreSQL zone loading and record mutation paths now preserve consistent
+  zone state and maintain SOA serial and revision invariants.
+- Zone-file parsing rejects non-IN classes, non-apex or duplicate SOA records,
+  duplicate resource records, and inconsistent TTLs with line-specific errors.
+- Authenticated malformed NSEC denial data is classified as Bogus instead of
+  Indeterminate; signed adversarial fixtures now cover NSEC and NSEC3 proofs.
+- DNSSEC chain material that the upstream path does not deliver (an error
+  RCODE or timeout on a DNSKEY/DS query, or DNSKEY/DS RRsets without their
+  RRSIGs) is classified as Bogus instead of Indeterminate, so a forwarder or
+  on-path attacker that strips or refuses those queries now produces SERVFAIL
+  instead of an unvalidated answer.
+- Management UI: editing or deleting a record after "Load more" keeps the rows
+  that were shown (read again from page 1 with fresh cursors) instead of
+  dropping back to the first page; on a phone the zone and record tables show
+  each row as a card, the page no longer scrolls sideways and no control is
+  clipped; inactive zones and records say "Inactive" next to a muted row; form
+  placeholders read as examples ("e.g. 10"); the record class is shown as the
+  fixed IN, and the record table no longer has a class column or filter (the
+  API `class` parameter is unchanged); the import preview's record changes can
+  be searched, filtered by type and status, sorted, and are shown 100 at a
+  time.
+- Management UI: every write is pinned to the version the operator was shown.
+  A record save carries the ETag of the record as its dialog read it, a new
+  record and the SOA save the ETag of the zone the page showed, a record
+  delete the ETag of the record as its confirmation read it, and a zone
+  delete, an activation and a deactivation the ETag of the zone as shown.
+  Before, every write carried the newest zone ETag any read in the tab had
+  returned (a records page, a record detail, the command palette's zone
+  search), so a draft could silently overwrite a change made elsewhere. A 428
+  now shows the same conflict view as a 412 (current values next to the
+  draft), and after signing in again in place the first re-submit either
+  succeeds on the version shown or shows that conflict view; it never
+  overwrites what another writer changed while the session was expired.
+- The management API listener closes a connection whose request head does
+  not arrive within 10 seconds (also the idle timeout of a kept-alive
+  connection), answers `408` with code `invalid_body` and closes the
+  connection when an authenticated body does not arrive within 30 seconds,
+  and holds at most 256 connections, closing any beyond that at once. Before,
+  a client could hold any number of half-sent requests open indefinitely,
+  sharing the process file descriptors with the DNS listeners (#51).
+- A record listing no longer stalls at a record with large RDATA: a record
+  cursor carries the last record's id and the zone revision instead of the
+  record's data, so it stays well under the 4096-character cursor limit.
+  Cursors issued by earlier versions are rejected with `invalid_cursor` (#52).
+- Import identity includes the active state: an export holding an active and
+  an inactive copy of one record imports again, and a replace import deletes
+  every stored record the document does not list, both copies included; the
+  preview counts match the applied changes (#53).
+- `rdns-admin` and the MCP adapter send the bearer token only over HTTPS, or
+  over plain HTTP to a loopback address unless `RDNS_ALLOW_PLAIN_HTTP=1`; they
+  never follow a redirect, and a plain-HTTP request bypasses any HTTP proxy
+  from the environment. Before, the MCP adapter resent the token to any
+  redirect target (#55).
+
+## [1.17.25] - 2026-09-26
+
+### Changed
+- Codebase is now clean under `cargo fmt --check` and
+  `cargo clippy --all-targets --all-features -- -D warnings`.
+- TCP and DNS-over-TLS listeners take a shared `StreamContext` instead of
+  separate engine handles; each accepted connection now clones one `Arc`
+  rather than five handles. No behavior change.
+
+### Fixed
+- Zone files: records spanning multiple lines in parentheses (RFC 1035 §5.1)
+  now parse. The usual multi-line SOA layout, including the bundled
+  `zones/example.com.zone`, previously failed with `invalid rdata for SOA`.
+- Zone files: `;`, `(` and `)` inside quoted strings are no longer treated as
+  comment or grouping syntax, so TXT data like `"v=DKIM1; k=rsa; p=..."` is
+  kept intact instead of being truncated at the first `;`.
+- Unbalanced parentheses in a zone file are reported as a syntax error with
+  the line number where the record starts.
+
+## [1.17.24] - 2026-09-26
+
+### Changed
+- Dependency refresh: updated `Cargo.lock` to the latest compatible releases
+  (thiserror 2.0.21, syn 3.0.6, synstructure 0.14.0, rand 0.10.3, cc 1.5.1,
+  smallvec 1.16.2, tokio-test 0.4.6, unicode-ident 1.0.26, among others).
+  No source changes.
+- Docker: builder image bumped from `rust:1.83-slim` to `rust:1.98-slim-trixie`,
+  and the runtime image moved from `debian:bookworm-slim` to
+  `debian:trixie-slim` so the glibc versions match between stages.
+
+## [1.17.23] - 2026-09-14
+
+### Changed
+- Dependency refresh: updated `Cargo.lock` to the latest compatible releases
+  (rustls 0.23.45, aws-lc-rs 1.18.1, aws-lc-sys 0.45.0, clap 4.6.7,
+  toml 1.1.6, tokio-rustls 0.26.5, smallvec 1.16.1, tinyvec 1.13.3, among
+  others). No source changes.
+
+## [1.17.22] - 2026-08-24
+
+### Changed
+- Dependency refresh: updated `Cargo.lock` to the latest compatible releases
+  (rustls 0.23.43, rustls-webpki 0.103.15, aws-lc-rs 1.18.0, thiserror 2.0.20,
+  clap 4.6.6, tokio 1.53.1, and the futures 0.3.34 / icu 2.3 families, among
+  others). No source changes.
+
+## [1.17.21] - 2026-07-28
+
+### Added
+- **DNS64 (RFC 6147).** New `[resolver] dns64` / `dns64_prefix` options: when
+  a AAAA query returns an empty NoError answer, the resolver re-resolves the
+  name for A and synthesizes AAAA records by embedding the IPv4 in the
+  configured /96 prefix (RFC 6052; default `64:ff9b::/96`). CNAME chains pass
+  through, NXDOMAIN is never synthesized, and the synthetic answer is cached
+  positively under the AAAA key. Pair with a NAT64 translator (e.g. AiFw's
+  pf af-to NAT64 rules) using the same prefix.
+- `RDNS_LOCK_PATH` env var to override the singleton lock file location.
+
+### Changed
+- Updated rustls-pki-types to 1.15.
+
+## [1.17.20] - 2026-07-08
+
+First crates.io release since 1.17.11 — bundles every change from 1.17.12
+through 1.17.20 (dependency refresh, the hot-path optimization round, and
+batched UDP I/O).
+
+### Changed
+- Packaging: exclude the marketing site (`docs/`), benchmark harness
+  (`bench/`), and internal notes from the published crate — 135 → 69 files.
+
+## [1.17.19] - 2026-07-08
+
+### Added
+- **Batched UDP I/O (Linux).** The dormant `recvmmsg`/`sendmmsg` module is now
+  wired into the UDP recv path: one syscall drains up to 64 datagrams per
+  reactor wakeup and cache-hit replies are sent in a single `sendmmsg`,
+  reducing per-datagram syscall overhead. Per-datagram behavior is unchanged.
+  New `RDNS_UDP_BATCH` env var: `0` forces the per-datagram loop, `N` sets the
+  batch size; default is batched. Non-Linux platforms keep the per-datagram
+  loop. On a busy co-located test rig the throughput delta is within noise
+  (each `SO_REUSEPORT` worker rarely has more than 1–2 packets queued per
+  wakeup at steady state); the win shows on quieter/bare-metal hosts and under
+  bursts, where the syscall count actually drops.
+
+## [1.17.14] – [1.17.17] - 2026-07-08
+
+Profiling-driven optimization of the cached UDP hot path ([#86](https://github.com/ZerosAndOnesLLC/rDNS/issues/86)). A fair benchmark against **multi-threaded** Unbound 1.19 (earlier numbers had compared against single-threaded Unbound) showed rDNS ~0.85–0.97× of Unbound; `perf` traced ~33% of per-query CPU to allocation and SipHash. These changes bring rDNS to parity (peak ~640K QPS, ahead at low concurrency). Fixes A–C are byte-identical to previous output.
+
+### Changed
+- **1.17.14 (A+B)** — `DnsName::encode_compressed` no longer allocates a throwaway `Vec<String>` on every compression probe (borrow `&[String]` instead). Replaced Rust's default SipHash with a small inline FxHash (`src/fasthash.rs`, no new dependency) for the cache shards and the name-compression map, and hash the cache shard key once instead of twice.
+- **1.17.15 (C)** — the cache stores `Arc<CacheEntry>`; hits share the entry (one refcount bump) instead of deep-cloning every record `Vec`.
+- **1.17.16 (D)** — cache hits no longer re-encode the response. The wire body (question + records, compression resolved, TTL placeholders) is built once, lazily, and memoized on the entry; hits `memcpy` it and patch the recorded TTL offsets. Byte-identical output; covered by new `cached_wire_tests`.
+- **1.17.17 (E)** — UDP recv-worker default retuned to ~3/4 of cores (was `cores/2` capped at 16; one-per-core measurably regressed under load). New `RDNS_UDP_WORKERS` env override.
+- README/BENCHMARKS/site benchmarks refreshed to the honest multi-threaded-Unbound comparison.
+
+## [1.17.13] - 2026-07-08
+
+### Added
+- `bench/throughput.sh` — peak-throughput benchmark that sweeps client
+  concurrency against a fixed sender-thread pool to find each server's
+  saturation point, complementing the latency-focused `bench/run.sh`. The
+  sender thread count is decoupled from client count so the co-located load
+  generator does not starve the server of CPU.
+
+### Changed
+- README: refreshed performance figures to the v1.17.x peak-throughput
+  benchmark — 570K QPS at ~130 µs, 2.5–2.9× faster than Unbound on identical
+  hardware.
+
+## [1.17.12] - 2026-07-07
+
+### Changed
+- Updated all dependencies to their latest Rust 1.96-compatible versions
+  (rustls, bytes, anyhow, getrandom, time, rand, and others) and pruned a
+  stale wit-bindgen/wasm build-dependency tree. No public API or configuration
+  changes.

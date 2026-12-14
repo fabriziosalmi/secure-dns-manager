@@ -1,0 +1,186 @@
+import { useState, type ChangeEvent } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useNavigate } from 'react-router';
+import { FileUp, ShieldCheck } from 'lucide-react';
+import toast from 'react-hot-toast';
+import { PageHeader } from '../components/ui/PageHeader';
+import { Section } from '../components/ui/Section';
+import { Button } from '../components/ui/Button';
+import { api, zonePath } from '../lib/client';
+import { ApiError } from '../lib/api';
+import { isMessageKey, useI18n } from '../i18n/I18nProvider';
+import { useErrorText } from '../i18n/apiErrors';
+import { isDemoMode } from '../lib/session';
+import type { ZoneExportDocument } from '../lib/zoneExport';
+import type { RecordChange } from '../lib/importPreview';
+import { ImportPreviewTable } from '../components/ImportPreviewTable';
+
+type ImportMode = 'create' | 'replace';
+interface ImportPreview {
+  mode: ImportMode;
+  zone: string;
+  base_etag: string | null;
+  source_serial: number;
+  effective_serial: number;
+  creates: number;
+  updates: number;
+  deletes: number;
+  record_changes: RecordChange[];
+  soa_changes: Array<{ field: string; current: unknown; imported: unknown; effective: unknown }>;
+  conflicts: string[];
+  /** One stable code per conflict (docs/api.md, Errors); absent from an older server. */
+  conflict_codes?: string[];
+  warnings: string[];
+  warning_codes?: string[];
+  plan_hash: string;
+}
+interface ImportResult {
+  zone: { name: string };
+  changed: boolean;
+  creates: number;
+  updates: number;
+  deletes: number;
+}
+
+const MAX_IMPORT_BYTES = 1024 * 1024;
+
+export function Import() {
+  const { t } = useI18n();
+  const { errorReport } = useErrorText();
+  // An import is a server write: the read-only demo offers none.
+  const demo = isDemoMode();
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const [mode, setMode] = useState<ImportMode>('create');
+  const [document, setDocument] = useState<ZoneExportDocument | null>(null);
+  const [fileName, setFileName] = useState('');
+  const [fileError, setFileError] = useState('');
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [confirmDeletes, setConfirmDeletes] = useState(false);
+
+  const validate = useMutation({
+    mutationFn: () => api<ImportPreview>(`/imports/validate?mode=${mode}`, {
+      method: 'POST', body: JSON.stringify(document),
+    }),
+    onSuccess: result => { setPreview(result); setConfirmDeletes(false); },
+    onError: error => toast.error(errorReport(error, t('importFailed'))),
+  });
+  const apply = useMutation({
+    mutationFn: () => {
+      if (!document || !preview) throw new Error(t('importPreviewRequired'));
+      const headers = new Headers({ 'X-Import-Plan': preview.plan_hash });
+      if (mode === 'create') headers.set('If-None-Match', '*');
+      else if (preview.base_etag) headers.set('If-Match', preview.base_etag);
+      return api<ImportResult>(`/imports?mode=${mode}`, {
+        method: 'POST', headers, body: JSON.stringify(document),
+      });
+    },
+    onSuccess: async result => {
+      await client.invalidateQueries({ queryKey: ['zones'] });
+      toast.success(result.changed ? t('importApplied', { count: result.creates + result.updates + result.deletes }) : t('importNoChanges'));
+      navigate(zonePath(result.zone.name));
+    },
+    onError: error => {
+      setPreview(null);
+      setConfirmDeletes(false);
+      toast.error(error instanceof ApiError && error.status === 412 ? t('importStale') : errorReport(error, t('importFailed')));
+    },
+  });
+
+  async function selectFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    setDocument(null);
+    setPreview(null);
+    setConfirmDeletes(false);
+    setFileError('');
+    setFileName(file?.name ?? '');
+    if (!file) return;
+    if (file.size > MAX_IMPORT_BYTES) {
+      setFileError(t('importFileTooLarge'));
+      event.currentTarget.value = '';
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== 'object' || !('format' in parsed) || !('version' in parsed)
+        || parsed.format !== 'secure-dns-manager.zone-export' || parsed.version !== 1) {
+        throw new Error(t('importFileInvalid'));
+      }
+      setDocument(parsed as ZoneExportDocument);
+    } catch {
+      setFileError(t('importFileInvalid'));
+    }
+  }
+
+  // A preview conflict or warning in the UI language, by its code; the
+  // server's text only for a code this UI does not know.
+  const previewText = (kind: 'importConflict' | 'importWarning', code: string | undefined, text: string) => {
+    const key = `${kind}_${code ?? ''}`;
+    return code && isMessageKey(key) && preview ? t(key, { source: preview.source_serial, effective: preview.effective_serial }) : text;
+  };
+
+  const canApply = Boolean(preview && preview.conflicts.length === 0 && !apply.isPending
+    && (preview.deletes === 0 || confirmDeletes)
+    && (mode === 'create' || preview.base_etag));
+
+  return (
+    <div className="space-y-6">
+      <PageHeader eyebrow={t('navGroupDns')} title={t('importZone')} description={t('zoneImportDescription')} />
+      {demo && <p data-demo-import-note className="rounded-panel border border-warning-line bg-warning-subtle px-4 py-3 text-[13px] text-warning-ink">{t('demoImportNote')}</p>}
+      <Section title={t('importSource')} description={t('importFormatHelp')}>
+        <div className="grid gap-5 p-5 md:grid-cols-2">
+          <label className="space-y-2 text-sm font-medium text-ink">
+            <span>{t('importFile')}</span>
+            <input type="file" accept=".json,application/json" disabled={demo} onChange={event => { void selectFile(event); }}
+              aria-invalid={Boolean(fileError)} aria-describedby={fileError ? 'import-file-error' : 'import-file-hint'}
+              className="block w-full rounded-control border border-line bg-surface p-2 text-sm file:mr-3 file:rounded-control file:border-0 file:bg-accent-subtle file:px-3 file:py-1.5 file:font-semibold file:text-accent" />
+            {fileError ? <span id="import-file-error" role="alert" className="block text-sm text-danger">{fileError}</span>
+              : <span id="import-file-hint" className="block text-sm font-normal text-ink-muted">{fileName || t('importFileHint')}</span>}
+          </label>
+          <label className="space-y-2 text-sm font-medium text-ink">
+            <span>{t('importMode')}</span>
+            <select value={mode} disabled={demo} onChange={event => { setMode(event.target.value as ImportMode); setPreview(null); setConfirmDeletes(false); }}
+              className="block w-full rounded-control border border-line bg-surface px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-accent">
+              <option value="create">{t('importCreateMode')}</option>
+              <option value="replace">{t('importReplaceMode')}</option>
+            </select>
+            <span className="block text-sm font-normal text-ink-muted">{mode === 'create' ? t('importCreateHelp') : t('importReplaceHelp')}</span>
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle px-5 py-4">
+          <p className="flex items-center gap-2 text-sm text-ink-muted"><ShieldCheck className="h-4 w-4" aria-hidden="true" />{t('importPreviewNoEffects')}</p>
+          <Button variant="primary" icon={<FileUp />} disabled={demo || !document || validate.isPending || apply.isPending}
+            onClick={() => { setPreview(null); validate.mutate(); }}>
+            {validate.isPending ? t('importValidating') : t('importReview')}
+          </Button>
+        </div>
+      </Section>
+
+      {preview && <Section title={t('importPreviewTitle', { zone: preview.zone })} description={t('importPreviewDescription')}>
+        <div className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-4">
+          <Count label={t('importCreates')} count={preview.creates} />
+          <Count label={t('importUpdates')} count={preview.updates} />
+          <Count label={t('importDeletes')} count={preview.deletes} danger />
+          <div className="rounded-control border border-line bg-surface-muted p-3"><p className="text-xs text-ink-muted">{t('importSerials')}</p><p className="mt-1 font-mono text-sm tabular-nums">{preview.source_serial} → {preview.effective_serial}</p></div>
+        </div>
+        {preview.conflicts.length > 0 && <div role="alert" className="mx-5 mb-4 rounded-control border border-danger-line bg-danger-subtle px-8 py-3 text-sm text-danger"><ul className="list-disc">{preview.conflicts.map((issue, index) => <li key={issue} data-import-conflict={preview.conflict_codes?.[index]}>{previewText('importConflict', preview.conflict_codes?.[index], issue)}</li>)}</ul></div>}
+        {preview.warnings.length > 0 && <ul className="mx-5 mb-4 list-disc rounded-control border border-warning-line bg-warning-subtle px-8 py-3 text-sm text-warning">{preview.warnings.map((warning, index) => <li key={warning} data-import-warning={preview.warning_codes?.[index]}>{previewText('importWarning', preview.warning_codes?.[index], warning)}</li>)}</ul>}
+        {preview.soa_changes.length > 0 && <div role="region" aria-label={t('importSoaChanges')} tabIndex={0} className="mx-5 mb-5 overflow-x-auto rounded-panel border border-line outline-none focus-visible:ring-2 focus-visible:ring-accent"><table className="w-full text-left text-sm"><thead className="bg-surface-muted text-xs font-medium text-ink-muted"><tr><th className="px-4 py-2">{t('field')}</th><th className="px-4 py-2">{t('current')}</th><th className="px-4 py-2">{t('imported')}</th><th className="px-4 py-2">{t('importEffective')}</th></tr></thead><tbody>{preview.soa_changes.map(change => <tr key={change.field} className="border-t border-line-subtle"><th scope="row" className="px-4 py-2 font-medium">{change.field}</th><td className="px-4 py-2 font-mono">{String(change.current)}</td><td className="px-4 py-2 font-mono">{String(change.imported)}</td><td className="px-4 py-2 font-mono">{String(change.effective)}</td></tr>)}</tbody></table></div>}
+        <div className="px-5 pb-5">
+          {preview.record_changes.length === 0 ? <p className="rounded-control border border-line bg-surface-muted p-4 text-sm text-ink-muted">{t('importNoRecordChanges')}</p>
+            : <ImportPreviewTable key={preview.plan_hash} changes={preview.record_changes} />}
+          {preview.deletes > 0 && <label className="mt-4 flex items-start gap-2 text-sm text-danger"><input type="checkbox" checked={confirmDeletes} onChange={event => setConfirmDeletes(event.target.checked)} className="mt-0.5 accent-current" />{t('importConfirmDeletes')}</label>}
+          <div className="mt-5 flex justify-end">
+            <Button variant="primary" disabled={!canApply} onClick={() => apply.mutate()}>
+              {apply.isPending ? t('importApplying') : mode === 'replace' ? t('importReplaceAction', { zone: preview.zone }) : t('importCreateAction', { zone: preview.zone })}
+            </Button>
+          </div>
+        </div>
+      </Section>}
+    </div>
+  );
+}
+
+function Count({ label, count, danger = false }: { label: string; count: number; danger?: boolean }) {
+  return <div className={`rounded-control border p-3 ${danger && count > 0 ? 'border-danger-line bg-danger-subtle text-danger' : 'border-line bg-surface-muted text-ink'}`}><p className="text-xs text-ink-muted">{label}</p><p className="mt-1 text-xl font-semibold tabular-nums">{count.toLocaleString()}</p></div>;
+}

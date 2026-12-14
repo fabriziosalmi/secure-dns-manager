@@ -1,0 +1,50 @@
+.git
+.env
+.env.*
+target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+fuzz/coverage
+# Production parser tests embed these bounded regression seeds at compile time.
+!fuzz/
+!fuzz/corpus/
+fuzz/corpus/*
+!fuzz/corpus/zone_file/
+!fuzz/corpus/zone_file/advertised_types_zone
+!fuzz/corpus/zone_file_include/
+!fuzz/corpus/zone_file_include/basic_include_child
+ui/node_modules
+ui/dist
+docs/_site
+docs
+ui
+mcp
+tests
+bench
+freebsd
+SPECS.md
+CHANGELOG.md
+BENCHMARKS.md
+
+# Rust unit tests embed the advertised UI record-type list at compile time.
+# Include only that source file in the minimal conformance-test build context.
+!ui/
+ui/*
+!ui/src/
+ui/src/*
+!ui/src/lib/
+ui/src/lib/*
+!ui/src/lib/recordTypes.ts
+
+# Generated Python and local benchmark artifacts.
+**/__pycache__
+**/*.pyc
+*.log
+bench/results
+
+# Agent worktrees and every nested Rust build directory: a worktree under
+# .claude/ carries its own target/ (gigabytes), which the root "target" rule
+# above does not match.
+.claude
+**/target

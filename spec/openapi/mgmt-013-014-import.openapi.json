@@ -1,0 +1,96 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Secure DNS Manager canonical JSON import",
+    "version": "1.0.0",
+    "description": "Side-effect-free import preview and explicit revision-checked apply. BIND master files are outside this JSON v1 profile."
+  },
+  "servers": [{ "url": "http://127.0.0.1:8080/api/v1" }],
+  "security": [{ "BearerAuth": [] }],
+  "paths": {
+    "/imports/validate": {
+      "post": {
+        "operationId": "validateZoneImport",
+        "summary": "Preview a canonical JSON zone import without side effects",
+        "parameters": [{ "$ref": "#/components/parameters/ImportMode" }],
+        "requestBody": { "$ref": "#/components/requestBodies/ZoneImportDocument" },
+        "responses": {
+          "200": { "description": "Deterministic changes and review plan", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ImportPreview" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "503": { "description": "Request capacity is full", "headers": { "Retry-After": { "schema": { "type": "integer", "const": 1 } } } }
+        }
+      }
+    },
+    "/imports": {
+      "post": {
+        "operationId": "applyZoneImport",
+        "summary": "Apply the exact reviewed import plan atomically",
+        "parameters": [
+          { "$ref": "#/components/parameters/ImportMode" },
+          { "name": "X-Import-Plan", "in": "header", "required": true, "description": "plan_hash returned by validateZoneImport", "schema": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } },
+          { "name": "If-Match", "in": "header", "required": false, "description": "Required for mode=replace; exact base_etag from the preview", "schema": { "type": "string" } },
+          { "name": "If-None-Match", "in": "header", "required": false, "description": "Must be * for mode=create", "schema": { "type": "string", "const": "*" } }
+        ],
+        "requestBody": { "$ref": "#/components/requestBodies/ZoneImportDocument" },
+        "responses": {
+          "200": { "description": "Replacement applied or semantic no-op", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ImportResult" } } }, "headers": { "ETag": { "schema": { "type": "string" } } } },
+          "201": { "description": "New zone created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ImportResult" } } }, "headers": { "ETag": { "schema": { "type": "string" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "412": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "428": { "$ref": "#/components/responses/Error" },
+          "503": { "description": "Request capacity is full", "headers": { "Retry-After": { "schema": { "type": "integer", "const": 1 } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "BearerAuth": { "type": "http", "scheme": "bearer" } },
+    "parameters": { "ImportMode": { "name": "mode", "in": "query", "required": true, "schema": { "type": "string", "enum": ["create", "replace"] } } },
+    "requestBodies": { "ZoneImportDocument": { "required": true, "description": "Canonical JSON v1 export, maximum request body 1 MiB and 10,000 records", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ZoneImportDocument" } } } } },
+    "schemas": {
+      "ZoneImportDocument": {
+        "type": "object", "additionalProperties": false,
+        "required": ["format", "version", "exported_at", "zone", "records"],
+        "properties": {
+          "format": { "const": "secure-dns-manager.zone-export" },
+          "version": { "const": 1 },
+          "exported_at": { "type": "string", "format": "date-time" },
+          "zone": { "$ref": "#/components/schemas/ImportZone" },
+          "records": { "type": "array", "maxItems": 10000, "items": { "$ref": "#/components/schemas/ImportRecord" } }
+        }
+      },
+      "ImportZone": {
+        "type": "object", "additionalProperties": false, "required": ["name", "active", "soa"],
+        "properties": { "name": { "type": "string" }, "active": { "type": "boolean" }, "soa": { "$ref": "#/components/schemas/ImportSoa" } }
+      },
+      "ImportSoa": {
+        "type": "object", "additionalProperties": false,
+        "required": ["mname", "rname", "serial", "refresh", "retry", "expire", "minimum", "ttl"],
+        "properties": { "mname": { "type": "string" }, "rname": { "type": "string" }, "serial": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "refresh": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "retry": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "expire": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "minimum": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 } }
+      },
+      "ImportRecord": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "properties": { "name": { "type": "string" }, "rtype": { "type": "string" }, "rclass": { "type": "string", "const": "IN" }, "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 }, "rdata": { "type": "string" }, "active": { "type": "boolean" } }
+      },
+      "ImportPreview": {
+        "type": "object", "required": ["schema_version", "mode", "zone", "base_etag", "source_serial", "effective_serial", "creates", "updates", "deletes", "record_changes", "soa_changes", "conflicts", "conflict_codes", "warnings", "warning_codes", "plan_hash"],
+        "properties": { "schema_version": { "const": 1 }, "mode": { "enum": ["create", "replace"] }, "zone": { "type": "string" }, "base_etag": { "type": ["string", "null"] }, "source_serial": { "type": "integer" }, "effective_serial": { "type": "integer" }, "creates": { "type": "integer", "minimum": 0 }, "updates": { "type": "integer", "minimum": 0 }, "deletes": { "type": "integer", "minimum": 0 }, "record_changes": { "type": "array", "items": { "type": "object" } }, "soa_changes": { "type": "array", "items": { "type": "object" } }, "conflicts": { "type": "array", "items": { "type": "string" } }, "conflict_codes": { "type": "array", "items": { "enum": ["zone_exists", "zone_not_found"] } }, "warnings": { "type": "array", "items": { "type": "string" } }, "warning_codes": { "type": "array", "items": { "enum": ["source_serial_informational"] } }, "plan_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } }
+      },
+      "ImportResult": {
+        "type": "object", "required": ["schema_version", "mode", "zone", "changed", "creates", "updates", "deletes", "source_serial", "effective_serial"],
+        "properties": { "schema_version": { "const": 1 }, "mode": { "enum": ["create", "replace"] }, "zone": { "type": "object" }, "changed": { "type": "boolean" }, "creates": { "type": "integer" }, "updates": { "type": "integer" }, "deletes": { "type": "integer" }, "source_serial": { "type": "integer" }, "effective_serial": { "type": "integer" } }
+      },
+      "Error": { "type": "object", "required": ["error", "code", "request_id"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*[a-z0-9]$" }, "field": { "type": "string" }, "params": { "type": "object" }, "request_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$" } } }
+    },
+    "responses": { "Error": { "description": "Management API error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } } }
+  }
+}

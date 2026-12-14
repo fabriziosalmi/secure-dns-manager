@@ -1,0 +1,1213 @@
+use super::error::{ApiError, ErrorCode};
+use super::models::CreateRecord;
+use crate::auth::database::{parse_rclass, parse_rdata_str, parse_rtype};
+use crate::auth::zone::ZoneRecordError;
+use crate::protocol::character_string::{
+    format_character_strings, parse_management_strings, parse_stored_strings,
+};
+use crate::protocol::name::{DnsName, NameError};
+use crate::protocol::presentation::format_rdata;
+use crate::protocol::rdata::validate_rfc9461_dns_svcb;
+use crate::protocol::record::{RecordClass, RecordType};
+
+pub(super) fn validate_record(
+    mut input: CreateRecord,
+    zone: &str,
+) -> Result<CreateRecord, ApiError> {
+    input.name =
+        canonical_dns_name(&input.name, false).map_err(|error| error.with_field("name"))?;
+    let zone_name = DnsName::from_str(zone).map_err(name_error)?;
+    let record_name =
+        DnsName::from_str(&input.name).map_err(|error| name_error(error).with_field("name"))?;
+    let labels = zone_name.labels();
+    let name_labels = record_name.labels();
+    if name_labels.len() < labels.len()
+        || &name_labels[name_labels.len() - labels.len()..] != labels
+    {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::NameOutsideZone,
+            "name",
+            "record owner must be inside the selected zone",
+        ));
+    }
+    let rtype = parse_rtype(&input.rtype).map_err(|e| {
+        ApiError::bad_request_field(ErrorCode::InvalidRecordType, "rtype", e.to_string())
+    })?;
+    if !rtype.is_zone_data_type() {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::RecordTypeNotStorable,
+            "rtype",
+            "query, meta, and reserved RRTYPE codes cannot be stored as zone data",
+        ));
+    }
+    if !matches!(
+        rtype,
+        RecordType::A
+            | RecordType::AAAA
+            | RecordType::NS
+            | RecordType::CNAME
+            | RecordType::PTR
+            | RecordType::MX
+            | RecordType::AFSDB
+            | RecordType::X25
+            | RecordType::ISDN
+            | RecordType::RT
+            | RecordType::TXT
+            | RecordType::HINFO
+            | RecordType::SRV
+            | RecordType::CAA
+            | RecordType::DS
+            | RecordType::DNSKEY
+            | RecordType::RRSIG
+            | RecordType::NSEC
+            | RecordType::NSEC3
+            | RecordType::SVCB
+            | RecordType::HTTPS
+            | RecordType::Unknown(_)
+    ) {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::RecordTypeNotSupported,
+            "rtype",
+            "record type is not supported by the PostgreSQL backend",
+        ));
+    }
+    input.rtype = input.rtype.to_ascii_uppercase();
+    let rclass = parse_rclass(&input.rclass).map_err(|e| {
+        ApiError::bad_request_field(ErrorCode::InvalidRecordClass, "rclass", e.to_string())
+    })?;
+    if rclass != RecordClass::IN {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::RecordClassNotSupported,
+            "rclass",
+            "B0 authoritative zones support class IN only",
+        ));
+    }
+    input.rclass = "IN".to_string();
+    if input.ttl < 0 {
+        return Err(
+            ApiError::out_of_range(0, i64::from(i32::MAX), "TTL cannot be negative")
+                .with_field("ttl"),
+        );
+    }
+    // RFC 3597 §5: `\# length hex` for a type this server knows is that
+    // type's RDATA. The API keeps accepting it and stores the type's own
+    // presentation form, so the row reads like any other record of the type
+    // and passes the same checks below (fully qualified targets, TXT
+    // canonical strings). Types without a typed form stay in generic form.
+    if input.rdata.trim_start().starts_with("\\#") {
+        let parsed = parse_rdata_str(rtype, &input.rdata)
+            .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+        if let Some(presentation) = format_rdata(&parsed) {
+            input.rdata = presentation;
+        }
+    }
+    let target = match rtype {
+        RecordType::NS | RecordType::CNAME | RecordType::PTR => Some(input.rdata.trim()),
+        RecordType::Unknown(39) if !input.rdata.trim_start().starts_with("\\#") => {
+            Some(input.rdata.trim())
+        }
+        RecordType::Unknown(17) if !input.rdata.trim_start().starts_with("\\#") => {
+            if input.rdata.split_whitespace().count() != 2 {
+                let message = "RP requires exactly mailbox and TXT domain names";
+                return Err(invalid_rdata(message, message));
+            }
+            None
+        }
+        RecordType::MX | RecordType::AFSDB | RecordType::RT => {
+            input.rdata.split_whitespace().nth(1)
+        }
+        RecordType::Unknown(35) if !input.rdata.trim_start().starts_with("\\#") => {
+            input.rdata.split_whitespace().last()
+        }
+        RecordType::SRV => input.rdata.split_whitespace().nth(3),
+        RecordType::SVCB | RecordType::HTTPS => input.rdata.split_whitespace().nth(1),
+        _ => None,
+    };
+    if rtype == RecordType::Unknown(17) && !input.rdata.trim_start().starts_with("\\#") {
+        for target in input.rdata.split_whitespace() {
+            if !target.ends_with('.') {
+                return Err(ApiError::bad_request_field(
+                    ErrorCode::FqdnRequired,
+                    "rdata",
+                    "RP mailbox and TXT domain names must be fully qualified with a trailing dot",
+                ));
+            }
+        }
+    }
+    if target.is_some_and(|target| !target.ends_with('.')) {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::FqdnRequired,
+            "rdata",
+            "domain-name RDATA targets must be fully qualified with a trailing dot",
+        ));
+    }
+    if rtype == RecordType::TXT && !input.rdata.trim_start().starts_with("\\#") {
+        // RFC 1035 §3.3.14: one or more character-strings. The API accepts
+        // quoted strings (or one unquoted word) and stores the canonical form.
+        let strings = parse_management_strings(&input.rdata)
+            .map_err(|error| invalid_rdata(format!("invalid TXT RDATA: {error}"), error))?;
+        input.rdata = format_character_strings(&strings);
+    }
+    let parsed_rdata = parse_rdata_str(rtype, &input.rdata)
+        .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    validate_rfc9461_dns_svcb(&record_name, rtype, &parsed_rdata)
+        .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    Ok(input)
+}
+
+/// Present stored RDATA in the form the API writes today. TXT rows stored
+/// before the API canonicalized them (for example unquoted text) are shown in
+/// the canonical quoted form of the strings the server actually serves, so a
+/// client can send the value back unchanged. Other types and unreadable rows
+/// are returned as stored.
+pub(super) fn present_stored_rdata(rtype: &str, rdata: String) -> String {
+    if !rtype.eq_ignore_ascii_case("TXT") || rdata.trim_start().starts_with("\\#") {
+        return rdata;
+    }
+    match parse_stored_strings(&rdata) {
+        Ok(strings) => format_character_strings(&strings),
+        Err(_) => rdata,
+    }
+}
+
+pub(super) fn canonical_rdata_wire(rtype: &str, rdata: &str) -> Result<Vec<u8>, ApiError> {
+    let rtype = parse_rtype(rtype).map_err(|error| {
+        ApiError::bad_request_field(ErrorCode::InvalidRecordType, "rtype", error.to_string())
+    })?;
+    let parsed = parse_rdata_str(rtype, rdata)
+        .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    let mut wire = Vec::new();
+    parsed
+        .try_encode_canonical(&mut wire)
+        .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    Ok(wire)
+}
+
+pub(super) fn canonical_dns_name(value: &str, allow_root: bool) -> Result<String, ApiError> {
+    let value = value.trim();
+    let name = DnsName::from_str(value).map_err(name_error)?;
+    if name.labels().is_empty() {
+        if allow_root && (value.is_empty() || value == ".") {
+            return Ok(".".into());
+        }
+        return Err(ApiError::bad_request(
+            ErrorCode::RootNameNotAllowed,
+            "root name is not allowed here",
+        ));
+    }
+    for label in name.labels() {
+        let bytes = label.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 63
+            || (*label != "*"
+                && !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'))
+        {
+            return Err(ApiError::bad_request(
+                ErrorCode::InvalidDnsLabel,
+                format!("invalid DNS label '{label}'"),
+            )
+            .with_param("label", label.to_string()));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(ApiError::bad_request(
+                ErrorCode::DnsLabelHyphen,
+                format!("DNS label '{label}' cannot begin or end with a hyphen"),
+            )
+            .with_param("label", label.to_string()));
+        }
+    }
+    Ok(name.to_dotted())
+}
+
+pub(super) fn validate_soa(
+    serial: &i64,
+    refresh: &i64,
+    retry: &i64,
+    expire: &i64,
+    minimum: &i64,
+    ttl: &i32,
+) -> Result<(), ApiError> {
+    validate_serial(*serial)?;
+    for value in [refresh, retry, expire, minimum] {
+        validate_soa_timer(*value)?;
+    }
+    validate_soa_ttl(*ttl)
+}
+pub(super) fn validate_soa_timer(value: i64) -> Result<(), ApiError> {
+    if !(0..=u32::MAX as i64).contains(&value) {
+        return Err(ApiError::out_of_range(
+            0,
+            i64::from(u32::MAX),
+            "SOA timer must fit in an unsigned 32-bit integer",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn validate_soa_ttl(value: i32) -> Result<(), ApiError> {
+    if !(0..=i32::MAX).contains(&value) {
+        return Err(ApiError::out_of_range(
+            0,
+            i64::from(i32::MAX),
+            "SOA TTL must be between 0 and 2147483647 per RFC 2181",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn validate_serial(value: i64) -> Result<(), ApiError> {
+    if !(0..=u32::MAX as i64).contains(&value) {
+        return Err(ApiError::out_of_range(
+            0,
+            i64::from(u32::MAX),
+            "SOA serial must fit in an unsigned 32-bit integer",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn next_serial(value: i64) -> Result<i64, ApiError> {
+    validate_serial(value)?;
+    Ok(i64::from((value as u32).wrapping_add(1)))
+}
+
+pub(super) fn serial_is_newer(candidate: i64, current: i64) -> Result<bool, ApiError> {
+    validate_serial(candidate)?;
+    validate_serial(current)?;
+    let distance = (candidate as u32).wrapping_sub(current as u32);
+    Ok(distance != 0 && distance < 0x8000_0000)
+}
+
+pub(super) fn plan_soa_serial(
+    current: i64,
+    requested: Option<i64>,
+    soa_fields_changed: bool,
+) -> Result<i64, ApiError> {
+    validate_serial(current).map_err(|_| ApiError::internal("stored SOA serial is invalid"))?;
+    match requested {
+        Some(candidate) => {
+            validate_serial(candidate)?;
+            if candidate == current {
+                if soa_fields_changed {
+                    return Err(ApiError::bad_request_field(
+                        ErrorCode::SoaSerialNotNewer,
+                        "soa_serial",
+                        "SOA changes require a newer RFC 1982 serial",
+                    ));
+                }
+                Ok(current)
+            } else if serial_is_newer(candidate, current)? {
+                Ok(candidate)
+            } else {
+                Err(ApiError::bad_request_field(
+                    ErrorCode::SoaSerialNotNewer,
+                    "soa_serial",
+                    "SOA serial must be newer under RFC 1982 serial arithmetic",
+                ))
+            }
+        }
+        None if soa_fields_changed => next_serial(current),
+        None => Ok(current),
+    }
+}
+/// A unique violation is the conflict `code` names; any other database error
+/// is internal.
+pub(super) fn map_write_error(
+    code: ErrorCode,
+    message: &'static str,
+) -> impl Fn(sqlx::Error) -> ApiError {
+    move |error| {
+        if let sqlx::Error::Database(db) = &error
+            && db.code().as_deref() == Some("23505")
+        {
+            return ApiError::conflict(code, message);
+        }
+        ApiError::internal(error)
+    }
+}
+
+/// A DNS name that does not parse; the code says why, and a length limit is
+/// a param.
+pub(super) fn name_error(error: NameError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        NameError::LabelTooLong(_) => {
+            ApiError::bad_request(ErrorCode::DnsLabelTooLong, message).with_param("max", 63)
+        }
+        NameError::NameTooLong(_) => {
+            ApiError::bad_request(ErrorCode::DnsNameTooLong, message).with_param("max", 255)
+        }
+        NameError::EmptyLabel => ApiError::bad_request(ErrorCode::DnsNameEmptyLabel, message),
+        _ => ApiError::bad_request(ErrorCode::InvalidDnsName, message),
+    }
+}
+
+/// A record the zone model refuses. Conflicts with other active data are
+/// 409; the rest describe the record itself and are 400.
+pub(super) fn zone_record_error(error: ZoneRecordError) -> ApiError {
+    let message = error.to_string();
+    match error {
+        ZoneRecordError::SrvTargetAlias => {
+            ApiError::conflict(ErrorCode::SrvTargetAlias, message).with_field("rdata")
+        }
+        ZoneRecordError::SrvTargetMissingAddress => {
+            ApiError::conflict(ErrorCode::SrvTargetMissingAddress, message).with_field("rdata")
+        }
+        ZoneRecordError::OwnerOutsideZone => {
+            ApiError::bad_request_field(ErrorCode::NameOutsideZone, "name", message)
+        }
+        ZoneRecordError::ClassMismatch => {
+            ApiError::bad_request_field(ErrorCode::RecordClassNotSupported, "rclass", message)
+        }
+        ZoneRecordError::SoaManagedByZone => {
+            ApiError::bad_request_field(ErrorCode::RecordTypeNotStorable, "rtype", message)
+        }
+        ZoneRecordError::TtlMismatch => {
+            ApiError::bad_request_field(ErrorCode::RrsetTtlMismatch, "ttl", message)
+        }
+        ZoneRecordError::DuplicateRdata => {
+            ApiError::bad_request_field(ErrorCode::DuplicateRecord, "rdata", message)
+        }
+        ZoneRecordError::ZoneLimit => {
+            ApiError::payload_too_large(ErrorCode::ImportTooManyRecords, message)
+                .with_param("max", crate::auth::zone::MAX_RECORDS_PER_ZONE)
+        }
+        ZoneRecordError::RrsetLimit => {
+            ApiError::bad_request(ErrorCode::ImportRrsetTooLarge, message)
+                .with_param("max", crate::auth::zone::MAX_RECORDS_PER_RRSET)
+        }
+        ZoneRecordError::InvalidDnsSvcbMapping => invalid_rdata(message.clone(), message),
+        ZoneRecordError::DataBelowDname | ZoneRecordError::MultipleDname => {
+            ApiError::conflict_field(ErrorCode::DnameConflict, "name", message)
+        }
+        ZoneRecordError::CnameAndDname
+        | ZoneRecordError::CnameAndOtherData
+        | ZoneRecordError::MultipleCname => {
+            ApiError::conflict_field(ErrorCode::CnameConflict, "name", message)
+        }
+        ZoneRecordError::MissingApexNs => {
+            ApiError::conflict(ErrorCode::ZoneRequiresApexNs, message)
+        }
+    }
+}
+
+/// RDATA that does not parse for its type. The parser's diagnostic is
+/// protocol text, not translated: it is the `detail` param, so a client can
+/// show a message of its own and quote the diagnostic.
+pub(super) fn invalid_rdata(message: impl Into<String>, detail: impl ToString) -> ApiError {
+    ApiError::bad_request_field(ErrorCode::InvalidRdata, "rdata", message)
+        .with_param("detail", detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn zone_model_refusals_map_to_codes_and_limits_are_params() {
+        use axum::http::StatusCode;
+        let rrset = zone_record_error(ZoneRecordError::RrsetLimit);
+        assert_eq!(rrset.code(), ErrorCode::ImportRrsetTooLarge);
+        assert_eq!(rrset.param("max"), Some(&serde_json::json!(1_000)));
+        let zone = zone_record_error(ZoneRecordError::ZoneLimit);
+        assert_eq!(zone.code(), ErrorCode::ImportTooManyRecords);
+        assert_eq!(zone.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(zone.param("max"), Some(&serde_json::json!(1_000_000)));
+        for (error, code, status) in [
+            (
+                ZoneRecordError::SrvTargetAlias,
+                ErrorCode::SrvTargetAlias,
+                StatusCode::CONFLICT,
+            ),
+            (
+                ZoneRecordError::SrvTargetMissingAddress,
+                ErrorCode::SrvTargetMissingAddress,
+                StatusCode::CONFLICT,
+            ),
+            (
+                ZoneRecordError::TtlMismatch,
+                ErrorCode::RrsetTtlMismatch,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ZoneRecordError::DuplicateRdata,
+                ErrorCode::DuplicateRecord,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                ZoneRecordError::InvalidDnsSvcbMapping,
+                ErrorCode::InvalidRdata,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mapped = zone_record_error(error);
+            assert_eq!((mapped.code(), mapped.status), (code, status));
+        }
+    }
+
+    #[test]
+    fn canonicalizes_and_rejects_names_outside_dns_label_rules() {
+        assert_eq!(
+            canonical_dns_name("WWW.Example.COM.", false).unwrap(),
+            "www.example.com."
+        );
+        assert_eq!(canonical_dns_name(".", true).unwrap(), ".");
+        assert!(canonical_dns_name("bad/name.example", false).is_err());
+        assert!(canonical_dns_name("-bad.example", false).is_err());
+    }
+
+    #[test]
+    fn validates_record_rdata_and_zone_scope() {
+        let valid = CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "A".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "192.0.2.1".into(),
+            active: true,
+        };
+        assert!(validate_record(valid, "example.com.").is_ok());
+        let out_of_zone = CreateRecord {
+            name: "www.other.test".into(),
+            rtype: "A".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "192.0.2.1".into(),
+            active: true,
+        };
+        assert!(validate_record(out_of_zone, "example.com.").is_err());
+        let bad_rdata = CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "A".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "not-an-ip".into(),
+            active: true,
+        };
+        assert!(validate_record(bad_rdata, "example.com.").is_err());
+
+        let afsdb = CreateRecord {
+            name: "afs.example.com".into(),
+            rtype: "AFSDB".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "1 bigbird.toaster.com.".into(),
+            active: true,
+        };
+        assert!(validate_record(afsdb, "example.com.").is_ok());
+
+        for invalid in [
+            "1 bigbird.toaster.com. extra",
+            "65536 bigbird.toaster.com.",
+            "1 relative",
+        ] {
+            let afsdb = CreateRecord {
+                name: "afs.example.com".into(),
+                rtype: "AFSDB".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: invalid.into(),
+                active: true,
+            };
+            assert!(validate_record(afsdb, "example.com.").is_err(), "{invalid}");
+        }
+
+        for (address, valid) in [("311061700956", true), ("123", false), ("12a4", false)] {
+            let x25 = CreateRecord {
+                name: "x25.example.com".into(),
+                rtype: "X25".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: address.into(),
+                active: true,
+            };
+            assert_eq!(
+                validate_record(x25, "example.com.").is_ok(),
+                valid,
+                "{address}"
+            );
+        }
+
+        let rt = CreateRecord {
+            name: "route.example.com".into(),
+            rtype: "RT".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "2 relay.example.net.".into(),
+            active: true,
+        };
+        assert!(validate_record(rt, "example.com.").is_ok());
+        for rdata in [
+            "65536 relay.example.net.",
+            "2 relay.example.net. extra",
+            "2 relay",
+        ] {
+            let invalid = CreateRecord {
+                name: "route.example.com".into(),
+                rtype: "RT".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+                active: true,
+            };
+            assert!(validate_record(invalid, "example.com.").is_err(), "{rdata}");
+        }
+    }
+
+    #[test]
+    fn rejects_soa_as_an_ordinary_record() {
+        let error = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "SOA".into(),
+                rclass: "IN".into(),
+                ttl: 3600,
+                rdata: "ns.example.com. hostmaster.example.com. 1 3600 900 604800 300".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .expect_err("SOA is a zone property and must not be writable as an ordinary record");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn rejects_soa_written_as_generic_type6() {
+        let error = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "TYPE6".into(),
+                rclass: "IN".into(),
+                ttl: 3600,
+                rdata: "\\# 0".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .expect_err("RFC 3597 TYPE6 is SOA and must not bypass the zone-property rule");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    fn generic(data: &[u8]) -> String {
+        if data.is_empty() {
+            return "\\# 0".into();
+        }
+        let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("\\# {} {hex}", data.len())
+    }
+
+    #[test]
+    fn every_record_type_in_generic_form_goes_through_the_api_without_panicking() {
+        // WIRE-A-1: the management API and the PostgreSQL loader read the
+        // same `\#` text; no type code and no payload may panic either.
+        for code in crate::protocol::rdata::generic_type_codes() {
+            for data in crate::protocol::rdata::generic_payloads(u64::from(code) + 7) {
+                let rdata = generic(&data);
+                let input = CreateRecord {
+                    name: "x.example.com.".into(),
+                    rtype: format!("TYPE{code}"),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: rdata.clone(),
+                    active: true,
+                };
+                if let Ok(stored) = validate_record(input, "example.com.") {
+                    // What the API stores must load again.
+                    let rtype = parse_rtype(&stored.rtype).unwrap();
+                    assert!(
+                        parse_rdata_str(rtype, &stored.rdata).is_ok(),
+                        "TYPE{code} {rdata} stored as {}",
+                        stored.rdata
+                    );
+                }
+                let _ = parse_rdata_str(RecordType::from(code), &rdata);
+            }
+        }
+    }
+
+    #[test]
+    fn api_stores_a_known_type_given_in_generic_form_in_its_own_presentation_form() {
+        // RFC 3597 §5 decision: the API keeps accepting `\#` for a known
+        // type and stores the type's presentation form, which the loader
+        // reads back to the same RDATA.
+        for (rtype, rdata) in crate::protocol::rdata::typed_rdata_samples() {
+            if rtype == RecordType::SOA {
+                continue; // the zone's SOA is not an ordinary record
+            }
+            let mut wire = Vec::new();
+            rdata.encode(&mut wire);
+            let stored = validate_record(
+                CreateRecord {
+                    name: "x.example.com.".into(),
+                    rtype: format!("TYPE{}", u16::from(rtype)),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: generic(&wire),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|error| panic!("{rtype}: {error:?}"));
+            assert!(
+                !stored.rdata.starts_with("\\#"),
+                "{rtype}: {}",
+                stored.rdata
+            );
+            assert_eq!(
+                parse_rdata_str(rtype, &stored.rdata).unwrap(),
+                rdata,
+                "{rtype}: {}",
+                stored.rdata
+            );
+        }
+        // Opaque types keep the generic form.
+        let stored = validate_record(
+            CreateRecord {
+                name: "x.example.com.".into(),
+                rtype: "TYPE65400".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\\# 3 010203".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .unwrap();
+        assert_eq!(stored.rdata, "\\# 3 010203");
+        // A CNAME in generic form becomes its target, so the FQDN rule and
+        // CNAME chasing see a name, not hex.
+        let stored = validate_record(
+            CreateRecord {
+                name: "www.example.com.".into(),
+                rtype: "CNAME".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\\# 15 0174076578616d706c6503636f6d00".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .unwrap();
+        assert_eq!(stored.rdata, "t.example.com.");
+    }
+
+    #[test]
+    fn txt_api_validation_rejects_a_single_character_string_over_255_octets() {
+        let rdata = format!("\"{}\"", "x".repeat(256));
+        let input = CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "TXT".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata,
+            active: true,
+        };
+        assert!(validate_record(input, "example.com.").is_err());
+        assert!(canonical_rdata_wire("TXT", &format!("\"{}\"", "x".repeat(256))).is_err());
+    }
+
+    fn txt_record(rdata: &str) -> CreateRecord {
+        CreateRecord {
+            name: "txt.example.com".into(),
+            rtype: "txt".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: rdata.into(),
+            active: true,
+        }
+    }
+
+    fn txt_wire(strings: &[&[u8]]) -> Vec<u8> {
+        strings
+            .iter()
+            .flat_map(|string| std::iter::once(string.len() as u8).chain(string.iter().copied()))
+            .collect()
+    }
+
+    #[test]
+    fn txt_api_stores_canonical_multi_string_text_and_round_trips_its_wire() {
+        let first = format!("v=DKIM1; k=rsa; p={}", "M".repeat(237));
+        let second = "Q".repeat(45);
+        assert_eq!(first.len(), 255);
+        for (input, canonical, wire) in [
+            (
+                "\"v=spf1 mx -all\"".to_string(),
+                "\"v=spf1 mx -all\"".to_string(),
+                txt_wire(&[b"v=spf1 mx -all"]),
+            ),
+            (
+                "verification=value".to_string(),
+                "\"verification=value\"".to_string(),
+                txt_wire(&[b"verification=value"]),
+            ),
+            (
+                "\"a\"   \"b\"".to_string(),
+                "\"a\" \"b\"".to_string(),
+                txt_wire(&[b"a", b"b"]),
+            ),
+            (
+                "\"say \\\"hi\\\"\" \"back\\\\slash\" \"\\065\\009\"".to_string(),
+                "\"say \\\"hi\\\"\" \"back\\\\slash\" \"A\\009\"".to_string(),
+                txt_wire(&[b"say \"hi\"", b"back\\slash", b"A\t"]),
+            ),
+            (
+                format!("\"{first}\" \"{second}\""),
+                format!("\"{first}\" \"{second}\""),
+                txt_wire(&[first.as_bytes(), second.as_bytes()]),
+            ),
+            ("\"\" \"\"".to_string(), "\"\" \"\"".to_string(), vec![0, 0]),
+        ] {
+            let accepted = validate_record(txt_record(&input), "example.com.")
+                .unwrap_or_else(|error| panic!("{input}: {error:?}"));
+            assert_eq!(accepted.rtype, "TXT");
+            assert_eq!(accepted.rdata, canonical, "{input}");
+            assert_eq!(canonical_rdata_wire("TXT", &accepted.rdata).unwrap(), wire);
+            // Writing the canonical text again is a no-op.
+            let again = validate_record(txt_record(&canonical), "example.com.").unwrap();
+            assert_eq!(again.rdata, canonical);
+        }
+    }
+
+    #[test]
+    fn txt_api_rejects_text_it_cannot_store_exactly() {
+        for invalid in [
+            format!("\"{}\"", "x".repeat(256)),
+            format!("\"{}\" \"ok\"", "x".repeat(256)),
+            "v=spf1 mx -all".to_string(),
+            "\"a\" b".to_string(),
+            "\"a\"\"b\"".to_string(),
+            "\"unterminated".to_string(),
+            "\"bad\\256\"".to_string(),
+            "\"bad\\12\"".to_string(),
+            "plain\\032word".to_string(),
+            "".to_string(),
+        ] {
+            let error = validate_record(txt_record(&invalid), "example.com.")
+                .expect_err(&format!("{invalid:?} must be rejected"));
+            let error = format!("{error:?}");
+            assert!(
+                error.contains("field: Some(\"rdata\")"),
+                "{invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_txt_rows_are_presented_in_the_canonical_form_of_their_served_strings() {
+        for (stored, presented) in [
+            ("\"v=spf1 mx -all\"", "\"v=spf1 mx -all\""),
+            ("v=spf1 mx -all", "\"v=spf1 mx -all\""),
+            ("verification=value", "\"verification=value\""),
+            // The old loader stripped every outer quote, here the closing one.
+            ("say \"hi\"", "\"say \\\"hi\""),
+            ("", "\"\""),
+            ("\"a\" \"b\"", "\"a\" \"b\""),
+        ] {
+            let shown = present_stored_rdata("TXT", stored.to_string());
+            assert_eq!(shown, presented, "{stored:?}");
+            // The presented text is accepted back and keeps the served wire.
+            let accepted = validate_record(txt_record(&shown), "example.com.").unwrap();
+            assert_eq!(
+                canonical_rdata_wire("TXT", &accepted.rdata).unwrap(),
+                canonical_rdata_wire("TXT", stored).unwrap(),
+                "{stored:?}"
+            );
+        }
+        assert_eq!(
+            present_stored_rdata("TXT", "\\# 3 616263".into()),
+            "\\# 3 616263"
+        );
+        assert_eq!(present_stored_rdata("A", "192.0.2.1".into()), "192.0.2.1");
+    }
+
+    #[test]
+    fn txt_zone_file_and_api_paths_produce_identical_wire_for_the_same_text() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let dkim = format!(
+            "\"v=DKIM1; k=rsa; p={}\" \"{}\"",
+            "M".repeat(237),
+            "Q".repeat(45)
+        );
+        for text in [
+            "\"v=spf1 mx -all\"",
+            "\"a\" \"b\" \"\"",
+            "\"say \\\"hi\\\"\" \"\\065\\009\\255\"",
+            "\"città\"",
+            dkim.as_str(),
+        ] {
+            let zone = crate::auth::zone_parser::parse_zone_str(
+                &format!(
+                    "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 60\n@ NS ns.example.com.\ntxt TXT {text}\n"
+                ),
+                &origin,
+            )
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+            let rrset = zone
+                .lookup(
+                    &DnsName::from_str("txt.example.com.").unwrap(),
+                    RecordType::TXT,
+                )
+                .unwrap();
+            let mut zone_wire = Vec::new();
+            rrset.records[0].rdata.encode(&mut zone_wire);
+            let accepted = validate_record(txt_record(text), "example.com.").unwrap();
+            assert_eq!(
+                canonical_rdata_wire("TXT", &accepted.rdata).unwrap(),
+                zone_wire,
+                "{text}"
+            );
+            assert_eq!(
+                canonical_rdata_wire("TXT", text).unwrap(),
+                zone_wire,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_caa_records_through_the_management_api_path() {
+        let make = |rdata: &str| CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "CAA".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: rdata.into(),
+            active: true,
+        };
+        assert!(
+            validate_record(
+                make("128 ISSUE \"ca.example policy\\032team\""),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(validate_record(make("1 issue \"ca.example\""), "example.com.").is_err());
+        assert!(validate_record(make("0 issue \"unterminated"), "example.com.").is_err());
+    }
+
+    #[test]
+    fn validates_dnssec_and_rfc3597_records_for_management_api() {
+        for (rtype, rdata) in [
+            ("DNSKEY", "257 3 15 AQID"),
+            (
+                "DS",
+                "12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ),
+            (
+                "RRSIG",
+                "A 15 2 300 20240201000000 20240101000000 12345 example.com. AQID",
+            ),
+            ("TYPE65400", "\\# 3 010203"),
+        ] {
+            let input = CreateRecord {
+                name: "www.example.com".into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+                active: true,
+            };
+            let result = validate_record(input, "example.com.");
+            assert!(result.is_ok(), "{rtype} {rdata}: {:?}", result.err());
+        }
+    }
+
+    #[test]
+    fn managed_records_accept_only_data_rrtype_ranges() {
+        for rtype in [
+            "TYPE0",
+            "TYPE41",
+            "TYPE249",
+            "TYPE250",
+            "TYPE251",
+            "TYPE252",
+            "TYPE253",
+            "TYPE254",
+            "TYPE255",
+            "TYPE65000",
+            "TYPE65535",
+        ] {
+            let input = CreateRecord {
+                name: "opaque.example.com".into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\\# 0".into(),
+                active: true,
+            };
+            let error = validate_record(input, "example.com.").unwrap_err();
+            let error = format!("{error:?}");
+            assert!(error.contains("field: Some(\"rtype\")"), "{rtype}: {error}");
+            assert!(
+                error.contains(
+                    "query, meta, and reserved RRTYPE codes cannot be stored as zone data"
+                ),
+                "{rtype}: {error}"
+            );
+        }
+        for rtype in ["TYPE127", "TYPE256", "TYPE61439", "TYPE65280", "TYPE65534"] {
+            let input = CreateRecord {
+                name: "opaque.example.com".into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\\# 0".into(),
+                active: true,
+            };
+            assert!(validate_record(input, "example.com.").is_ok(), "{rtype}");
+        }
+    }
+
+    #[test]
+    fn validates_svcb_and_https_management_records() {
+        for (rtype, rdata) in [
+            ("SVCB", "1 . alpn=h2,h3 port=443"),
+            ("SVCB", "1 . alpn=h2 dohpath=/dns-query{?dns}"),
+            ("SVCB", "1 . dohpath=/q{?name,dns}"),
+            ("HTTPS", "1 . alpn=h2,h3 port=443"),
+            ("HTTPS", "1 . tls-supported-groups=29,23"),
+            ("SVCB", "1 . docpath=dns,query"),
+            ("SVCB", "1 . docpath"),
+            ("NSEC3PARAM", "1 0 12 a1b2"),
+            ("NSEC3", "1 0 0 - 00000000000000000000000000000000 A NS"),
+            ("TLSA", "\\# 3 010203"),
+            ("DNAME", "\\# 5 03666f6f00"),
+            // order 1, preference 0, three empty strings, replacement ".".
+            // (Four octets, order and preference alone, are no NAPTR: RFC
+            // 3597 §5 applies the type's rules to the generic form too.)
+            ("NAPTR", "\\# 8 0001000000000000"),
+            ("DNAME", "target.example.com."),
+            ("RP", "hostmaster.example.com. contact.example.com."),
+            ("RP", ". ."),
+            ("LOC", "42 21 54 N 71 6 18 W -24m 30m 10000m 10m"),
+            ("LOC", "42 N 71 W 0m"),
+            ("CSYNC", "66 3 A NS AAAA"),
+            ("NAPTR", "100 10 \"s\" \"SIP+D2U\" \"\" sip.example.com."),
+            ("CERT", "PKIX 38696 8 AQIDBA=="),
+            ("CERT", "\\# 9 000197280801020304"),
+            (
+                "CDS",
+                "38696 8 2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            ("CDNSKEY", "257 3 8 AQIDBA=="),
+            ("CDS", "0 0 0 0"),
+            ("CDNSKEY", "0 3 0 0"),
+            ("OPENPGPKEY", "AQIDBA=="),
+            ("OPENPGPKEY", "\\# 4 01020304"),
+            ("URI", "10 1 \"https://example.com/path\""),
+            (
+                "URI",
+                "\\# 28 000a000168747470733a2f2f6578616d706c652e636f6d2f70617468",
+            ),
+            (
+                "SSHFP",
+                "4 2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (
+                "TLSA",
+                "3 1 1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            (
+                "SMIMEA",
+                "3 1 2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ] {
+            let input = CreateRecord {
+                name: "www.example.com".into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+                active: true,
+            };
+            assert!(validate_record(input, "example.com.").is_ok(), "{rtype}");
+        }
+        for rdata in [
+            "hostmaster.example.com. contact",
+            "hostmaster.example.com.",
+            "hostmaster.example.com. contact.example.com. extra.example.com.",
+            "1 . tls-supported-groups=29,29",
+            "1 . tls-supported-groups=+29",
+            "1 . docpath=,dns",
+            "1 . dohpath=/dns-query",
+            "1 . dohpath=https://resolver.example/q{?dns}",
+            "1 . dohpath=/q{?dns,,name}",
+            "1 . dohpath=/q{dns:0}",
+            "1 . dohpath=/q#fragment{?dns}",
+        ] {
+            let input = CreateRecord {
+                name: "www.example.com".into(),
+                rtype: "HTTPS".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+                active: true,
+            };
+            assert!(validate_record(input, "example.com.").is_err(), "{rdata}");
+        }
+        let invalid_dname = CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "DNAME".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "target.example.net".into(),
+            active: true,
+        };
+        assert!(validate_record(invalid_dname, "example.com.").is_err());
+        let invalid_naptr = CreateRecord {
+            name: "www.example.com".into(),
+            rtype: "NAPTR".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "100 10 \"s\" \"SIP+D2U\" \"\" sip.example.com".into(),
+            active: true,
+        };
+        assert!(validate_record(invalid_naptr, "example.com.").is_err());
+    }
+
+    #[test]
+    fn rfc9461_dns_svcb_requires_dohpath_for_http_alpn_only_at_dns_binding_names() {
+        let make = |name: &str, rtype: &str, rdata: &str| CreateRecord {
+            name: name.into(),
+            rtype: rtype.into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: rdata.into(),
+            active: true,
+        };
+
+        assert!(
+            validate_record(
+                make("_dns.example.com", "SVCB", "1 . alpn=h2"),
+                "example.com."
+            )
+            .is_err()
+        );
+        assert!(
+            validate_record(
+                make("_853._dns.example.com", "SVCB", "1 . alpn=h3"),
+                "example.com."
+            )
+            .is_err()
+        );
+        assert!(
+            validate_record(
+                make(
+                    "_dns.example.com",
+                    "SVCB",
+                    "1 . alpn=h2 dohpath=/dns-query{?dns}"
+                ),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_record(
+                make("_dns.example.com", "SVCB", "1 . alpn=dot"),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_record(
+                make("_dns.example.com", "SVCB", "0 target.example.com."),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_record(
+                make("web.example.com", "SVCB", "1 . alpn=h2"),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_record(
+                make("_dns.example.com", "HTTPS", "1 . alpn=h2"),
+                "example.com."
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn managed_zone_records_are_internet_class_only() {
+        for rclass in ["CH", "HS"] {
+            let input = CreateRecord {
+                name: "www.example.com".into(),
+                rtype: "A".into(),
+                rclass: rclass.into(),
+                ttl: 300,
+                rdata: "192.0.2.1".into(),
+                active: true,
+            };
+            assert!(validate_record(input, "example.com.").is_err());
+        }
+    }
+
+    #[test]
+    fn canonical_rdata_wire_bytes_normalize_dns_names() {
+        assert_eq!(
+            canonical_rdata_wire("CNAME", "WWW.Example.COM.").unwrap(),
+            canonical_rdata_wire("CNAME", "www.example.com.").unwrap()
+        );
+        assert_eq!(
+            canonical_rdata_wire("AAAA", "2001:0db8:0:0::1").unwrap(),
+            canonical_rdata_wire("AAAA", "2001:db8::1").unwrap()
+        );
+    }
+
+    #[test]
+    fn soa_unsigned_timer_and_ttl_boundaries_are_enforced() {
+        assert!(validate_soa_timer(0).is_ok());
+        assert!(validate_soa_timer(u32::MAX as i64).is_ok());
+        assert!(validate_soa_timer(-1).is_err());
+        assert!(validate_soa_timer(u32::MAX as i64 + 1).is_err());
+        assert!(validate_soa_ttl(0).is_ok());
+        assert!(validate_soa_ttl(i32::MAX).is_ok());
+        assert!(validate_soa_ttl(-1).is_err());
+    }
+
+    #[test]
+    fn serial_boundaries_are_enforced() {
+        assert!(validate_serial(u32::MAX as i64).is_ok());
+        assert!(validate_serial(u32::MAX as i64 + 1).is_err());
+        assert!(validate_serial(-1).is_err());
+    }
+
+    #[test]
+    fn serial_increment_wraps_modulo_two_to_32() {
+        assert_eq!(next_serial(0).unwrap(), 1);
+        assert_eq!(next_serial(u32::MAX as i64).unwrap(), 0);
+        assert!(next_serial(u32::MAX as i64 + 1).is_err());
+    }
+
+    #[test]
+    fn serial_comparison_obeys_rfc1982_half_range() {
+        assert!(serial_is_newer(0, u32::MAX as i64).unwrap());
+        assert!(serial_is_newer(0x7fff_ffff, 0).unwrap());
+        assert!(!serial_is_newer(0, 0).unwrap());
+        assert!(!serial_is_newer(0x8000_0000, 0).unwrap());
+        assert!(!serial_is_newer(0, 0x8000_0000).unwrap());
+        assert!(serial_is_newer(-1, 0).is_err());
+    }
+
+    #[test]
+    fn soa_change_uses_exactly_one_valid_serial_policy() {
+        assert_eq!(plan_soa_serial(8, None, true).unwrap(), 9);
+        assert_eq!(plan_soa_serial(u32::MAX as i64, None, true).unwrap(), 0);
+        assert_eq!(plan_soa_serial(8, Some(10), true).unwrap(), 10);
+        assert_eq!(plan_soa_serial(8, Some(8), false).unwrap(), 8);
+        assert!(plan_soa_serial(8, Some(8), true).is_err());
+        assert!(plan_soa_serial(8, Some(7), false).is_err());
+        assert!(plan_soa_serial(8, Some(0x8000_0008), false).is_err());
+    }
+}

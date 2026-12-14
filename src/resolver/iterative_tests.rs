@@ -1,0 +1,1317 @@
+//! End-to-end resolver tests on a hermetic loopback network.
+//!
+//! Every authoritative server is a task bound on `127.0.0.1:0`. The resolver
+//! sees each one under a "virtual" address on port 53 (the address a root
+//! hint or glue record would carry), and `with_test_network` translates
+//! those addresses to the loopback sockets. Any address outside the routes
+//! fails at once, so no test reaches the internet.
+
+use super::iterator::{IterationConfig, iterate_with_tcp_pool, with_test_network};
+use super::tcp_pool::TcpUpstreamPool;
+use crate::cache::CacheStore;
+use crate::cache::entry::CacheKey;
+use crate::dnssec::DnssecValidator;
+use crate::protocol::message::Message;
+use crate::protocol::name::DnsName;
+use crate::protocol::rcode::Rcode;
+use crate::protocol::rdata::{RData, SoaData};
+use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+use crate::resolver::Resolver;
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+type Handler = dyn Fn(&Message) -> Option<Message> + Send + Sync;
+
+/// A fake authoritative server on loopback that records every question.
+struct FakeServer {
+    address: SocketAddr,
+    questions: Arc<Mutex<Vec<(String, RecordType)>>>,
+}
+
+impl FakeServer {
+    async fn spawn(handler: Arc<Handler>) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let questions = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&questions);
+        tokio::spawn(async move {
+            let mut packet = [0u8; 4096];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut packet).await else {
+                    return;
+                };
+                let Ok(query) = Message::decode(&packet[..len]) else {
+                    continue;
+                };
+                let Some(question) = query.questions.first() else {
+                    continue;
+                };
+                seen.lock()
+                    .unwrap()
+                    .push((question.name.to_dotted(), question.qtype));
+                if let Some(response) = handler(&query) {
+                    let _ = socket.send_to(&response.encode(), peer).await;
+                }
+            }
+        });
+        Self { address, questions }
+    }
+
+    fn questions(&self) -> Vec<(String, RecordType)> {
+        self.questions.lock().unwrap().clone()
+    }
+
+    fn count(&self) -> usize {
+        self.questions.lock().unwrap().len()
+    }
+}
+
+fn name(text: &str) -> DnsName {
+    DnsName::from_str(text).unwrap()
+}
+
+fn virtual_address(a: u8, b: u8, c: u8, d: u8) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::new(a, b, c, d).into(), 53)
+}
+
+fn a_record(owner: &str, ttl: u32, address: Ipv4Addr) -> ResourceRecord {
+    ResourceRecord {
+        name: name(owner),
+        rtype: RecordType::A,
+        rclass: RecordClass::IN,
+        ttl,
+        rdata: RData::A(address),
+    }
+}
+
+fn ns_record(owner: &str, target: &str) -> ResourceRecord {
+    ResourceRecord {
+        name: name(owner),
+        rtype: RecordType::NS,
+        rclass: RecordClass::IN,
+        ttl: 3600,
+        rdata: RData::NS(name(target)),
+    }
+}
+
+fn soa_record(zone: &str) -> ResourceRecord {
+    ResourceRecord {
+        name: name(zone),
+        rtype: RecordType::SOA,
+        rclass: RecordClass::IN,
+        ttl: 60,
+        rdata: RData::SOA(SoaData {
+            mname: name(&format!("ns.{}", zone.trim_start_matches('.'))),
+            rname: name(&format!("hostmaster.{}", zone.trim_start_matches('.'))),
+            serial: 1,
+            refresh: 3600,
+            retry: 900,
+            expire: 604800,
+            minimum: 60,
+        }),
+    }
+}
+
+fn response(query: &Message, aa: bool, rcode: Rcode) -> Message {
+    let mut response = query.clone();
+    response.header.qr = true;
+    response.header.aa = aa;
+    response.header.ra = false;
+    response.header.rcode = rcode;
+    response.answers.clear();
+    response.authority.clear();
+    response.additional.clear();
+    response
+}
+
+fn finish(mut response: Message) -> Message {
+    response.header.an_count = response.answers.len() as u16;
+    response.header.ns_count = response.authority.len() as u16;
+    response.header.ar_count = response.additional.len() as u16;
+    response
+}
+
+fn qname(query: &Message) -> DnsName {
+    query.questions[0].name.clone()
+}
+
+/// A referral to `zone` naming `servers`, with the given additional records.
+fn referral(query: &Message, zone: &str, servers: &[&str], glue: Vec<ResourceRecord>) -> Message {
+    let mut response = response(query, false, Rcode::NoError);
+    for server in servers {
+        response.authority.push(ns_record(zone, server));
+    }
+    response.additional = glue;
+    finish(response)
+}
+
+fn authoritative_answer(query: &Message, answers: Vec<ResourceRecord>) -> Message {
+    let mut response = response(query, true, Rcode::NoError);
+    response.answers = answers;
+    finish(response)
+}
+
+fn nodata(query: &Message, zone: &str) -> Message {
+    let mut response = response(query, true, Rcode::NoError);
+    response.authority.push(soa_record(zone));
+    finish(response)
+}
+
+fn iterative_resolver(root: SocketAddr, cache: CacheStore) -> Resolver {
+    let mut resolver = Resolver::new(cache, vec![], 16, DnssecValidator::new(false), true, 30);
+    resolver.set_root_hints(vec![root]).unwrap();
+    resolver
+}
+
+fn records_contain_address(records: &[ResourceRecord], address: Ipv4Addr) -> bool {
+    records
+        .iter()
+        .any(|record| matches!(record.rdata, RData::A(ip) if ip == address))
+}
+
+/// REC-A-1, RFC 1034 §5.3.3 step 2: `example.org` is delegated to
+/// `ns.example.net` with no in-bailiwick glue. The resolver resolves the NS
+/// name through the `net.` chain, then asks it. The `org.` server's
+/// out-of-bailiwick "glue" for `ns.example.net` is never used.
+#[tokio::test]
+async fn glueless_delegation_under_another_tld_is_resolved_end_to_end() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let org_v = virtual_address(192, 0, 2, 20);
+    let net_v = virtual_address(192, 0, 2, 30);
+    let auth_v = virtual_address(192, 0, 2, 40);
+    let trap_v = virtual_address(203, 0, 113, 66);
+
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        if qname.is_subdomain_of(&name("org.")) {
+            Some(referral(
+                query,
+                "org.",
+                &["ns.org."],
+                vec![a_record("ns.org.", 3600, Ipv4Addr::new(192, 0, 2, 20))],
+            ))
+        } else if qname.is_subdomain_of(&name("net.")) {
+            Some(referral(
+                query,
+                "net.",
+                &["ns.net."],
+                vec![a_record("ns.net.", 3600, Ipv4Addr::new(192, 0, 2, 30))],
+            ))
+        } else {
+            Some(nodata(query, "."))
+        }
+    }))
+    .await;
+    let org = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query).is_subdomain_of(&name("example.org.")) {
+            // Out-of-bailiwick additional data: the org. server has no
+            // authority over ns.example.net, so this must be ignored.
+            Some(referral(
+                query,
+                "example.org.",
+                &["ns.example.net."],
+                vec![a_record(
+                    "ns.example.net.",
+                    3600,
+                    Ipv4Addr::new(203, 0, 113, 66),
+                )],
+            ))
+        } else {
+            Some(nodata(query, "org."))
+        }
+    }))
+    .await;
+    let net = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query).is_subdomain_of(&name("example.net.")) {
+            Some(referral(
+                query,
+                "example.net.",
+                &["ns.example.net."],
+                vec![a_record(
+                    "ns.example.net.",
+                    3600,
+                    Ipv4Addr::new(192, 0, 2, 40),
+                )],
+            ))
+        } else {
+            Some(nodata(query, "net."))
+        }
+    }))
+    .await;
+    let auth = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        let qtype = query.questions[0].qtype;
+        if qname == name("ns.example.net.") && qtype == RecordType::A {
+            Some(authoritative_answer(
+                query,
+                vec![a_record(
+                    "ns.example.net.",
+                    600,
+                    Ipv4Addr::new(192, 0, 2, 40),
+                )],
+            ))
+        } else if qname == name("example.org.") && qtype == RecordType::A {
+            Some(authoritative_answer(
+                query,
+                vec![a_record("example.org.", 300, Ipv4Addr::new(192, 0, 2, 1))],
+            ))
+        } else if qname.is_subdomain_of(&name("example.org.")) {
+            Some(nodata(query, "example.org."))
+        } else {
+            Some(nodata(query, "example.net."))
+        }
+    }))
+    .await;
+    let trap = FakeServer::spawn(Arc::new(|_: &Message| None)).await;
+
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (org_v, org.address),
+        (net_v, net.address),
+        (auth_v, auth.address),
+        (trap_v, trap.address),
+    ]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+    let response = with_test_network(
+        routes,
+        resolver.resolve(&name("example.org."), RecordType::A, RecordClass::IN, false),
+    )
+    .await;
+
+    assert_eq!(response.header.rcode, Rcode::NoError, "{response:?}");
+    assert_eq!(
+        response.answers,
+        vec![a_record("example.org.", 300, Ipv4Addr::new(192, 0, 2, 1))]
+    );
+    assert!(
+        auth.questions()
+            .contains(&("ns.example.net.".to_string(), RecordType::A)),
+        "the glueless NS name must be resolved: {:?}",
+        auth.questions()
+    );
+    assert_eq!(
+        trap.count(),
+        0,
+        "out-of-bailiwick glue from the org. server must never be used"
+    );
+}
+
+/// NXNSAttack-style fan-out (CVE-2020-12662 class): a delegation naming many
+/// glueless NS names that do not exist costs at most
+/// `MAX_GLUELESS_NS_PER_ZONE` lookups, and two delegations whose NS names
+/// point at each other terminate.
+#[tokio::test]
+async fn glueless_lookups_are_bounded_and_loops_terminate() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let tld_v = virtual_address(192, 0, 2, 20);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(referral(
+            query,
+            "test.",
+            &["ns.test."],
+            vec![a_record("ns.test.", 3600, Ipv4Addr::new(192, 0, 2, 20))],
+        ))
+    }))
+    .await;
+    let tld = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        if qname.is_subdomain_of(&name("fanout.test.")) {
+            let targets: Vec<String> = (0..20).map(|i| format!("ns{i}.missing.test.")).collect();
+            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+            Some(referral(query, "fanout.test.", &targets, vec![]))
+        } else if qname.is_subdomain_of(&name("loop-a.test.")) {
+            Some(referral(
+                query,
+                "loop-a.test.",
+                &["ns.loop-b.test."],
+                vec![],
+            ))
+        } else if qname.is_subdomain_of(&name("loop-b.test.")) {
+            Some(referral(
+                query,
+                "loop-b.test.",
+                &["ns.loop-a.test."],
+                vec![],
+            ))
+        } else {
+            let mut response = response(query, true, Rcode::NxDomain);
+            response.authority.push(soa_record("test."));
+            Some(finish(response))
+        }
+    }))
+    .await;
+    let routes = HashMap::from([(root_v, root.address), (tld_v, tld.address)]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    let fanout = with_test_network(
+        routes.clone(),
+        resolver.resolve(
+            &name("www.fanout.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(fanout.header.rcode, Rcode::ServFail);
+    // With QNAME minimisation every lookup asks `missing.test.` first and
+    // stops at its authoritative NXDOMAIN (RFC 8020).
+    let missing_lookups = tld
+        .questions()
+        .iter()
+        .filter(|(qname, _)| qname == "missing.test." || qname.ends_with(".missing.test."))
+        .count();
+    assert!(
+        (1..=5).contains(&missing_lookups),
+        "at most 5 glueless NS names may be looked up for one cut, saw {missing_lookups}"
+    );
+
+    let before = tld.count() + root.count();
+    let looped = tokio::time::timeout(
+        Duration::from_secs(5),
+        with_test_network(
+            routes,
+            resolver.resolve(
+                &name("www.loop-a.test."),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            ),
+        ),
+    )
+    .await
+    .expect("mutually glueless delegations must terminate");
+    assert_eq!(looped.header.rcode, Rcode::ServFail);
+    let spent = tld.count() + root.count() - before;
+    assert!(
+        spent <= 100,
+        "the loop must stay inside the per-request budget, spent {spent}"
+    );
+}
+
+/// REC-A-2, RFC 1034 §5.3.3 step 4d: a lame first server (not
+/// authoritative, no referral toward the name) is skipped and the next
+/// server answers.
+#[tokio::test]
+async fn lame_first_server_is_skipped_for_the_next_one() {
+    let lame = FakeServer::spawn(Arc::new(|query: &Message| {
+        // An upward referral to the root: not authoritative and no progress.
+        Some(referral(query, ".", &["a.root-servers.net."], vec![]))
+    }))
+    .await;
+    let good = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record("www.example.", 60, Ipv4Addr::new(192, 0, 2, 1))],
+        ))
+    }))
+    .await;
+
+    let response = iterate_with_tcp_pool(
+        &name("www.example."),
+        RecordType::A,
+        &[lame.address, good.address],
+        direct_config(),
+        &TcpUpstreamPool::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert_eq!(
+        response.answers,
+        vec![a_record("www.example.", 60, Ipv4Addr::new(192, 0, 2, 1))]
+    );
+    assert_eq!(lame.count(), 1, "the lame server is asked first");
+    assert_eq!(good.count(), 1);
+}
+
+/// Unit-test iteration settings: no caches, so servers are tried in the
+/// given order, and no QNAME minimisation, so each server sees one question.
+fn direct_config() -> IterationConfig {
+    IterationConfig {
+        max_depth: 5,
+        timeout: Duration::from_secs(5),
+        dnssec_ok: false,
+        qname_minimization: false,
+        delegation_cache: None,
+        answer_cache: None,
+        intermediate_response_validator: None,
+    }
+}
+
+/// REC-A-2: REFUSED and SERVFAIL describe the server, not the name. The next
+/// server is asked; only when every server fails is SERVFAIL returned, with
+/// none of the failed responses' records and never the REFUSED RCODE.
+#[tokio::test]
+async fn refused_or_servfail_first_server_is_skipped_and_all_failing_is_servfail() {
+    let poisoned = vec![a_record("www.example.", 60, Ipv4Addr::new(203, 0, 113, 66))];
+    let refused_answers = poisoned.clone();
+    let refused = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let mut response = response(query, true, Rcode::Refused);
+        response.answers = refused_answers.clone();
+        Some(finish(response))
+    }))
+    .await;
+    let servfail_answers = poisoned.clone();
+    let servfail = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let mut response = response(query, true, Rcode::ServFail);
+        response.answers = servfail_answers.clone();
+        Some(finish(response))
+    }))
+    .await;
+    let good = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record("www.example.", 60, Ipv4Addr::new(192, 0, 2, 1))],
+        ))
+    }))
+    .await;
+
+    for first in [refused.address, servfail.address] {
+        let response = iterate_with_tcp_pool(
+            &name("www.example."),
+            RecordType::A,
+            &[first, good.address],
+            direct_config(),
+            &TcpUpstreamPool::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(
+            response.answers,
+            vec![a_record("www.example.", 60, Ipv4Addr::new(192, 0, 2, 1))]
+        );
+    }
+    assert_eq!(refused.count(), 1);
+    assert_eq!(servfail.count(), 1);
+    assert_eq!(good.count(), 2);
+
+    let all_failed = iterate_with_tcp_pool(
+        &name("www.example."),
+        RecordType::A,
+        &[refused.address, servfail.address],
+        direct_config(),
+        &TcpUpstreamPool::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all_failed.header.rcode, Rcode::ServFail);
+    assert!(all_failed.answers.is_empty());
+    assert_eq!(refused.count(), 2);
+    assert_eq!(servfail.count(), 2);
+}
+
+/// REC-A-8: one silent server and a working one both fit inside the 3 s UDP
+/// client ceiling, because one attempt is capped at 1 s.
+#[tokio::test]
+async fn silent_first_server_fails_over_inside_the_udp_client_budget() {
+    let silent = FakeServer::spawn(Arc::new(|_: &Message| None)).await;
+    let good = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record("www.example.", 60, Ipv4Addr::new(192, 0, 2, 1))],
+        ))
+    }))
+    .await;
+    let started = std::time::Instant::now();
+    let response = iterate_with_tcp_pool(
+        &name("www.example."),
+        RecordType::A,
+        &[silent.address, good.address],
+        direct_config(),
+        &TcpUpstreamPool::new(),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(silent.count(), 1);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "failover took {elapsed:?}"
+    );
+}
+
+/// REC-A-3, RFC 2181 §5.4.1: an attacker's authoritative server answers for
+/// its own name with a CNAME into another zone, the target's address, and an
+/// additional address for the other zone's name server. Only the CNAME is
+/// in its bailiwick. The target is resolved from its own servers, and the
+/// forged addresses reach neither the client nor the cache.
+#[tokio::test]
+async fn out_of_bailiwick_answer_and_additional_data_is_not_accepted() {
+    let forged = Ipv4Addr::new(6, 6, 6, 6);
+    let root_v = virtual_address(198, 41, 0, 4);
+    let attacker_v = virtual_address(192, 0, 2, 66);
+    let bank_v = virtual_address(192, 0, 2, 80);
+    let forged_v = SocketAddr::new(forged.into(), 53);
+
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        if qname.is_subdomain_of(&name("attacker.test.")) {
+            Some(referral(
+                query,
+                "attacker.test.",
+                &["ns.attacker.test."],
+                vec![a_record(
+                    "ns.attacker.test.",
+                    3600,
+                    Ipv4Addr::new(192, 0, 2, 66),
+                )],
+            ))
+        } else if qname.is_subdomain_of(&name("bank.test.")) {
+            Some(referral(
+                query,
+                "bank.test.",
+                &["ns.bank.test."],
+                vec![a_record(
+                    "ns.bank.test.",
+                    3600,
+                    Ipv4Addr::new(192, 0, 2, 80),
+                )],
+            ))
+        } else {
+            Some(nodata(query, "."))
+        }
+    }))
+    .await;
+    let attacker = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let qname = qname(query);
+        if qname == name("x.attacker.test.") {
+            let mut response = response(query, true, Rcode::NoError);
+            response.answers = vec![
+                ResourceRecord {
+                    name: name("x.attacker.test."),
+                    rtype: RecordType::CNAME,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::CNAME(name("www.bank.test.")),
+                },
+                a_record("www.bank.test.", 86400, forged),
+                a_record("unrelated.attacker.test.", 86400, forged),
+            ];
+            response.authority = vec![ns_record("bank.test.", "ns.bank.test.")];
+            response.additional = vec![a_record("ns.bank.test.", 86400, forged)];
+            Some(finish(response))
+        } else {
+            Some(nodata(query, "attacker.test."))
+        }
+    }))
+    .await;
+    let bank = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query) == name("www.bank.test.") && query.questions[0].qtype == RecordType::A {
+            Some(authoritative_answer(
+                query,
+                vec![a_record("www.bank.test.", 300, Ipv4Addr::new(192, 0, 2, 1))],
+            ))
+        } else {
+            Some(nodata(query, "bank.test."))
+        }
+    }))
+    .await;
+    let trap = FakeServer::spawn(Arc::new(|_: &Message| None)).await;
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (attacker_v, attacker.address),
+        (bank_v, bank.address),
+        (forged_v, trap.address),
+    ]);
+    let cache = CacheStore::new(1000, 0, 86400, 300);
+    let resolver = iterative_resolver(root_v, cache.clone());
+
+    let response = with_test_network(
+        routes.clone(),
+        resolver.resolve(
+            &name("x.attacker.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert!(
+        !records_contain_address(&response.answers, forged)
+            && !records_contain_address(&response.authority, forged)
+            && !records_contain_address(&response.additional, forged),
+        "forged data reached the client: {response:?}"
+    );
+    assert!(
+        response
+            .answers
+            .iter()
+            .all(|record| record.name != name("unrelated.attacker.test.")),
+        "unrelated answer records must be dropped"
+    );
+    assert!(records_contain_address(
+        &response.answers,
+        Ipv4Addr::new(192, 0, 2, 1)
+    ));
+    assert!(
+        bank.questions()
+            .contains(&("www.bank.test.".to_string(), RecordType::A)),
+        "the out-of-zone CNAME target must be asked of its own servers"
+    );
+
+    for key in [
+        CacheKey::new(name("x.attacker.test."), RecordType::A, RecordClass::IN),
+        CacheKey::new(name("www.bank.test."), RecordType::A, RecordClass::IN),
+        CacheKey::new(name("ns.bank.test."), RecordType::A, RecordClass::IN),
+    ] {
+        if let Some(entry) = cache.lookup_internal(&key) {
+            assert!(
+                !records_contain_address(&entry.answers, forged)
+                    && !records_contain_address(&entry.additional, forged),
+                "forged data cached under {key:?}"
+            );
+        }
+    }
+
+    let direct = with_test_network(
+        routes,
+        resolver.resolve(
+            &name("www.bank.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(
+        direct
+            .answers
+            .iter()
+            .map(|r| r.rdata.clone())
+            .collect::<Vec<_>>(),
+        vec![RData::A(Ipv4Addr::new(192, 0, 2, 1))]
+    );
+    assert_eq!(
+        trap.count(),
+        0,
+        "the forged name server address is never queried"
+    );
+}
+
+/// REC-A-3, RFC 2181 §5.4.1: a server for `attacker.test.` answers its own
+/// name and adds an authority NS RRset that claims `bank.test.` for itself.
+/// That RRset is outside the zone the server was asked about: it reaches
+/// neither the client nor the delegation used for `bank.test.`.
+#[tokio::test]
+async fn out_of_bailiwick_authority_data_is_not_accepted() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let attacker_v = virtual_address(192, 0, 2, 66);
+    let bank_v = virtual_address(192, 0, 2, 80);
+
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        if qname.is_subdomain_of(&name("attacker.test.")) {
+            Some(referral(
+                query,
+                "attacker.test.",
+                &["ns.attacker.test."],
+                vec![a_record(
+                    "ns.attacker.test.",
+                    3600,
+                    Ipv4Addr::new(192, 0, 2, 66),
+                )],
+            ))
+        } else if qname.is_subdomain_of(&name("bank.test.")) {
+            Some(referral(
+                query,
+                "bank.test.",
+                &["ns.bank.test."],
+                vec![a_record(
+                    "ns.bank.test.",
+                    3600,
+                    Ipv4Addr::new(192, 0, 2, 80),
+                )],
+            ))
+        } else {
+            Some(nodata(query, "."))
+        }
+    }))
+    .await;
+    let attacker = FakeServer::spawn(Arc::new(|query: &Message| {
+        let qname = qname(query);
+        if qname == name("x.attacker.test.") {
+            let mut response = authoritative_answer(
+                query,
+                vec![a_record(
+                    "x.attacker.test.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 7),
+                )],
+            );
+            response.authority = vec![
+                ns_record("attacker.test.", "ns.attacker.test."),
+                ns_record("bank.test.", "ns.attacker.test."),
+            ];
+            Some(finish(response))
+        } else if qname == name("www.bank.test.") {
+            Some(authoritative_answer(
+                query,
+                vec![a_record("www.bank.test.", 300, Ipv4Addr::new(6, 6, 6, 6))],
+            ))
+        } else {
+            Some(nodata(query, "attacker.test."))
+        }
+    }))
+    .await;
+    let bank = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query) == name("www.bank.test.") && query.questions[0].qtype == RecordType::A {
+            Some(authoritative_answer(
+                query,
+                vec![a_record("www.bank.test.", 300, Ipv4Addr::new(192, 0, 2, 1))],
+            ))
+        } else {
+            Some(nodata(query, "bank.test."))
+        }
+    }))
+    .await;
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (attacker_v, attacker.address),
+        (bank_v, bank.address),
+    ]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    let response = with_test_network(
+        routes.clone(),
+        resolver.resolve(
+            &name("x.attacker.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert!(records_contain_address(
+        &response.answers,
+        Ipv4Addr::new(192, 0, 2, 7)
+    ));
+    assert!(
+        response
+            .authority
+            .iter()
+            .all(|record| record.name.is_subdomain_of(&name("attacker.test."))),
+        "out-of-zone authority data reached the client: {:?}",
+        response.authority
+    );
+
+    let bank_answer = with_test_network(
+        routes,
+        resolver.resolve(
+            &name("www.bank.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(
+        bank_answer
+            .answers
+            .iter()
+            .map(|r| r.rdata.clone())
+            .collect::<Vec<_>>(),
+        vec![RData::A(Ipv4Addr::new(192, 0, 2, 1))]
+    );
+    assert!(
+        !attacker
+            .questions()
+            .contains(&("www.bank.test.".to_string(), RecordType::A)),
+        "bank.test. must not be delegated to the server that claimed it"
+    );
+}
+
+/// REC-A-4, REC-003: a 5 s TTL is served with at most 5 s and counts down,
+/// although the cache is built with the old 60 s floor argument.
+#[tokio::test]
+async fn short_positive_ttl_is_never_raised_by_the_cache() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query) == name("short.test.") && query.questions[0].qtype == RecordType::A {
+            Some(authoritative_answer(
+                query,
+                vec![a_record("short.test.", 5, Ipv4Addr::new(192, 0, 2, 5))],
+            ))
+        } else {
+            Some(nodata(query, "."))
+        }
+    }))
+    .await;
+    let routes = HashMap::from([(root_v, root.address)]);
+    let cache = CacheStore::new(1000, 60, 86400, 300);
+    let resolver = iterative_resolver(root_v, cache.clone());
+
+    let first = with_test_network(
+        routes.clone(),
+        resolver.resolve(&name("short.test."), RecordType::A, RecordClass::IN, false),
+    )
+    .await;
+    assert_eq!(first.answers.len(), 1);
+    assert!(
+        first.answers[0].ttl <= 5,
+        "first TTL {}",
+        first.answers[0].ttl
+    );
+    let key = CacheKey::new(name("short.test."), RecordType::A, RecordClass::IN);
+    assert_eq!(cache.lookup_internal(&key).unwrap().original_ttl, 5);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let queries_before = root.count();
+    let second = with_test_network(
+        routes,
+        resolver.resolve(&name("short.test."), RecordType::A, RecordClass::IN, false),
+    )
+    .await;
+    assert_eq!(
+        root.count(),
+        queries_before,
+        "the second answer comes from the cache"
+    );
+    assert_eq!(second.answers.len(), 1);
+    assert!(
+        second.answers[0].ttl <= 4,
+        "cached TTL {} must count down from 5",
+        second.answers[0].ttl
+    );
+}
+
+/// REC-A-6, RFC 5452 §9.2: forwarded queries use a new random source port
+/// and a random ID each time, not a fixed set of ports for the process.
+#[tokio::test]
+async fn forwarded_queries_vary_source_port_and_id() {
+    const QUERIES: usize = 64;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&observed);
+    tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        loop {
+            let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            let query = Message::decode(&packet[..len]).unwrap();
+            seen.lock().unwrap().push((peer.port(), query.header.id));
+            let mut answer = response(&query, false, Rcode::NoError);
+            answer.header.ra = true;
+            answer.answers.push(a_record(
+                &qname(&query).to_dotted(),
+                60,
+                Ipv4Addr::new(192, 0, 2, 1),
+            ));
+            let _ = upstream.send_to(&finish(answer).encode(), peer).await;
+        }
+    });
+
+    let resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![upstream_address],
+        16,
+        DnssecValidator::new(false),
+        true,
+        30,
+    );
+    for index in 0..QUERIES {
+        let response = resolver
+            .resolve(
+                &name(&format!("q{index}.example.")),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            )
+            .await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+    }
+    use std::collections::HashSet;
+
+    let observed = observed.lock().unwrap().clone();
+    assert_eq!(observed.len(), QUERIES);
+    let ports: HashSet<_> = observed.iter().map(|(port, _)| *port).collect();
+    let ids: HashSet<_> = observed.iter().map(|(_, id)| *id).collect();
+    assert!(
+        ports.len() >= QUERIES / 2,
+        "only {} distinct source ports in {QUERIES} queries",
+        ports.len()
+    );
+    assert!(
+        ids.len() >= QUERIES - 4,
+        "only {} distinct IDs in {QUERIES} queries",
+        ids.len()
+    );
+}
+
+/// REC-A-6: a response with a valid ID and question that arrives on the
+/// port of another in-flight query is never accepted.
+#[tokio::test]
+async fn forwarded_response_on_another_query_port_is_rejected() {
+    let forged = Ipv4Addr::new(6, 6, 6, 6);
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        let mut queries = Vec::new();
+        while queries.len() < 2 {
+            let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            queries.push((Message::decode(&packet[..len]).unwrap(), peer));
+        }
+        let answer = |query: &Message, address: Ipv4Addr| {
+            let mut answer = response(query, false, Rcode::NoError);
+            answer
+                .answers
+                .push(a_record(&qname(query).to_dotted(), 60, address));
+            finish(answer).encode()
+        };
+        // Each query's own response, delivered to the other query's port.
+        let (first, first_peer) = &queries[0];
+        let (second, second_peer) = &queries[1];
+        upstream
+            .send_to(&answer(first, forged), *second_peer)
+            .await
+            .unwrap();
+        upstream
+            .send_to(&answer(second, forged), *first_peer)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        upstream
+            .send_to(&answer(first, Ipv4Addr::new(192, 0, 2, 1)), *first_peer)
+            .await
+            .unwrap();
+        upstream
+            .send_to(&answer(second, Ipv4Addr::new(192, 0, 2, 2)), *second_peer)
+            .await
+            .unwrap();
+    });
+
+    let resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![upstream_address],
+        16,
+        DnssecValidator::new(false),
+        true,
+        30,
+    );
+    let first_name = name("first.example.");
+    let second_name = name("second.example.");
+    let (first, second) = tokio::join!(
+        resolver.resolve(&first_name, RecordType::A, RecordClass::IN, false),
+        resolver.resolve(&second_name, RecordType::A, RecordClass::IN, false),
+    );
+    for response in [&first, &second] {
+        assert!(
+            !records_contain_address(&response.answers, forged),
+            "a response delivered to another query's port was accepted: {response:?}"
+        );
+        assert_eq!(response.answers.len(), 1);
+    }
+    assert_eq!(first.answers[0].name, first_name);
+    assert_eq!(second.answers[0].name, second_name);
+}
+
+/// REC-A-8: forwarders [dead, good] answer inside the 3 s UDP ceiling, and
+/// the dead forwarder is asked once.
+#[tokio::test]
+async fn dead_first_forwarder_fails_over_inside_the_udp_client_budget() {
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_address = dead.local_addr().unwrap();
+    let good = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let good_address = good.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        loop {
+            let (len, peer) = good.recv_from(&mut packet).await.unwrap();
+            let query = Message::decode(&packet[..len]).unwrap();
+            let mut answer = response(&query, false, Rcode::NoError);
+            answer.answers.push(a_record(
+                &qname(&query).to_dotted(),
+                60,
+                Ipv4Addr::new(192, 0, 2, 1),
+            ));
+            let _ = good.send_to(&finish(answer).encode(), peer).await;
+        }
+    });
+
+    let resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![dead_address, good_address],
+        16,
+        DnssecValidator::new(false),
+        true,
+        30,
+    );
+    let started = std::time::Instant::now();
+    let response = resolver
+        .resolve(&name("www.example."), RecordType::A, RecordClass::IN, false)
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert_eq!(response.answers.len(), 1);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "failover took {elapsed:?}"
+    );
+    let mut packet = [0u8; 4096];
+    let mut dead_queries = 0;
+    while dead.try_recv_from(&mut packet).is_ok() {
+        dead_queries += 1;
+    }
+    assert_eq!(dead_queries, 1, "the dead forwarder is asked once");
+}
+
+/// REC-A-7, RFC 1034 §3.1: a forward zone matches on label boundaries.
+/// `notexample.com` is not inside `example.com` and goes to iterative
+/// resolution (here a hermetic network with no route, so SERVFAIL); only
+/// `example.com` and names below it reach the zone's forwarder.
+#[tokio::test]
+async fn forward_zone_matches_on_label_boundaries() {
+    let forwarder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let forwarder_address = forwarder.local_addr().unwrap();
+    let resolver = Resolver::with_forward_zones(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![],
+        16,
+        DnssecValidator::new(false),
+        true,
+        30,
+        &[crate::config::ForwardZoneConfig {
+            name: "Example.COM".into(),
+            forwarders: vec![forwarder_address.to_string()],
+        }],
+    );
+
+    let outside = with_test_network(
+        HashMap::new(),
+        resolver.resolve(
+            &name("notexample.com."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(outside.header.rcode, Rcode::ServFail);
+    let mut packet = [0u8; 4096];
+    assert!(
+        forwarder.try_recv_from(&mut packet).is_err(),
+        "notexample.com must not be sent to example.com's forwarder"
+    );
+
+    for inside in ["example.com.", "www.example.com."] {
+        let query_name = name(inside);
+        let (response, ()) = tokio::join!(
+            with_test_network(
+                HashMap::new(),
+                resolver.resolve(&query_name, RecordType::A, RecordClass::IN, false),
+            ),
+            async {
+                let (len, peer) = forwarder.recv_from(&mut packet).await.unwrap();
+                let query = Message::decode(&packet[..len]).unwrap();
+                assert_eq!(qname(&query), query_name);
+                let mut answer = response(&query, false, Rcode::NoError);
+                answer
+                    .answers
+                    .push(a_record(inside, 60, Ipv4Addr::new(192, 0, 2, 1)));
+                forwarder
+                    .send_to(&finish(answer).encode(), peer)
+                    .await
+                    .unwrap();
+            }
+        );
+        assert_eq!(response.answers.len(), 1, "{inside}");
+    }
+}
+
+fn client_query(qname: &str, rd: bool) -> Vec<u8> {
+    use crate::protocol::header::Header;
+    use crate::protocol::opcode::Opcode;
+    use crate::protocol::record::Question;
+
+    Message {
+        header: Header {
+            id: 0x5244,
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd,
+            ra: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qd_count: 1,
+            an_count: 0,
+            ns_count: 0,
+            ar_count: 0,
+        },
+        questions: vec![Question {
+            name: name(qname),
+            qtype: RecordType::A,
+            qclass: RecordClass::IN,
+        }],
+        answers: Vec::new(),
+        authority: Vec::new(),
+        additional: Vec::new(),
+        edns: None,
+    }
+    .encode()
+}
+
+/// REC-A-10, RFC 1034 §4.3.1: an RD=0 query from an allowed client never
+/// starts recursion. A miss is REFUSED with no upstream packet; once the
+/// name is cached (by an RD=1 query), RD=0 is answered from the cache.
+#[tokio::test]
+async fn rd_clear_queries_are_answered_from_cache_only() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record(
+                &qname(query).to_dotted(),
+                300,
+                Ipv4Addr::new(192, 0, 2, 7),
+            )],
+        ))
+    }))
+    .await;
+    let routes = HashMap::from([(root_v, root.address)]);
+    let cache = CacheStore::new(1000, 0, 86400, 300);
+    let resolver = Some(iterative_resolver(root_v, cache.clone()));
+    let rpz = crate::rpz::RpzEngine::new();
+
+    let refused = with_test_network(
+        routes.clone(),
+        crate::listener::handle_query(
+            &client_query("norecurse.test.", false),
+            &cache,
+            &resolver,
+            &None,
+            &rpz,
+            true,
+        ),
+    )
+    .await;
+    let refused = Message::decode(&refused).unwrap();
+    assert_eq!(refused.header.rcode, Rcode::Refused);
+    assert!(!refused.header.rd);
+    assert_eq!(root.count(), 0, "RD=0 must not send any upstream query");
+
+    let recursive = with_test_network(
+        routes.clone(),
+        crate::listener::handle_query(
+            &client_query("norecurse.test.", true),
+            &cache,
+            &resolver,
+            &None,
+            &rpz,
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(Message::decode(&recursive).unwrap().answers.len(), 1);
+    let after_recursion = root.count();
+    assert!(after_recursion >= 1);
+
+    let cached = with_test_network(
+        routes,
+        crate::listener::handle_query(
+            &client_query("norecurse.test.", false),
+            &cache,
+            &resolver,
+            &None,
+            &rpz,
+            true,
+        ),
+    )
+    .await;
+    let cached = Message::decode(&cached).unwrap();
+    assert_eq!(cached.header.rcode, Rcode::NoError);
+    assert_eq!(cached.answers.len(), 1);
+    assert_eq!(
+        root.count(),
+        after_recursion,
+        "a cached RD=0 answer sends nothing"
+    );
+}
+
+/// REC-A-12, RFC 8020 section 2 with validation off and QNAME minimisation
+/// on: the minimised query for `x.nx.example.` meets an authoritative
+/// NXDOMAIN at `nx.example.`; every later query at or below `nx.example.`,
+/// whatever its QTYPE, is NXDOMAIN from the cache with no upstream query.
+#[tokio::test]
+async fn rfc8020_minimised_nxdomain_cuts_later_queries_below_it() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let auth_v = virtual_address(192, 0, 2, 53);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(referral(
+            query,
+            "example.",
+            &["ns.example."],
+            vec![a_record("ns.example.", 3600, Ipv4Addr::new(192, 0, 2, 53))],
+        ))
+    }))
+    .await;
+    let auth = FakeServer::spawn(Arc::new(|query: &Message| {
+        if qname(query).is_subdomain_of(&name("nx.example.")) {
+            let mut response = response(query, true, Rcode::NxDomain);
+            response.authority.push(soa_record("example."));
+            Some(finish(response))
+        } else {
+            Some(nodata(query, "example."))
+        }
+    }))
+    .await;
+    let routes = HashMap::from([(root_v, root.address), (auth_v, auth.address)]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    let first = with_test_network(
+        routes.clone(),
+        resolver.resolve(
+            &name("x.nx.example."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(first.header.rcode, Rcode::NxDomain);
+    assert!(
+        auth.questions()
+            .iter()
+            .any(|(asked, _)| asked == "nx.example."),
+        "the minimised query meets the NXDOMAIN at nx.example.: {:?}",
+        auth.questions()
+    );
+    let before = (root.count(), auth.count());
+
+    for (qname, qtype) in [
+        ("y.nx.example.", RecordType::MX),
+        ("a.y.nx.example.", RecordType::TXT),
+        ("nx.example.", RecordType::AAAA),
+    ] {
+        let cut = with_test_network(
+            routes.clone(),
+            resolver.resolve(&name(qname), qtype, RecordClass::IN, false),
+        )
+        .await;
+        assert_eq!(cut.header.rcode, Rcode::NxDomain, "{qname}");
+        assert_eq!(cut.questions[0].name, name(qname));
+        assert_eq!(cut.questions[0].qtype, qtype);
+        assert!(
+            cut.authority
+                .iter()
+                .any(|record| record.rtype == RecordType::SOA),
+            "{qname}: the cut keeps the SOA for negative caching"
+        );
+    }
+    assert_eq!(
+        (root.count(), auth.count()),
+        before,
+        "names below a cached NXDOMAIN must not be queried: {:?}",
+        auth.questions()
+    );
+}

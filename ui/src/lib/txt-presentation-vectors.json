@@ -1,0 +1,372 @@
+[
+ {
+  "note": "old quoted single string reads identically",
+  "text": "\"v=spf1 mx -all\"",
+  "management": [
+   "763d73706631206d78202d616c6c"
+  ],
+  "canonical": "\"v=spf1 mx -all\"",
+  "stored": [
+   "763d73706631206d78202d616c6c"
+  ]
+ },
+ {
+  "note": "unquoted words are ambiguous for the API; stored rows keep the old one-string reading",
+  "text": "v=spf1 mx -all",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "763d73706631206d78202d616c6c"
+  ]
+ },
+ {
+  "note": "a single unquoted word is one string everywhere",
+  "text": "verification=value",
+  "management": [
+   "766572696669636174696f6e3d76616c7565"
+  ],
+  "canonical": "\"verification=value\"",
+  "stored": [
+   "766572696669636174696f6e3d76616c7565"
+  ]
+ },
+ {
+  "note": "two strings",
+  "text": "\"a\" \"b\"",
+  "management": [
+   "61",
+   "62"
+  ],
+  "canonical": "\"a\" \"b\"",
+  "stored": [
+   "61",
+   "62"
+  ]
+ },
+ {
+  "note": "any ASCII whitespace separates; canonical uses one space",
+  "text": "\"a\" \t  \"b\"",
+  "management": [
+   "61",
+   "62"
+  ],
+  "canonical": "\"a\" \"b\"",
+  "stored": [
+   "61",
+   "62"
+  ]
+ },
+ {
+  "note": "surrounding whitespace is ignored",
+  "text": "  \"a\"  ",
+  "management": [
+   "61"
+  ],
+  "canonical": "\"a\"",
+  "stored": [
+   "61"
+  ]
+ },
+ {
+  "note": "an empty string",
+  "text": "\"\"",
+  "management": [
+   ""
+  ],
+  "canonical": "\"\"",
+  "stored": [
+   ""
+  ]
+ },
+ {
+  "note": "empty strings are preserved, not dropped",
+  "text": "\"\" \"\"",
+  "management": [
+   "",
+   ""
+  ],
+  "canonical": "\"\" \"\"",
+  "stored": [
+   "",
+   ""
+  ]
+ },
+ {
+  "note": "no string at all is rejected by the API; the old loader served one empty string",
+  "text": "",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   ""
+  ]
+ },
+ {
+  "note": "whitespace only",
+  "text": "   ",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   ""
+  ]
+ },
+ {
+  "note": "escaped quote",
+  "text": "\"say \\\"hi\\\"\"",
+  "management": [
+   "7361792022686922"
+  ],
+  "canonical": "\"say \\\"hi\\\"\"",
+  "stored": [
+   "7361792022686922"
+  ]
+ },
+ {
+  "note": "escaped backslash",
+  "text": "\"back\\\\slash\"",
+  "management": [
+   "6261636b5c736c617368"
+  ],
+  "canonical": "\"back\\\\slash\"",
+  "stored": [
+   "6261636b5c736c617368"
+  ]
+ },
+ {
+  "note": "escaped ordinary character",
+  "text": "\"a\\ b\"",
+  "management": [
+   "612062"
+  ],
+  "canonical": "\"a b\"",
+  "stored": [
+   "612062"
+  ]
+ },
+ {
+  "note": "decimal escapes decode",
+  "text": "\"\\065\\066\"",
+  "management": [
+   "4142"
+  ],
+  "canonical": "\"AB\"",
+  "stored": [
+   "4142"
+  ]
+ },
+ {
+  "note": "a decimal escape takes exactly three digits",
+  "text": "\"\\0651\"",
+  "management": [
+   "4131"
+  ],
+  "canonical": "\"A1\"",
+  "stored": [
+   "4131"
+  ]
+ },
+ {
+  "note": "control octets stay escaped",
+  "text": "\"tab\\009x\"",
+  "management": [
+   "7461620978"
+  ],
+  "canonical": "\"tab\\009x\"",
+  "stored": [
+   "7461620978"
+  ]
+ },
+ {
+  "note": "a raw control character inside quotes becomes an escape",
+  "text": "\"line\nbreak\"",
+  "management": [
+   "6c696e650a627265616b"
+  ],
+  "canonical": "\"line\\010break\"",
+  "stored": [
+   "6c696e650a627265616b"
+  ]
+ },
+ {
+  "note": "non-ASCII octets are written as decimal escapes",
+  "text": "\"citt\\195\\160\"",
+  "management": [
+   "63697474c3a0"
+  ],
+  "canonical": "\"citt\\195\\160\"",
+  "stored": [
+   "63697474c3a0"
+  ]
+ },
+ {
+  "note": "raw UTF-8 is accepted and canonicalized",
+  "text": "\"citt\u00e0\"",
+  "management": [
+   "63697474c3a0"
+  ],
+  "canonical": "\"citt\\195\\160\"",
+  "stored": [
+   "63697474c3a0"
+  ]
+ },
+ {
+  "note": "an unquoted UTF-8 word",
+  "text": "citt\u00e0",
+  "management": [
+   "63697474c3a0"
+  ],
+  "canonical": "\"citt\\195\\160\"",
+  "stored": [
+   "63697474c3a0"
+  ]
+ },
+ {
+  "note": "a lone escaped quote",
+  "text": "\"\\\"\"",
+  "management": [
+   "22"
+  ],
+  "canonical": "\"\\\"\"",
+  "stored": [
+   "22"
+  ]
+ },
+ {
+  "note": "decimal escape above 255",
+  "text": "\"\\256\"",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "5c323536"
+  ]
+ },
+ {
+  "note": "decimal escape with two digits",
+  "text": "\"\\12x\"",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "5c313278"
+  ]
+ },
+ {
+  "note": "unterminated quote",
+  "text": "\"unterminated",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "756e7465726d696e61746564"
+  ]
+ },
+ {
+  "note": "unterminated escape",
+  "text": "\"trailing\\",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "747261696c696e675c"
+  ]
+ },
+ {
+  "note": "adjacent strings without whitespace",
+  "text": "\"a\"\"b\"",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "61222262"
+  ]
+ },
+ {
+  "note": "quotes glued to a word",
+  "text": "\"\"abc\"\"",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "616263"
+  ]
+ },
+ {
+  "note": "a quoted string mixed with an unquoted one",
+  "text": "\"a\" b",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "61222062"
+  ]
+ },
+ {
+  "note": "an unquoted word with an escape is ambiguous with the old raw reading",
+  "text": "plain\\032word",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "706c61696e5c303332776f7264"
+  ]
+ },
+ {
+  "note": "a quote inside an unquoted word",
+  "text": "a\"b",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "612262"
+  ]
+ },
+ {
+  "note": "a non-ASCII space does not separate strings",
+  "text": "\"a\"\u00a0\"b\"",
+  "management": null,
+  "canonical": null,
+  "stored": [
+   "6122c2a02262"
+  ]
+ },
+ {
+  "note": "Unicode whitespace around the text is trimmed",
+  "text": "\u00a0\"a\"\u00a0",
+  "management": [
+   "61"
+  ],
+  "canonical": "\"a\"",
+  "stored": [
+   "61"
+  ]
+ },
+ {
+  "note": "255 octets fit in one string",
+  "text": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+  "management": [
+   "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+  ],
+  "canonical": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+  "stored": [
+   "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+  ]
+ },
+ {
+  "note": "256 octets in one string are rejected everywhere",
+  "text": "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+  "management": null,
+  "canonical": null,
+  "stored": null
+ },
+ {
+  "note": "256 unquoted octets are rejected everywhere",
+  "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "management": null,
+  "canonical": null,
+  "stored": null
+ },
+ {
+  "note": "a 300-octet DKIM-like value split into 255 + 45",
+  "text": "\"v=DKIM1; k=rsa; p=MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM\" \"QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\"",
+  "management": [
+   "763d444b494d313b206b3d7273613b20703d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+   "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151"
+  ],
+  "canonical": "\"v=DKIM1; k=rsa; p=MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM\" \"QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\"",
+  "stored": [
+   "763d444b494d313b206b3d7273613b20703d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+   "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151"
+  ]
+ }
+]

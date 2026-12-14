@@ -1,0 +1,48 @@
+title: rDNS
+tagline: Recursive and authoritative DNS in Rust.
+description: >-
+  rDNS is a Rust DNS server with recursive resolution, authoritative zones,
+  DNS-over-TLS, RPZ, and partial DNSSEC validation. MIT licensed.
+url: "https://zerosandonesllc.github.io"
+baseurl: "/rDNS"
+repository: ZerosAndOnesLLC/rDNS
+
+permalink: pretty
+
+version: "1.17.25"
+
+author:
+  name: ZerosAndOnesLLC
+  github: ZerosAndOnesLLC
+
+twitter:
+  card: summary_large_image
+
+social:
+  links:
+    - https://github.com/ZerosAndOnesLLC/rDNS
+
+plugins:
+  - jekyll-sitemap
+  - jekyll-seo-tag
+  - jekyll-feed
+  - jekyll-redirect-from
+
+exclude:
+  - superpowers/
+  - Gemfile
+  - Gemfile.lock
+  - vendor/
+  - README.md
+  - .superpowers/
+  - assets/og-template.html
+
+defaults:
+  - scope:
+      path: ""
+      type: pages
+    values:
+      layout: default
+
+sass:
+  style: compressed

@@ -1,0 +1,41 @@
+[server]
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/tmp/rdns-bench-resolver.pid"
+
+[listeners]
+udp = ["0.0.0.0:53"]
+tcp = ["0.0.0.0:53"]
+
+[limits]
+udp_max_inflight = @@UDP_MAX_INFLIGHT@@
+
+[cache]
+max_entries = 1000000
+max_bytes = 268435456
+max_ttl = 60
+min_ttl = 0
+negative_ttl = 0
+serve_stale = false
+
+[resolver]
+forwarders = ["@@AUTHORITY_IP@@:53"]
+dnssec = false
+qname_minimization = false
+max_recursion_depth = 5
+
+[authoritative]
+source = "none"
+
+[control]
+socket = "/tmp/rdns-bench-resolver.sock"
+
+[logging]
+level = "error"
+format = "json"
+
+[security]
+sandbox = false
+rate_limit = 0
+allow_recursion = ["@@NETWORK_CIDR@@"]

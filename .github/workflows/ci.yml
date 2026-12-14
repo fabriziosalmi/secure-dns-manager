@@ -1,0 +1,242 @@
+# Checks every pull request and every push to main. The `api` job runs the
+# management API over HTTP against a disposable PostgreSQL container; the
+# `ux` job audits the built UI in Chromium (tests/ux/run.sh); the `parity`
+# job runs the full four-surface Docker/PostgreSQL/Playwright parity suite
+# (tests/parity/run.sh) covering REST, CLI, MCP, UI, wire DNS, export/import,
+# backup/restore, and graceful shutdown.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      # Matches the release builder image in Dockerfile.
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --all-features --locked
+      - name: Requirement ledger matches SPECS.md and names existing tests
+        run: python3 scripts/requirements_gate.py check
+      - name: Architecture boundary check
+        run: python3 scripts/check_architecture_boundaries.py
+      - name: OpenAPI contract anti-drift checks
+        run: |
+          for check in tests/openapi/check_*.py; do
+            python3 "$check"
+          done
+      - name: Release and gate script tests
+        run: python3 -m unittest tests/release/test_requirements_gate.py tests/release/test_check_release_evidence.py
+      - name: MCP adapter tests
+        run: python3 -m unittest discover -s mcp -p 'test_rdns_mcp*.py'
+      - name: Reproducible benchmark harness tests
+        run: python3 -m unittest discover -s bench/reproducible -p 'test_*.py'
+
+  api:
+    name: api
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-api-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-api-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Management API over HTTP against PostgreSQL
+        run: sh tests/api/run.sh
+
+  ui:
+    name: ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Matches the UI build image in ui/Dockerfile.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Tests
+        run: npm test
+      - name: Build, including the third-party notice check
+        run: npm run build
+
+  # UI-006: the built UI (vite preview of ui/dist) in Chromium against a
+  # mocked API: the layout and keyboard UX audit, and the axe-core WCAG 2.2
+  # AA audit with the scripted keyboard, focus, motion, target size and live
+  # region checks (ui/tests/a11y-audit.mjs). No server or database.
+  ux:
+    name: ux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Matches the UI build image in ui/Dockerfile.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      # The browser build is pinned by the locked playwright version, so the
+      # lock file is the cache key; the system libraries are installed every
+      # time (they are not in the cache).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('ui/package-lock.json') }}
+      - name: Playwright Chromium and its system libraries
+        run: npx playwright install --with-deps chromium
+        working-directory: ui
+      - name: UX and accessibility audit of the built UI
+        run: sh tests/ux/run.sh
+
+  parity:
+    name: parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install BIND dig utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bind9-dnsutils
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-parity-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-parity-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+        working-directory: ui
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('ui/package-lock.json') }}
+      - name: Playwright Chromium and its system libraries
+        run: npx playwright install --with-deps chromium
+        working-directory: ui
+      - name: Four-surface parity suite (REST, CLI, MCP, UI, PostgreSQL, DNS wire)
+        run: sh tests/parity/run.sh
+
+  supply-chain:
+    name: supply-chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-supply-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-supply-${{ runner.os }}-
+      - name: Verify container images are pinned by SHA-256 digest
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          digest_re = re.compile(r"@sha256:[0-9a-f]{64}\b")
+          for dockerfile in ("Dockerfile", "ui/Dockerfile"):
+              for lineno, line in enumerate(Path(dockerfile).read_text().splitlines(), 1):
+                  stripped = line.strip()
+                  if stripped.upper().startswith("FROM "):
+                      assert digest_re.search(stripped), f"{dockerfile}:{lineno} is not pinned by @sha256 digest: {stripped}"
+          for lineno, line in enumerate(Path("docker-compose.yml").read_text().splitlines(), 1):
+              stripped = line.strip()
+              if stripped.startswith("image:"):
+                  assert digest_re.search(stripped), f"docker-compose.yml:{lineno} is not pinned by @sha256 digest: {stripped}"
+          print("PASS container image digest pinning check")
+          PY
+      - name: Verify inactive SQLite dependency is never compiled
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          out=$(cargo tree --all-features -i libsqlite3-sys 2>/dev/null || true)
+          if [ -n "$out" ]; then
+            echo "ERROR: libsqlite3-sys entered active dependency graph:"
+            echo "$out"
+            exit 1
+          fi
+      - name: RustSec advisory audit
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

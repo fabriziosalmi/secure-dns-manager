@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:562a6e0a66b5136bc28bef5944bbc2ddddf8ea0058d4016b96cee63f2edaf143
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql
+    mem_limit: ${POSTGRES_MEM_LIMIT:-512m}
+    pids_limit: 64
+    environment:
+      POSTGRES_DB: rdns
+      POSTGRES_USER: rdns
+      POSTGRES_PASSWORD: ${RDNS_PARITY_DB_PASSWORD:?set by run.sh}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rdns -d rdns"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-tmp:/tmp
+
+  rdns:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /var/run/rdns:mode=1777
+      - /tmp
+    mem_limit: ${RDNS_MEM_LIMIT:-1g}
+    pids_limit: 64
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RDNS_DATABASE_URL: postgres://rdns:${RDNS_PARITY_DB_PASSWORD}@postgres:5432/rdns
+      RDNS_API_TOKEN: ${RDNS_PARITY_API_TOKEN:?set by run.sh}
+    command: ["-c", "/etc/rdns/rdns.toml"]
+    volumes:
+      - ${RDNS_PARITY_CONFIG_PATH:?set by run.sh}:/etc/rdns/rdns.toml:ro
+    ports:
+      - "127.0.0.1:${RDNS_PARITY_API_PORT:?set by run.sh}:8080"
+      - "127.0.0.1:${RDNS_PARITY_DNS_PORT:?set by run.sh}:53/udp"
+      - "127.0.0.1:${RDNS_PARITY_DNS_PORT:?set by run.sh}:53/tcp"
+    stop_grace_period: 12s
+
+  ui:
+    build:
+      context: ../../ui
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run:mode=1777
+      - /var/cache/nginx:mode=1777
+    mem_limit: 64m
+    pids_limit: 32
+    depends_on:
+      - rdns
+    ports:
+      - "127.0.0.1:${RDNS_PARITY_UI_PORT:?set by run.sh}:8080"
+
+volumes:
+  postgres-data:
+  postgres-tmp:

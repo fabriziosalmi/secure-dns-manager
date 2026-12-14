@@ -1,0 +1,6 @@
+[advisories]
+# libsqlite3-sys is present in Cargo.lock only as an inactive optional
+# dependency of sqlx-sqlite; this crate enables only sqlx/postgres and never
+# compiles or links SQLite. CI verifies `cargo tree --all-features -i libsqlite3-sys`
+# produces empty output so enabling SQLite immediately fails the build.
+ignore = ["RUSTSEC-2026-0459"]

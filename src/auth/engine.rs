@@ -1,0 +1,2888 @@
+use super::catalog::ZoneCatalog;
+use super::zone::{DNAME, Zone, ZoneCut};
+use crate::dnssec::algorithms::RrsigData;
+use crate::protocol::header::Header;
+use crate::protocol::message::Message;
+use crate::protocol::name::DnsName;
+use crate::protocol::opcode::Opcode;
+use crate::protocol::rcode::Rcode;
+use crate::protocol::rdata::RData;
+use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
+use std::sync::Arc;
+
+/// The authoritative DNS engine. Answers queries from loaded zones.
+#[derive(Clone)]
+pub struct AuthEngine {
+    catalog: ZoneCatalog,
+}
+
+/// Result of an authoritative query.
+pub enum AuthResult {
+    /// Authoritative answer found
+    Answer(Message),
+    /// Name is not in any of our zones — not authoritative
+    NotAuthoritative,
+}
+
+/// One lookup inside a zone (RFC 1034 §4.3.2 step 3): the response, and the
+/// wildcard owner its answer was synthesized from, if any, which the DNSSEC
+/// pass needs for the expanded RRSIGs and the no-closer-match proof.
+struct Step {
+    message: Message,
+    wildcard: Option<DnsName>,
+}
+
+impl Step {
+    fn exact(message: Message) -> Self {
+        Self {
+            message,
+            wildcard: None,
+        }
+    }
+}
+
+/// The records of a wildcard RRset with the owner replaced by QNAME (RFC
+/// 4592 §3.3.3).
+fn synthesize(rrset: &super::zone::RRSet, name: &DnsName) -> Vec<ResourceRecord> {
+    rrset
+        .records
+        .iter()
+        .map(|rr| ResourceRecord {
+            name: name.clone(),
+            rtype: rr.rtype,
+            rclass: rr.rclass,
+            ttl: rr.ttl,
+            rdata: rr.rdata.clone(),
+        })
+        .collect()
+}
+
+impl AuthEngine {
+    pub fn new(catalog: ZoneCatalog) -> Self {
+        Self { catalog }
+    }
+
+    /// The served snapshot that answers `name`. It is shared, never copied:
+    /// the whole query, CNAME and DNAME restarts included, reads this one
+    /// revision even if a reload replaces it meanwhile.
+    fn zone_for_query(&self, name: &DnsName, rtype: RecordType) -> Option<Arc<Zone>> {
+        let zone = self.catalog.find_zone(name)?;
+        if rtype == RecordType::DS
+            && name == &zone.origin
+            && let Some(parent) = self.catalog.find_parent_zone(name)
+            && parent.lookup(name, RecordType::NS).is_some()
+        {
+            return Some(parent);
+        }
+        Some(zone)
+    }
+
+    /// Process an authoritative query.
+    pub fn query(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+    ) -> AuthResult {
+        self.query_with_recursion(name, rtype, rclass, dnssec_ok, false)
+    }
+
+    /// Process an authoritative query, allowing the caller to fall through
+    /// to recursion when parent-side DS data is not locally authoritative.
+    pub fn query_with_recursion(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+        recursion_available: bool,
+    ) -> AuthResult {
+        // Find the authoritative zone for this name
+        let zone = match self.zone_for_query(name, rtype) {
+            Some(z) => z,
+            None => return AuthResult::NotAuthoritative,
+        };
+        let Some(Step {
+            message: mut response,
+            wildcard,
+        }) = self.answer_from_zone(&zone, name, rtype, rclass, dnssec_ok, recursion_available)
+        else {
+            return AuthResult::NotAuthoritative;
+        };
+        if dnssec_ok {
+            add_dnssec_records(&zone, name, rtype, &mut response, wildcard.as_ref());
+        }
+        self.chase_cname_chain(
+            &zone,
+            name,
+            rtype,
+            rclass,
+            dnssec_ok,
+            recursion_available,
+            &mut response,
+        );
+        AuthResult::Answer(response)
+    }
+
+    /// RFC 1034 §4.3.2 step 3a: when the answer at QNAME is a CNAME and
+    /// QTYPE is not CNAME, copy the CNAME into the answer and restart the
+    /// lookup at the canonical name. RFC 6672 §3.2 step C: a DNAME above the
+    /// name is copied with the CNAME synthesized from it, and the lookup
+    /// restarts at the substituted name whatever the QTYPE ("Go back to step
+    /// 1"). Both restarts share one loop and hop bound. The restart stays
+    /// inside the zone that
+    /// answered QNAME, from the same zone snapshot: a target in another zone
+    /// (out of zone, below a delegation or in a nested zone this server loads)
+    /// is left to the resolver, which treats data outside the queried zone as
+    /// out of bailiwick anyway (RFC 2181 §5.4.1). RFC 6604 §3: the RCODE is
+    /// the one of the last lookup in the chain, and AA stays set because this
+    /// server is authoritative for QNAME, the first owner in the answer.
+    #[allow(clippy::too_many_arguments)]
+    fn chase_cname_chain(
+        &self,
+        zone: &Zone,
+        qname: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+        recursion_available: bool,
+        response: &mut Message,
+    ) {
+        if !response.header.aa {
+            return;
+        }
+        let mut visited = std::collections::HashSet::from([qname.clone()]);
+        let mut owner = qname.clone();
+        let mut step_answers = response.answers.clone();
+        for _ in 0..MAX_CNAME_RESTARTS {
+            let Some(target) = restart_target(&step_answers, &owner, rtype) else {
+                return;
+            };
+            // A CNAME loop ends the chain with what has been collected.
+            if !visited.insert(target.clone())
+                || !zone.contains_name(&target)
+                || (rtype == RecordType::DS && target == zone.origin)
+                || self.catalog.find_zone_origin(&target).as_ref() != Some(&zone.origin)
+            {
+                return;
+            }
+            let Some(Step {
+                message: mut step,
+                wildcard,
+            }) =
+                self.answer_from_zone(zone, &target, rtype, rclass, dnssec_ok, recursion_available)
+            else {
+                return;
+            };
+            // A referral below a zone cut: the resolver follows the CNAME.
+            if !step.header.aa {
+                return;
+            }
+            if dnssec_ok {
+                add_dnssec_records(zone, &target, rtype, &mut step, wildcard.as_ref());
+            }
+            response.answers.extend(step.answers.iter().cloned());
+            response.header.rcode = step.header.rcode;
+            // The authority section is the last lookup's, but the proofs of
+            // earlier wildcard expansions in the chain stay (RFC 4035
+            // §3.1.3.3): each synthesized CNAME needs its own.
+            let earlier = std::mem::replace(&mut response.authority, step.authority);
+            for record in earlier {
+                if is_denial_record(&record) && !response.authority.contains(&record) {
+                    response.authority.push(record);
+                }
+            }
+            for record in step.additional {
+                if !response.additional.contains(&record) {
+                    response.additional.push(record);
+                }
+            }
+            step_answers = step.answers;
+            owner = target;
+        }
+    }
+
+    fn answer_from_zone(
+        &self,
+        zone: &Zone,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+        recursion_available: bool,
+    ) -> Option<Step> {
+        // Verify the name is within the zone
+        if !zone.contains_name(name) || rclass != zone.rclass {
+            return None;
+        }
+
+        // A child zone does not contain its delegation DS. If its parent
+        // zone is not loaded, let an available recursive resolver obtain the
+        // parent-side answer. With recursion unavailable, the child remains
+        // authoritative for the name and returns apex NODATA.
+        if rtype == RecordType::DS
+            && name == &zone.origin
+            && self
+                .catalog
+                .find_parent_zone(name)
+                .is_none_or(|parent| parent.lookup(name, RecordType::NS).is_none())
+            && recursion_available
+        {
+            return None;
+        }
+
+        // SOA is a synthesized zone property, never an ordinary RRset.
+        if rtype == RecordType::SOA && name == &zone.origin {
+            return Some(Step::exact(self.build_answer(
+                name,
+                rtype,
+                rclass,
+                vec![zone.soa_record()],
+                zone,
+            )));
+        }
+
+        // DS belongs to the parent zone at the delegation owner. Answer it
+        // authoritatively before the ordinary delegation path returns a
+        // referral; an unsigned delegation is authoritative NODATA instead.
+        if rtype == RecordType::DS
+            && name != &zone.origin
+            && zone.lookup(name, RecordType::NS).is_some()
+        {
+            if let Some(ds_rrset) = zone.lookup(name, RecordType::DS) {
+                return Some(Step::exact(self.build_answer(
+                    name,
+                    rtype,
+                    rclass,
+                    ds_rrset.records.clone(),
+                    zone,
+                )));
+            }
+            return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
+        }
+
+        // Descend from the apex: a delegation (RFC 1034 §4.3.2 step 3b) or a
+        // DNAME above QNAME (RFC 6672 §3.2 step C), whichever comes first.
+        match zone.find_cut(name) {
+            Some(ZoneCut::Delegation(ns_rrset)) => {
+                return Some(Step::exact(
+                    self.build_referral(name, rtype, rclass, ns_rrset, zone, dnssec_ok),
+                ));
+            }
+            Some(ZoneCut::Dname(dname_rrset)) => {
+                return Some(Step::exact(self.build_dname_answer(
+                    name,
+                    rtype,
+                    rclass,
+                    dname_rrset,
+                    zone,
+                )));
+            }
+            None => {}
+        }
+
+        // RFC 8482: respond to ANY queries with a minimal synthesized HINFO
+        // ("RFC8482"/""). Avoids amplification and resists DNS-walk reconnaissance.
+        if rtype == RecordType::ANY {
+            // RFC 8482 §4.2 permits synthesized HINFO only when there is no
+            // CNAME at this owner. Preserve the standard CNAME answer instead.
+            if let Some(cname_rrset) = zone.lookup(name, RecordType::CNAME) {
+                return Some(Step::exact(self.build_answer(
+                    name,
+                    rtype,
+                    rclass,
+                    cname_rrset.records.clone(),
+                    zone,
+                )));
+            }
+            // RFC 8482 §4.2 limits the synthesized response to existing names.
+            // For a nonexistent name, continue through normal NXDOMAIN/wildcard
+            // processing instead of manufacturing a positive HINFO answer.
+            if zone.name_exists(name) {
+                // A signed zone cannot synthesize an unsigned HINFO RRset for a
+                // DO=1 query. Return the smallest signed RRset available here;
+                // the normal DNSSEC response pass adds its covering RRSIG.
+                if dnssec_ok && zone.lookup(&zone.origin, RecordType::DNSKEY).is_some() {
+                    if let Some(rrset) = smallest_rrset_with_signature(name, zone) {
+                        return Some(Step::exact(self.build_answer(
+                            name,
+                            rtype,
+                            rclass,
+                            rrset.records.clone(),
+                            zone,
+                        )));
+                    }
+                    return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
+                }
+                return Some(Step::exact(self.build_rfc8482(name, rclass, zone)));
+            }
+            // RFC 8482's ANY policy applies after ordinary wildcard expansion
+            // too. A wildcard is an existing source RRset for this response;
+            // return one small RRset under the synthesized QNAME. A wildcard
+            // that is an empty non-terminal falls through to NODATA below.
+            if let Some((wildcard_rrset, wildcard_owner)) =
+                zone.find_wildcard(name, RecordType::ANY)
+            {
+                let rrset = if dnssec_ok && zone.lookup(&zone.origin, RecordType::DNSKEY).is_some()
+                {
+                    let Some(signed_rrset) = smallest_rrset_with_signature(&wildcard_owner, zone)
+                    else {
+                        return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
+                    };
+                    signed_rrset
+                } else {
+                    wildcard_rrset
+                };
+                let answer = self.build_answer(name, rtype, rclass, synthesize(rrset, name), zone);
+                return Some(Step {
+                    message: answer,
+                    wildcard: Some(wildcard_owner),
+                });
+            }
+        }
+
+        // Look up exact match
+        if let Some(rrset) = zone.lookup(name, rtype) {
+            return Some(Step::exact(self.build_answer(
+                name,
+                rtype,
+                rclass,
+                rrset.records.clone(),
+                zone,
+            )));
+        }
+
+        // Check for CNAME at this name
+        if rtype != RecordType::CNAME
+            && let Some(cname_rrset) = zone.lookup(name, RecordType::CNAME)
+        {
+            return Some(Step::exact(self.build_answer(
+                name,
+                rtype,
+                rclass,
+                cname_rrset.records.clone(),
+                zone,
+            )));
+        }
+
+        // Check if name exists but no records of the requested type (NODATA)
+        if zone.name_exists(name) {
+            return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
+        }
+
+        // RFC 4592 §3.3.3 / RFC 1034 §4.3.3: the wildcard supplies the QTYPE
+        // RRset, or its CNAME for any other QTYPE, which the caller then
+        // chases like an ordinary CNAME. A wildcard without either, including
+        // one that is an empty non-terminal (RFC 4592 §4.9), is NODATA.
+        if let Some(source) = zone.wildcard_source(name) {
+            let rrset = zone.lookup(&source, rtype).or_else(|| {
+                (rtype != RecordType::CNAME)
+                    .then(|| zone.lookup(&source, RecordType::CNAME))
+                    .flatten()
+            });
+            let message = match rrset {
+                Some(rrset) => {
+                    self.build_answer(name, rtype, rclass, synthesize(rrset, name), zone)
+                }
+                None => self.build_nodata(name, rtype, rclass, zone),
+            };
+            return Some(Step {
+                message,
+                wildcard: Some(source),
+            });
+        }
+
+        // NXDOMAIN — name does not exist
+        Some(Step::exact(self.build_nxdomain(name, rtype, rclass, zone)))
+    }
+
+    fn build_answer(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        answers: Vec<ResourceRecord>,
+        zone: &Zone,
+    ) -> Message {
+        // RFC 2181 §9, minimal positive responses: an authoritative positive
+        // answer no longer carries the apex NS RRset in the authority section.
+        let authority = Vec::new();
+
+        // RFC 1035 specifies A additional processing for MX, NS, and SRV;
+        // RFC 3596 extends those lookups to AAAA. RFC 1183 specifies A for
+        // AFSDB and A/X25/ISDN for RT. Only in-zone names are eligible here.
+        let mut additional = Vec::new();
+        let mut seen_additional = std::collections::HashSet::new();
+        for rr in &answers {
+            let (hostname, types): (&DnsName, &[RecordType]) = match &rr.rdata {
+                RData::MX { exchange, .. } | RData::NS(exchange) => {
+                    (exchange, &[RecordType::A, RecordType::AAAA])
+                }
+                RData::SRV(data) if data.target != DnsName::root() => {
+                    (&data.target, &[RecordType::A, RecordType::AAAA])
+                }
+                RData::AFSDB { hostname, .. } => (hostname, &[RecordType::A]),
+                RData::RT {
+                    intermediate_host, ..
+                } => (
+                    intermediate_host,
+                    &[RecordType::A, RecordType::X25, RecordType::ISDN],
+                ),
+                _ => continue,
+            };
+            if !zone.contains_name(hostname) {
+                continue;
+            }
+            for additional_type in types {
+                if !seen_additional.insert((hostname.clone(), *additional_type)) {
+                    continue;
+                }
+                if let Some(rrset) = zone.lookup(hostname, *additional_type) {
+                    additional.extend(rrset.records.clone());
+                }
+            }
+        }
+
+        Message {
+            header: Header {
+                id: 0,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true, // Authoritative
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: answers.len() as u16,
+                ns_count: authority.len() as u16,
+                ar_count: additional.len() as u16,
+            },
+            questions: vec![Question {
+                name: name.clone(),
+                qtype: rtype,
+                qclass: rclass,
+            }],
+            answers,
+            authority,
+            additional,
+            edns: None,
+        }
+    }
+
+    fn build_nxdomain(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        zone: &Zone,
+    ) -> Message {
+        Message {
+            header: Header {
+                id: 0,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NxDomain,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 1,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: name.clone(),
+                qtype: rtype,
+                qclass: rclass,
+            }],
+            answers: vec![],
+            authority: vec![negative_soa_record(zone)],
+            additional: vec![],
+            edns: None,
+        }
+    }
+
+    fn build_nodata(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        zone: &Zone,
+    ) -> Message {
+        Message {
+            header: Header {
+                id: 0,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 1,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: name.clone(),
+                qtype: rtype,
+                qclass: rclass,
+            }],
+            answers: vec![],
+            authority: vec![negative_soa_record(zone)],
+            additional: vec![],
+            edns: None,
+        }
+    }
+
+    fn build_rfc8482(&self, name: &DnsName, rclass: RecordClass, zone: &Zone) -> Message {
+        let hinfo = ResourceRecord {
+            name: name.clone(),
+            rtype: RecordType::HINFO,
+            rclass,
+            ttl: 3789, // Matches the TTL Cloudflare returns for its RFC 8482 replies.
+            rdata: RData::HINFO {
+                cpu: b"RFC8482".to_vec(),
+                os: Vec::new(),
+            },
+        };
+        Message {
+            header: Header {
+                id: 0,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 1,
+                ns_count: 1,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: name.clone(),
+                qtype: RecordType::ANY,
+                qclass: rclass,
+            }],
+            answers: vec![hinfo],
+            authority: vec![zone.soa_record()],
+            additional: vec![],
+            edns: None,
+        }
+    }
+
+    /// RFC 6672 §3.2 step C: copy the DNAME into the answer and add the
+    /// CNAME synthesized from it (§2.2): owner QNAME, target QNAME with the
+    /// DNAME owner suffix replaced by the DNAME target, TTL of the DNAME
+    /// (§3.1). The synthesized CNAME is not signed (§3.1, RFC 4035): with
+    /// DO=1 only the DNAME's stored RRSIG is added. A substituted name
+    /// longer than 255 octets is YXDOMAIN with the DNAME as its proof (§2.2).
+    fn build_dname_answer(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dname_rrset: &super::zone::RRSet,
+        zone: &Zone,
+    ) -> Message {
+        let dname = dname_rrset.records.clone();
+        let target = dname.first().and_then(|record| match &record.rdata {
+            RData::Raw { data, .. } => DnsName::decode_uncompressed(data, 0)
+                .ok()
+                .filter(|(_, consumed)| *consumed == data.len())
+                .map(|(target, _)| target),
+            _ => None,
+        });
+        let Some(target) = target else {
+            // Stored DNAME RDATA is validated on every write path; a target
+            // that does not decode is a server fault, not an answer.
+            let mut failure = self.build_answer(name, rtype, rclass, Vec::new(), zone);
+            failure.authority.clear();
+            failure.additional.clear();
+            failure.header.rcode = Rcode::ServFail;
+            failure.header.aa = false;
+            failure.header.ns_count = 0;
+            failure.header.ar_count = 0;
+            return failure;
+        };
+        let prefix_len = name.labels().len() - dname_rrset.name.labels().len();
+        let substituted_labels: Vec<String> = name.labels()[..prefix_len]
+            .iter()
+            .chain(target.labels())
+            .cloned()
+            .collect();
+        let Ok(substituted) = DnsName::from_labels(&substituted_labels) else {
+            let mut overflow = self.build_answer(name, rtype, rclass, dname, zone);
+            overflow.header.rcode = Rcode::YxDomain;
+            return overflow;
+        };
+        let mut answers = dname;
+        answers.push(ResourceRecord {
+            name: name.clone(),
+            rtype: RecordType::CNAME,
+            rclass: zone.rclass,
+            ttl: dname_rrset.ttl,
+            rdata: RData::CNAME(substituted),
+        });
+        self.build_answer(name, rtype, rclass, answers, zone)
+    }
+
+    fn build_referral(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        ns_rrset: &super::zone::RRSet,
+        zone: &Zone,
+        dnssec_ok: bool,
+    ) -> Message {
+        let mut authority = ns_rrset.records.clone();
+        if dnssec_ok {
+            if let Some(ds_rrset) = zone.lookup(&ns_rrset.name, RecordType::DS) {
+                authority.extend(ds_rrset.records.clone());
+            } else if zone.lookup(&zone.origin, RecordType::DNSKEY).is_some() {
+                let denial_records = zone.denial_candidates(&ns_rrset.name);
+                if let Some(proofs) = crate::dnssec::denial::select_denial_proofs(
+                    &ns_rrset.name,
+                    RecordType::DS,
+                    false,
+                    &denial_records,
+                ) {
+                    authority.extend(proofs);
+                }
+            }
+        }
+
+        let mut additional = Vec::new();
+
+        // Add glue records for NS targets that are within this zone
+        for rr in &ns_rrset.records {
+            if let RData::NS(ref ns_name) = rr.rdata
+                && zone.contains_name(ns_name)
+            {
+                // Add A records for this NS
+                if let Some(a_rrset) = zone.lookup(ns_name, RecordType::A) {
+                    additional.extend(a_rrset.records.clone());
+                }
+                if let Some(aaaa_rrset) = zone.lookup(ns_name, RecordType::AAAA) {
+                    additional.extend(aaaa_rrset.records.clone());
+                }
+            }
+        }
+
+        Message {
+            header: Header {
+                id: 0,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: false, // Not authoritative — this is a referral
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: authority.len() as u16,
+                ar_count: additional.len() as u16,
+            },
+            questions: vec![Question {
+                name: name.clone(),
+                qtype: rtype,
+                qclass: rclass,
+            }],
+            answers: vec![],
+            authority,
+            additional,
+            edns: None,
+        }
+    }
+}
+
+/// Upper bound on lookups restarted at a CNAME target (RFC 1034 §4.3.2
+/// step 3a). With the initial lookup, an answer holds at most nine CNAME
+/// RRsets plus the final RRset; a longer chain is returned as far as this
+/// bound and the resolver continues from its last target.
+const MAX_CNAME_RESTARTS: usize = 8;
+
+/// The name to restart at after one lookup at `owner`, if its answers are
+/// a CNAME RRset at `owner` (plus signatures) or a DNAME above `owner` with
+/// the CNAME synthesized from it. A stored CNAME is not followed for QTYPE
+/// CNAME, ANY, RRSIG or NSEC: RRSIG and NSEC may sit at a CNAME owner (RFC
+/// 4035 §2.5, RFC 2181 §10.1), so a query for them asks about the owner
+/// itself. A DNAME substitution restarts for every QTYPE (RFC 6672 §3.2
+/// step C: "Go back to step 1").
+fn restart_target(
+    answers: &[ResourceRecord],
+    owner: &DnsName,
+    rtype: RecordType,
+) -> Option<DnsName> {
+    let data: Vec<&ResourceRecord> = answers
+        .iter()
+        .filter(|record| !matches!(record.rtype, RecordType::RRSIG | RecordType::NSEC))
+        .collect();
+    let (cname, substituted) = match data.as_slice() {
+        [dname, cname]
+            if dname.rtype == DNAME
+                && &dname.name != owner
+                && owner.is_subdomain_of(&dname.name) =>
+        {
+            (*cname, true)
+        }
+        [cname] => (*cname, false),
+        _ => return None,
+    };
+    if cname.rtype != RecordType::CNAME || &cname.name != owner {
+        return None;
+    }
+    if !substituted
+        && matches!(
+            rtype,
+            RecordType::CNAME | RecordType::ANY | RecordType::RRSIG | RecordType::NSEC
+        )
+    {
+        return None;
+    }
+    match &cname.rdata {
+        RData::CNAME(target) => Some(target.clone()),
+        _ => None,
+    }
+}
+
+/// Add the DNSSEC records of one lookup: denial proofs for a negative answer,
+/// the stored RRSIGs covering every RRset in the message, and for an answer
+/// synthesized from `wildcard` the expanded RRSIGs (owner QNAME, the stored
+/// labels field) and the NSEC or NSEC3 proving that no closer match exists
+/// (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6).
+fn add_dnssec_records(
+    zone: &Zone,
+    name: &DnsName,
+    rtype: RecordType,
+    response: &mut Message,
+    wildcard: Option<&DnsName>,
+) {
+    let is_referral = !response.header.aa
+        && response
+            .authority
+            .iter()
+            .any(|record| record.rtype == RecordType::NS);
+    let negative = !is_referral
+        && response.answers.is_empty()
+        && matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain);
+    if negative {
+        let denial_records = zone.denial_candidates(name);
+        if let Some(proofs) = crate::dnssec::denial::select_denial_proofs(
+            name,
+            rtype,
+            response.header.rcode == Rcode::NxDomain,
+            &denial_records,
+        ) {
+            response.authority.extend(proofs);
+        }
+    } else if let Some(source) = wildcard
+        && !response.answers.is_empty()
+    {
+        let encloser = DnsName::from_labels(&source.labels()[1..])
+            .expect("a suffix of a validated in-zone DNS name remains valid");
+        let denial_records = zone.denial_candidates(name);
+        if let Some(proofs) =
+            crate::dnssec::denial::select_wildcard_answer_proofs(name, &encloser, &denial_records)
+        {
+            response.authority.extend(proofs);
+        }
+    }
+    append_signatures(
+        zone,
+        &mut response.answers,
+        wildcard.map(|source| (name, source)),
+    );
+    append_signatures(zone, &mut response.authority, None);
+    append_signatures(zone, &mut response.additional, None);
+    cap_denial_ttls(zone, &mut response.answers);
+    cap_denial_ttls(zone, &mut response.authority);
+}
+
+/// NSEC and NSEC3 records and the RRSIGs over them: the denial material a
+/// response carries.
+fn is_denial_record(record: &ResourceRecord) -> bool {
+    match record.rtype {
+        RecordType::NSEC | RecordType::NSEC3 => true,
+        RecordType::RRSIG => matches!(
+            &record.rdata,
+            RData::Raw { data, .. } if RrsigData::from_rdata(data).is_some_and(|signature| {
+                matches!(
+                    RecordType::from(signature.type_covered),
+                    RecordType::NSEC | RecordType::NSEC3
+                )
+            })
+        ),
+        _ => false,
+    }
+}
+
+/// RFC 9077 §3: the TTL of a returned NSEC or NSEC3 RR, and of the RRSIG
+/// over it, is the lesser of the SOA MINIMUM and the SOA TTL. Stored TTLs
+/// are only ever lowered, never raised.
+fn cap_denial_ttls(zone: &Zone, records: &mut [ResourceRecord]) {
+    let cap = zone.soa_ttl.min(zone.soa.minimum);
+    for record in records.iter_mut().filter(|record| is_denial_record(record)) {
+        record.ttl = record.ttl.min(cap);
+    }
+}
+
+fn smallest_rrset_with_signature<'a>(
+    owner: &DnsName,
+    zone: &'a Zone,
+) -> Option<&'a crate::auth::zone::RRSet> {
+    let signatures = zone.lookup(owner, RecordType::RRSIG)?;
+    zone.lookup_any(owner)
+        .into_iter()
+        .filter(|rrset| !matches!(rrset.rtype, RecordType::RRSIG | RecordType::OPT))
+        .filter(|rrset| {
+            signatures.records.iter().any(|signature| {
+                let RData::Raw { data, .. } = &signature.rdata else {
+                    return false;
+                };
+                RrsigData::from_rdata(data)
+                    .is_some_and(|parsed| parsed.type_covered == u16::from(rrset.rtype))
+            })
+        })
+        .min_by_key(|rrset| {
+            let size = rrset
+                .records
+                .iter()
+                .map(|record| {
+                    let mut owner_wire = Vec::new();
+                    record.name.encode(&mut owner_wire);
+                    let mut rdata_wire = Vec::new();
+                    record.rdata.encode(&mut rdata_wire);
+                    owner_wire.len() + 10 + rdata_wire.len()
+                })
+                .sum::<usize>();
+            (size, u16::from(rrset.rtype))
+        })
+}
+
+/// Append the stored RRSIGs covering each RRset in `records`, once per
+/// RRset. With `synthesized = (qname, wildcard)`, the RRsets at QNAME were
+/// expanded from the wildcard: their RRSIGs are the wildcard's, with the
+/// owner replaced and the labels field kept (RFC 4035 §3.1.3.3, RFC 4034
+/// §3.1.3).
+fn append_signatures(
+    zone: &Zone,
+    records: &mut Vec<ResourceRecord>,
+    synthesized: Option<(&DnsName, &DnsName)>,
+) {
+    let mut rrsets: Vec<(DnsName, RecordType)> = Vec::new();
+    for record in records
+        .iter()
+        .filter(|rr| rr.rtype != RecordType::RRSIG && rr.rtype != RecordType::OPT)
+    {
+        if !rrsets
+            .iter()
+            .any(|(owner, rtype)| *owner == record.name && *rtype == record.rtype)
+        {
+            rrsets.push((record.name.clone(), record.rtype));
+        }
+    }
+    let mut signatures = Vec::new();
+    for (owner, covered_type) in rrsets {
+        let source = match synthesized {
+            Some((qname, wildcard)) if *qname == owner => wildcard,
+            _ => &owner,
+        };
+        let Some(rrset) = zone.lookup(source, RecordType::RRSIG) else {
+            continue;
+        };
+        signatures.extend(rrset.records.iter().filter_map(|signature| {
+            let RData::Raw { data, .. } = &signature.rdata else {
+                return None;
+            };
+            let parsed = RrsigData::from_rdata(data)?;
+            if parsed.type_covered != u16::from(covered_type) {
+                return None;
+            }
+            let mut signature = signature.clone();
+            signature.name = owner.clone();
+            if covered_type == RecordType::SOA
+                && let Some(soa) = records
+                    .iter()
+                    .find(|record| record.name == owner && record.rtype == RecordType::SOA)
+            {
+                signature.ttl = signature.ttl.min(soa.ttl);
+            }
+            Some(signature)
+        }));
+    }
+    records.extend(signatures);
+}
+
+fn negative_soa_record(zone: &Zone) -> ResourceRecord {
+    let mut soa = zone.soa_record();
+    // RFC 2308 §§3 and 5 define the negative-cache lifetime as
+    // min(SOA.MINIMUM, SOA RR TTL), carried in the authority SOA TTL.
+    soa.ttl = soa.ttl.min(zone.soa.minimum);
+    soa
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::zone_parser::parse_zone_str;
+
+    fn test_engine() -> AuthEngine {
+        let zone_content = r#"
+$TTL 3600
+@   IN  SOA ns1.example.com. admin.example.com. 2024010101 3600 900 604800 300
+@   IN  NS  ns1.example.com.
+@   IN  NS  ns2.example.com.
+@   IN  A   93.184.216.34
+www IN  A   93.184.216.34
+www IN  A   93.184.216.35
+mail IN A   93.184.216.36
+@   IN  MX  10 mail.example.com.
+alias IN CNAME www.example.com.
+*.wild IN A 1.2.3.4
+ns1 IN  A   192.0.2.1
+ns2 IN  A   192.0.2.2
+"#;
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(zone_content, &origin).unwrap();
+
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+
+        AuthEngine::new(catalog)
+    }
+
+    #[test]
+    fn test_exact_match() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("www.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NoError);
+                assert!(msg.header.aa);
+                assert_eq!(msg.answers.len(), 2);
+            }
+            AuthResult::NotAuthoritative => panic!("Expected authoritative answer"),
+        }
+    }
+
+    #[test]
+    fn rfc1183_afsdb_answer_includes_in_zone_a_additional_processing() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\ncell IN AFSDB 1 server.example.com.\nserver IN A 192.0.2.80\nserver IN AAAA 2001:db8::80\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str("cell.example.com.").unwrap(),
+            RecordType::AFSDB,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected authoritative AFSDB answer");
+        };
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].rtype, RecordType::AFSDB);
+        assert_eq!(
+            response.additional.len(),
+            1,
+            "AFSDB requests A-only additional processing"
+        );
+        assert_eq!(response.additional[0].rtype, RecordType::A);
+        assert_eq!(
+            response.additional[0].name.to_dotted(),
+            "server.example.com."
+        );
+        assert_eq!(
+            response.additional[0].rdata,
+            RData::A("192.0.2.80".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn rfc1183_rt_additional_processing_includes_only_in_zone_a_x25_and_isdn() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\nservice IN RT 2 relay.example.com.\nservice IN RT 10 relay.example.com.\nrelay IN A 192.0.2.80\nrelay IN AAAA 2001:db8::80\nrelay IN X25 311061700956\nrelay IN ISDN 150862028003217 004\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str("service.example.com.").unwrap(),
+            RecordType::RT,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected authoritative RT answer");
+        };
+        assert_eq!(response.answers.len(), 2);
+        assert_eq!(
+            response.additional.len(),
+            3,
+            "duplicate RT targets are coalesced"
+        );
+        assert_eq!(
+            response
+                .additional
+                .iter()
+                .map(|rr| rr.rtype)
+                .collect::<Vec<_>>(),
+            [RecordType::A, RecordType::X25, RecordType::ISDN]
+        );
+        assert!(
+            response
+                .additional
+                .iter()
+                .all(|rr| rr.name == DnsName::from_str("relay.example.com.").unwrap())
+        );
+    }
+
+    #[test]
+    fn rfc1035_and_rfc3596_ns_mx_srv_additional_processing_includes_a_and_aaaa() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\nns IN AAAA 2001:db8::53\nmail IN MX 10 relay.example.com.\n_sip._tcp IN SRV 1 2 5060 relay.example.com.\n_unavailable._tcp IN SRV 0 0 0 .\nrelay IN A 192.0.2.80\nrelay IN AAAA 2001:db8::80\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        for (owner, rtype, target) in [
+            ("example.com.", RecordType::NS, "ns.example.com."),
+            ("mail.example.com.", RecordType::MX, "relay.example.com."),
+            (
+                "_sip._tcp.example.com.",
+                RecordType::SRV,
+                "relay.example.com.",
+            ),
+        ] {
+            let AuthResult::Answer(response) = engine.query(
+                &DnsName::from_str(owner).unwrap(),
+                rtype,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("expected authoritative {rtype} answer");
+            };
+            assert_eq!(response.answers[0].rtype, rtype);
+            assert_eq!(response.additional.len(), 2, "{rtype} target {target}");
+            assert_eq!(
+                response
+                    .additional
+                    .iter()
+                    .map(|rr| rr.rtype)
+                    .collect::<Vec<_>>(),
+                [RecordType::A, RecordType::AAAA]
+            );
+            assert!(
+                response
+                    .additional
+                    .iter()
+                    .all(|rr| { rr.name == DnsName::from_str(target).unwrap() })
+            );
+        }
+
+        let AuthResult::Answer(root_target) = engine.query(
+            &DnsName::from_str("_unavailable._tcp.example.com.").unwrap(),
+            RecordType::SRV,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected authoritative SRV answer");
+        };
+        assert!(root_target.additional.is_empty());
+    }
+
+    #[test]
+    fn test_nxdomain() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("nonexistent.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NxDomain);
+                assert!(msg.header.aa);
+                // Should have SOA in authority
+                assert_eq!(msg.authority.len(), 1);
+                assert_eq!(msg.authority[0].rtype, RecordType::SOA);
+            }
+            AuthResult::NotAuthoritative => panic!("Expected NXDOMAIN"),
+        }
+    }
+
+    #[test]
+    fn test_nodata() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("www.example.com").unwrap(),
+            RecordType::MX, // No MX for www
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NoError);
+                assert!(msg.header.aa);
+                assert_eq!(msg.answers.len(), 0);
+                assert_eq!(msg.authority.len(), 1); // SOA
+            }
+            AuthResult::NotAuthoritative => panic!("Expected NODATA"),
+        }
+    }
+
+    #[test]
+    fn negative_soa_ttls_are_capped_by_minimum_and_soa_ttl() {
+        for (soa_ttl, minimum, expected_ttl) in [(3600, 300, 300), (180, 600, 180)] {
+            let origin = DnsName::from_str("example.com.").unwrap();
+            let zone_text = format!(
+                "$TTL {soa_ttl}\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 {minimum}\n@ NS ns.example.com.\n@ RRSIG SOA 15 2 3600 20280101000000 20270101000000 12345 example.com. AQID\nns A 192.0.2.53\n"
+            );
+            let zone = parse_zone_str(&zone_text, &origin).unwrap();
+            let engine = AuthEngine::new({
+                let catalog = ZoneCatalog::new();
+                catalog.insert(zone);
+                catalog
+            });
+
+            for (owner, qtype, rcode) in [
+                ("absent.example.com.", RecordType::A, Rcode::NxDomain),
+                ("ns.example.com.", RecordType::AAAA, Rcode::NoError),
+            ] {
+                let AuthResult::Answer(response) = engine.query(
+                    &DnsName::from_str(owner).unwrap(),
+                    qtype,
+                    RecordClass::IN,
+                    true,
+                ) else {
+                    panic!("expected authoritative negative response for {owner} {qtype}");
+                };
+                assert_eq!(response.header.rcode, rcode);
+                assert!(response.header.aa);
+                let soa = response
+                    .authority
+                    .iter()
+                    .find(|record| record.rtype == RecordType::SOA)
+                    .expect("negative response includes SOA");
+                assert_eq!(soa.ttl, expected_ttl, "{owner} {qtype}");
+                let soa_signature = response
+                    .authority
+                    .iter()
+                    .find(|record| record.rtype == RecordType::RRSIG)
+                    .expect("signed negative response includes SOA RRSIG");
+                assert_eq!(
+                    soa_signature.ttl, expected_ttl,
+                    "SOA RRSIG for {owner} {qtype}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cname() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("alias.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NoError);
+                // RFC 1034 §4.3.2 step 3a: the in-zone target RRset follows.
+                assert_eq!(
+                    msg.answers.iter().map(|rr| rr.rtype).collect::<Vec<_>>(),
+                    [RecordType::CNAME, RecordType::A, RecordType::A]
+                );
+            }
+            AuthResult::NotAuthoritative => panic!("Expected CNAME answer"),
+        }
+    }
+
+    // ---- RFC 1034 §4.3.2 step 3a: in-zone CNAME chains ----
+
+    fn chase_zone_text() -> String {
+        let mut text = String::from(
+            "$TTL 300
+@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 60
+@ NS ns.example.com.
+ns A 192.0.2.53
+@ A 192.0.2.10
+@ MX 10 mail.example.com.
+mail A 192.0.2.25
+www CNAME example.com.
+two CNAME hop.example.com.
+hop CNAME example.com.
+nodata CNAME ns.example.com.
+dangling CNAME missing.example.com.
+loop-a CNAME loop-b.example.com.
+loop-b CNAME loop-a.example.com.
+self CNAME self.example.com.
+external CNAME target.example.net.
+deleg CNAME host.child.example.com.
+child NS ns.child.example.com.
+nested-alias CNAME www.nested.example.com.
+*.wild CNAME www.example.com.
+",
+        );
+        for index in 0..20 {
+            text.push_str(&format!(
+                "chain{index} CNAME chain{}.example.com.\n",
+                index + 1
+            ));
+        }
+        text.push_str("chain20 A 192.0.2.20\n");
+        text
+    }
+
+    fn chase_engine() -> AuthEngine {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(&chase_zone_text(), &origin).unwrap();
+        let nested_origin = DnsName::from_str("nested.example.com.").unwrap();
+        let nested = parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 60\n@ NS ns.example.com.\nwww A 198.51.100.7\n",
+            &nested_origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        catalog.insert(nested);
+        AuthEngine::new(catalog)
+    }
+
+    fn chase(engine: &AuthEngine, name: &str, rtype: RecordType, dnssec_ok: bool) -> Message {
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str(name).unwrap(),
+            rtype,
+            RecordClass::IN,
+            dnssec_ok,
+        ) else {
+            panic!("{name} {rtype} must be answered authoritatively");
+        };
+        response
+    }
+
+    fn answer_chain(response: &Message) -> Vec<(String, RecordType, String)> {
+        response
+            .answers
+            .iter()
+            .map(|rr| {
+                let data = match &rr.rdata {
+                    RData::CNAME(target) => target.to_dotted(),
+                    RData::A(address) => address.to_string(),
+                    RData::MX { exchange, .. } => exchange.to_dotted(),
+                    _ => String::new(),
+                };
+                (rr.name.to_dotted(), rr.rtype, data)
+            })
+            .collect()
+    }
+
+    fn cname(owner: &str, target: &str) -> (String, RecordType, String) {
+        (owner.into(), RecordType::CNAME, target.into())
+    }
+
+    fn a(owner: &str, address: &str) -> (String, RecordType, String) {
+        (owner.into(), RecordType::A, address.into())
+    }
+
+    #[test]
+    fn rfc1034_in_zone_cname_is_followed_to_the_target_rrset() {
+        let engine = chase_engine();
+        let response = chase(&engine, "www.example.com.", RecordType::A, false);
+        assert!(response.header.aa);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&response),
+            [
+                cname("www.example.com.", "example.com."),
+                a("example.com.", "192.0.2.10")
+            ]
+        );
+        assert_eq!(response.questions[0].name.to_dotted(), "www.example.com.");
+        assert!(
+            response
+                .authority
+                .iter()
+                .all(|rr| rr.rtype == RecordType::NS)
+        );
+        // Additional processing applies to the RRset found at the target.
+        let mx = chase(&engine, "www.example.com.", RecordType::MX, false);
+        assert_eq!(
+            answer_chain(&mx),
+            [
+                cname("www.example.com.", "example.com."),
+                (
+                    "example.com.".into(),
+                    RecordType::MX,
+                    "mail.example.com.".into()
+                )
+            ]
+        );
+        assert_eq!(
+            mx.additional
+                .iter()
+                .map(|rr| (rr.name.to_dotted(), rr.rtype))
+                .collect::<Vec<_>>(),
+            [("mail.example.com.".to_string(), RecordType::A)]
+        );
+    }
+
+    #[test]
+    fn rfc1034_two_hop_chain_carries_every_cname_in_order() {
+        let response = chase(&chase_engine(), "two.example.com.", RecordType::A, false);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&response),
+            [
+                cname("two.example.com.", "hop.example.com."),
+                cname("hop.example.com.", "example.com."),
+                a("example.com.", "192.0.2.10")
+            ]
+        );
+    }
+
+    #[test]
+    fn rfc2308_chain_ending_in_nodata_carries_the_chain_and_negative_soa() {
+        let response = chase(
+            &chase_engine(),
+            "nodata.example.com.",
+            RecordType::MX,
+            false,
+        );
+        assert!(response.header.aa);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&response),
+            [cname("nodata.example.com.", "ns.example.com.")]
+        );
+        assert_eq!(response.authority.len(), 1);
+        assert_eq!(response.authority[0].rtype, RecordType::SOA);
+        // RFC 2308 §5: min(SOA TTL, SOA.MINIMUM).
+        assert_eq!(response.authority[0].ttl, 60);
+    }
+
+    #[test]
+    fn rfc6604_chain_ending_in_a_missing_in_zone_name_is_nxdomain() {
+        let response = chase(
+            &chase_engine(),
+            "dangling.example.com.",
+            RecordType::A,
+            false,
+        );
+        // RFC 6604 §3: RCODE from the last name; AA because the server is
+        // authoritative for QNAME, the first owner in the answer.
+        assert!(response.header.aa);
+        assert_eq!(response.header.rcode, Rcode::NxDomain);
+        assert_eq!(
+            answer_chain(&response),
+            [cname("dangling.example.com.", "missing.example.com.")]
+        );
+        assert_eq!(response.authority.len(), 1);
+        assert_eq!(response.authority[0].rtype, RecordType::SOA);
+        assert_eq!(response.authority[0].ttl, 60);
+    }
+
+    #[test]
+    fn cname_loops_end_with_the_chain_collected_so_far() {
+        // A broken loop guard must fail this test, not hang the suite.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let engine = chase_engine();
+            let pair = chase(&engine, "loop-a.example.com.", RecordType::A, false);
+            let own = chase(&engine, "self.example.com.", RecordType::A, false);
+            let _ = sender.send((pair, own));
+        });
+        let (pair, own) = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a CNAME loop must terminate");
+        assert_eq!(pair.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&pair),
+            [
+                cname("loop-a.example.com.", "loop-b.example.com."),
+                cname("loop-b.example.com.", "loop-a.example.com.")
+            ]
+        );
+        assert_eq!(own.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&own),
+            [cname("self.example.com.", "self.example.com.")]
+        );
+    }
+
+    #[test]
+    fn long_chains_stop_after_the_restart_bound() {
+        let response = chase(&chase_engine(), "chain0.example.com.", RecordType::A, false);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        let chain = answer_chain(&response);
+        assert_eq!(chain.len(), MAX_CNAME_RESTARTS + 1);
+        assert!(
+            chain
+                .iter()
+                .all(|(_, rtype, _)| *rtype == RecordType::CNAME)
+        );
+        assert_eq!(
+            chain.last().unwrap(),
+            &cname("chain8.example.com.", "chain9.example.com.")
+        );
+        // The bound keeps the wire response small.
+        let wire = response.encode();
+        assert!(wire.len() < 512, "{}", wire.len());
+        // A chain within the bound reaches its data.
+        let within = chase(
+            &chase_engine(),
+            "chain12.example.com.",
+            RecordType::A,
+            false,
+        );
+        let within = answer_chain(&within);
+        assert_eq!(within.len(), 9);
+        assert_eq!(
+            within.last().unwrap(),
+            &a("chain20.example.com.", "192.0.2.20")
+        );
+    }
+
+    #[test]
+    fn targets_outside_the_zone_or_below_a_cut_return_the_cname_only() {
+        let engine = chase_engine();
+        for (owner, target) in [
+            ("external.example.com.", "target.example.net."),
+            ("deleg.example.com.", "host.child.example.com."),
+            ("nested-alias.example.com.", "www.nested.example.com."),
+        ] {
+            let response = chase(&engine, owner, RecordType::A, false);
+            assert!(response.header.aa, "{owner}");
+            assert_eq!(response.header.rcode, Rcode::NoError, "{owner}");
+            assert_eq!(answer_chain(&response), [cname(owner, target)], "{owner}");
+            assert!(
+                response
+                    .authority
+                    .iter()
+                    .all(|rr| rr.rtype == RecordType::NS && rr.name.to_dotted() == "example.com."),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn cname_and_any_queries_are_not_chased() {
+        let engine = chase_engine();
+        let response = chase(&engine, "www.example.com.", RecordType::CNAME, false);
+        assert_eq!(
+            answer_chain(&response),
+            [cname("www.example.com.", "example.com.")]
+        );
+        let any = chase(&engine, "www.example.com.", RecordType::ANY, false);
+        assert_eq!(
+            answer_chain(&any),
+            [cname("www.example.com.", "example.com.")]
+        );
+        // RRSIG and NSEC may coexist with a CNAME: a query for them at an
+        // owner that has none answers the CNAME, NOERROR, without following
+        // it to the missing target.
+        for rtype in [RecordType::RRSIG, RecordType::NSEC] {
+            let response = chase(&engine, "dangling.example.com.", rtype, false);
+            assert_eq!(response.header.rcode, Rcode::NoError, "{rtype}");
+            assert_eq!(
+                answer_chain(&response),
+                [cname("dangling.example.com.", "missing.example.com.")],
+                "{rtype}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc4592_wildcard_cname_is_synthesized_and_chased() {
+        let engine = chase_engine();
+        let response = chase(&engine, "host.wild.example.com.", RecordType::A, false);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(
+            answer_chain(&response),
+            [
+                cname("host.wild.example.com.", "www.example.com."),
+                cname("www.example.com.", "example.com."),
+                a("example.com.", "192.0.2.10")
+            ]
+        );
+        // QTYPE CNAME at a wildcard without a CNAME is NODATA, not the
+        // wildcard's other RRsets.
+        let nodata = chase(
+            &test_engine(),
+            "x.wild.example.com.",
+            RecordType::CNAME,
+            false,
+        );
+        assert_eq!(nodata.header.rcode, Rcode::NoError);
+        assert!(nodata.answers.is_empty());
+        assert_eq!(nodata.authority[0].rtype, RecordType::SOA);
+    }
+
+    #[test]
+    fn dnssec_chain_carries_the_signature_of_every_rrset_and_the_final_denial() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let sig = |covered: &str, labels: u8| {
+            format!(
+                "RRSIG {covered} 15 {labels} 300 20280201000000 20280101000000 12345 example.com. AQID"
+            )
+        };
+        let text = format!(
+            "$TTL 300
+@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 60
+@ NS ns.example.com.
+@ DNSKEY 257 3 15 AQID
+@ A 192.0.2.10
+@ {}
+@ {}
+@ NSEC alias.example.com. A NS SOA RRSIG NSEC DNSKEY
+alias CNAME example.com.
+alias {}
+alias NSEC dangling.example.com. CNAME RRSIG NSEC
+dangling CNAME missing.example.com.
+dangling {}
+dangling NSEC ns.example.com. CNAME RRSIG NSEC
+ns A 192.0.2.53
+ns NSEC example.com. A RRSIG NSEC
+",
+            sig("SOA", 2),
+            sig("A", 2),
+            sig("CNAME", 3),
+            sig("CNAME", 3),
+        );
+        let zone = parse_zone_str(&text, &origin).unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let covered = |rr: &ResourceRecord| match &rr.rdata {
+            RData::Raw { data, .. } if rr.rtype == RecordType::RRSIG => {
+                RecordType::from(RrsigData::from_rdata(data).unwrap().type_covered)
+            }
+            _ => rr.rtype,
+        };
+
+        let positive = chase(&engine, "alias.example.com.", RecordType::A, true);
+        assert_eq!(positive.header.rcode, Rcode::NoError);
+        assert_eq!(
+            positive
+                .answers
+                .iter()
+                .map(|rr| (rr.name.to_dotted(), rr.rtype, covered(rr)))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "alias.example.com.".to_string(),
+                    RecordType::CNAME,
+                    RecordType::CNAME
+                ),
+                (
+                    "alias.example.com.".to_string(),
+                    RecordType::RRSIG,
+                    RecordType::CNAME
+                ),
+                ("example.com.".to_string(), RecordType::A, RecordType::A),
+                ("example.com.".to_string(), RecordType::RRSIG, RecordType::A),
+            ]
+        );
+        let unsigned = chase(&engine, "alias.example.com.", RecordType::A, false);
+        assert!(
+            unsigned
+                .answers
+                .iter()
+                .all(|rr| rr.rtype != RecordType::RRSIG)
+        );
+
+        let negative = chase(&engine, "dangling.example.com.", RecordType::A, true);
+        assert_eq!(negative.header.rcode, Rcode::NxDomain);
+        assert_eq!(
+            negative
+                .answers
+                .iter()
+                .map(|rr| (rr.rtype, covered(rr)))
+                .collect::<Vec<_>>(),
+            [
+                (RecordType::CNAME, RecordType::CNAME),
+                (RecordType::RRSIG, RecordType::CNAME)
+            ]
+        );
+        assert!(
+            negative
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        );
+        assert!(
+            negative
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::RRSIG && covered(rr) == RecordType::SOA)
+        );
+        assert!(
+            negative.authority.iter().any(|rr| {
+                rr.rtype == RecordType::NSEC && rr.name.to_dotted() == "dangling.example.com."
+            }),
+            "the NSEC covering the missing target proves the final NXDOMAIN"
+        );
+    }
+
+    #[test]
+    fn test_wildcard() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("anything.wild.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NoError);
+                assert_eq!(msg.answers.len(), 1);
+                // Wildcard should synthesize with the queried name
+                assert_eq!(
+                    msg.answers[0].name,
+                    DnsName::from_str("anything.wild.example.com").unwrap()
+                );
+            }
+            AuthResult::NotAuthoritative => panic!("Expected wildcard answer"),
+        }
+    }
+
+    #[test]
+    fn empty_nonterminals_block_wildcard_fallback_and_return_nodata() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\n*.example.com. IN A 192.0.2.99\nbranch.leaf IN TXT \"descendant\"\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        let AuthResult::Answer(empty_nonterminal) = engine.query(
+            &DnsName::from_str("leaf.example.com.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected authoritative empty-nonterminal NODATA");
+        };
+        assert!(empty_nonterminal.header.aa);
+        assert_eq!(empty_nonterminal.header.rcode, Rcode::NoError);
+        assert!(empty_nonterminal.answers.is_empty());
+        assert!(
+            empty_nonterminal
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        );
+
+        let AuthResult::Answer(below_empty_nonterminal) = engine.query(
+            &DnsName::from_str("missing.leaf.example.com.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected authoritative NXDOMAIN below the empty nonterminal");
+        };
+        assert!(below_empty_nonterminal.header.aa);
+        assert_eq!(below_empty_nonterminal.header.rcode, Rcode::NxDomain);
+        assert!(below_empty_nonterminal.answers.is_empty());
+
+        let AuthResult::Answer(wildcard_answer) = engine.query(
+            &DnsName::from_str("missing.other.example.com.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected wildcard synthesis under the closest existing apex");
+        };
+        assert_eq!(wildcard_answer.header.rcode, Rcode::NoError);
+        assert_eq!(wildcard_answer.answers.len(), 1);
+        assert_eq!(
+            wildcard_answer.answers[0].name,
+            DnsName::from_str("missing.other.example.com.").unwrap()
+        );
+    }
+
+    /// Issue #35, RFC 4592 §4.9: `sub.*.example.com` makes the wildcard
+    /// `*.example.com` an empty non-terminal. It is still the source of
+    /// synthesis for a name that does not exist, and an empty source gives
+    /// NOERROR with no answer, for ANY too, never NXDOMAIN.
+    #[test]
+    fn rfc4592_empty_non_terminal_wildcard_answers_nodata() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 60\n@ NS ns.example.com.\nns A 192.0.2.53\nsub.*.example.com. A 192.0.2.1\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        for qtype in [RecordType::A, RecordType::TXT, RecordType::ANY] {
+            let AuthResult::Answer(response) = engine.query(
+                &DnsName::from_str("foo.example.com.").unwrap(),
+                qtype,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("foo.example.com is in the zone");
+            };
+            assert_eq!(response.header.rcode, Rcode::NoError, "{qtype}");
+            assert!(response.header.aa);
+            assert!(response.answers.is_empty(), "{qtype}");
+            assert_eq!(response.authority.len(), 1);
+            assert_eq!(response.authority[0].rtype, RecordType::SOA);
+            assert_eq!(response.authority[0].ttl, 60);
+        }
+        // The data below the wildcard is still served as ordinary data.
+        let AuthResult::Answer(below) = engine.query(
+            &DnsName::from_str("sub.*.example.com.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("sub.*.example.com is in the zone");
+        };
+        assert_eq!(below.answers.len(), 1);
+    }
+
+    #[test]
+    fn nested_active_zone_owns_positive_and_negative_answers_except_parent_ds() {
+        let parent_origin = DnsName::from_str("example.com.").unwrap();
+        let child_origin = DnsName::from_str("child.example.com.").unwrap();
+        let parent = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\n*.example.com. IN A 192.0.2.99\nchild IN NS ns.child.example.com.\nchild IN DS 12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n",
+            &parent_origin,
+        )
+        .unwrap();
+        let child = parse_zone_str(
+            "$TTL 120\n@ IN SOA ns.child.example.com. hostmaster.child.example.com. 2 3600 900 604800 60\n@ IN NS ns.child.example.com.\n@ IN A 192.0.2.10\nns IN A 192.0.2.11\n",
+            &child_origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parent);
+        catalog.insert(child);
+        let engine = AuthEngine::new(catalog);
+
+        let AuthResult::Answer(child_positive) =
+            engine.query(&child_origin, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("child apex must be answered by the active child zone");
+        };
+        assert!(child_positive.header.aa);
+        assert!(matches!(
+            child_positive.answers[0].rdata,
+            RData::A(address) if address.octets() == [192, 0, 2, 10]
+        ));
+
+        let missing = DnsName::from_str("absent.child.example.com.").unwrap();
+        let AuthResult::Answer(child_negative) =
+            engine.query(&missing, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("negative answer below child cut remains authoritative");
+        };
+        assert!(child_negative.header.aa);
+        assert_eq!(child_negative.header.rcode, Rcode::NxDomain);
+        let negative_soa = child_negative
+            .authority
+            .iter()
+            .find(|record| record.rtype == RecordType::SOA)
+            .expect("child negative answer includes SOA");
+        assert_eq!(negative_soa.name, child_origin);
+        assert_eq!(negative_soa.ttl, 60);
+
+        let AuthResult::Answer(child_nodata) =
+            engine.query(&child_origin, RecordType::MX, RecordClass::IN, false)
+        else {
+            panic!("child apex NODATA remains authoritative");
+        };
+        assert_eq!(child_nodata.header.rcode, Rcode::NoError);
+        assert_eq!(child_nodata.authority[0].name, child_origin);
+        assert_eq!(child_nodata.authority[0].ttl, 60);
+
+        let AuthResult::Answer(parent_ds) =
+            engine.query(&child_origin, RecordType::DS, RecordClass::IN, false)
+        else {
+            panic!("DS at the child apex belongs to its parent zone");
+        };
+        assert!(parent_ds.header.aa);
+        assert!(
+            parent_ds
+                .answers
+                .iter()
+                .any(|record| record.rtype == RecordType::DS)
+        );
+        assert_eq!(parent_ds.answers[0].name, child_origin);
+    }
+
+    #[test]
+    fn test_any_query_rfc8482() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("example.com").unwrap(),
+            RecordType::ANY,
+            RecordClass::IN,
+            false,
+        );
+
+        match result {
+            AuthResult::Answer(msg) => {
+                assert_eq!(msg.header.rcode, Rcode::NoError);
+                assert!(msg.header.aa);
+                assert_eq!(msg.answers.len(), 1);
+                assert_eq!(msg.answers[0].rtype, RecordType::HINFO);
+                match &msg.answers[0].rdata {
+                    RData::HINFO { cpu, .. } => assert_eq!(cpu, b"RFC8482"),
+                    other => panic!("expected HINFO, got {:?}", other),
+                }
+                assert_eq!(msg.authority.len(), 1);
+                assert_eq!(msg.authority[0].rtype, RecordType::SOA);
+            }
+            AuthResult::NotAuthoritative => panic!("Expected RFC 8482 ANY answer"),
+        }
+    }
+
+    #[test]
+    fn any_query_for_nonexistent_name_returns_nxdomain() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("absent.example.com").unwrap(),
+            RecordType::ANY,
+            RecordClass::IN,
+            false,
+        );
+        let AuthResult::Answer(response) = result else {
+            panic!("expected authoritative NXDOMAIN")
+        };
+        assert_eq!(response.header.rcode, Rcode::NxDomain);
+        assert!(response.answers.is_empty());
+        assert_eq!(response.authority[0].rtype, RecordType::SOA);
+    }
+
+    #[test]
+    fn any_query_uses_wildcard_rrset_for_nonexistent_name() {
+        let engine = test_engine();
+        let owner = DnsName::from_str("anything.wild.example.com").unwrap();
+        let AuthResult::Answer(response) =
+            engine.query(&owner, RecordType::ANY, RecordClass::IN, false)
+        else {
+            panic!("expected authoritative wildcard ANY response")
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].name, owner);
+        assert_eq!(response.answers[0].rtype, RecordType::A);
+    }
+
+    #[test]
+    fn dnssec_any_wildcard_response_includes_synthesized_owner_signature() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\n*.wild A 192.0.2.10\n*.wild RRSIG A 15 3 300 20280201000000 20280101000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let owner = DnsName::from_str("host.wild.example.com").unwrap();
+        let AuthResult::Answer(response) =
+            engine.query(&owner, RecordType::ANY, RecordClass::IN, true)
+        else {
+            panic!("expected authoritative wildcard ANY response")
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|record| { record.rtype == RecordType::A && record.name == owner })
+        );
+        let signature = response
+            .answers
+            .iter()
+            .find(|record| record.rtype == RecordType::RRSIG)
+            .expect("DO response includes wildcard signature");
+        assert_eq!(signature.name, owner);
+        let RData::Raw { data, .. } = &signature.rdata else {
+            panic!("RRSIG must retain its wire data")
+        };
+        assert_eq!(RrsigData::from_rdata(data).unwrap().labels, 3);
+    }
+
+    #[test]
+    fn any_query_at_cname_owner_returns_cname_and_dnssec_signature() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\nns A 192.0.2.53\nalias CNAME target.example.com.\nalias RRSIG CNAME 15 2 300 20280201000000 20280101000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let owner = DnsName::from_str("alias.example.com").unwrap();
+
+        let AuthResult::Answer(response) =
+            engine.query(&owner, RecordType::ANY, RecordClass::IN, true)
+        else {
+            panic!("expected authoritative ANY response")
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(response.answers.len(), 2);
+        assert!(response.answers.iter().any(|record| {
+            record.rtype == RecordType::CNAME
+                && record.rdata == RData::CNAME(DnsName::from_str("target.example.com").unwrap())
+        }));
+        let signature = response
+            .answers
+            .iter()
+            .find(|record| record.rtype == RecordType::RRSIG)
+            .expect("DO response includes the CNAME signature");
+        let RData::Raw { data, .. } = &signature.rdata else {
+            panic!("RRSIG must retain its wire data")
+        };
+        assert_eq!(
+            RrsigData::from_rdata(data).unwrap().type_covered,
+            u16::from(RecordType::CNAME)
+        );
+    }
+
+    // ---- Phase 4: per-record-type query path coverage ----
+
+    fn full_test_engine() -> AuthEngine {
+        use crate::auth::zone::Zone;
+        use crate::protocol::rdata::{CaaData, SoaData, SrvData, SvcbData};
+
+        let origin = DnsName::from_str("example.com").unwrap();
+        let soa = SoaData {
+            mname: DnsName::from_str("ns1.example.com").unwrap(),
+            rname: DnsName::from_str("admin.example.com").unwrap(),
+            serial: 2024010101,
+            refresh: 3600,
+            retry: 900,
+            expire: 604800,
+            minimum: 300,
+        };
+        let mut zone = Zone::new(origin.clone(), soa, 300);
+        let push = |zone: &mut Zone, name: &str, rtype, rdata| {
+            zone.add_record(ResourceRecord {
+                name: DnsName::from_str(name).unwrap(),
+                rtype,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata,
+            })
+            .expect("valid IN test fixture record");
+        };
+
+        // Apex
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::NS,
+            RData::NS(DnsName::from_str("ns1.example.com").unwrap()),
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::A,
+            RData::A("93.184.216.34".parse().unwrap()),
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::AAAA,
+            RData::AAAA("2001:db8::34".parse().unwrap()),
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::MX,
+            RData::MX {
+                preference: 10,
+                exchange: DnsName::from_str("mail.example.com").unwrap(),
+            },
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::TXT,
+            RData::TXT(vec![b"v=spf1 -all".to_vec()]),
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::CAA,
+            RData::CAA(CaaData {
+                flags: 0,
+                tag: "issue".into(),
+                value: b"letsencrypt.org".to_vec(),
+            }),
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::DNSKEY,
+            RData::Raw {
+                type_code: u16::from(RecordType::DNSKEY),
+                data: vec![1, 1, 3, 15, 1, 2, 3],
+            },
+        );
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::DS,
+            RData::Raw {
+                type_code: u16::from(RecordType::DS),
+                data: vec![0x30, 0x39, 15, 2, 0, 1, 2, 3],
+            },
+        );
+        let mut rrsig = vec![0, 1, 15, 2];
+        rrsig.extend_from_slice(&300u32.to_be_bytes());
+        rrsig.extend_from_slice(&1_706_745_600u32.to_be_bytes());
+        rrsig.extend_from_slice(&1_704_067_200u32.to_be_bytes());
+        rrsig.extend_from_slice(&12345u16.to_be_bytes());
+        DnsName::from_str("example.com").unwrap().encode(&mut rrsig);
+        rrsig.extend_from_slice(&[1, 2, 3]);
+        push(
+            &mut zone,
+            "example.com",
+            RecordType::RRSIG,
+            RData::Raw {
+                type_code: u16::from(RecordType::RRSIG),
+                data: rrsig,
+            },
+        );
+
+        // Labels
+        push(
+            &mut zone,
+            "www.example.com",
+            RecordType::A,
+            RData::A("93.184.216.34".parse().unwrap()),
+        );
+        push(
+            &mut zone,
+            "www.example.com",
+            RecordType::AAAA,
+            RData::AAAA("2001:db8::1".parse().unwrap()),
+        );
+        push(
+            &mut zone,
+            "mail.example.com",
+            RecordType::A,
+            RData::A("93.184.216.35".parse().unwrap()),
+        );
+        push(
+            &mut zone,
+            "_sip._tcp.example.com",
+            RecordType::SRV,
+            RData::SRV(SrvData {
+                priority: 10,
+                weight: 60,
+                port: 5060,
+                target: DnsName::from_str("sipserver.example.com").unwrap(),
+            }),
+        );
+        push(
+            &mut zone,
+            "alias.example.com",
+            RecordType::CNAME,
+            RData::CNAME(DnsName::from_str("www.example.com").unwrap()),
+        );
+        push(
+            &mut zone,
+            "svc.example.com",
+            RecordType::HTTPS,
+            RData::HTTPS(SvcbData {
+                priority: 1,
+                target: DnsName::from_str("www.example.com").unwrap(),
+                params: vec![0x00, 0x01, 0x00, 0x03, 0x02, b'h', b'2'],
+            }),
+        );
+        push(
+            &mut zone,
+            "svc.example.com",
+            RecordType::SVCB,
+            RData::SVCB(SvcbData {
+                priority: 2,
+                target: DnsName::from_str("www.example.com").unwrap(),
+                params: Vec::new(),
+            }),
+        );
+
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        AuthEngine::new(catalog)
+    }
+
+    fn assert_answered(engine: &AuthEngine, name: &str, rtype: RecordType) -> Message {
+        let n = DnsName::from_str(name).unwrap();
+        match engine.query(&n, rtype, RecordClass::IN, false) {
+            AuthResult::Answer(m) => m,
+            AuthResult::NotAuthoritative => panic!("not authoritative for {} {:?}", name, rtype),
+        }
+    }
+
+    #[test]
+    fn test_every_type_query() {
+        let e = full_test_engine();
+
+        let m = assert_answered(&e, "example.com", RecordType::NS);
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers[0].rtype, RecordType::NS);
+
+        let m = assert_answered(&e, "example.com", RecordType::SOA);
+        assert_eq!(m.answers[0].rtype, RecordType::SOA);
+
+        let m = assert_answered(&e, "www.example.com", RecordType::A);
+        assert_eq!(m.answers[0].rtype, RecordType::A);
+
+        let m = assert_answered(&e, "www.example.com", RecordType::AAAA);
+        assert_eq!(m.answers[0].rtype, RecordType::AAAA);
+
+        let m = assert_answered(&e, "example.com", RecordType::MX);
+        assert_eq!(m.answers[0].rtype, RecordType::MX);
+
+        let m = assert_answered(&e, "example.com", RecordType::TXT);
+        assert_eq!(m.answers[0].rtype, RecordType::TXT);
+
+        let m = assert_answered(&e, "example.com", RecordType::CAA);
+        assert_eq!(m.answers[0].rtype, RecordType::CAA);
+
+        let m = assert_answered(&e, "_sip._tcp.example.com", RecordType::SRV);
+        assert_eq!(m.answers[0].rtype, RecordType::SRV);
+
+        let m = assert_answered(&e, "alias.example.com", RecordType::A);
+        assert_eq!(m.answers[0].rtype, RecordType::CNAME);
+
+        let m = assert_answered(&e, "svc.example.com", RecordType::HTTPS);
+        assert_eq!(m.answers[0].rtype, RecordType::HTTPS);
+
+        let m = assert_answered(&e, "svc.example.com", RecordType::SVCB);
+        assert_eq!(m.answers[0].rtype, RecordType::SVCB);
+    }
+
+    #[test]
+    fn rfc1035_mailbox_rrsets_load_from_master_file_and_round_trip_on_wire() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns admin 1 3600 900 604800 300\n@ NS ns\nns A 192.0.2.1\nmail MD target\nmail MF target\nmail MB target\nmail MG target\nmail MR target\nmail MINFO responsible errors\nmail RP hostmaster contact\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let owner = DnsName::from_str("mail.example.com.").unwrap();
+
+        for code in [3, 4, 7, 8, 9] {
+            let rtype = RecordType::from(code);
+            let AuthResult::Answer(response) = engine.query(&owner, rtype, RecordClass::IN, false)
+            else {
+                panic!("expected answer for TYPE{code}");
+            };
+            let mut expected = Vec::new();
+            DnsName::from_str("target.example.com.")
+                .unwrap()
+                .encode(&mut expected);
+            assert_eq!(
+                response.answers[0].rdata,
+                RData::Raw {
+                    type_code: code,
+                    data: expected,
+                }
+            );
+            let decoded = Message::decode(&response.encode()).unwrap();
+            assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+        }
+
+        let AuthResult::Answer(response) =
+            engine.query(&owner, RecordType::from(14), RecordClass::IN, false)
+        else {
+            panic!("expected MINFO answer");
+        };
+        let mut expected = Vec::new();
+        DnsName::from_str("responsible.example.com.")
+            .unwrap()
+            .encode(&mut expected);
+        DnsName::from_str("errors.example.com.")
+            .unwrap()
+            .encode(&mut expected);
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 14,
+                data: expected,
+            }
+        );
+        let decoded = Message::decode(&response.encode()).unwrap();
+        assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+
+        let AuthResult::Answer(response) =
+            engine.query(&owner, RecordType::from(17), RecordClass::IN, false)
+        else {
+            panic!("expected RP answer");
+        };
+        let mut expected = Vec::new();
+        DnsName::from_str("hostmaster.example.com.")
+            .unwrap()
+            .encode(&mut expected);
+        DnsName::from_str("contact.example.com.")
+            .unwrap()
+            .encode(&mut expected);
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 17,
+                data: expected
+            }
+        );
+        assert!(response.header.aa);
+        let decoded = Message::decode(&response.encode()).unwrap();
+        assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+    }
+
+    #[test]
+    fn rfc1876_loc_record_is_served_with_exact_wire_octets() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns admin 1 3600 900 604800 300\n@ NS ns\nns A 192.0.2.1\ngeo LOC 42 21 54 N 71 6 18 W -24m 30m 10000m 10m\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str("geo.example.com.").unwrap(),
+            RecordType::from(29),
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("expected LOC authoritative answer");
+        };
+        assert!(response.header.aa);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(response.answers[0].rtype, RecordType::from(29));
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 29,
+                data: vec![
+                    0, 0x33, 0x16, 0x13, 0x89, 0x17, 0x2d, 0xd0, 0x70, 0xbe, 0x15, 0xf0, 0x00,
+                    0x98, 0x8d, 0x20
+                ],
+            }
+        );
+        let decoded = Message::decode(&response.encode()).unwrap();
+        assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+    }
+
+    #[test]
+    fn rfc7477_csync_record_is_served_with_exact_wire_octets() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns admin 1 3600 900 604800 300\n@ NS ns\nns A 192.0.2.1\n@ CSYNC 66 3 A NS AAAA\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let AuthResult::Answer(response) =
+            engine.query(&origin, RecordType::from(62), RecordClass::IN, false)
+        else {
+            panic!("expected CSYNC authoritative answer");
+        };
+        assert!(response.header.aa);
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert_eq!(response.answers[0].rtype, RecordType::from(62));
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 62,
+                data: vec![0, 0, 0, 0x42, 0, 3, 0, 4, 0x60, 0, 0, 8],
+            }
+        );
+        let decoded = Message::decode(&response.encode()).unwrap();
+        assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+    }
+
+    #[test]
+    fn rfc1035_wks_named_zone_records_are_answered_authoritatively() {
+        let origin = DnsName::from_str("wks.test.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 60\n@ IN SOA ns hostmaster 1 3600 900 604800 60\n@ IN NS ns\nns A 192.0.2.53\nweb WKS 192.0.2.25 TCP SMTP HTTP domain\ndns WKS 192.0.2.53 UDP domain\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str("web.wks.test.").unwrap(),
+            RecordType::from(11),
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("WKS query was not answered authoritatively");
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(response.header.aa);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].rtype, RecordType::from(11));
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 11,
+                data: vec![192, 0, 2, 25, 6, 0, 0, 0, 0x40, 0, 0, 4, 0, 0, 0, 0x80,],
+            }
+        );
+
+        let AuthResult::Answer(response) = engine.query(
+            &DnsName::from_str("dns.wks.test.").unwrap(),
+            RecordType::from(11),
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("UDP WKS query was not answered authoritatively");
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(response.header.aa);
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::Raw {
+                type_code: 11,
+                data: vec![192, 0, 2, 53, 17, 0, 0, 0, 0, 0, 0, 4],
+            }
+        );
+    }
+
+    #[test]
+    fn dnssec_ok_returns_only_matching_rrset_signatures() {
+        let engine = full_test_engine();
+        let owner = DnsName::from_str("example.com").unwrap();
+
+        let AuthResult::Answer(plain) = engine.query(&owner, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected authoritative answer without DO");
+        };
+        assert!(plain.answers.iter().all(|rr| rr.rtype != RecordType::RRSIG));
+
+        let AuthResult::Answer(signed) = engine.query(&owner, RecordType::A, RecordClass::IN, true)
+        else {
+            panic!("expected authoritative answer with DO");
+        };
+        let signatures: Vec<_> = signed
+            .answers
+            .iter()
+            .filter(|rr| rr.rtype == RecordType::RRSIG)
+            .collect();
+        assert_eq!(signatures.len(), 1);
+        let RData::Raw { data, .. } = &signatures[0].rdata else {
+            panic!("RRSIG must be raw wire RDATA");
+        };
+        assert_eq!(
+            RrsigData::from_rdata(data).unwrap().type_covered,
+            u16::from(RecordType::A)
+        );
+    }
+
+    #[test]
+    fn test_any_query_on_full_zone() {
+        let e = full_test_engine();
+        let m = assert_answered(&e, "example.com", RecordType::ANY);
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].rtype, RecordType::HINFO);
+    }
+
+    #[test]
+    fn test_response_wire_encode_every_type() {
+        // Proves each authoritative response round-trips through the wire format.
+        let e = full_test_engine();
+        let cases: &[(&str, RecordType)] = &[
+            ("example.com", RecordType::NS),
+            ("example.com", RecordType::SOA),
+            ("www.example.com", RecordType::A),
+            ("www.example.com", RecordType::AAAA),
+            ("example.com", RecordType::MX),
+            ("example.com", RecordType::TXT),
+            ("example.com", RecordType::CAA),
+            ("example.com", RecordType::DS),
+            ("example.com", RecordType::DNSKEY),
+            ("example.com", RecordType::RRSIG),
+            ("_sip._tcp.example.com", RecordType::SRV),
+            ("alias.example.com", RecordType::A),
+            ("svc.example.com", RecordType::HTTPS),
+            ("svc.example.com", RecordType::SVCB),
+            ("example.com", RecordType::ANY),
+        ];
+        for (name, qtype) in cases {
+            let msg = assert_answered(&e, name, *qtype);
+            let wire = msg.encode();
+            let decoded = Message::decode(&wire).expect("decode response");
+            assert_eq!(decoded.header.rcode, msg.header.rcode);
+            assert_eq!(decoded.answers.len(), msg.answers.len());
+            if matches!(
+                qtype,
+                RecordType::DS | RecordType::DNSKEY | RecordType::RRSIG
+            ) {
+                assert_eq!(decoded.answers[0].rdata, msg.answers[0].rdata);
+            }
+        }
+    }
+
+    #[test]
+    fn serves_dnssec_records_loaded_from_signed_zone_text() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns admin 1 3600 900 604800 300\n@ NS ns\n@ DNSKEY 257 3 15 AQID\n@ DS 12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n@ RRSIG DNSKEY 15 2 300 20240201000000 20240101000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        for qtype in [RecordType::DNSKEY, RecordType::DS, RecordType::RRSIG] {
+            let response = assert_answered(&engine, "example.com", qtype);
+            assert_eq!(response.answers[0].rtype, qtype);
+            let decoded =
+                Message::decode(&response.encode()).expect("decode authoritative DNSSEC response");
+            assert_eq!(decoded.answers[0].rtype, qtype);
+            assert_eq!(decoded.answers[0].rdata, response.answers[0].rdata);
+        }
+
+        let any = engine.query(
+            &DnsName::from_str("example.com").unwrap(),
+            RecordType::ANY,
+            RecordClass::IN,
+            true,
+        );
+        let AuthResult::Answer(any) = any else {
+            panic!("expected authoritative DNSSEC ANY answer")
+        };
+        assert_eq!(any.answers.len(), 2);
+        assert!(any.answers.iter().any(|rr| rr.rtype == RecordType::DNSKEY));
+        assert!(any.answers.iter().any(|rr| {
+            if rr.rtype != RecordType::RRSIG {
+                return false;
+            }
+            let RData::Raw { data, .. } = &rr.rdata else {
+                return false;
+            };
+            RrsigData::from_rdata(data)
+                .is_some_and(|signature| signature.type_covered == u16::from(RecordType::DNSKEY))
+        }));
+    }
+
+    #[test]
+    fn ds_query_at_delegation_is_authoritative_while_other_types_get_referrals() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\nns A 192.0.2.53\nchild NS ns.child.example.com.\nchild DS 12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\nchild RRSIG DS 15 3 300 20271028000000 20261028000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let child = DnsName::from_str("child.example.com").unwrap();
+
+        let ds_response = engine.query(&child, RecordType::DS, RecordClass::IN, false);
+        let AuthResult::Answer(ds_response) = ds_response else {
+            panic!("parent zone must answer a DS query at a delegation");
+        };
+        assert!(
+            ds_response.header.aa,
+            "DS answer at a delegation must be authoritative"
+        );
+        assert_eq!(ds_response.answers.len(), 1);
+        assert_eq!(ds_response.answers[0].rtype, RecordType::DS);
+        assert!(
+            ds_response
+                .authority
+                .iter()
+                .all(|rr| rr.rtype != RecordType::NS || rr.name == origin)
+        );
+
+        let ds_dnssec_response = engine.query(&child, RecordType::DS, RecordClass::IN, true);
+        let AuthResult::Answer(ds_dnssec_response) = ds_dnssec_response else {
+            panic!("parent zone must answer a DNSSEC DS query at a delegation");
+        };
+        assert!(ds_dnssec_response.header.aa);
+        assert!(
+            ds_dnssec_response
+                .answers
+                .iter()
+                .any(|rr| rr.rtype == RecordType::DS)
+        );
+        assert!(
+            ds_dnssec_response
+                .answers
+                .iter()
+                .any(|rr| rr.rtype == RecordType::RRSIG)
+        );
+
+        let unsigned = DnsName::from_str("unsigned.example.com").unwrap();
+        let unsigned_zone = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\nunsigned NS ns.unsigned.example.com.\n",
+            &origin,
+        )
+        .unwrap();
+        let unsigned_catalog = ZoneCatalog::new();
+        unsigned_catalog.insert(unsigned_zone);
+        let unsigned_engine = AuthEngine::new(unsigned_catalog);
+        let unsigned_ds = unsigned_engine.query(&unsigned, RecordType::DS, RecordClass::IN, false);
+        let AuthResult::Answer(unsigned_ds) = unsigned_ds else {
+            panic!("parent zone must answer DS absence at an insecure delegation");
+        };
+        assert!(unsigned_ds.header.aa);
+        assert!(unsigned_ds.answers.is_empty());
+        assert!(
+            unsigned_ds
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        );
+
+        let referral = engine.query(&child, RecordType::A, RecordClass::IN, false);
+        let AuthResult::Answer(referral) = referral else {
+            panic!("query below a delegation must return its referral");
+        };
+        assert!(!referral.header.aa);
+        assert!(referral.answers.is_empty());
+        assert!(
+            referral
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::NS)
+        );
+    }
+
+    #[test]
+    fn dnssec_referrals_include_parent_ds_or_signed_ds_absence_proof() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let secure_parent = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\nchild NS ns.child.example.com.\nchild DS 12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\nchild RRSIG DS 15 3 300 20271028000000 20261028000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let secure_catalog = ZoneCatalog::new();
+        secure_catalog.insert(secure_parent);
+        let secure_engine = AuthEngine::new(secure_catalog);
+        let qname = DnsName::from_str("www.child.example.com").unwrap();
+
+        let AuthResult::Answer(secure_referral) =
+            secure_engine.query(&qname, RecordType::A, RecordClass::IN, true)
+        else {
+            panic!("signed parent must return a referral");
+        };
+        assert!(!secure_referral.header.aa);
+        assert_eq!(secure_referral.answers.len(), 0);
+        assert_eq!(secure_referral.authority[0].rtype, RecordType::NS);
+        assert!(
+            secure_referral
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::DS
+                    && rr.name == DnsName::from_str("child.example.com").unwrap())
+        );
+        assert!(secure_referral.authority.iter().any(|rr| {
+            rr.rtype == RecordType::RRSIG
+                && rr.name == DnsName::from_str("child.example.com").unwrap()
+                && matches!(&rr.rdata, RData::Raw { data, .. }
+                    if RrsigData::from_rdata(data)
+                        .is_some_and(|sig| sig.type_covered == u16::from(RecordType::DS)))
+        }));
+        let secure_wire = secure_referral.encode();
+        assert_eq!(
+            u16::from_be_bytes([secure_wire[8], secure_wire[9]]) as usize,
+            secure_referral.authority.len(),
+            "wire NSCOUNT must include every authority RR"
+        );
+        let secure_decoded = Message::decode(&secure_wire).expect("decode DS referral");
+        assert_eq!(secure_decoded.authority, secure_referral.authority);
+
+        let AuthResult::Answer(secure_referral_without_do) =
+            secure_engine.query(&qname, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("unsigned referral query must return a referral");
+        };
+        assert!(
+            secure_referral_without_do
+                .authority
+                .iter()
+                .all(|rr| !matches!(rr.rtype, RecordType::DS | RecordType::RRSIG))
+        );
+
+        let insecure_parent = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 2 3600 900 604800 300\n@ NS ns.example.com.\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\nchild NS ns.child.example.com.\nchild NSEC next.example.com. NS RRSIG NSEC\nchild RRSIG NSEC 15 3 300 20271028000000 20261028000000 12345 example.com. AQID\n",
+            &origin,
+        )
+        .unwrap();
+        let insecure_catalog = ZoneCatalog::new();
+        insecure_catalog.insert(insecure_parent);
+        let insecure_engine = AuthEngine::new(insecure_catalog);
+        let AuthResult::Answer(insecure_referral) =
+            insecure_engine.query(&qname, RecordType::A, RecordClass::IN, true)
+        else {
+            panic!("signed parent must return an insecure-delegation referral");
+        };
+        assert_eq!(insecure_referral.authority[0].rtype, RecordType::NS);
+        let nsec_index = insecure_referral
+            .authority
+            .iter()
+            .position(|rr| {
+                rr.rtype == RecordType::NSEC
+                    && rr.name == DnsName::from_str("child.example.com").unwrap()
+            })
+            .expect("referral must include the parent-side NSEC proof of DS absence");
+        assert!(
+            insecure_referral.authority[..nsec_index]
+                .iter()
+                .any(|rr| rr.rtype == RecordType::NS)
+        );
+        assert!(insecure_referral.authority.iter().any(|rr| {
+            rr.rtype == RecordType::RRSIG
+                && matches!(&rr.rdata, RData::Raw { data, .. }
+                    if RrsigData::from_rdata(data)
+                        .is_some_and(|sig| sig.type_covered == u16::from(RecordType::NSEC)))
+        }));
+        let insecure_decoded =
+            Message::decode(&insecure_referral.encode()).expect("decode NSEC DS-absence referral");
+        assert_eq!(insecure_decoded.authority, insecure_referral.authority);
+
+        let apex_hash = crate::dnssec::denial::base32hex_encode(
+            &crate::dnssec::denial::nsec3_hash(&origin, &[], 0),
+        );
+        let zero_hash = crate::dnssec::denial::base32hex_encode(&[0; 20]);
+        let max_hash = crate::dnssec::denial::base32hex_encode(&[0xff; 20]);
+        let nsec3_zone = format!(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 3 3600 900 604800 300\n@ NS ns.example.com.\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\nchild NS ns.child.example.com.\n{apex_hash}.example.com. NSEC3 1 0 0 - {max_hash} NS SOA RRSIG DNSKEY NSEC3\n{zero_hash}.example.com. NSEC3 1 1 0 - {max_hash} RRSIG NSEC3\n{zero_hash}.example.com. RRSIG NSEC3 15 3 300 20271028000000 20261028000000 12345 example.com. AQID\n"
+        );
+        let nsec3_parent = crate::auth::zone_parser::parse_zone_str(&nsec3_zone, &origin).unwrap();
+        let nsec3_catalog = ZoneCatalog::new();
+        nsec3_catalog.insert(nsec3_parent);
+        let nsec3_engine = AuthEngine::new(nsec3_catalog);
+        let AuthResult::Answer(nsec3_referral) =
+            nsec3_engine.query(&qname, RecordType::A, RecordClass::IN, true)
+        else {
+            panic!("signed NSEC3 parent must return an opt-out delegation referral");
+        };
+        assert_eq!(nsec3_referral.authority[0].rtype, RecordType::NS);
+        let nsec3_index = nsec3_referral
+            .authority
+            .iter()
+            .position(|rr| {
+                rr.rtype == RecordType::NSEC3 && rr.name.to_dotted().starts_with(&zero_hash)
+            })
+            .expect("referral must include the NSEC3 Opt-Out proof for DS absence");
+        assert!(
+            nsec3_referral.authority[..nsec3_index]
+                .iter()
+                .any(|rr| rr.rtype == RecordType::NS)
+        );
+        assert!(nsec3_referral.authority.iter().any(|rr| {
+            rr.rtype == RecordType::RRSIG
+                && matches!(&rr.rdata, RData::Raw { data, .. }
+                    if RrsigData::from_rdata(data)
+                        .is_some_and(|sig| sig.type_covered == u16::from(RecordType::NSEC3)))
+        }));
+        let nsec3_decoded = Message::decode(&nsec3_referral.encode())
+            .expect("decode NSEC3 Opt-Out DS-absence referral");
+        assert_eq!(nsec3_decoded.authority, nsec3_referral.authority);
+    }
+
+    #[test]
+    fn ds_query_for_loaded_child_zone_is_answered_by_parent_zone() {
+        let parent_origin = DnsName::from_str("example.com").unwrap();
+        let parent = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ NS ns.example.com.\nns A 192.0.2.53\nchild NS ns.child.example.com.\nchild DS 12345 15 2 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\nchild RRSIG DS 15 3 300 20271028000000 20261028000000 12345 example.com. AQID\n",
+            &parent_origin,
+        )
+        .unwrap();
+        let child_origin = DnsName::from_str("child.example.com").unwrap();
+        let child = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.child.example.com. hostmaster.child.example.com. 1 3600 900 604800 300\n@ NS ns.child.example.com.\n@ A 192.0.2.55\nns A 192.0.2.54\n@ DNSKEY 257 3 15 AQID\n",
+            &child_origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parent);
+        catalog.insert(child);
+        let engine = AuthEngine::new(catalog);
+
+        for dnssec_ok in [false, true] {
+            let AuthResult::Answer(response) =
+                engine.query(&child_origin, RecordType::DS, RecordClass::IN, dnssec_ok)
+            else {
+                panic!("parent zone must answer DS for a loaded child zone");
+            };
+            assert!(response.header.aa, "parent-side DS answer is authoritative");
+            assert!(
+                response.answers.iter().any(|rr| rr.rtype == RecordType::DS),
+                "DS at a child-zone apex must come from the parent zone"
+            );
+            if dnssec_ok {
+                assert!(
+                    response.answers.iter().any(|rr| {
+                        rr.rtype == RecordType::RRSIG
+                            && matches!(&rr.rdata, RData::Raw { data, .. }
+                            if RrsigData::from_rdata(data)
+                                .is_some_and(|sig| sig.type_covered == u16::from(RecordType::DS)))
+                    }),
+                    "DNSSEC response must attach the parent-side DS signature"
+                );
+            }
+        }
+
+        let AuthResult::Answer(child_a) =
+            engine.query(&child_origin, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("ordinary child-apex data must still come from the child zone");
+        };
+        assert!(child_a.header.aa);
+        assert_eq!(child_a.answers[0].name, child_origin);
+        assert!(matches!(
+            child_a.answers[0].rdata,
+            RData::A(address) if address.octets() == [192, 0, 2, 55]
+        ));
+
+        let unsigned_parent = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.example.com. hostmaster.example.com. 2 3600 900 604800 300\n@ NS ns.example.com.\nns A 192.0.2.53\nchild NS ns.child.example.com.\n",
+            &parent_origin,
+        )
+        .unwrap();
+        let unsigned_child = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.child.example.com. hostmaster.child.example.com. 2 3600 900 604800 300\n@ NS ns.child.example.com.\nns A 192.0.2.54\n",
+            &child_origin,
+        )
+        .unwrap();
+        let unsigned_catalog = ZoneCatalog::new();
+        unsigned_catalog.insert(unsigned_parent);
+        unsigned_catalog.insert(unsigned_child);
+        let unsigned_engine = AuthEngine::new(unsigned_catalog);
+        let AuthResult::Answer(unsigned_response) =
+            unsigned_engine.query(&child_origin, RecordType::DS, RecordClass::IN, true)
+        else {
+            panic!("the parent zone must authoritatively deny DS for an insecure child");
+        };
+        assert!(unsigned_response.header.aa);
+        assert!(unsigned_response.answers.is_empty());
+        assert!(
+            unsigned_response
+                .authority
+                .iter()
+                .any(|rr| { rr.rtype == RecordType::SOA && rr.name == parent_origin })
+        );
+    }
+
+    #[test]
+    fn ds_at_child_apex_falls_through_to_recursion_without_parent_zone() {
+        let child_origin = DnsName::from_str("child.example.com").unwrap();
+        let child = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns.child.example.com. hostmaster.child.example.com. 1 3600 900 604800 300\n@ NS ns.child.example.com.\nns A 192.0.2.54\n",
+            &child_origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(child);
+        let engine = AuthEngine::new(catalog);
+
+        assert!(matches!(
+            engine
+                .query_with_recursion(&child_origin, RecordType::DS, RecordClass::IN, true, true,),
+            AuthResult::NotAuthoritative
+        ));
+
+        let AuthResult::Answer(no_recursion) =
+            engine.query(&child_origin, RecordType::DS, RecordClass::IN, true)
+        else {
+            panic!("child-only authoritative service must answer without recursion");
+        };
+        assert!(no_recursion.header.aa);
+        assert!(no_recursion.answers.is_empty());
+        assert!(
+            no_recursion
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA && rr.name == child_origin)
+        );
+    }
+
+    #[test]
+    fn test_not_authoritative() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("www.other.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        );
+
+        matches!(result, AuthResult::NotAuthoritative);
+    }
+
+    #[test]
+    fn zone_does_not_answer_a_different_dns_class() {
+        let engine = test_engine();
+        let result = engine.query(
+            &DnsName::from_str("www.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::CH,
+            false,
+        );
+        assert!(matches!(result, AuthResult::NotAuthoritative));
+    }
+}

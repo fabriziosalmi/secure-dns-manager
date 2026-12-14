@@ -1,0 +1,69 @@
+[server]
+mode = "both"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+
+[limits]
+# Process-wide concurrent UDP cache-miss resolutions shared by all UDP listeners.
+udp_max_inflight = 4096
+
+[listeners]
+udp = ["0.0.0.0:53", "[::]:53"]
+tcp = ["0.0.0.0:53", "[::]:53"]
+
+[resolver]
+# Iterative resolution from the root hints. Do not forward to Docker's
+# embedded DNS (127.0.0.11) while dnssec = true: under OrbStack it returns
+# answers without RRSIG records, so every answer fails validation (SERVFAIL).
+# To forward, list a resolver that returns DNSSEC records; the server probes
+# each forwarder at startup and reports one that does not as a health warning.
+forwarders = []
+dnssec = true
+qname_minimization = true
+max_recursion_depth = 30
+
+[cache]
+max_entries = 1000000
+max_bytes = 268435456
+
+[authoritative]
+source = "database"
+directory = "/etc/rdns/zones"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[control]
+socket = "/var/run/rdns/control.sock"
+
+[metrics]
+enabled = true
+address = "0.0.0.0:9153"
+# Metrics endpoint has no authentication. docker-compose.yml only exposes 9153 on
+# the compose network (never published on the host). Do not publish 9153 without
+# network access control or a reverse proxy.
+allow_unauthenticated_network = true
+
+[logging]
+level = "info"
+format = "json"
+
+[security]
+sandbox = true
+rate_limit = 1000
+# Inside Docker every client arrives from the Compose network gateway
+# (172.16.0.0/12 on Linux Docker, 192.168.0.0/16 on OrbStack, for example),
+# so these private ranges are what lets the host resolve through the
+# published port. They do not restrict who can reach that port:
+# docker-compose.yml publishes DNS on 127.0.0.1 for that reason.
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+
+[api]
+enabled = true
+address = "0.0.0.0:8080"
+# The API has no TLS. docker-compose.yml only exposes 8080 on the compose
+# network, where the UI's nginx is the sole client; the host publishes the
+# UI on 127.0.0.1 only. Do not publish 8080 without a TLS proxy in front.
+allow_plain_http_network = true
+token_env = "RDNS_API_TOKEN"

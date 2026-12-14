@@ -1,0 +1,15 @@
+target
+corpus/*
+!corpus/dns_message/
+!corpus/dns_message/basic_a_query
+!corpus/zone_file/
+!corpus/zone_file_include/
+corpus/dns_message/*
+!corpus/dns_message/basic_a_query
+corpus/zone_file/*
+!corpus/zone_file/basic_zone
+!corpus/zone_file/advertised_types_zone
+corpus/zone_file_include/*
+!corpus/zone_file_include/basic_include_child
+artifacts
+coverage

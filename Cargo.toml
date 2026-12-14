@@ -1,0 +1,87 @@
+[package]
+name = "rdns-server"
+version = "1.17.25"
+edition = "2024"
+default-run = "rdns"
+license = "MIT"
+description = "A high-performance, security-focused DNS server written in Rust"
+authors = []
+repository = "https://github.com/ZerosAndOnesLLC/rDNS"
+readme = "README.md"
+keywords = ["dns", "dns-server", "authoritative", "resolver", "rpz"]
+categories = ["network-programming", "command-line-utilities"]
+# Keep the published crate lean: the marketing site, benchmark harness, and
+# internal planning notes are not part of the shipped server.
+exclude = ["docs/", "bench/", ".superpowers/", ".claude/"]
+
+[[bin]]
+name = "rdns"
+path = "src/main.rs"
+
+[[bin]]
+name = "rdns-control"
+path = "src/bin/rdns_control.rs"
+
+[[bin]]
+name = "rdns-admin"
+path = "src/bin/rdns_admin.rs"
+
+[dependencies]
+base64 = "0.22"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+thiserror = "2"
+anyhow = "1"
+dashmap = "6"
+rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-pki-types = { version = "1.15", features = ["std"] }
+libc = "0.2"
+percent-encoding = "2.3"
+parking_lot = "0.12"
+nix = { version = "0.31", features = ["socket", "uio", "net", "user", "process", "fs"] }
+socket2 = { version = "0.6", features = ["all"] }
+getrandom = "0.4"
+arc-swap = "1"
+serde_json = "1"
+serde_path_to_error = "0.1"
+serde_urlencoded = "0.7"
+tracing-appender = "0.2.5"
+axum = { version = "0.8", features = ["json"] }
+# Already in the build through axum; named here for the API listener's
+# connection loop (header read timer, connection cap).
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+subtle = "2.6"
+sha2 = "0.10"
+ring = "0.17.14"
+sha1 = "0.11"
+num-bigint-dig = { version = "0.8.6", default-features = false, features = ["u64_digit"] }
+ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[dev-dependencies]
+tokio-test = "0.4"
+tower = { version = "0.5", features = ["util"] }
+
+[features]
+default = ["postgres"]
+postgres = ["dep:sqlx"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[dependencies.sqlx]
+version = "0.9"
+features = ["runtime-tokio", "tls-rustls-ring", "postgres"]
+optional = true

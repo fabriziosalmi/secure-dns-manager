@@ -1,0 +1,18 @@
+{
+  "protocol_numbers": {
+    "source_uri": "https://www.iana.org/assignments/protocol-numbers/protocol-numbers.xml",
+    "registry_last_updated": "2026-03-09",
+    "source_sha256": "87719866f1d7b0afb9acf32b120c3db3fb73289c8f010ea94e14a17502a2c614",
+    "record_count": 144
+  },
+  "service_names_port_numbers": {
+    "source_uri": "https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xml",
+    "registry_last_updated": "2026-10-27",
+    "source_sha256": "e77c22b34399b1658a9a0488c6c6ced0eb3b0afb9ee8f4d1f4ff8414dffe381d",
+    "record_count": 11563,
+    "ambiguous_name_count": 60
+  },
+  "snapshot_file": "wks-registry.tsv",
+  "snapshot_sha256": "ff0cf0186d1f960822b537c013d5fec32d713511a012c0594d3741195acfc551",
+  "generator": "scripts/generate_wks_registry.py"
+}

@@ -1,0 +1,74 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Secure DNS Manager API operation contract",
+    "version": "1.0.0",
+    "description": "Reviewed operation contract for SPECS.md MGMT-001. This fragment is not the complete API-001 document."
+  },
+  "paths": {
+    "/api/v1/capabilities": {
+      "get": {
+        "operationId": "getCapabilities",
+        "summary": "Get effective server capabilities",
+        "description": "Returns server/API versions, server mode, and independent listener/upstream status for UDP, TCP, DoT, DoH, and DoQ. Unsupported transports are reported explicitly. No secrets or certificate paths are returned.",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-001",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "A valid API Bearer token is required.",
+        "x-resource-limit": "At most 64 management requests may be in flight per process; excess requests fail fast with 503 and Retry-After: 1.",
+        "responses": {
+          "200": { "description": "Effective capabilities returned.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Capabilities" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": { "bearerAuth": { "type": "http", "scheme": "bearer" } },
+    "schemas": {
+      "Capabilities": {
+        "type": "object", "additionalProperties": false,
+        "required": ["schema_version", "server_version", "api_schema_version", "mode", "transports"],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "server_version": { "type": "string", "minLength": 1 },
+          "api_schema_version": { "type": "string", "const": "v1" },
+          "mode": { "type": "string", "enum": ["resolver", "authoritative", "both"] },
+          "transports": {
+            "type": "object", "required": ["udp", "tcp", "dot", "doh", "doq"],
+            "properties": {
+              "udp": { "$ref": "#/components/schemas/Transport" },
+              "tcp": { "$ref": "#/components/schemas/Transport" },
+              "dot": { "$ref": "#/components/schemas/Transport" },
+              "doh": { "$ref": "#/components/schemas/Transport" },
+              "doq": { "$ref": "#/components/schemas/Transport" }
+            }
+          }
+        }
+      },
+      "Transport": {
+        "type": "object", "required": ["listener", "upstream"],
+        "properties": {
+          "listener": { "$ref": "#/components/schemas/Direction" },
+          "upstream": { "$ref": "#/components/schemas/Direction" },
+          "limits": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+        }
+      },
+      "Direction": {
+        "required": ["implementation", "state"],
+        "type": "object",
+        "properties": {
+          "implementation": { "type": "string", "enum": ["implemented", "partially_supported", "unsupported"] },
+          "state": { "type": "string", "enum": ["enabled", "disabled"] },
+          "addresses": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "Error": { "type": "object", "additionalProperties": false, "required": ["error", "code", "request_id"], "properties": { "error": { "type": "string" }, "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*[a-z0-9]$" }, "field": { "type": "string" }, "params": { "type": "object" }, "request_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$" } } }
+    },
+    "responses": {
+      "Unauthorized": { "description": "Bearer token is missing or invalid.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Overloaded": { "description": "The process-wide management request limit is full. Retry after the indicated interval.", "headers": { "Retry-After": { "required": true, "schema": { "type": "integer", "const": 1 } } } }
+    }
+  }
+}

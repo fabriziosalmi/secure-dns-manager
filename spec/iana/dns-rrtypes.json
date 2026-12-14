@@ -1,0 +1,1270 @@
+{
+  "source_uri": "https://www.iana.org/assignments/dns-parameters/dns-parameters.xml",
+  "retrieved_at": "2026-10-27",
+  "registry_last_updated": "2026-10-16",
+  "source_sha256": "8cf6389cfb7040b3a325f54975dcf7630bc5d749f251482056706520cd785093",
+  "registry_id": "dns-parameters-4",
+  "ranges": [
+    {
+      "value": "0",
+      "hex": "0x0000",
+      "registration_rule": "RRTYPE zero is used as a special indicator for the SIG RR",
+      "notes": []
+    },
+    {
+      "value": "1-127",
+      "hex": "0x0000-0x007F",
+      "registration_rule": "Expert Review (see mailing list information in",
+      "notes": [
+        "data TYPEs"
+      ]
+    },
+    {
+      "value": "128-255",
+      "hex": "0x0080-0x00FF",
+      "registration_rule": "Expert Review (see mailing list information in",
+      "notes": [
+        "Q TYPEs, Meta TYPEs"
+      ]
+    },
+    {
+      "value": "256-61439",
+      "hex": "0x0100-0xEFFF",
+      "registration_rule": "Expert Review (see mailing list information in",
+      "notes": [
+        "data RRTYPEs"
+      ]
+    },
+    {
+      "value": "61440-65279",
+      "hex": "0xF000-0xFEFF",
+      "registration_rule": "Reserved for future use (IETF Review required to define use)",
+      "notes": []
+    },
+    {
+      "value": "65280-65534",
+      "hex": "0xFF00-0xFFFE",
+      "registration_rule": "Private Use",
+      "notes": []
+    },
+    {
+      "value": "65535",
+      "hex": "0xFFFF",
+      "registration_rule": "Reserved (Standards Action)",
+      "notes": []
+    }
+  ],
+  "records": [
+    {
+      "type": "Reserved",
+      "value": "0",
+      "description": "",
+      "references": [
+        "rfc6895"
+      ],
+      "registered": "2021-03-08",
+      "category": "reserved",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "A",
+      "value": "1",
+      "description": "a host address",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NS",
+      "value": "2",
+      "description": "an authoritative name server",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MD",
+      "value": "3",
+      "description": "a mail destination (OBSOLETE - use MX)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "MF",
+      "value": "4",
+      "description": "a mail forwarder (OBSOLETE - use MX)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "CNAME",
+      "value": "5",
+      "description": "the canonical name for an alias",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SOA",
+      "value": "6",
+      "description": "marks the start of a zone of authority",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MB",
+      "value": "7",
+      "description": "a mailbox domain name (EXPERIMENTAL)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "experimental"
+    },
+    {
+      "type": "MG",
+      "value": "8",
+      "description": "a mail group member (EXPERIMENTAL)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "experimental"
+    },
+    {
+      "type": "MR",
+      "value": "9",
+      "description": "a mail rename domain name (EXPERIMENTAL)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "experimental"
+    },
+    {
+      "type": "NULL",
+      "value": "10",
+      "description": "a null RR (EXPERIMENTAL)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "experimental"
+    },
+    {
+      "type": "WKS",
+      "value": "11",
+      "description": "a well known service description",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "PTR",
+      "value": "12",
+      "description": "a domain name pointer",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "HINFO",
+      "value": "13",
+      "description": "host information",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MINFO",
+      "value": "14",
+      "description": "mailbox or mail list information",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MX",
+      "value": "15",
+      "description": "mail exchange",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TXT",
+      "value": "16",
+      "description": "text strings",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "RP",
+      "value": "17",
+      "description": "for Responsible Person",
+      "references": [
+        "rfc1183"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "AFSDB",
+      "value": "18",
+      "description": "for AFS Data Base location",
+      "references": [
+        "rfc1183",
+        "rfc5864"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "X25",
+      "value": "19",
+      "description": "for X.25 PSDN address",
+      "references": [
+        "rfc1183"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "ISDN",
+      "value": "20",
+      "description": "for ISDN address",
+      "references": [
+        "rfc1183"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "RT",
+      "value": "21",
+      "description": "for Route Through",
+      "references": [
+        "rfc1183"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NSAP",
+      "value": "22",
+      "description": "for NSAP address, NSAP style A record (DEPRECATED)",
+      "references": [
+        "https://datatracker.ietf.org/doc/status-change-int-tlds-to-historic",
+        "rfc1706"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "deprecated"
+    },
+    {
+      "type": "NSAP-PTR",
+      "value": "23",
+      "description": "for domain name pointer, NSAP style (DEPRECATED)",
+      "references": [
+        "https://datatracker.ietf.org/doc/status-change-int-tlds-to-historic",
+        "rfc1706"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "deprecated"
+    },
+    {
+      "type": "SIG",
+      "value": "24",
+      "description": "for security signature",
+      "references": [
+        "rfc2536",
+        "rfc2931",
+        "rfc3110",
+        "rfc4034"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "KEY",
+      "value": "25",
+      "description": "for security key",
+      "references": [
+        "rfc2536",
+        "rfc2539",
+        "rfc3110",
+        "rfc4034"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "PX",
+      "value": "26",
+      "description": "X.400 mail mapping information",
+      "references": [
+        "rfc2163"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "GPOS",
+      "value": "27",
+      "description": "Geographical Position",
+      "references": [
+        "rfc1712"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "AAAA",
+      "value": "28",
+      "description": "IP6 Address",
+      "references": [
+        "rfc3596"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "LOC",
+      "value": "29",
+      "description": "Location Information",
+      "references": [
+        "rfc1876"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NXT",
+      "value": "30",
+      "description": "Next Domain (OBSOLETE)",
+      "references": [
+        "rfc2535",
+        "rfc3755"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "EID",
+      "value": "31",
+      "description": "Endpoint Identifier",
+      "references": [
+        "Michael_Patton",
+        "http://ana-3.lcs.mit.edu/~jnc/nimrod/dns.txt"
+      ],
+      "registered": "1995-06",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NIMLOC",
+      "value": "32",
+      "description": "Nimrod Locator",
+      "references": [
+        "1",
+        "Michael_Patton",
+        "http://ana-3.lcs.mit.edu/~jnc/nimrod/dns.txt"
+      ],
+      "registered": "1995-06",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SRV",
+      "value": "33",
+      "description": "Server Selection",
+      "references": [
+        "1",
+        "rfc2782"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "ATMA",
+      "value": "34",
+      "description": "ATM Address",
+      "references": [
+        "http://www.broadband-forum.org/ftp/pub/approved-specs/af-dans-0152.000.pdf"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NAPTR",
+      "value": "35",
+      "description": "Naming Authority Pointer",
+      "references": [
+        "rfc3403"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "KX",
+      "value": "36",
+      "description": "Key Exchanger",
+      "references": [
+        "rfc2230"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CERT",
+      "value": "37",
+      "description": "CERT",
+      "references": [
+        "rfc4398"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "A6",
+      "value": "38",
+      "description": "A6 (OBSOLETE - use AAAA)",
+      "references": [
+        "rfc2874",
+        "rfc3226",
+        "rfc6563"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "DNAME",
+      "value": "39",
+      "description": "DNAME",
+      "references": [
+        "rfc6672"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SINK",
+      "value": "40",
+      "description": "SINK",
+      "references": [
+        "Donald_E_Eastlake",
+        "draft-eastlake-kitchen-sink-02"
+      ],
+      "registered": "1997-11",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "OPT",
+      "value": "41",
+      "description": "OPT",
+      "references": [
+        "rfc3225",
+        "rfc6891"
+      ],
+      "registered": "",
+      "category": "pseudo_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "APL",
+      "value": "42",
+      "description": "APL",
+      "references": [
+        "rfc3123"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DS",
+      "value": "43",
+      "description": "Delegation Signer",
+      "references": [
+        "rfc4034"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SSHFP",
+      "value": "44",
+      "description": "SSH Key Fingerprint",
+      "references": [
+        "rfc4255"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "IPSECKEY",
+      "value": "45",
+      "description": "IPSECKEY",
+      "references": [
+        "rfc4025"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "RRSIG",
+      "value": "46",
+      "description": "RRSIG",
+      "references": [
+        "rfc4034"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NSEC",
+      "value": "47",
+      "description": "NSEC",
+      "references": [
+        "rfc4034",
+        "rfc9077"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DNSKEY",
+      "value": "48",
+      "description": "DNSKEY",
+      "references": [
+        "rfc4034"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DHCID",
+      "value": "49",
+      "description": "DHCID",
+      "references": [
+        "rfc4701"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NSEC3",
+      "value": "50",
+      "description": "NSEC3",
+      "references": [
+        "rfc5155",
+        "rfc9077"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NSEC3PARAM",
+      "value": "51",
+      "description": "NSEC3PARAM",
+      "references": [
+        "rfc5155"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TLSA",
+      "value": "52",
+      "description": "TLSA",
+      "references": [
+        "rfc6698"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SMIMEA",
+      "value": "53",
+      "description": "S/MIME cert association",
+      "references": [
+        "rfc8162"
+      ],
+      "registered": "2015-12-01",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DELEGPARAM",
+      "value": "54",
+      "description": "Extensible Delegation Indirection (TEMPORARY - registered 2026-10-16, expires 2027-10-16)",
+      "references": [
+        "draft-ietf-deleg-12"
+      ],
+      "registered": "2026-10-16",
+      "category": "assigned_data_type",
+      "lifecycle": "temporary"
+    },
+    {
+      "type": "HIP",
+      "value": "55",
+      "description": "Host Identity Protocol",
+      "references": [
+        "rfc8005"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NINFO",
+      "value": "56",
+      "description": "NINFO",
+      "references": [
+        "Jim_Reid"
+      ],
+      "registered": "2008-01-21",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "RKEY",
+      "value": "57",
+      "description": "RKEY",
+      "references": [
+        "Jim_Reid"
+      ],
+      "registered": "2008-01-21",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TALINK",
+      "value": "58",
+      "description": "Trust Anchor LINK",
+      "references": [
+        "Wouter_Wijngaards"
+      ],
+      "registered": "2010-02-17",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CDS",
+      "value": "59",
+      "description": "Child DS",
+      "references": [
+        "rfc7344"
+      ],
+      "registered": "2011-06-06",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CDNSKEY",
+      "value": "60",
+      "description": "DNSKEY(s) the Child wants reflected in DS",
+      "references": [
+        "rfc7344"
+      ],
+      "registered": "2014-06-16",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "OPENPGPKEY",
+      "value": "61",
+      "description": "OpenPGP Key",
+      "references": [
+        "rfc7929"
+      ],
+      "registered": "2014-08-12",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CSYNC",
+      "value": "62",
+      "description": "Child-To-Parent Synchronization",
+      "references": [
+        "rfc7477"
+      ],
+      "registered": "2015-01-27",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "ZONEMD",
+      "value": "63",
+      "description": "Message Digest Over Zone Data",
+      "references": [
+        "rfc8976"
+      ],
+      "registered": "2018-12-12",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SVCB",
+      "value": "64",
+      "description": "General-purpose service binding",
+      "references": [
+        "rfc9460"
+      ],
+      "registered": "2020-06-30",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "HTTPS",
+      "value": "65",
+      "description": "SVCB-compatible type for use with HTTP",
+      "references": [
+        "rfc9460"
+      ],
+      "registered": "2020-06-30",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DSYNC",
+      "value": "66",
+      "description": "Endpoint discovery for delegation synchronization",
+      "references": [
+        "rfc9859"
+      ],
+      "registered": "2024-12-10",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "HHIT",
+      "value": "67",
+      "description": "Hierarchical Host Identity Tag",
+      "references": [
+        "rfc9886"
+      ],
+      "registered": "2025-05-20",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "BRID",
+      "value": "68",
+      "description": "UAS Broadcast Remote Identification",
+      "references": [
+        "rfc9886"
+      ],
+      "registered": "2025-05-20",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "UNECE",
+      "value": "69",
+      "description": "Value coded per a UNECE Recommendation",
+      "references": [
+        "draft-woodcock-faltstrom-external-registry-rrtypes-00"
+      ],
+      "registered": "2026-08-20",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "ISO",
+      "value": "70",
+      "description": "Value coded per an ISO standard",
+      "references": [
+        "draft-woodcock-faltstrom-external-registry-rrtypes-00"
+      ],
+      "registered": "2026-08-20",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Unassigned",
+      "value": "71-98",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "SPF",
+      "value": "99",
+      "description": "",
+      "references": [
+        "rfc7208"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "not_recommended"
+    },
+    {
+      "type": "UINFO",
+      "value": "100",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "UID",
+      "value": "101",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "GID",
+      "value": "102",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "UNSPEC",
+      "value": "103",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NID",
+      "value": "104",
+      "description": "",
+      "references": [
+        "rfc6742"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "L32",
+      "value": "105",
+      "description": "",
+      "references": [
+        "rfc6742"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "L64",
+      "value": "106",
+      "description": "",
+      "references": [
+        "rfc6742"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "LP",
+      "value": "107",
+      "description": "",
+      "references": [
+        "rfc6742"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "EUI48",
+      "value": "108",
+      "description": "an EUI-48 address",
+      "references": [
+        "rfc7043"
+      ],
+      "registered": "2013-03-27",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "EUI64",
+      "value": "109",
+      "description": "an EUI-64 address",
+      "references": [
+        "rfc7043"
+      ],
+      "registered": "2013-03-27",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Unassigned",
+      "value": "110-127",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "NXNAME",
+      "value": "128",
+      "description": "NXDOMAIN indicator for Compact Denial of Existence",
+      "references": [
+        "rfc9824"
+      ],
+      "registered": "2024-07-18",
+      "category": "meta_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Unassigned",
+      "value": "129-248",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TKEY",
+      "value": "249",
+      "description": "Transaction Key",
+      "references": [
+        "rfc2930"
+      ],
+      "registered": "",
+      "category": "meta_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TSIG",
+      "value": "250",
+      "description": "Transaction Signature",
+      "references": [
+        "rfc8945"
+      ],
+      "registered": "",
+      "category": "meta_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "IXFR",
+      "value": "251",
+      "description": "incremental transfer",
+      "references": [
+        "rfc1995"
+      ],
+      "registered": "",
+      "category": "query_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "AXFR",
+      "value": "252",
+      "description": "transfer of an entire zone",
+      "references": [
+        "rfc1035",
+        "rfc5936"
+      ],
+      "registered": "",
+      "category": "query_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MAILB",
+      "value": "253",
+      "description": "mailbox-related RRs (MB, MG or MR)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "query_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "MAILA",
+      "value": "254",
+      "description": "mail agent RRs (OBSOLETE - see MX)",
+      "references": [
+        "rfc1035"
+      ],
+      "registered": "",
+      "category": "query_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "*",
+      "value": "255",
+      "description": "A request for some or all records the server has available",
+      "references": [
+        "rfc1035",
+        "rfc6895",
+        "rfc8482"
+      ],
+      "registered": "",
+      "category": "query_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "URI",
+      "value": "256",
+      "description": "URI",
+      "references": [
+        "rfc7553"
+      ],
+      "registered": "2011-02-22",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CAA",
+      "value": "257",
+      "description": "Certification Authority Restriction",
+      "references": [
+        "rfc8659"
+      ],
+      "registered": "2011-04-07",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "AVC",
+      "value": "258",
+      "description": "Application Visibility and Control",
+      "references": [
+        "Wolfgang_Riedel"
+      ],
+      "registered": "2016-02-26",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DOA",
+      "value": "259",
+      "description": "Digital Object Architecture",
+      "references": [
+        "draft-durand-doa-over-dns-02"
+      ],
+      "registered": "2017-08-30",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "AMTRELAY",
+      "value": "260",
+      "description": "Automatic Multicast Tunneling Relay",
+      "references": [
+        "rfc8777"
+      ],
+      "registered": "2019-02-06",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "RESINFO",
+      "value": "261",
+      "description": "Resolver Information as Key/Value Pairs",
+      "references": [
+        "rfc9606"
+      ],
+      "registered": "2023-11-02",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "WALLET",
+      "value": "262",
+      "description": "Public wallet address",
+      "references": [
+        "Paul_Hoffman"
+      ],
+      "registered": "2024-06-21",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "CLA",
+      "value": "263",
+      "description": "BP Convergence Layer Adapter",
+      "references": [
+        "draft-johnson-dns-ipn-cla-07"
+      ],
+      "registered": "2024-07-25",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "IPN",
+      "value": "264",
+      "description": "BP Node Number",
+      "references": [
+        "draft-johnson-dns-ipn-cla-07"
+      ],
+      "registered": "2024-07-25",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Unassigned",
+      "value": "265-32767",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "TA",
+      "value": "32768",
+      "description": "DNSSEC Trust Authorities",
+      "references": [
+        "Sam_Weiler",
+        "http://www.watson.org/~weiler/INI1999-19.pdf"
+      ],
+      "registered": "2005-12-13",
+      "category": "assigned_data_type",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DLV",
+      "value": "32769",
+      "description": "DNSSEC Lookaside Validation (OBSOLETE)",
+      "references": [
+        "rfc4431",
+        "rfc8749"
+      ],
+      "registered": "",
+      "category": "assigned_data_type",
+      "lifecycle": "obsolete"
+    },
+    {
+      "type": "Unassigned",
+      "value": "32770-61439",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "DELEG",
+      "value": "61440",
+      "description": "Extensible Delegation (TEMPORARY - registered 2026-10-16, expires 2027-10-16)",
+      "references": [
+        "draft-ietf-deleg-12"
+      ],
+      "registered": "2026-10-16",
+      "category": "reserved_future_use",
+      "lifecycle": "temporary"
+    },
+    {
+      "type": "Unassigned",
+      "value": "61441-65279",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "unassigned",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Private use",
+      "value": "65280-65534",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "private_use",
+      "lifecycle": "no_lifecycle_flag"
+    },
+    {
+      "type": "Reserved",
+      "value": "65535",
+      "description": "",
+      "references": [],
+      "registered": "",
+      "category": "reserved",
+      "lifecycle": "no_lifecycle_flag"
+    }
+  ]
+}

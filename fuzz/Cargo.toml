@@ -1,0 +1,36 @@
+[package]
+name = "rdns-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rdns-server]
+path = ".."
+default-features = false
+
+[[bin]]
+name = "dns_message"
+path = "fuzz_targets/dns_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone_file"
+path = "fuzz_targets/zone_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone_file_include"
+path = "fuzz_targets/zone_file_include.rs"
+test = false
+doc = false
+bench = false

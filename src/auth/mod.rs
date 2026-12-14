@@ -1,0 +1,16 @@
+pub mod catalog;
+#[cfg(feature = "postgres")]
+pub mod database;
+#[cfg(test)]
+mod dname_tests;
+#[cfg(test)]
+pub(crate) mod dnssec_proof_tests;
+pub mod engine;
+#[cfg(test)]
+mod engine_scale_tests;
+pub mod zone;
+pub mod zone_parser;
+pub mod zone_tree;
+
+pub use catalog::ZoneCatalog;
+pub use engine::AuthEngine;

@@ -1,0 +1,152 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Secure DNS Manager API operation contract",
+    "version": "1.0.0",
+    "description": "Reviewed operation contract for SPECS.md MGMT-016. This fragment is not the complete API-001 document."
+  },
+  "paths": {
+    "/api/v1/zones/{zone}/export": {
+      "parameters": [
+        {
+          "name": "zone",
+          "in": "path",
+          "required": true,
+          "description": "Managed DNS zone name. The server canonicalizes the DNS name before lookup.",
+          "schema": { "type": "string", "minLength": 1, "maxLength": 254 }
+        }
+      ],
+      "get": {
+        "operationId": "exportZone",
+        "summary": "Export one managed zone",
+        "description": "Returns a consistent JSON snapshot of zone metadata and all active and inactive records. Database identifiers, revisions, ETags, and server secrets are omitted from the document. The strong zone ETag is returned as an HTTP header.",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-016",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "A valid API Bearer token is required.",
+        "x-resource-limit": "The serialized document is limited to 1 MiB. At most 64 management requests may be in flight per process; excess requests fail fast with 503 and Retry-After: 1.",
+        "responses": {
+          "200": {
+            "description": "Consistent zone snapshot. ETag identifies the source zone revision.",
+            "headers": {
+              "ETag": {
+                "required": true,
+                "description": "Strong validator for the exact zone revision in the exported snapshot.",
+                "schema": { "type": "string", "pattern": "^\\\"[^\\\"]+\\\"$" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ZoneExportDocument" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "ZoneExportDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["format", "version", "exported_at", "zone", "records"],
+        "properties": {
+          "format": { "type": "string", "const": "secure-dns-manager.zone-export" },
+          "version": { "type": "integer", "const": 1 },
+          "exported_at": { "type": "string", "format": "date-time" },
+          "zone": { "$ref": "#/components/schemas/ZoneMetadata" },
+          "records": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ZoneRecord" }
+          }
+        }
+      },
+      "ZoneMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "active", "soa"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
+          "active": { "type": "boolean" },
+          "soa": { "$ref": "#/components/schemas/Soa" }
+        }
+      },
+      "Soa": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mname", "rname", "serial", "refresh", "retry", "expire", "minimum", "ttl"],
+        "properties": {
+          "mname": { "type": "string", "minLength": 1, "maxLength": 254 },
+          "rname": { "type": "string", "minLength": 1, "maxLength": 254 },
+          "serial": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "refresh": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "retry": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "expire": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "minimum": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+        }
+      },
+      "ZoneRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
+          "rtype": { "type": "string", "minLength": 1, "maxLength": 9 },
+          "rclass": { "type": "string", "const": "IN" },
+          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+          "rdata": { "type": "string" },
+          "active": { "type": "boolean" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error", "code", "request_id"],
+        "properties": {
+          "error": { "type": "string" },
+          "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*[a-z0-9]$" },
+          "field": { "type": "string" },
+          "params": { "type": "object" },
+          "request_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,64}$" }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid zone name.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Unauthorized": {
+        "description": "Bearer token is missing or invalid.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "The named zone does not exist.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "PayloadTooLarge": {
+        "description": "The consistent JSON export would exceed the 1 MiB response limit.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Overloaded": {
+        "description": "The process-wide management request limit is full. Retry after the indicated interval.",
+        "headers": {
+          "Retry-After": {
+            "required": true,
+            "schema": { "type": "integer", "const": 1 }
+          }
+        }
+      }
+    }
+  }
+}

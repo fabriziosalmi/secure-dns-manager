@@ -1,0 +1,1571 @@
+# Requirement ledger: one entry per SPECS.md requirement.
+#
+# state: proposed | planned | implemented-unverified | verified | waived | rejected
+#        (SPECS.md §13.3), or unassessed when no review has assigned one yet.
+# tests: exact cargo test names that guard the requirement. A passing test is
+#        regression evidence; it does not by itself make a requirement verified.
+# harness: { suite, pass } checks; the suite (scripts/requirements_gate.py
+#        HARNESS_SUITES) must print the exact `pass` line on the candidate commit.
+#        Run with `requirements_gate.py run --harness parity`.
+# gaps:  what blocks verification; for P0-A rows first carried from
+#        docs/P0_A_TRACEABILITY.md at source commit a799252.
+
+schema_version = 1
+
+[[requirement]]
+id = "SYS-001"
+state = "implemented-unverified"
+gaps = '''
+no release manifest is currently approved and no actual FreeBSD tarball has been built, so no release artifact has yet demonstrated the declaration. A synthetic archive fixture verifies required members and binary hash binding only. SYS-001 remains Partial/Open.'''
+
+[[requirement]]
+id = "SYS-002"
+state = "implemented-unverified"
+gaps = '''
+the test uses a small synthetic specification, a mocked FreeBSD version, and synthetic binaries/archive; it does not build or run on FreeBSD, validate a full release manifest, or adjudicate whether evidence semantically proves a requirement. SYS-002 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-001"
+state = "implemented-unverified"
+gaps = '''
+this demonstrates query-path independence for one PostgreSQL-backed zone and a short database outage. It does not establish a hard memory cap, worst-case catalog growth, memory use under configured maxima, or every database/listener failure schedule. ARCH-001 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-002"
+state = "implemented-unverified"
+gaps = '''
+this is one local PostgreSQL update/reconciliation observation, not an SLA or repeated distribution. It does not bound every API/CLI/MCP/UI write, notification delay, load, or restart schedule. ARCH-002 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-003"
+state = "implemented-unverified"
+gaps = '''
+this injects one failed record-create transaction after its record INSERT and before the zone serial/revision update. It does not exercise a transaction changing multiple records, commit-acknowledgement loss, concurrent transactions, or every API mutation path; ARCH-003 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-004"
+state = "implemented-unverified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+]
+gaps = '''
+A PostgreSQL snapshot that breaks a serving rule (CNAME exclusivity, apex NS, data below a DNAME) is refused and the last good version keeps answering on the wire until the rows are repaired (issue #36). one disposable PostgreSQL-backed environment and one malformed-zone recovery sequence do not cover every parser/import failure, simultaneous catalog updates, crash timing, or alternate storage. ARCH-004 remains Partial/Open and is not a release-gate closure.'''
+
+[[requirement]]
+id = "ARCH-005"
+state = "implemented-unverified"
+gaps = '''
+the executable check enforces the protocol-primitives dependency direction only; it does not prove every cross-language/domain boundary or generate a complete dependency graph. ARCH-005 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-006"
+state = "implemented-unverified"
+gaps = '''
+this is one API operation fragment and Rust DTO/route check; it does not prove a complete OpenAPI catalog or detect schema drift across CLI, MCP and UI models. ARCH-006 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-007"
+state = "implemented-unverified"
+tests = [
+  "auth::catalog::tests::reloads_while_querying_never_serve_an_older_revision",
+  "auth::engine_scale_tests::the_catalog_shares_one_immutable_snapshot_per_revision",
+  "auth::catalog::tests::older_database_snapshot_cannot_replace_newer_zone_revision",
+]
+gaps = '''
+no end-to-end controlled coalesced, duplicated, or reordered notifications, concurrent stale snapshot scheduling, or restart/load cross-product is proven. The single-run timing is not an SLA. ARCH-007 remains Partial/Open.'''
+
+[[requirement]]
+id = "ARCH-008"
+state = "implemented-unverified"
+tests = [
+  "auth::zone::tests::building_many_rrsets_does_not_compare_against_prior_zone_records",
+]
+gaps = '''
+operation counts cover RDATA equality comparisons for distinct RRsets. The benchmark measures in-memory construction only through 16,384 records; it does not include PostgreSQL query/row decoding, DNS codec work, catalog reload, one-million-record cap, peak RSS or serving latency. ARCH-008 remains Partial/Open pending reload/capacity evidence and a hardware/toolchain matrix.'''
+
+[[requirement]]
+id = "AUTH-001"
+state = "implemented-unverified"
+tests = [
+  "auth::dname_tests::rfc6672_dname_loop_ends_with_the_chain_collected_so_far",
+  "auth::dname_tests::rfc6672_dname_query_at_the_owner_and_below_it",
+  "auth::dname_tests::rfc6672_dname_then_in_zone_cname_is_chased_to_the_final_rrset",
+  "auth::dname_tests::rfc6672_dnssec_ok_adds_the_dname_signature_and_leaves_the_cname_unsigned",
+  "auth::dname_tests::rfc6672_name_below_a_dname_gets_the_dname_a_synthesized_cname_and_the_target",
+  "auth::dname_tests::rfc6672_out_of_zone_target_returns_the_dname_and_cname_only",
+  "auth::dname_tests::rfc6672_qtype_cname_below_a_dname_restarts_at_the_substituted_name",
+  "auth::dname_tests::rfc6672_substitution_overflow_is_yxdomain_with_the_dname",
+  "auth::dname_tests::rfc6672_zone_file_load_refuses_data_below_a_dname_owner",
+  "auth::dnssec_proof_tests::rfc4035_wildcard_answer_carries_the_expanded_rrsig_and_the_closer_match_proof",
+  "auth::dnssec_proof_tests::rfc4035_chased_wildcard_cname_keeps_its_closer_match_proof",
+  "auth::dnssec_proof_tests::rfc4035_rfc5155_negative_answers_at_and_below_empty_non_terminals_are_proven",
+  "auth::dnssec_proof_tests::rfc5155_wildcard_nodata_carries_the_closest_encloser_proof",
+  "auth::dnssec_proof_tests::rfc4592_empty_non_terminal_wildcard_is_proven_nodata",
+  "auth::dnssec_proof_tests::rfc5155_opt_out_ds_absence_carries_the_closest_provable_encloser",
+  "auth::dnssec_proof_tests::dnssec_answer_carries_one_rrsig_per_rrset",
+  "auth::engine::tests::rfc4592_empty_non_terminal_wildcard_answers_nodata",
+  "dnssec::denial::tests::nsec3_opt_out_nxdomain_selection_carries_the_closest_encloser_proof",
+  "dnssec::denial::tests::nsec_nodata_from_an_empty_non_terminal_wildcard_is_selected_and_proven",
+  "dnssec::denial::tests::nsec_interval_around_an_absent_wildcard_does_not_prove_wildcard_nodata",
+  "listener::ra_header_tests::authoritative_only_server_refuses_names_and_classes_it_does_not_serve",
+  "listener::ra_header_tests::refused_without_a_resolver_does_not_claim_recursion",
+  "listener::udp::shutdown_tests::authoritative_only_refused_does_not_claim_recursion_on_the_udp_sync_path",
+  "auth::engine_scale_tests::a_200k_record_zone_answers_queries_in_bounded_time",
+  "auth::engine_scale_tests::a_query_copies_no_rrset_of_the_served_zone",
+  "auth::engine_scale_tests::denial_candidates_yield_the_same_proofs_as_the_whole_chain",
+  "auth::engine::tests::rfc1034_in_zone_cname_is_followed_to_the_target_rrset",
+  "auth::engine::tests::rfc1034_two_hop_chain_carries_every_cname_in_order",
+  "auth::engine::tests::cname_loops_end_with_the_chain_collected_so_far",
+  "auth::engine::tests::cname_and_any_queries_are_not_chased",
+  "auth::engine::tests::rfc4592_wildcard_cname_is_synthesized_and_chased",
+  "auth::engine::tests::dnssec_chain_carries_the_signature_of_every_rrset_and_the_final_denial",
+  "listener::tcp::shutdown_tests::rfc1034_authoritative_answer_follows_an_in_zone_cname_on_the_tcp_wire",
+  "auth::engine::tests::empty_nonterminals_block_wildcard_fallback_and_return_nodata",
+  "auth::engine::tests::nested_active_zone_owns_positive_and_negative_answers_except_parent_ds",
+  "listener::edns_listener_tests::truncated_referral_preserves_delegation_and_available_glue",
+  "listener::udp::shutdown_tests::oversized_authoritative_referral_sets_udp_tc_and_tcp_returns_all_glue",
+  "listener::truncation_tests::t2_auth_a_9_minimal_positive_answer_drops_apex_ns_without_tc",
+  "listener::truncation_tests::t3_positive_answer_not_fitting_sets_tc_and_preserves_rrsets",
+  "listener::truncation_tests::t4_dnssec_answer_rrsig_exceeding_budget_sets_tc",
+  "listener::truncation_tests::t5_dnssec_negative_nsec_proof_exceeding_budget_sets_tc",
+  "listener::truncation_tests::p1_cname_to_nxdomain_keeps_its_proof_or_sets_tc",
+  "listener::truncation_tests::cname_to_nodata_do1_keeps_proof_or_sets_tc",
+  "listener::truncation_tests::cname_to_nodata_do0_keeps_proof_or_sets_tc",
+  "listener::truncation_tests::p2_do1_wildcard_answer_keeps_its_closer_match_proof_or_sets_tc",
+  "listener::truncation_tests::wildcard_positive_answer_end_to_end_keeps_closer_match_proof_or_sets_tc",
+  "listener::truncation_tests::p3_truncation_cost_and_encode_count",
+]
+harness = [
+  { suite = "parity", pass = "PASS AUTH-001 DNAME substitution on the wire: a name below the DNAME owner gets the DNAME, a CNAME synthesized with the DNAME TTL, then the in-zone target A, with AA and NOERROR" },
+  { suite = "parity", pass = "PASS AUTH-001 DNAME owner data below it is refused by the API with 409 dname_conflict and nothing is written" },
+  { suite = "api", pass = "PASS cargo-test dname_is_substituted_on_the_wire_and_data_below_it_is_refused" },
+  { suite = "parity", pass = "PASS authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA" },
+]
+gaps = '''
+DNAME is applied (RFC 6672 §3.2 step C): a name below a DNAME gets the DNAME, a CNAME synthesized with the DNAME TTL and the in-zone chase, YXDOMAIN on overflow, the DNAME RRSIG with DO=1; data below a DNAME owner is refused by the API, imports and the zone-file loader (issue #32). Zones are shared immutable snapshots read by reference with owner and NSEC/NSEC3 indexes, so a query copies no RRset (issue #31; a 200k-record zone answers in microseconds). Fixed in the November 2026 audit slice for issues #33 to #36, #38 and #39: an answer expanded from a wildcard carries the expanded RRSIG (owner QNAME, labels field of the wildcard) and the NSEC or NSEC3 proving no closer match (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6), also through a chased wildcard CNAME and for ANY; NSEC3 Opt-Out NXDOMAIN, NSEC3 wildcard NODATA and Opt-Out DS absence carry the closest encloser proof (RFC 5155 §7.2.2, §7.2.4, §7.2.5); an empty-non-terminal wildcard answers NODATA (RFC 4592 §4.9) with a proof; zone files and PostgreSQL snapshots need an apex NS RRset, CNAME exclusivity and no data below a DNAME; NSEC/NSEC3 and their RRSIG TTLs are capped at min(SOA TTL, SOA MINIMUM) (RFC 9077); an authoritative-only server answers REFUSED for names and classes it does not serve (SPECS revision 6, proposed). The NSEC selection at and below empty non-terminals had already been corrected by the DNSSEC slice (PR #105); engine-level DO=1 tests now cover it. Each of these answers is checked by the project's own signature and denial validator on a zone signed in the test with Ed25519 (NSEC, NSEC3, NSEC3 Opt-Out); no independent validator has checked these shapes yet (the BIND/Unbound fixture of tests/conformance/dnssec-authoritative-interop.sh has no wildcard, ENT, ENT wildcard or Opt-Out NXDOMAIN case). Alias: an authoritative answer follows CNAMEs inside the zone that answered (RFC 1034 4.3.2), at most 8 restarts with loop detection; out-of-zone targets get the chain only; CNAME, ANY, RRSIG and NSEC queries are not chased; wildcard CNAMEs are synthesized and chased. evidence covers one independent resolver build for glue retry, one synthetic signed-parent topology, and selected NSEC/NSEC3 Opt-Out validation profiles on one resolver release each. Other signature algorithms, independent nameserver addresses, larger proof/truncation cross-products, NSEC3 non-Opt-Out matrices, alias/class/parser boundaries, complete negative-answer coverage, additional resolver builds, and the full delegation/glue matrix remain open. AUTH-001 remains Partial/Open.'''
+
+[[requirement]]
+id = "AUTH-002"
+state = "implemented-unverified"
+tests = [
+  "auth::engine::tests::rfc6604_chain_ending_in_a_missing_in_zone_name_is_nxdomain",
+  "auth::engine::tests::rfc2308_chain_ending_in_nodata_carries_the_chain_and_negative_soa",
+  "auth::engine::tests::negative_soa_ttls_are_capped_by_minimum_and_soa_ttl",
+  "auth::dnssec_proof_tests::rfc9077_nsec_and_nsec3_ttls_are_capped_by_the_soa",
+]
+harness = [
+  { suite = "parity", pass = "PASS a CNAME chain ending at a missing in-zone name returns the CNAME with RCODE NXDOMAIN and AA on the wire" },
+]
+gaps = '''
+The resolver negative-cache aging tests were removed from this row's evidence: they run with no authoritative zone and prove cache aging, not authoritative negative answers (November 2026 audit). A CNAME chain that ends in NXDOMAIN or NODATA carries the chain, the RFC 6604 RCODE of the last lookup and the RFC 2308 negative SOA. NSEC and NSEC3 records and their RRSIGs are returned with the TTL min(SOA TTL, SOA MINIMUM) (RFC 9077, issue #38), never raised above the stored TTL. the signed authoritative fixture proves real SOA/RRSIG TTL behavior on NXDOMAIN/NODATA over the tested transports and independent DNSSEC validation, but does not cover every negative-answer shape, RRSIG expiration/TTL cross-product, or authoritative implementation/version. Recursive tests prove cache-hit aging, not TTL decrement from real upstream response receipt or signed negative-cache interoperability. Other RFC 2308 cache cases remain. AUTH-002 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "AUTH-003"
+state = "verified"
+tests = [
+  "api::validation::tests::rejects_soa_as_an_ordinary_record",
+  "api::validation::tests::rejects_soa_written_as_generic_type6",
+  "auth::engine::tests::test_every_type_query",
+  "auth::zone::tests::soa_cannot_be_inserted_as_an_ordinary_rrset",
+  "auth::zone_parser::tests::rejects_non_apex_and_duplicate_soa_records",
+]
+harness = [
+  { suite = "parity", pass = "PASS AUTH-003 rejects SOA and TYPE6 ordinary records through REST, CLI, and MCP, and updates to SOA, without persistence or a revision change" },
+  { suite = "parity", pass = "PASS zone activation requires apex NS and valid SRV targets; synthesized SOA/NS serve only while active; last NS is protected; deactivation preserves records" },
+  { suite = "parity", pass = "PASS AUTH-011 preserves SOA UINT32 boundaries through REST/CLI/MCP/PostgreSQL/DNS wire, rejects overflow, and wraps serial per RFC 1982" },
+]
+note = "Code: src/api/validation.rs validate_record (SOA, including RFC 3597 TYPE6, is outside the storable types); src/auth/zone.rs rejects SOA as an RRset and synthesizes it from zone fields (soa_record); src/auth/zone_parser.rs rejects non-apex and duplicate SOA. The UI offers no SOA record type."
+gaps = '''
+Verified as written: cargo tests cover validation, zone construction, zone files and the synthesized SOA answer; the parity harness covers REST, CLI and MCP rejection without persistence and the synthesized SOA on the wire.'''
+
+[[requirement]]
+id = "AUTH-004"
+state = "implemented-unverified"
+gaps = '''
+RFC 1982 wrap and half-range are unit-level evidence; integration has one UI→REST ordinary increment. Database wrap, mutation rollback/no-op, one serial increment for a multi-record transaction, and serial response parity across each write surface remain unverified.'''
+
+[[requirement]]
+id = "AUTH-005"
+state = "implemented-unverified"
+tests = [
+  "auth::catalog::tests::concurrent_authoritative_queries_observe_only_complete_zone_rrsets",
+]
+gaps = '''
+this proves atomic visibility for one catalog replacement path and one two-record A RRset under in-process concurrent reads. Database transaction commit, multi-record API writes, notification/reconciliation races, process restart, mixed RR types, and concurrent writes remain separate evidence obligations; AUTH-005 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "AUTH-006"
+state = "implemented-unverified"
+gaps = '''
+the checked product documentation disclaims transfers; the former completed checkboxes in `plan.md` were corrected. `Opcode::Notify` in the codec is only a wire enum. AXFR/IXFR transfer state, DNS NOTIFY orchestration, transfer-specific TSIG/access policy, interruption/retry, integrity, and independent interoperability are not implemented or verified. This does not satisfy the planned B2 service-lifecycle feature.'''
+
+[[requirement]]
+id = "AUTH-007"
+state = "implemented-unverified"
+gaps = '''
+this proves a bounded disabled-operation profile. It does not implement or verify authenticated update processing, prerequisites, atomic multi-RR mutation, SOA serial policy, transaction rollback, or audit events; those remain mandatory before enabling dynamic update.'''
+
+[[requirement]]
+id = "AUTH-008"
+state = "implemented-unverified"
+gaps = '''
+the eight-algorithm persistence fixtures are intentionally synthetic and prove byte-preserving storage/restore and serving, not cryptographic validity. The separate signer/validator run above supplies selected independent cryptographic interoperability but does not bind those signatures to restored product records. Neither run implements zone signing, private-key management, rollover, or a complete signed-zone lifecycle. AUTH-008 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "AUTH-009"
+state = "implemented-unverified"
+tests = [
+  "auth::zone_parser::tests::rfc2181_zone_load_enforces_apex_ns_and_cname_exclusivity",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+]
+gaps = '''
+Since issue #36 the zone-file and PostgreSQL loaders refuse a zone without an apex NS RRset; a refused PostgreSQL snapshot leaves the last good version serving. Earlier evidence: this verifies the specified lifecycle for the exercised IN-zone and one active apex NS. It does not cover concurrent NS/zone transitions, multiple NS RRset members and replacement/deactivation permutations, non-IN classes, alternate storage backends, every server mode, crash points during catalog publication, or a broad independent-authority interoperability matrix. AUTH-009 remains Partial/Open and P0-A remains Open.'''
+
+[[requirement]]
+id = "AUTH-010"
+state = "verified"
+tests = [
+  "api::validation::tests::managed_zone_records_are_internet_class_only",
+  "auth::engine::tests::zone_does_not_answer_a_different_dns_class",
+  "auth::zone::tests::rrset_rejects_duplicate_wire_data_and_non_in_class",
+  "auth::zone_parser::tests::rejects_non_in_zone_classes",
+]
+harness = [
+  { suite = "parity", pass = "PASS AUTH-010 rejects CH and HS writes consistently through REST, CLI, and MCP without persistence" },
+  { suite = "parity", pass = "PASS AUTH-010 rejects a persisted mixed-class row with diagnostics, retains the last good answer, and recovers after repair" },
+]
+note = "Code: src/api/validation.rs (IN only, used by record writes and imports); src/auth/zone.rs and zone_parser.rs reject non-IN data; src/auth/engine.rs answers only the queried class; the UI class field is fixed to IN."
+gaps = '''
+Verified for the B0 IN-only contract. Non-IN zones are not supported; enabling them requires class in zone identity across persistence, API, CLI, MCP, UI and wire serving, as the requirement states.'''
+
+[[requirement]]
+id = "AUTH-011"
+state = "implemented-unverified"
+gaps = '''
+tests cover this implementation's PostgreSQL migration, API/CLI/MCP input/read paths and authoritative wire encoding in the local profile. They do not provide independent DNS implementation interoperability for high SOA values, an upgrade test from a populated legacy database containing out-of-range rows, UI entry of every boundary, or the entire AUTH-011/P0-A matrix. AUTH-011 remains Partial/Open.'''
+
+[[requirement]]
+id = "REC-001"
+state = "planned"
+gaps = '''
+Not implemented (November 2026 audit, issue #73): the server does not report whether it resolves iteratively or through forwarders.'''
+
+[[requirement]]
+id = "REC-002"
+state = "implemented-unverified"
+tests = [
+  "resolver::iterative_tests::glueless_delegation_under_another_tld_is_resolved_end_to_end",
+  "resolver::iterative_tests::glueless_lookups_are_bounded_and_loops_terminate",
+  "resolver::iterative_tests::lame_first_server_is_skipped_for_the_next_one",
+  "resolver::iterative_tests::refused_or_servfail_first_server_is_skipped_and_all_failing_is_servfail",
+  "resolver::iterative_tests::silent_first_server_fails_over_inside_the_udp_client_budget",
+  "resolver::iterative_tests::out_of_bailiwick_answer_and_additional_data_is_not_accepted",
+  "resolver::iterative_tests::out_of_bailiwick_authority_data_is_not_accepted",
+  "resolver::iterative_tests::forwarded_queries_vary_source_port_and_id",
+  "resolver::iterative_tests::forwarded_response_on_another_query_port_is_rejected",
+  "resolver::iterative_tests::dead_first_forwarder_fails_over_inside_the_udp_client_budget",
+  "resolver::iterative_tests::forward_zone_matches_on_label_boundaries",
+  "resolver::iterative_tests::rd_clear_queries_are_answered_from_cache_only",
+  "resolver::recursive::tests::validated_cache::rd_clear_hits_on_validated_answers_send_no_upstream_query",
+  "resolver::iterator::tests::server_ranking_prefers_measured_fast_servers_and_moves_failed_servers_last",
+  "resolver::iterator::tests::truncated_udp_answer_retries_over_tcp",
+  "resolver::iterator::tests::persistent_tcp_tc_is_bounded_and_iteration_uses_next_authority",
+]
+gaps = '''
+Glueless delegations, failover past REFUSED, SERVFAIL, lame and silent servers, bailiwick scrubbing of answers, authority and additional data, forwarder source port and ID randomisation, forward-zone matching on label boundaries and RD=0 handling are fixed and tested on a hermetic test network (issues #63, #65, #68). Still open: EDNS fallback for servers that reject EDNS (A-9, issue #64), non-IN QCLASS handling (A-11, issue #69), and glueless lookups resolve A records only and never AAAA. An RD=0 query answered from a validated cache entry no longer validates it again, so it sends nothing upstream even when the DNSKEY and DS records are no longer in the key cache; an entry without a usable validation state (stored for a CD=1 client, or with an expired RRSIG) is REFUSED to a validating RD=0 client (issue #47). Loop detection alone is not proven: the depth and budget limits also stop the loop test. Not yet measured: the throughput cost of one UDP socket per forwarded query.'''
+
+[[requirement]]
+id = "REC-003"
+state = "implemented-unverified"
+tests = [
+  "resolver::iterative_tests::short_positive_ttl_is_never_raised_by_the_cache",
+  "cache::fast_store::tests::test_fast_cache_ttl_clamping",
+  "protocol::record::tests::received_ttl_with_the_top_bit_set_is_read_as_zero",
+  "resolver::recursive::tests::rfc2308_negative_cache_uses_name_scope_and_bounded_soa_ttl",
+  "resolver::recursive::tests::fail_closed::cached_answer_with_an_expired_signature_is_refetched",
+  "resolver::iterative_tests::rfc8020_minimised_nxdomain_cuts_later_queries_below_it",
+]
+gaps = '''
+The cache only caps TTLs (positive at max_ttl, negative at negative_ttl) and never raises a received TTL; cache.min_ttl is accepted for compatibility, ignored, and logged when nonzero (issue #67). A validated entry is not served past the expiration of an RRSIG it holds (it is fetched again), a validated negative entry lives no longer than its NSEC/NSEC3 proof, and a cached NXDOMAIN answers every name below it until it expires (RFC 8020, issue #70). Still open: the delegation cache is not capped by max_ttl (A-19, issue #67; a received TTL with the most significant bit set has been read as 0 since #108), no failure caching per RFC 2308 section 7 (A-21, issue #71), and memory bounds, eviction and flush observability have no dedicated evidence here.'''
+
+[[requirement]]
+id = "REC-004"
+state = "implemented-unverified"
+tests = [
+  "dnssec::chain::tests::keytrap_colliding_key_tags_and_signatures_are_bounded",
+  "dnssec::chain::tests::rfc9905_legacy_rrsig_never_downgrades_a_trusted_modern_key",
+  "dnssec::chain::tests::unknown_ds_digest_is_ignored_and_never_hides_a_mismatch",
+  "dnssec::chain::tests::validation_work_limits_are_the_documented_values",
+  "dnssec::denial::tests::nsec_next_name_below_a_name_proves_an_empty_non_terminal_not_a_denial",
+  "dnssec::denial::tests::nsec_nxdomain_selection_below_an_empty_non_terminal_covers_qname",
+  "resolver::recursive::tests::fail_closed::ancestor_delegation_nsec_cannot_forge_nxdomain_below_the_cut",
+  "resolver::recursive::tests::fail_closed::cached_answer_with_an_expired_signature_is_refetched",
+  "resolver::recursive::tests::fail_closed::forged_legacy_algorithm_rrsig_on_chain_material_cannot_downgrade_the_zone",
+  "resolver::recursive::tests::fail_closed::genuine_secure_insecure_and_negative_answers_still_validate",
+  "resolver::recursive::tests::fail_closed::insecure_decoy_rrset_does_not_vouch_for_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::keytrap_colliding_key_tags_fail_closed_within_the_work_limit",
+  "resolver::recursive::tests::fail_closed::nsec_in_authority_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::replayed_empty_non_terminal_nsec_cannot_deny_an_existing_name",
+  "resolver::recursive::tests::fail_closed::rfc4035_validated_ttl_is_capped_by_original_ttl_and_signature_expiration",
+  "resolver::recursive::tests::fail_closed::rrsig_whose_signer_is_its_owner_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::serve_stale_never_returns_unvalidated_data_to_a_validating_client",
+  "resolver::recursive::tests::fail_closed::serve_stale_with_a_dead_upstream_never_returns_unvalidated_data",
+  "resolver::recursive::tests::validated_cache::warm_cache_hits_on_validated_answers_send_no_upstream_query",
+  "resolver::recursive::tests::validated_cache::rd_clear_hits_on_validated_answers_send_no_upstream_query",
+  "resolver::recursive::tests::validated_cache::rfc8020_validated_nxdomain_cuts_its_subtree",
+  "resolver::recursive::tests::validated_cache::rfc8020_cut_never_uses_an_nxdomain_without_a_usable_validation_state",
+  "resolver::recursive::tests::validated_cache::non_validating_cache_entry_fetched_without_do_is_refetched_for_do_clients",
+  "resolver::recursive::tests::validated_cache::cached_entry_with_an_expired_signature_is_fetched_again_in_both_modes",
+  "listener::udp::shutdown_tests::rec_a17_udp_cache_fast_path_honors_do_and_copies_cd",
+  "resolver::recursive::tests::fail_closed::signed_zone_delegated_across_an_empty_non_terminal_is_secure",
+  "resolver::recursive::tests::fail_closed::unknown_algorithm_rrsig_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::unsigned_nsec_cannot_forge_nxdomain_in_a_signed_zone",
+  "resolver::recursive::tests::only_secure_or_proven_insecure_states_are_served_after_validation",
+  "dnssec::chain::tests::rfc9905_legacy_rrset_is_insecure_after_a_supported_authenticated_chain",
+  "resolver::iterator::tests::bogus_or_indeterminate_intermediate_responses_are_never_cached",
+  "resolver::recursive::tests::recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd",
+  "resolver::recursive::tests::validating_resolver_sets_ad_only_after_positive_rrset_verification",
+  "resolver::recursive::tests::validating_forwarder_mode_authenticates_a_fully_signed_chain",
+  "resolver::recursive::tests::validating_resolver_fails_closed_when_forwarder_strips_signatures",
+  "resolver::recursive::tests::validating_resolver_fails_closed_when_forwarder_refuses_chain_queries",
+  "resolver::recursive::tests::validating_resolver_fails_closed_when_ds_signature_is_missing",
+  "resolver::dnssec_probe::tests::a_forwarder_that_strips_rrsigs_produces_a_health_warning",
+  "resolver::dnssec_probe::tests::classification_requires_an_rrsig_that_covers_the_root_dnskey_rrset",
+  "resolver::dnssec_probe::tests::root_probe_warns_when_no_answering_root_server_returns_dnssec",
+  "config::resolver_config_tests::shipped_configurations_do_not_validate_through_docker_embedded_dns",
+  "resolver::recursive::tests::rfc4035_relayed_upstream_servfail_with_ad_reaches_the_client_with_ad_clear",
+  "resolver::recursive::tests::rfc4035_iterative_servfail_with_ad_from_an_intercepting_root_is_relayed_without_ad",
+]
+gaps = '''
+Fail-closed since the November 2026 audit slice (issue #41 and #42 to #45): a client without CD gets only Secure, provably Insecure (authenticated insecure delegation, authenticated unsupported or deprecated DS/DNSKEY algorithms, authenticated NSEC3 Opt-Out) or the RFC 9276 over-iteration case; every other state, including former Indeterminate sources (NSEC in authority before signature checks, unknown-algorithm RRSIG, signer equal to owner, unsigned denial, ancestor-delegation NSEC), is SERVFAIL, and CD=1 gets the data. Every answer and authority RRset is classified and the worst status wins. Insecurity never comes from an unauthenticated RRSIG algorithm field. NSEC coverage handles empty non-terminals. Validation work is bounded per response (8 RRSIGs per RRset, 4 keys per algorithm and key tag, 128 verifications, 16 failures; EDE 6 when exceeded). Validated TTLs are capped by the RRSIG original TTL and expiration, and serve-stale gives a validating client only validated entries, also after a transport failure and inside the RFC 8767 recheck interval (A-5, issue #66). A cache hit is answered with the validation state stored when the entry was validated: within its TTL it sends no upstream query and verifies no signature, in forwarding and iterative mode; an entry with an expired RRSIG, or stored for a CD=1 client, is fetched again. Validated wildcard and negative entries keep their NSEC/NSEC3 proofs for DO=1 clients (A-9, issue #47). The UDP cache fast path (validation off) copies CD, removes DNSSEC records for DO=0 clients and never answers a DO=1 client from an entry fetched without DO (A-17). Still open: the signer is not yet bound to the zone that contains the RRset (A-12) and A-13 to A-21; an RRSIG-only answer to an explicit RRSIG query is served as Insecure; a cache miss on a name in an unsigned zone still walks the chain to the insecure cut, with no insecure-delegation cache (cache hits no longer do); a cached Secure entry keeps AD until its TTL ends even if the trust anchor is removed meanwhile.'''
+
+[[requirement]]
+id = "REC-005"
+state = "implemented-unverified"
+gaps = '''
+these are selected current-source interop profiles, not the complete RFC 5011 timing, algorithm, persistence/crash, or resolver cross-product; adversarial Bogus/Indeterminate DNSSEC validation is also incomplete.'''
+
+[[requirement]]
+id = "REC-006"
+state = "implemented-unverified"
+tests = [
+  "resolver::iterative_tests::rfc8020_minimised_nxdomain_cuts_later_queries_below_it",
+  "resolver::recursive::tests::validated_cache::rfc8020_validated_nxdomain_cuts_its_subtree",
+  "resolver::recursive::tests::validated_cache::rfc8020_cut_never_uses_an_nxdomain_without_a_usable_validation_state",
+  "resolver::iterator::tests::qname_minimization_uses_cached_authoritative_nxdomain_cut",
+]
+gaps = '''
+An NXDOMAIN met by a minimised query is cached under the name-wide key (validated first when DNSSEC is on) and cuts every later query at or below it, any QTYPE (RFC 8020, REC-A-12, issue #70). Still open: these profiles do not close every privacy/correctness cross-product, all fallback/RCODE cases, parent-side query types, forwarding-mode reporting, or independent resolver/version coverage. RFC 9156 and the broader requirement traceability set remain incomplete.'''
+
+[[requirement]]
+id = "REC-007"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "REC-008"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "REC-009"
+state = "verified"
+tests = [
+  "config::resolver_config_tests::recursion_acl_defaults_to_loopback_only_even_when_security_is_omitted",
+  "security::acl::tests::empty_acl_denies_recursion_for_ipv4_and_ipv6",
+  "security::acl::tests::explicit_any_networks_allow_all_and_produce_health_warnings",
+  "listener::udp::shutdown_tests::empty_acl_refuses_recursive_misses_and_default_acl_allows_loopback",
+  "api::health::tests::health_payload_persistently_surfaces_explicit_open_recursion",
+  "api::health::tests::health_payload_reports_no_warnings_for_restricted_recursion",
+  "compose_publishes_every_port_on_loopback_only",
+  "listener::stream_acl_tests::tcp_listener_refuses_recursion_outside_a_restricted_acl_and_still_answers_authoritatively",
+  "listener::stream_acl_tests::tcp_listener_recurses_for_a_client_inside_a_restricted_acl",
+  "listener::stream_acl_tests::dot_listener_refuses_recursion_outside_a_restricted_acl_and_still_answers_authoritatively",
+  "listener::stream_acl_tests::dot_listener_recurses_for_a_client_inside_a_restricted_acl",
+]
+harness = [
+  { suite = "parity", pass = "PASS REC-009 explicit open recursion: the warning \"Recursive DNS is open to all IPv4 sources\" from REST GET /api/v1/health appears verbatim on the status page and in the shell indicator, stays after a refresh and on the zones page, has no dismiss control, and its link opens the status page from the keyboard" },
+]
+note = "Code: src/config.rs default_allow_recursion (loopback only); src/security/acl.rs (is_allowed, health_warnings); src/server.rs; UI: ui/src/components/Shell.tsx (persistent warning banner), ui/src/pages/Status.tsx."
+gaps = '''
+Verified as written: the default ACL is loopback only (config test); a restricted ACL refuses recursion (REFUSED, RA clear, no upstream query) and still answers authoritatively on the UDP, TCP and DoT listeners, and allows recursion inside it; explicit any-networks produce a persistent health warning, shown verbatim on every UI page (parity); the sample Compose stack publishes DNS on loopback only because Docker NAT makes the ACL see every client as the gateway. There are no DoH or DoQ listeners. The DoT tests run a real TLS handshake with a test key and a client that skips PKI validation, which the ACL does not depend on.'''
+
+[[requirement]]
+id = "REC-010"
+state = "planned"
+gaps = '''
+Not implemented (November 2026 audit, issue #73): there is no root priming query; the root hints are used as configured.'''
+
+[[requirement]]
+id = "POL-001"
+state = "verified"
+tests = [
+  "control::handler::tests::failed_rpz_reload_reply_is_valid_json_with_the_error",
+  "rpz::engine::tests::reload_keeps_last_good_policy_when_a_zone_file_cannot_be_read",
+  "rpz::engine::tests::malformed_rpz_lines_are_rejected_and_keep_last_good_policy_on_reload",
+  "runtime::tests::reload_coordinator_isolates_subsystem_failures_and_reports_status",
+  "runtime::tests::rpz_reload_failure_surfaces_degraded_health_and_recovers_on_next_ok_reload",
+  "api::health::tests::health_payload_surfaces_rpz_reload_failure_without_dropping_lkg_readiness",
+]
+note = "Code: src/rpz/engine.rs; src/runtime.rs (ComponentHealth, ReloadCoordinator); src/api/health.rs; src/control/handler.rs; ui/src/pages/Status.tsx. Non-cargo evidence: ui/src/pages/Status.test.tsx."
+gaps = '''
+Verified as written: RPZ policy sources are validated and activated atomically via ArcSwap, startup fails closed by default (`[rpz].fail_closed = true`), failed reloads preserve the last-known-good policy set, and reload failures surface `rpz.status = "degraded"` plus `rpz.last_reload_error` in `GET /api/v1/health` and on the UI Status page.'''
+
+[[requirement]]
+id = "POL-002"
+state = "implemented-unverified"
+tests = [
+  "config::resolver_config_tests::rpz_zone_names_must_be_valid_unique_and_not_the_root",
+  "config::resolver_config_tests::rpz_fail_closed_defaults_to_true_and_allows_explicit_opt_out",
+  "rpz::engine::tests::first_configured_zone_wins_for_the_same_trigger_before_and_after_reload",
+  "rpz::engine::tests::malformed_rpz_lines_are_rejected_and_keep_last_good_policy_on_reload",
+]
+gaps = '''
+Precedence is deterministic and fixed (first configured zone wins; exact beats wildcard), startup fail-closed vs fail-open is explicitly configurable via `[rpz].fail_closed` (default true), and malformed policy lines are rejected with unit regressions. Action overrides and configurable matching-rule precedence remain unimplemented.'''
+
+[[requirement]]
+id = "POL-003"
+state = "implemented-unverified"
+tests = [
+  "rpz::engine::tests::test_counters_persist_across_clear",
+  "rpz::engine::tests::test_per_zone_hit_counters",
+  "metrics::tests::prometheus_output_never_emits_high_cardinality_client_or_qname_labels",
+]
+note = "Code: src/rpz/engine.rs; src/metrics.rs (rdns_rpz_zone_rules, rdns_rpz_zone_hits_total); src/control/handler.rs."
+gaps = '''
+Per-zone rule counts and match totals keyed by configured zone name are exposed in both control-socket stats-json and Prometheus (`rdns_rpz_zone_rules`, `rdns_rpz_zone_hits_total`), with a regression asserting zero QNAME labels in Prometheus output. Per-action RPZ totals remain unimplemented; control-socket top-blocked still returns raw queried names.'''
+
+[[requirement]]
+id = "WIRE-001"
+state = "implemented-unverified"
+tests = [
+  "listener::tcp::shutdown_tests::answers_all_pipelined_dns_tcp_queries_on_the_same_connection",
+  "listener::tcp::shutdown_tests::rejects_zero_length_and_recovers_after_short_dns_tcp_messages",
+  "listener::udp::shutdown_tests::oversized_authoritative_referral_sets_udp_tc_and_tcp_returns_all_glue",
+  "resolver::iterator::tests::resolver_upstream_interop_retries_truncated_answers_over_shared_tcp",
+  "resolver::tcp_pool::tests::consecutive_shared_stream_resets_retry_concurrent_batch_and_recover",
+  "resolver::tcp_pool::tests::enforces_per_connection_in_flight_limit_and_reuses_released_capacity",
+  "resolver::tcp_pool::tests::enforces_process_wide_in_flight_limit_across_pools",
+  "resolver::tcp_pool::tests::late_response_after_timeout_cannot_match_reused_original_id",
+  "resolver::tcp_pool::tests::partial_response_timeout_at_every_frame_offset_retries_concurrent_siblings",
+  "resolver::tcp_pool::tests::partial_upstream_frame_timeout_closes_stream_and_retries_sibling",
+  "resolver::tcp_pool::tests::pooled_reader_ignores_responses_with_mismatched_question_or_header",
+  "resolver::tcp_pool::tests::query_deadline_includes_wait_for_pending_registry",
+  "resolver::tcp_pool::tests::query_deadline_includes_wait_for_pool_registry",
+  "resolver::tcp_pool::tests::query_deadline_includes_wait_for_shared_connection_initialization",
+  "resolver::tcp_pool::tests::repeated_response_faults_across_three_generations_do_not_leak_or_cross_complete_queries",
+  "resolver::tcp_pool::tests::retired_id_bitmap_tracks_word_and_domain_boundaries",
+  "resolver::tcp_pool::tests::retired_id_space_exhaustion_recycles_the_connection",
+  "resolver::tcp_pool::tests::retries_pipelined_batch_after_close_and_correlates_reordered_answers",
+  "resolver::tcp_pool::tests::tcp_eof_and_reset_at_every_request_frame_offset_fails_concurrent_queries_and_recovers",
+  "resolver::tcp_pool::tests::tcp_eof_and_reset_at_every_response_offset_fail_pending_queries_and_recovers",
+  "resolver::tcp_pool::tests::upstream_connection_close_retries_unanswered_query_once",
+  "protocol::name::tests::pointer_back_to_an_offset_already_visited_is_rejected_at_once",
+  "protocol::name::tests::name_longer_than_255_octets_is_rejected_while_labels_are_read",
+  "protocol::name::tests::long_pointer_chain_is_rejected_after_a_bounded_number_of_hops",
+  "protocol::name::tests::maximal_tcp_frame_of_labels_and_a_loop_costs_at_most_one_name",
+  "protocol::record::tests::received_ttl_with_the_top_bit_set_is_read_as_zero",
+  "resolver::forwarder::tests::forwarded_ttl_with_the_top_bit_set_reaches_the_resolver_as_zero",
+  "listener::ra_header_tests::a_response_is_never_answered",
+  "listener::udp::shutdown_tests::udp_listener_never_answers_a_response",
+  "listener::stream_acl_tests::tcp_listener_never_answers_a_response",
+  "listener::stream_acl_tests::dot_listener_never_answers_a_response",
+  "listener::ra_header_tests::refused_without_a_resolver_does_not_claim_recursion",
+  "listener::udp::shutdown_tests::authoritative_only_refused_does_not_claim_recursion_on_the_udp_sync_path",
+  "listener::ra_header_tests::slow_path_errors_echo_opcode_and_state_recursion_availability",
+  "listener::truncation_tests::t1_wire_a_7_optional_additional_records_truncated_without_tc",
+  "listener::truncation_tests::t6_referral_with_in_domain_glue_exceeding_budget_sets_tc",
+  "listener::truncation_tests::t7_udp_listener_minimal_response_matches_tcp",
+  "listener::truncation_tests::f4_header_question_opt_exceeding_limit_sends_minimal_tc_without_cutting_bytes",
+  "listener::truncation_tests::f5_undecodable_wire_response_keeps_largest_rr_prefix_and_sets_tc",
+  "listener::truncation_tests::refinement_loop_handles_compression_expansion",
+  "listener::shared_stream_frame_tests::shared_stream_frame_writer_coalesces_prefix_and_payload_into_one_write",
+  "listener::shared_stream_frame_tests::configure_dns_tcp_stream_enables_tcp_nodelay",
+]
+gaps = '''
+this covers every incomplete payload byte count of one 12-byte message in one concurrent reset schedule and two Unbound releases. It does not cover arbitrary message sizes, repeated schedules, an alternate TLS implementation or resolver implementation, or complete RFC 7766 conformance. WIRE-001 and P0-A remain Partial/Open. The November 2026 audit fixes add: compression pointers must land strictly before the octets already read, and the 255-octet name limit is checked while labels are read (WIRE-A-3); a received TTL with the top bit set is read as 0 (WIRE-A-11); a message with QR=1 is never answered on UDP, TCP or DoT (WIRE-A-9); RA is set only when recursion is allowed for the client and a resolver is configured, and slow-path errors echo OPCODE, RD and CD (WIRE-A-10); without a resolver a name outside every served zone is REFUSED, not SERVFAIL (issue #39). Still open: one upstream RR that fails zone-admission rules makes the whole forwarded response fail (WIRE-A-8), Message::decode accepts OPT outside the additional section and with a non-root owner on upstream responses (WIRE-A-16), and the fuzz harness has no round-trip oracle and does not reach the listener codecs (WIRE-A-17).'''
+
+[[requirement]]
+id = "WIRE-002"
+state = "implemented-unverified"
+tests = [
+  "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
+  "resolver::recursive::tests::recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd",
+  "listener::ra_header_tests::slow_path_answers_badvers_for_an_unsupported_edns_version",
+  "listener::ra_header_tests::slow_path_formerr_after_a_valid_opt_carries_an_opt",
+]
+gaps = '''
+these are Rust unit/regression tests, not independent-client/server interoperability. The 30-test listener module contains EDNS-adjacent cases beyond WIRE-002. EDE 27 is the one option with typed production behavior and has authenticated/unauthenticated path tests; no complete RFC 8914 EDE option matrix, independent interoperability, randomized malformed-option corpus, or per-server-mode full wire matrix is established. WIRE-002 remains PARTIAL/OPEN. Queries that the single-question fast parser declines now get BADVERS for an unsupported EDNS version and an OPT echoing DO whenever the query carried a valid OPT, including on FORMERR (WIRE-A-12).'''
+
+[[requirement]]
+id = "WIRE-003"
+state = "implemented-unverified"
+gaps = '''
+WIRE-003 needs an approved transport/role capability matrix and candidate-bound tests for every supported transport and operating mode. DoH and DoQ are absent in this source snapshot; DoT has only historical interop evidence. WIRE-003 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "WIRE-004"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "WIRE-005"
+state = "implemented-unverified"
+gaps = '''
+there is no candidate-bound contract test for capability discovery or parity across server modes and management surfaces. WIRE-005 is allocated as a known gap and remains Partial/Open; absence of the endpoint prevents claiming parity.'''
+
+[[requirement]]
+id = "RR-001"
+state = "implemented-unverified"
+gaps = '''
+the checker is not wired into an enforced CI/release workflow in this repository snapshot, and the simulated registry change does not verify review/approval of refreshed IANA content. RR-001 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "RR-002"
+state = "implemented-unverified"
+tests = [
+  "protocol::message::tests::rfc1035_well_known_rdata_names_are_decompressed_on_receive",
+  "protocol::message::tests::received_minfo_keeps_its_names_when_re_encoded_under_another_question",
+  "protocol::message::tests::decompressed_rdata_names_must_start_and_end_inside_their_rdata",
+  "protocol::rdata::tests::caa_wire_decoder_rejects_invalid_tags_and_keeps_the_case_of_valid_tags",
+  "dnssec::rrsig::tests::signed_caa_with_an_uppercase_tag_verifies_after_wire_decoding",
+  "protocol::rdata::tests::generic_rdata_of_a_known_type_decodes_to_its_typed_variant",
+  "auth::zone_parser::tests::known_types_in_generic_form_are_served_with_their_type_semantics",
+  "listener::ra_header_tests::known_types_loaded_in_generic_form_are_chased_and_get_additional_data",
+  "auth::zone_parser::presentation_tests::every_typed_sample_formats_to_presentation_that_parses_back_to_it",
+]
+gaps = '''
+The audit counter-examples to lossless handling are fixed on the wire and master-file paths: received names inside MD, MF, MB, MG, MR, MINFO, RP, SIG, PX and NAPTR RDATA are decompressed (WIRE-A-4), a received CAA tag keeps its case so its RRSIG verifies (WIRE-A-6), and RFC 3597 generic RDATA of a known type is loaded as that type (WIRE-A-1, WIRE-A-5). Still open: CAA tags given through the master-file parser or the API are stored in lowercase; presentation edge cases WIRE-A-13 to WIRE-A-15 (short decimal escapes, root origin and escaped trailing dots, CLASS#### syntax); no per-type proof through persistence, CLI, MCP and UI.'''
+
+[[requirement]]
+id = "RR-003"
+state = "implemented-unverified"
+tests = [
+  "auth::zone_parser::tests::soa_in_generic_form_loads_as_the_zone_soa_instead_of_panicking",
+  "auth::zone_parser::tests::every_record_type_in_generic_form_goes_through_the_zone_file_parser_without_panicking",
+  "api::validation::tests::api_stores_a_known_type_given_in_generic_form_in_its_own_presentation_form",
+  "api::validation::tests::every_record_type_in_generic_form_goes_through_the_api_without_panicking",
+]
+gaps = '''
+Generic RDATA must be exactly the uncompressed wire form of its type; `SOA \# ...` no longer panics the zone loader. The API converts generic input of a known type to that type's presentation form before validation and storage. The sweeps cover type codes 0 to 300 with fixed and pseudo-random payloads through the zone-file parser and the API; there is no import/export round-trip test per type yet.'''
+
+[[requirement]]
+id = "RR-004"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-005"
+state = "implemented-unverified"
+gaps = '''
+positive cross-surface/wire coverage and localized UI help do not establish per-type malformed-input, range, canonicalization, and presentation round-trip boundaries for every structured codec; RR-005 and P0-A remain Partial/Open.'''
+
+[[requirement]]
+id = "RR-006"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-007"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-008"
+state = "implemented-unverified"
+tests = [
+  "auth::zone_parser::tests::rfc2181_zone_load_enforces_apex_ns_and_cname_exclusivity",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+  { suite = "parity", pass = "PASS RFC 4035 CNAME exception permits and serves RRSIG/NSEC while rejecting ordinary co-located data" },
+]
+gaps = '''
+The management API rejects a CNAME beside ordinary data and admits RRSIG and NSEC beside it (parity harness). Since issue #36 the zone-file and PostgreSQL loaders also refuse a CNAME beside data other than RRSIG and NSEC, a second CNAME at one owner and a CNAME at the apex, and accept a CNAME with its RRSIG and NSEC. Not cited here yet: API write rollback evidence for each management surface.'''
+
+[[requirement]]
+id = "RR-009"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-010"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-011"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "RR-012"
+state = "implemented-unverified"
+tests = [
+  "auth::zone_parser::presentation_tests::rfc9460_appendix_d_presentation_parses_to_the_exact_wire_octets",
+  "auth::zone_parser::presentation_tests::rfc9460_appendix_d_wire_octets_format_to_presentation_that_parses_back",
+  "auth::zone_parser::presentation_tests::rfc9460_appendix_d3_failure_cases_are_rejected",
+  "auth::zone_parser::presentation_tests::quoted_svcb_values_are_decoded_before_key_specific_parsing",
+]
+gaps = '''
+The master-file parser decodes each SvcParamValue as a character-string before splitting list values (WIRE-A-2), and the RFC 9460 Appendix D vectors parse byte-exact in both directions with the D.3 failure cases rejected. Not yet shown: the same vectors through the API, CLI, MCP and UI, and RFC 9460 updates beyond Appendix D.'''
+
+[[requirement]]
+id = "RR-013"
+state = "implemented-unverified"
+tests = [
+  "protocol::character_string::tests::a_string_of_255_octets_is_accepted_and_256_is_rejected_on_every_path",
+  "protocol::character_string::tests::canonical_form_round_trips_every_octet_and_is_idempotent",
+  "protocol::character_string::tests::shared_vectors_match_management_stored_and_canonical_readings",
+  "api::validation::tests::txt_api_rejects_text_it_cannot_store_exactly",
+  "api::validation::tests::txt_api_stores_canonical_multi_string_text_and_round_trips_its_wire",
+  "api::validation::tests::txt_zone_file_and_api_paths_produce_identical_wire_for_the_same_text",
+  "auth::database::inner::tests::postgres_txt_rows_are_served_with_their_exact_character_strings",
+  "auth::database::inner::tests::postgres_txt_rows_written_before_canonical_txt_keep_their_served_bytes",
+]
+harness = [
+  { suite = "parity", pass = "PASS TXT with two character-strings (255 + 45 octets) is stored canonically and served with the exact wire bytes from UI, REST, CLI, and MCP" },
+]
+gaps = '''
+TXT: one RFC 1035 character-string parser (src/protocol/character_string.rs) serves the API, the PostgreSQL loader and zone files; the API stores one canonical quoted form and rejects text it cannot store exactly (unquoted text with several words is ambiguous and refused), and the UI validator checks the same shared vectors (ui/src/lib/txt-presentation-vectors.json). Other typed RDATA is not reviewed here against this requirement.'''
+
+[[requirement]]
+id = "MGMT-001"
+state = "verified"
+tests = [
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "api::capabilities::tests::capabilities_report_configured_resource_limits_and_query_timeout_override",
+]
+harness = [
+  { suite = "parity", pass = "PASS authenticated REST and CLI capabilities expose the same effective transport states" },
+  { suite = "parity", pass = "PASS MCP capability contract matches authenticated REST and CLI" },
+  { suite = "parity", pass = "PASS authenticated Settings page renders live role-specific transport capabilities and limitations" },
+  { suite = "parity", pass = "PASS MGMT-002 status page shows process, database and listener readiness as separate items equal to REST GET /api/v1/health, and shows server version, API schema version, mode, capability schema version and every transport equal to REST GET /api/v1/capabilities" },
+]
+note = "Code: src/api/capabilities.rs; rdns-admin capabilities; mcp/rdns_mcp.py dns_capabilities; ui/src/pages/Status.tsx and ui/src/components/CapabilitiesTable.tsx (also used by Settings). Non-cargo evidence: ui/src/pages/Status.test.tsx."
+gaps = '''
+Verified as written: cargo tests cover the capability contract; on one server the parity harness checks that CLI and MCP return the REST capabilities and that the UI status page shows server version, API schema version, mode, capability schema version and every transport equal to REST.'''
+
+[[requirement]]
+id = "MGMT-002"
+state = "verified"
+tests = [
+  "api::health::tests::database_outage_is_reported_separately_from_process_readiness_without_secrets",
+  "api::health::tests::health_payload_degrades_when_listeners_are_unavailable",
+  "api::health::tests::health_payload_surfaces_rpz_reload_failure_without_dropping_lkg_readiness",
+  "runtime::tests::component_health_reports_unavailable_when_any_listener_is_not_ready",
+  "runtime::tests::supervisor_fails_fast_marks_listener_failed_and_drains_peers",
+]
+harness = [
+  { suite = "parity", pass = "PASS MGMT-002 status page shows process, database and listener readiness as separate items equal to REST GET /api/v1/health, and shows server version, API schema version, mode, capability schema version and every transport equal to REST GET /api/v1/capabilities" },
+  { suite = "parity", pass = "PASS MGMT-002 REST, CLI and MCP health endpoints return identical process, database, listener, RPZ and warning state" },
+  { suite = "parity", pass = "PASS SEC-001 with PostgreSQL stopped, REST GET /api/v1/health answers 503 with process \"ok\" and database \"unavailable\", and the status page shows process Ready and database Unavailable as separate items, the HTTP 503 degraded notice, and the warnings" },
+]
+note = "Code: src/runtime.rs; src/api/health.rs; src/bin/rdns_admin.rs; mcp/rdns_mcp.py; ui/src/lib/api.ts; ui/src/pages/Status.tsx. Non-cargo evidence: ui/src/pages/Status.test.tsx."
+gaps = '''
+Verified as written: GET /api/v1/health reports authenticated process, database, listener, zone_sync and RPZ readiness plus warnings, verified field-by-field across REST, rdns-admin CLI, MCP dns_api_health and the UI Status page.'''
+
+[[requirement]]
+id = "MGMT-003"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-004"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-005"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS REST zone create defaults to an inactive draft and refuses an active create without writing; read/update/delete is independently verified on the same fixture name" },
+  { suite = "parity", pass = "PASS CLI zone create leaves an inactive draft; CLI delete is verified through REST on the same fixture name" },
+  { suite = "parity", pass = "PASS MCP zone create leaves an inactive draft; MCP read/update/delete is verified through REST on the same fixture name" },
+  { suite = "parity", pass = "PASS UI-011 UI creates an inactive draft, guides the apex NS, shows the exact refused activation reason, and shows serving state and committed serial read back after each step" },
+  { suite = "parity", pass = "PASS zone activation requires apex NS and valid SRV targets; synthesized SOA/NS serve only while active; last NS is protected; deactivation preserves records" },
+]
+note = "Code: src/api/zones.rs create_zone (inactive draft; active:true on create is a 409); src/bin/rdns_admin.rs zones create; mcp/rdns_mcp.py dns_create_zone; UI flow under UI-011."
+gaps = '''
+Verified as written: on one server, REST create without `active` returns an inactive draft and an active create is refused without writing; rdns-admin and MCP create leave an inactive draft read back through REST; the UI create-draft and apex-NS flow is covered by UI-011; activation requires an apex NS.'''
+
+[[requirement]]
+id = "MGMT-006"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-007"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-008"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-009"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-010"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-011"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-012"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-013"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-014"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-015"
+state = "planned"
+note = "No REST route, CLI command, or MCP tool exists."
+
+[[requirement]]
+id = "MGMT-016"
+state = "implemented-unverified"
+
+[[requirement]]
+id = "MGMT-017"
+state = "implemented-unverified"
+note = "Implemented as GET /api/v1/runtime/stats (CLI stats, MCP dns_runtime_stats); the catalogued /api/v1/stats path and per-zone statistics do not exist."
+
+[[requirement]]
+id = "MGMT-018"
+state = "planned"
+note = "No REST route, CLI command, or MCP tool exists."
+
+[[requirement]]
+id = "MGMT-019"
+state = "verified"
+tests = [
+  "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
+  "api::audit::tests::audit_filters_reject_unknown_query_fields_and_overlong_values",
+  "audit_cli_tests::audit_list_parses_filters_and_enforces_cursor_all_exclusivity",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
+  { suite = "parity", pass = "PASS MGMT-019 REST, CLI, MCP and UI Audit log return identical append-only audit events for zone mutations" },
+]
+note = "Code: migrations/20261214000100_audit_events.sql; src/api/audit.rs; src/bin/rdns_admin.rs (audit list); mcp/rdns_mcp.py (dns_list_audit_events); ui/src/pages/Audit.tsx. Non-cargo evidence: ui/src/pages/Audit.test.tsx; mcp/test_rdns_mcp.py."
+gaps = '''
+Verified as written: REST GET /api/v1/audit, rdns-admin audit list, MCP dns_list_audit_events, and the Web UI Audit log page all return identical paginated append-only audit events with zone, actor and action filters.'''
+
+[[requirement]]
+id = "MGMT-020"
+state = "planned"
+note = "No REST route, CLI command, or MCP tool exists."
+
+[[requirement]]
+id = "DIAG-001"
+state = "planned"
+note = "No REST route, CLI command, or MCP tool exists."
+
+[[requirement]]
+id = "MGMT-021"
+state = "implemented-unverified"
+note = "Code: spec/openapi/api-v1.openapi.json. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
+gaps = '''
+spec/openapi/api-v1.openapi.json covers all 11 implemented /api/v1 paths (17 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018, MGMT-020) are not yet implemented.'''
+
+[[requirement]]
+id = "MGMT-022"
+state = "implemented-unverified"
+note = "Code: tests/parity/run.sh:25; ui/tests/management-parity.mjs:956. Non-cargo evidence: ui/tests/management-parity.mjs; tests/parity/import.mjs; tests/parity/run.sh."
+gaps = '''
+ui/tests/management-parity.mjs sends selected operations through REST, CLI, MCP and UI (911-1076, 1618-1711) and compares chosen fields one by one; no shared fixture runner executes every operation on all four surfaces and diffs normalized responses plus final PostgreSQL/catalog state. Import parity (tests/parity/import.mjs:69-70) covers REST, CLI and MCP but not the UI. The harness needs Docker and no CI runs it.'''
+
+[[requirement]]
+id = "MGMT-023"
+state = "implemented-unverified"
+tests = ["api::models::tests::write_bodies_reject_unknown_fields_instead_of_dropping_them"]
+harness = [
+  { suite = "api", pass = "PASS cargo-test unknown_fields_are_rejected_and_nothing_is_written" },
+  { suite = "api", pass = "PASS cargo-test list_filters_match_the_documented_semantics" },
+  { suite = "api", pass = "PASS cargo-test rdns_admin_pages_and_filters_like_the_api" },
+  { suite = "api", pass = "PASS cargo-test list_order_is_bytewise_whatever_the_database_collation" },
+  { suite = "parity", pass = "PASS MGMT-023 for record filter combinations of a mixed-case search, type and status, and for zone search and status, the UI sends exactly the API parameters, sends the filters again with every cursor, keeps them in the URL across a reload, and shows exactly the rows REST returns for them in the same order; a search the API rejects is shown next to the search box with the API message" },
+]
+note = "Code: src/api/pagination.rs (list filters), src/api/records.rs and src/api/zones.rs (bytewise order), src/bin/rdns_admin.rs (list flags), mcp/rdns_mcp.py list_query, ui/src/hooks/useServerList.ts, ui/src/hooks/useListFilters.ts, ui/src/lib/listQuery.ts, ui/src/lib/demoData.ts. Non-cargo evidence: ui/src/pages/ServerTables.test.tsx, ui/src/lib/demoData.test.ts."
+gaps = '''
+Done: write bodies reject unknown fields; pagination, filters and sorting (a fixed set of keys, both directions, cursor bound to the sort) have one server-side definition (order bytewise whatever the database collation) used by REST, rdns-admin, MCP and the UI, which no longer sorts or filters client-side and sends exactly the API parameters (checked in a browser against REST). TXT validation is identical in the API and the UI form: both check the shared vectors in ui/src/lib/txt-presentation-vectors.json. Every MCP tool validates its arguments against its declared input schema before calling the API (unknown, missing, wrong-type, out-of-range and non-enum arguments rejected with no request sent; mcp/test_rdns_mcp.py McpSchemaEnforcementTests, run in CI and by the parity runner). Still missing: no check compares MCP list filtering with REST on the same server (the MCP list filters are tested against a stub only).'''
+
+[[requirement]]
+id = "MGMT-024"
+state = "verified"
+tests = [
+  "api::etag::tests::precondition_requires_the_exact_strong_zone_etag",
+  "tests::existing_zone_writes_share_the_zone_revision_endpoint",
+  "a_write_whose_response_is_lost_is_sent_exactly_once",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test stale_or_missing_preconditions_change_nothing" },
+  { suite = "api", pass = "PASS cargo-test a_no_op_update_keeps_revision_and_serial" },
+  { suite = "api", pass = "PASS cargo-test an_exhausted_zone_revision_fails_closed_instead_of_wrapping" },
+  { suite = "api", pass = "PASS cargo-test replaying_a_successful_write_never_applies_it_twice" },
+  { suite = "api", pass = "PASS cargo-test failed_or_stale_imports_change_neither_serial_revision_nor_records" },
+]
+note = "Code: src/api/etag.rs:11; src/api/records.rs:501; src/api/zones.rs:229; ui/src/lib/queryClient.ts. Retry policy (docs/api.md, Retries): reads and import previews may be retried; no surface retries a write, and every write is conditional, so a replay returns 412, 409 or 404 and changes nothing. Tests: over HTTP against PostgreSQL, stale or missing preconditions, no-ops, revision exhaustion and a failed import change nothing; replaying each write route (zone create, update, delete; record create, update, delete; import create and replace) after it succeeded is rejected with data, revision and serial unchanged, and each write, the zone, the record collection and a record read expose the same new ETag; rdns-admin sends each write once when the response is lost, and pins the ETag read before prompting on delete (tested by T3 and T4 in tests/admin_delete_confirmation.rs). Evidence run by CI but not by the gate: ui/src/lib/queryClient.test.ts (UI writes are not retried, reads retry once) and mcp/test_rdns_mcp_retry.py (each MCP write tool sends once when the response is lost). The UI pins each write to the ETag of the version its dialog or confirmation showed and never adds an If-Match of its own (ui/src/lib/api.ts ifMatch; ui/src/pages/ZoneDetail.tsx; ui/src/pages/Zones.tsx), run by CI against ui/src/test/contractServer.ts, a stand-in API that answers 428 without If-Match and 412 on any other ETag: ui/src/lib/api.test.ts ('never adds an If-Match the caller did not pass, even after reads of the same zone returned its ETag (UI-A-1)'); ui/src/pages/ZoneDetail.dialogs.test.tsx ('an SOA edit is pinned to the version its dialog shows, even after a record read returned a newer zone ETag (UI-A-1)', 'a record edit is pinned to the version its dialog shows, even after a read of the zone returned a newer ETag (UI-A-1)', 'a record delete is pinned to the record as its confirmation shows it; after a 412 it names the record as it is now, pinned to that version', 'activation is pinned to the zone the page shows, even after a read returned a newer ETag; after a 412 the next click is pinned to the zone read again', 'a deactivation refused with 412 keeps its confirmation, pinned to the zone as read again, and sends nothing more until confirmed', 'answers a 428 like a 412: the conflict view with the current version, and no write until the operator applies', 'answers a 428 on the SOA dialog with the conflict view, never with a silent re-send'); ui/src/pages/Zones.test.tsx ('is pinned to the zone the list showed, even after a read of that zone returned a newer ETag; after a 412 the confirmation is pinned to the zone as read again (UI-A-1)'); ui/src/App.test.tsx ('after signing in again, a re-submit over a change another writer made while the session was expired shows the conflict view and never overwrites that change (UI-A-2)'). Other non-cargo evidence: ui/tests/management-parity.mjs; tests/parity/import.mjs."
+gaps = '''
+Verified as written. Each retry test was break-tested: a UI mutation retry of 2, a retry loop in the MCP api() helper, a retry on the rdns-admin write path, and a missing If-Match check on record update each fail their test. The UI write pinning (issue #86) was break-tested too: putting back the module-level "last seen zone ETag" fallback, or dropping the pin of the SOA save, the record save, the record delete, the zone delete or the activation and deactivation, or answering a 428 as before, each fail at least one of the UI tests above; the stand-in API without its 428 and 412 checks fails 13 UI tests. Idempotency keys are not implemented; MGMT-029 tracks them for when a surface needs automatic write retries.'''
+
+[[requirement]]
+id = "MGMT-025"
+state = "verified"
+tests = [
+  "api::error::tests::codes_are_unique_lower_snake_case",
+  "api::error::tests::database_unavailable_has_retry_after_header",
+  "api::error::tests::the_documented_code_table_is_exactly_the_error_code_set",
+  "api::error::tests::includes_field_and_params_for_input_validation_errors",
+  "api::error::tests::an_import_record_error_keeps_its_code_and_names_the_record",
+  "api::error_contract_tests::a_database_failure_is_internal_without_database_details",
+  "api::error_contract_tests::an_overloaded_api_answers_with_a_code_and_the_request_id",
+  "api::error_contract_tests::json_body_rejections_are_json_errors_naming_the_field",
+  "api::error_contract_tests::path_and_query_rejections_are_json_errors_naming_the_parameter",
+  "api::error_contract_tests::the_request_id_round_trips_and_an_unsafe_one_is_replaced",
+  "api::error_contract_tests::unauthorized_is_one_body_with_a_code_and_request_id",
+  "api::error_contract_tests::unknown_routes_and_methods_are_json_errors",
+  "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
+  "api::error_contract_tests::zone_validation_errors_carry_a_code_per_kind",
+  "api::extract::tests::an_unsafe_field_name_is_not_echoed",
+  "api::records::tests::t3_zone_record_limit_check",
+  "api::request_id::tests::accepts_only_short_header_safe_client_ids",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test every_error_category_carries_a_stable_code_field_and_request_id" },
+  { suite = "api", pass = "PASS cargo-test the_request_id_round_trips_over_http_and_an_unsafe_one_is_replaced" },
+  { suite = "api", pass = "PASS cargo-test rdns_admin_prints_the_server_code_and_request_id" },
+  { suite = "api", pass = "PASS cargo-test a_database_failure_is_reported_without_database_details" },
+  { suite = "parity", pass = "PASS MGMT-025 REST, rdns-admin and MCP report the same out-of-zone record with code name_outside_zone, field name and the request ID the server assigned (body and X-Request-Id agree); an injected database failure is code internal with no database text" },
+  { suite = "parity", pass = "PASS UI-005 MGMT-025 in the Italian UI a refused activation reads in Italian by its code zone_requires_apex_ns, with the request ID of the UI request that the server returned in X-Request-Id and in the body; the English UI shows the same refusal in English with its own request ID" },
+]
+note = "Code: src/api/error.rs (ErrorCode, ErrorBody), src/api/request_id.rs, src/api/extract.rs, src/api.rs (router order: request ID outermost, then in-flight limit, auth, routes); docs/api.md Errors section and code table; rdns-admin, mcp/rdns_mcp.py and the UI show code and request ID."
+gaps = '''
+Verified as written: every API error, including framework rejections (JSON body, path, query), unknown routes and methods, 401, 413 and the 503 overload, carries a stable code from one enum documented in one table (a test keeps the table and the enum identical), the field or parameter when one applies, server values in params, a human message, and the request ID that X-Request-Id also returns. Internal and database failures expose no SQL, database text, connection string or credentials, in the body or the log (HTTP test reads the server log). A client X-Request-Id is reused only when it is 1 to 64 safe characters. Step 3 added stable codes rrset_limit_exceeded (409), zone_record_limit_exceeded (409), and database_unavailable (503 with Retry-After: 1).'''
+
+[[requirement]]
+id = "MGMT-026"
+state = "implemented-unverified"
+tests = [
+  "api::capabilities::tests::capabilities_report_configured_resource_limits_and_query_timeout_override",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl",
+]
+note = "Code: src/api/capabilities.rs:76; Settings in ui/src/pages/Settings.tsx. Non-cargo evidence: ui/src/pages/Settings.test.tsx; mcp/test_rdns_mcp.py; ui/tests/management-parity.mjs."
+gaps = '''
+The payload (src/api/capabilities.rs:76-122) reports server and schema versions, mode and per-transport state and limits, but no feature-level state (DNSSEC, RPZ, DNS64, import/export, jobs) as enabled, partial or unsupported. Cross-surface equality (ui/tests/management-parity.mjs:743-745, 926-928, 1052-1069) runs only in the Docker harness, and no test asserts the payload contains no secrets.'''
+
+[[requirement]]
+id = "MGMT-027"
+state = "planned"
+gaps = '''
+No job model, route, table, CLI/MCP command or UI view exists; src/api.rs:63-99 registers only synchronous routes, and imports run synchronously in one request transaction (src/api/imports.rs:168-259).'''
+
+[[requirement]]
+id = "MGMT-028"
+state = "planned"
+gaps = '''
+No settings API or schema declares type, units, range, default, effective value and source, mutability and reload behavior. Configuration comes only from the TOML file with serde defaults (src/config.rs) plus environment variables for the API token and database URL (src/config.rs:75, 535); there is no precedence model, and the UI Settings page holds browser-local preferences and a read-only capabilities table.'''
+
+[[requirement]]
+id = "MGMT-029"
+state = "planned"
+gaps = '''
+No Idempotency-Key support: the API ignores the header and stores no request fingerprints or responses. Not needed while every write is conditional and no surface retries writes (MGMT-024): a replay after a lost response is rejected and the client reads the zone again. Needed before an unattended client or an agent adapter retries writes on its own, because only a stored response lets a retry learn that its own earlier attempt was applied.'''
+
+[[requirement]]
+id = "DIAG-002"
+state = "planned"
+gaps = '''
+No query-diagnostics endpoint (src/api.rs:63-99), rdns-admin subcommand, MCP tool or UI page exists; the local control socket (src/control/handler.rs:154-180) offers only stats, flush, RPZ and version commands.'''
+
+[[requirement]]
+id = "OPS-006"
+state = "implemented-unverified"
+note = "Code: tests/parity/backup-restore.mjs:197; mcp/rdns_mcp.py:28. Non-cargo evidence: tests/parity/backup-restore.mjs; tests/parity/run.sh."
+gaps = '''
+tests/parity/backup-restore.mjs:197-231 takes a pg_dump custom-format backup, restores it with pg_restore into a fresh postgres:17 container and checks rows and DNS answers; it runs from tests/parity/run.sh:92 and needs Docker. No automated test checks that API, MCP (mcp/rdns_mcp.py:28-43) or UI responses never return database credentials or dumps; the exclusion holds only because no such endpoint exists.'''
+
+[[requirement]]
+id = "API-001"
+state = "implemented-unverified"
+note = "Code: spec/openapi/api-v1.openapi.json; .github/workflows/ci.yml. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
+gaps = '''
+spec/openapi/api-v1.openapi.json documents all 11 implemented /api/v1 paths and 17 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
+
+[[requirement]]
+id = "API-002"
+state = "verified"
+tests = [
+  "api::records::tests::every_record_order_ends_with_the_unique_record_id_in_one_direction_and_bytewise",
+  "api::zones::tests::every_zone_order_is_total_one_directional_and_bytewise",
+  "api::pagination::tests::sort_values_are_the_documented_keys_with_an_optional_minus",
+  "api::pagination::tests::version_one_cursors_are_rejected",
+  "api::pagination::tests::page_size_defaults_and_rejects_values_outside_one_to_the_maximum",
+  "api::pagination::tests::cursors_round_trip_and_are_bound_to_their_collection",
+  "api::pagination::tests::malformed_or_oversized_cursors_are_rejected",
+  "api::pagination::tests::record_cursors_stay_small_and_the_rdata_carrying_shape_is_rejected",
+  "api::pagination::tests::filters_are_canonical_and_bounded",
+  "list_all_starts_again_when_the_zone_changes_between_pages",
+  "list_all_gives_up_after_three_attempts",
+  "list_flags_are_bounded_and_cursor_excludes_all",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test record_and_zone_collections_page_in_a_stable_total_order_with_bounded_size" },
+  { suite = "api", pass = "PASS cargo-test a_record_listing_that_spans_a_write_fails_instead_of_mixing_revisions" },
+  { suite = "api", pass = "PASS cargo-test cursors_are_bound_to_their_collection_zone_and_filters" },
+  { suite = "api", pass = "PASS cargo-test rdns_admin_pages_and_filters_like_the_api" },
+  { suite = "api", pass = "PASS cargo-test list_order_is_bytewise_whatever_the_database_collation" },
+  { suite = "api", pass = "PASS cargo-test every_record_sort_lists_the_documented_bytewise_order_and_pages_without_repeats_or_gaps" },
+  { suite = "api", pass = "PASS cargo-test every_zone_sort_lists_the_documented_bytewise_order_and_pages_without_repeats_or_gaps" },
+  { suite = "api", pass = "PASS cargo-test a_cursor_is_bound_to_its_sort_and_an_unknown_sort_is_rejected" },
+  { suite = "api", pass = "PASS cargo-test a_record_with_large_rdata_at_a_page_boundary_does_not_stall_any_sort" },
+]
+note = "Code: src/api/pagination.rs; LIST_ZONES_SQL in src/api/zones.rs and LIST_RECORDS_SQL in src/api/records.rs (keyset on the total order, limit + 1 lookahead). Contract in docs/api.md, Pagination. The two collection routes return {items, next_cursor}: zones by name, records by (name, type, rdata, id); limit 1-1000, default 100; the cursor is opaque, bound to route, zone and filters, and a record cursor to the zone revision (412 when it changed). Tests over HTTP against PostgreSQL: 250 records paged by 7 equal the full listing in order; the default page is 100; no empty trailing page; out-of-range or unknown parameters return 400; a write between pages returns 412; cursors reused on another zone, collection or filter set return 400; rdns-admin --all equals the API listing. Evidence run by CI but not by the gate: ui/src/lib/listAll.test.ts (the UI follows next_cursor with limit 1000 and restarts on 412) and mcp/test_rdns_mcp.py (MCP list tools forward page and filter parameters and reject unknown ones)."
+gaps = '''
+Verified as written. Issue #52 (reopened by the November 2026 audit) is fixed: a record cursor carried the full stored RDATA and decoding rejects cursors over 4096 characters, so a listing stalled at a record with about 2.8 KB or more of RDATA. A record cursor now carries the zone revision and the last record's id; the listing reads that record's sort key by id under the same zone lock and revision, and a cursor naming a record not in the zone, or of the former shape, fails with invalid_cursor. Tested over HTTP with a record of about 3.1 KB and three of about 60 KB TXT RDATA, an active and an inactive copy among them, paged by 1 and 2 in all eight sorts (every cursor at most 1024 characters), and by a unit bound on the largest cursor the API can issue. With the cursor code of the audited version the HTTP test fails with 400 invalid_cursor after the first record. Break-tested with eight mutations of the server (>= instead of > in either keyset, no lookahead row, no revision check, no filter binding, q without class, no maximum page size, unknown parameters accepted): each fails at least one test. The CLI and UI restart paths were break-tested too.'''
+
+[[requirement]]
+id = "API-003"
+state = "implemented-unverified"
+tests = [
+  "api::etag::tests::precondition_requires_the_exact_strong_zone_etag",
+  "api::imports::tests::preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial",
+  "tests::zone_import_cli_separates_preview_from_reviewed_apply",
+  "t1_zone_delete_requires_exact_confirmation",
+  "t2_record_delete_requires_exact_confirmation",
+  "t3_cli_zone_delete_race_pins_read_etag_and_fails_on_stale_revision",
+  "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
+  "t4_cli_delete_with_yes_and_explicit_if_match",
+  "api::zones::tests::t7_zone_delete_confirmation_canonicalization",
+]
+note = "Code: src/api/etag.rs:11; src/api/imports.rs:182; src/api/imports.rs:261; src/api/zones.rs; src/api/records.rs; src/bin/rdns_admin.rs. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; ui/src/pages/Import.test.tsx; tests/parity/import.mjs; ui/src/test/deleteConfirmation.test.ts."
+gaps = '''
+Exact-target confirmation on single-target deletes is implemented: REST DELETE of zones and records requires ?confirm=<target> (428 confirmation_required on missing/empty, 400 confirmation_mismatch on mismatch; zone names canonicalized), verified by T1, T2, T7; CLI pins the ETag it showed, verified by T3 and T4; MCP forwards server-verified confirmation, verified by T5; and UI sends confirm query parameters verified by T6 against contractServer. Still missing: the bulk preview identifier (the import plan hash in src/api/imports.rs is a deterministic content hash bound to mode, document and revision rather than a server-issued stored identifier with expiry; reuse is rejected only because the revision changes). Verified remains false until bulk preview identifier is addressed.'''
+
+[[requirement]]
+id = "CLI-001"
+state = "implemented-unverified"
+tests = [
+  "tests::requests_to_an_unresponsive_api_fail_after_the_timeout",
+  "tests::timeout_flag_defaults_to_thirty_seconds_and_rejects_zero",
+  "t3_cli_zone_delete_race_pins_read_etag_and_fails_on_stale_revision",
+  "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
+  "t4_cli_delete_with_yes_and_explicit_if_match",
+]
+note = "Code: src/bin/rdns_admin.rs:220; src/bin/rdns_admin.rs:351. Delete confirmation and ETag pinning: tests/admin_delete_confirmation.rs. Non-cargo evidence: ui/tests/management-parity.mjs."
+gaps = '''
+The token comes only from RDNS_API_TOKEN (src/bin/rdns_admin.rs), untested by cargo. Requests now fail after --timeout seconds (default 30). Delete commands read the target and pin the ETag shown before operator prompt, verified by T3 and T4. Still missing: a human-readable output mode (output is always JSON), distinct exit codes (every failure exits 1), and a retry policy.'''
+
+[[requirement]]
+id = "MCP-001"
+state = "implemented-unverified"
+note = "Code: mcp/rdns_mcp.py:176; mcp/rdns_mcp.py:55. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; mcp/test_rdns_mcp_live.py."
+gaps = '''
+Line-delimited stdio JSON-RPC, protocol version negotiation (mcp/rdns_mcp.py:197-200), a 20 s HTTP timeout (mcp/rdns_mcp.py:66) and stderr-only diagnostics exist and are tested. Tool input schemas are hand-written rather than derived from the API schemas; schemas are enforced at call time by validate_arguments (mcp/test_rdns_mcp.py McpSchemaEnforcementTests); destructive delete operations (dns_delete_zone, dns_delete_record) forward confirmation to the server which verifies them (mcp/test_rdns_mcp.py T5); results are JSON text only with no structuredContent, and tools carry no readOnly/destructive annotations.'''
+
+[[requirement]]
+id = "MCP-002"
+state = "implemented-unverified"
+note = "Code: mcp/rdns_mcp.py:14; mcp/rdns_mcp.py:55. Non-cargo evidence: mcp/test_rdns_mcp_http.py."
+gaps = '''
+The adapter is stdlib-only, reads RDNS_API_URL and RDNS_API_TOKEN and talks only to the REST API (mcp/rdns_mcp.py:14-15, 55-66); it has no PostgreSQL driver and no database credential input. No test asserts that tool schemas never request database credentials or that no database connection is opened.'''
+
+[[requirement]]
+id = "IO-001"
+state = "implemented-unverified"
+note = "Code: src/api/imports.rs:290; src/api/imports.rs:20; spec/openapi/mgmt-013-014-import.openapi.json:57. Non-cargo evidence: tests/parity/import.mjs."
+gaps = '''
+The canonical JSON v1 profile is published in spec/openapi/mgmt-013-014-import.openapi.json (additionalProperties false, maxItems 10000, 1 MiB body) and enforced by deny_unknown_fields and prepare_document (src/api/imports.rs:32-71, 290-368). No test sends unknown fields, a wrong format or version, a malformed record or more than 10,000 records and checks the 4xx with nothing applied. Semantic errors name only the record index, not a source location. No BIND master-file import profile or disposition table ($ORIGIN, $TTL, $INCLUDE, $GENERATE, RFC 3597) is published; BIND import is declared unsupported.'''
+
+[[requirement]]
+id = "IO-002"
+state = "implemented-unverified"
+tests = [
+  "api::imports::tests::preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial",
+  "api::imports::tests::semantic_rdata_is_used_for_deterministic_diff_keys",
+  "api::imports::tests::the_diff_matches_records_per_identity_and_state",
+  "api::imports::tests::a_replace_preview_counts_both_copies_of_a_record",
+  "api::imports::tests::a_document_may_hold_both_states_of_a_record_but_not_one_state_twice",
+]
+note = "Code: src/api/imports.rs:150; src/api/imports.rs:463. Non-cargo evidence: tests/parity/import.mjs; ui/src/pages/Import.test.tsx."
+gaps = '''
+Preview runs in a REPEATABLE READ, READ ONLY transaction (src/api/imports.rs:156-162) and returns sorted creates, updates, deletes, conflicts and warnings plus a plan hash (src/api/imports.rs:463-630). The plan does not depend on the document's record order (records are sorted by identity and state; unit test a_document_may_hold_both_states_of_a_record_but_not_one_state_twice compares plan hashes), and an active and an inactive copy of one record are counted as two (issue #53). There is no unsupported-data category (unsupported records reject the whole document in prepare_document), and no test runs the same preview twice to show byte-identical output.'''
+
+[[requirement]]
+id = "IO-003"
+state = "verified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_replace_import_advances_serial_and_revision_exactly_once_for_many_records" },
+  { suite = "api", pass = "PASS cargo-test failed_or_stale_imports_change_neither_serial_revision_nor_records" },
+  { suite = "api", pass = "PASS cargo-test create_and_replace_are_separate_explicit_modes" },
+  { suite = "api", pass = "PASS cargo-test an_active_and_an_inactive_copy_of_a_record_round_trip_and_replace_removes_both" },
+]
+note = "Code: src/api/imports.rs:168 (apply in one transaction with SELECT ... FOR UPDATE, one next_serial and one checked revision increment per apply, no-op rollback). Tests over HTTP against PostgreSQL: a 300-record replace advances serial and revision by exactly one and a repeated import is a no-op; missing or wrong X-Import-Plan, missing If-Match, a preview made stale by a concurrent change and a database failure injected after the deletes and most inserts leave serial, revision and records unchanged; mode is required, create needs If-None-Match:* and fails on an existing zone, replace fails on a missing one. Non-cargo evidence: tests/parity/import.mjs; ui/src/pages/Import.test.tsx."
+gaps = '''
+Verified as written. Issue #53 (reopened by the November 2026 audit) is fixed: the record API allows an active and an inactive copy of one record, while import identity ignored the active flag, so an export holding the pair was rejected on re-import and a replace left one of the pair undeleted and uncounted. Import identity is now owner, type, class, canonical RDATA and active state; the preview and the apply share one diff (diff_records) that matches stored rows per identity and state, turns a leftover pair of opposite states into one update and deletes every other stored row. Tested over HTTP against PostgreSQL: the export of a zone holding both copies previews zero changes, applies as a no-op and exports the same records; a document with only the inactive copy updates it and deletes the active one; a document without the record deletes both rows; preview counts equal applied counts. Unit tests cover the diff, including two stored rows of one identity and state. Each test was break-tested: a per-record serial, a double revision increment, no plan-hash check, no no-op rollback, a commit between deletes and inserts, and a skipped precondition each fail at least one of them. An import document carries one zone, so "per changed zone" is one transaction per apply. The large-import case runs at 300 records; the serial and revision code path does not depend on the record count (limit MAX_IMPORT_RECORDS = 10000).'''
+
+[[requirement]]
+id = "IO-004"
+state = "implemented-unverified"
+tests = [
+  "api::validation::tests::canonical_rdata_wire_bytes_normalize_dns_names",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test an_active_and_an_inactive_copy_of_a_record_round_trip_and_replace_removes_both" },
+]
+note = "Code: src/api/zones.rs:48; src/api/imports.rs:590; src/api/imports.rs:673. Non-cargo evidence: tests/parity/export.mjs; tests/parity/import.mjs."
+gaps = '''
+Export (src/api/zones.rs:48-146) and import keep zone metadata, owner, class, TTL, active and RDATA, and diff keys use canonical wire RDATA (src/api/imports.rs:673-680). The type is exported only as a mnemonic (src/api/zones.rs:125), with no numeric type field. One test runs export, import, export for a zone holding an active and an inactive copy of an A record and compares the exported records (issue #53); no test does this across record types or compares canonical wire RDATA, and export.mjs and import.mjs test each direction separately.'''
+
+[[requirement]]
+id = "IO-005"
+state = "implemented-unverified"
+note = "Code: tests/parity/backup-restore.mjs:197; tests/parity/backup-restore.mjs:229. Non-cargo evidence: tests/parity/backup-restore.mjs."
+gaps = '''
+Backup and restore exist only as a test procedure (tests/parity/backup-restore.mjs:197-240: pg_dump custom format, SHA-256 file, assertion that the API token and DB password are absent, checked pg_restore into an empty PostgreSQL). No backup or restore tool ships in deploy/, scripts/ or the binaries, and the PostgreSQL consistency boundary is stated only in documentation.'''
+
+[[requirement]]
+id = "IO-006"
+state = "planned"
+gaps = '''
+ImportPlanCore (src/api/imports.rs:94-108) has no field reporting formatting or comment loss, and records are re-canonicalized through validate_record (src/api/imports.rs:326-350) without a preview entry. Invalid DNS data is rejected rather than dropped; no test covers loss reporting.'''
+
+[[requirement]]
+id = "UI-001"
+state = "implemented-unverified"
+note = "Code: ui/src/pages/Login.tsx:13; ui/src/App.tsx:26; ui/src/lib/api.ts:89. Non-cargo evidence: ui/tests/management-parity.mjs."
+gaps = '''
+ui/tests/management-parity.mjs:1042-1045 signs in through the real bearer-token gate and runs zone and record CRUD against the disposable PostgreSQL stack from tests/parity/run.sh. It never signs out, so nothing checks that logout (ui/src/App.tsx:26, ui/src/lib/session.ts:8-10) clears the sessionStorage token and that later protected requests fail with 401; the ux-audit.mjs Sign out step runs against a mocked API with no assertion.'''
+
+[[requirement]]
+id = "UI-002"
+state = "implemented-unverified"
+note = "Code: ui/src/lib/client.ts:10; ui/src/components/Shell.tsx:88; ui/src/lib/demoData.ts:16. Non-cargo evidence: ui/src/lib/api.test.ts."
+gaps = '''
+Demo mode is labeled by a banner and status label (ui/src/components/Shell.tsx:12, 88), read-only through a 403 on non-GET calls (ui/src/lib/client.ts:12) and isolated by local data (ui/src/lib/demoData.ts:16). api.test.ts checks only that no fetch happens and writes get 403; nothing checks that the banner renders, and the Import page stays in the navigation in demo mode.'''
+
+[[requirement]]
+id = "UI-003"
+state = "implemented-unverified"
+note = "Code: ui/src/pages/Zones.tsx; ui/src/pages/ZoneDetail.tsx (ConflictView, readRecordConflict, readSoaConflict, openDelete); ui/src/components/ui/DialogAlert.tsx; ui/src/components/AppToaster.tsx; ui/src/hooks/useModal.ts. Non-cargo evidence: ui/src/pages/Zones.test.tsx; ui/src/pages/ZoneDetail.test.tsx; ui/src/pages/ZoneDetail.dialogs.test.tsx; ui/src/App.test.tsx; ui/src/ManagementApp.test.tsx; ui/src/pages/Analytics.test.tsx; ui/src/test/deleteConfirmation.test.ts (T6). The page tests that write run against ui/src/test/contractServer.ts, which keeps the API precondition contract (ETag on every zone-scoped response, 428 without If-Match, 412 on any other ETag, 428/400 for confirm parameter on DELETE)."
+gaps = '''
+Loading, empty and server-error/retry states exist and are tested for zones and records. Write failures stay in their dialog as an alert with the draft intact (409 tested); toasts render in a body-level region that dialogs never inert (tested). Every write carries the ETag of the version its dialog or confirmation showed, never a newer one read elsewhere (tested for the SOA save, record save, record delete, zone delete, activation and deactivation). A 412 or a 428 on a record or SOA save shows a conflict view with server values next to the draft and writes nothing until the operator chooses discard or apply; apply writes only the changed fields with the ETag of the values shown (tested: 'shows a 412 as a conflict view and sends nothing until apply; apply writes once, pinned to the version shown', 'answers a 428 like a 412: the conflict view with the current version, and no write until the operator applies', 'answers a 428 on the SOA dialog with the conflict view, never with a silent re-send'). A 412 on a record delete, a zone delete or the deactivation keeps the confirmation, naming what it acts on as read again and pinned to that version (tested). Delete operations pass confirm query parameter and verify contractServer rejection on missing or mismatching confirmation (tested by T6 in ui/src/test/deleteConfirmation.test.ts). A rejected token (401) clears the stored token; an open dialog keeps its draft, says the session expired and offers to sign in again in place, and nothing is resent until the operator submits; the first re-submit is pinned to the version the dialog showed, so a change another writer made while the session was expired brings the conflict view instead of being overwritten (tested in ui/src/App.test.tsx: 'after signing in again, a re-submit over a change another writer made while the session was expired shows the conflict view and never overwrites that change (UI-A-2)'); with no dialog open the sign-in screen says the session expired. Still missing: no partial or job state (no job API, MGMT-015/027); a 428 on a confirmation (record delete, zone delete, deactivation) and on activation, a 409 inside a confirmation, and the deleted-record recreate path are implemented but have no dedicated test; the conflict view is checked by vitest and axe against a mocked API, not in a browser against the real server.'''
+
+[[requirement]]
+id = "UI-004"
+state = "implemented-unverified"
+note = "Code: ui/src/index.css:183; ui/src/components/ThemeProvider.tsx:34; ui/src/pages/Settings.tsx:36. Non-cargo evidence: ui/src/designTokens.test.mjs; ui/src/pages/Settings.test.tsx."
+gaps = '''
+Semantic color tokens with light and dark blocks exist (ui/src/index.css:183-208, 380, 452), and the theme selector follows prefers-color-scheme in auto mode (ui/src/components/ThemeProvider.tsx:34-66). Some colors bypass tokens (bg-black/50 at ui/src/components/Shell.tsx:68, ui/src/components/ui/ConfirmDialog.tsx:38, ui/src/pages/Zones.tsx:83, ui/src/pages/ZoneDetail.tsx:192; #9ca3af at ui/src/index.css:64), spacing and typography use Tailwind defaults, and no lint or test enforces token-only styling.'''
+
+[[requirement]]
+id = "UI-005"
+state = "implemented-unverified"
+harness = [
+  { suite = "parity", pass = "PASS UI-005 MGMT-025 in the Italian UI a refused activation reads in Italian by its code zone_requires_apex_ns, with the request ID of the UI request that the server returned in X-Request-Id and in the body; the English UI shows the same refusal in English with its own request ID" },
+]
+note = "Code: ui/src/i18n/I18nProvider.tsx:7; ui/src/i18n/I18nProvider.tsx:158. Non-cargo evidence: ui/src/i18n/I18nProvider.test.tsx; ui/src/pages/Settings.test.tsx."
+gaps = '''
+English and Italian key sets are compared by a test, a scan fails on user-facing strings that bypass the dictionary in the main pages, and server errors are translated by their stable code (MGMT-025) with the request ID shown; protocol names, type mnemonics and DNS syntax stay canonical. Still not translated: health warnings sent by the server (for example the open-recursion warning) have no code, and the DNS parser detail in invalid_rdata (params.detail) stays in English by design.'''
+
+[[requirement]]
+id = "UI-006"
+state = "implemented-unverified"
+harness = [
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: command palette open with page and zone results (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: command palette with no result (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list with the sidebar collapsed to its icon rail (light and dark, en and it, 1440 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list while its first page loads, with skeleton rows (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 the command palette opens with Cmd+K or Ctrl+K, also from a text field, and from the sidebar search (the top bar search on a phone); it is a modal combobox whose arrow, Home and End keys move the selected option, whose result count is a live region, which asks the server for zones with q and limit 8 once typing pauses, opens the chosen zone on Enter and gives focus back on Escape, at 1440 and 390 px" },
+  { suite = "ux", pass = "PASS UI-006 the collapsed sidebar is a 72 px icon rail whose links and buttons keep their accessible names and have tooltips, it is remembered after a reload, and a phone is never given the rail: no toggle at 390 px and the drawer shows every label" },
+  { suite = "ux", pass = "PASS UI-006 while its first page loads the zones table shows four aria-hidden skeleton rows under aria-busy with a polite loading status, and the rows or, when the read fails, the error notice replace them" },
+  { suite = "ux", pass = "PASS UI-006 the copy buttons put the exact zone name, record name, RDATA and SOA serial on the clipboard and announce it in a polite live region" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: sign-in (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: sign-in with the session expired message (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: sign-in with a rejected token (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: read-only demo with its banner (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list with data (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list under the shell health warning banner (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: navigation drawer open (light and dark, en and it, 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list, empty (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zones list, filtered with no match (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zone detail with 150 records, every page loaded (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zone detail after a listing restart, with its notice (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: inactive zone with the activation checklist (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: create zone dialog (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: create zone dialog with a field error from the server (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: delete zone confirmation (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: new record dialog for a structured type (SRV) (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: edit record dialog for a structured type (MX) (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: edit TXT record dialog in text mode (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: edit TXT record dialog in DNS format, several strings (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: new record dialog with field errors shown (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: edit SOA dialog (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: delete record confirmation (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: deactivate zone confirmation (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: record dialog showing a 412 conflict (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: record dialog asking to sign in again (session expired) (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: zone detail with the save toast shown (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: status page with a health warning (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: status page with the database unavailable (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: settings (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: analytics (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 axe WCAG 2.2 AA zero violations: import with a preview (light and dark, en and it, 1440 and 390 px)" },
+  { suite = "ux", pass = "PASS UI-006 the skip link is the first tab stop, is visible when focused, and moves focus past the navigation and Sign out to the page content (WCAG 2.4.1, UX-22) at 1440 and 390 px" },
+  { suite = "ux", pass = "PASS UI-006 every tab stop shows a focus indicator (WCAG 2.4.7) and is not hidden by the sticky header, banners or toasts (2.4.11) on the zones list, a zone, an inactive zone with its checklist, the status page with the warning banner, settings, analytics, the import preview and five dialogs, at 1440 and 390 px" },
+  { suite = "ux", pass = "PASS UI-006 no keyboard trap outside the modals: every page tab order runs to its end, every dialog keeps focus in a cycle and Escape closes it (WCAG 2.1.2), at 1440 and 390 px" },
+  { suite = "ux", pass = "PASS UI-006 keyboard alone creates a zone, adds the apex NS from the checklist, activates the zone, adds, edits and deletes (with confirmation) a record, each write reaching the API (WCAG 2.1.1)" },
+  { suite = "ux", pass = "PASS UI-006 with prefers-reduced-motion: reduce no transition or animation lasts more than 10 ms on the zones list, an inactive zone, the status page, settings, analytics, the import preview, two dialogs and a toast, and scrolling is not smooth" },
+  { suite = "ux", pass = "PASS UI-006 every pointer target on every audited page and state is at least 24 x 24 CSS px or meets a WCAG 2.5.8 exception (spacing, inline, user agent), at 1440 and 390 px" },
+  { suite = "ux", pass = "PASS UI-006 status messages are live regions (WCAG 4.1.3): the list count (updated in place on Load more), the listing restart notice, the save toast, the health warning banner (a polite region present before the warnings arrive), the database unavailable notice, the in-dialog session expired notice and field errors" },
+  { suite = "parity", pass = "PASS UI-006 focus returns by one rule in the real browser: after a record save document.activeElement is the Edit button that opened the dialog, and after a record delete it is the row header of the neighbouring row, never <body>" },
+]
+note = "Code: ui/src/index.css:616; ui/src/hooks/useModal.ts:1; ui/src/components/Shell.tsx:26. Non-cargo evidence: ui/tests/ux-audit.mjs; ui/src/designTokens.test.mjs; ui/src/hooks/useModal.test.tsx."
+gaps = '''
+tests/ux/run.sh audits the built UI (vite preview of ui/dist) in Chromium against a mocked API: axe-core 4.14.0 with the wcag2a, wcag2aa, wcag21a, wcag21aa and wcag22aa rules on 31 pages and states (every dialog, errors, notices, session expiry, demo), light and dark, English and Italian, 1440 and 390 px, with zero violations and no rule disabled; contrast that axe cannot decide is measured by the audit itself. The command palette (Cmd+K, a modal WAI-ARIA combobox), the collapsible sidebar rail, skeleton rows and copy buttons are audited too. Scripted checks cover the skip link (2.4.1), focus visible and not obscured (2.4.7, 2.4.11), no keyboard trap (2.1.2), keyboard-only completion of the main flows (2.1.1), reduced motion, target size (2.5.8) and live regions for status messages (4.1.3). CI runs it in the ux job and the gate as the ux suite. Not covered, so this inspection requirement stays open: a real screen-reader pass (VoiceOver or NVDA), browsers other than Chromium and forced-colors mode, 1.4.4 resize text, 1.4.10 reflow beyond the 320 px overflow check, 1.4.11 non-text contrast (focus ring and input borders), 1.4.12 text spacing, 1.4.13 content on hover or focus, 2.4.6 and 3.3.2 quality of headings and labels, 3.3.3 error suggestion, 3.3.7 redundant entry, 3.3.8 accessible authentication, and JavaScript-driven motion. 2.4.7 is checked for presence, not for indicator contrast.'''
+
+[[requirement]]
+id = "UI-007"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS UI-007 after Load more on a zone with more than 100 records, editing a record from the second page keeps every loaded row in the REST order with the edited one showing its new TTL, reads the listing again from page 1 sending only cursors issued after the write, returns focus to the row's Edit button and keeps the scroll position" },
+  { suite = "parity", pass = "PASS UI-007 import preview of a document with more than 100 records shows 100 rows at a time with Load more, and for a mixed-case search, type, status and every sort direction tried shows exactly the rows, in the same order, that the server lists for the same parameters once the document is applied" },
+  { suite = "parity", pass = "PASS UI-007 sort for every record sort (name, type, TTL and status, each ascending and descending) on a zone with more than 100 records, a header click sends exactly the API sort with the first page and with every Load more cursor, marks only that column with aria-sort, keeps the sort in the URL, and shows exactly the rows REST returns for that sort followed by cursors, in the same order; the zone table does the same for name and status on a searched list" },
+  { suite = "parity", pass = "PASS UI-007 the record table of a zone with more than 100 records shows the first 100 rows, Load more appends the next page with its cursor until the button disappears, by default only the name column is marked sorted, and the rows shown equal in order the REST listing followed by cursors" },
+  { suite = "parity", pass = "PASS MGMT-023 for record filter combinations of a mixed-case search, type and status, and for zone search and status, the UI sends exactly the API parameters, sends the filters again with every cursor, keeps them in the URL across a reload, and shows exactly the rows REST returns for them in the same order; a search the API rejects is shown next to the search box with the API message" },
+]
+note = "Code: ui/src/pages/Zones.tsx, ui/src/pages/ZoneDetail.tsx, ui/src/hooks/useServerList.ts, ui/src/hooks/useListFilters.ts, ui/src/components/ListFooter.tsx, ui/src/components/ui/ConfirmDialog.tsx. Non-cargo evidence: ui/src/pages/ServerTables.test.tsx; ui/tests/management-parity.mjs; ui/tests/ux-audit.mjs."
+gaps = '''
+Search, type and status filters, clear-filters, sorting (name, type, TTL and status, both directions, on the server with the cursor bound to the sort) and bounded pages with Load more (100 rows) are server-side, kept in the URL, and checked in a browser against REST on a zone with more than 100 records; a write after Load more re-reads the same rows with fresh cursors and keeps the edited row (browser check). The import preview table has the same search, filters, sorting and pages, applied locally to the server's preview with the server's semantics (shared ui/src/lib/listSemantics.ts) and checked in a browser against REST after applying it. Below 768 px the tables stack into cards that keep their table roles. Icon-only actions have accessible names and deletes are confirmed. The class filter is not shown: SPECS revision 5 requires it only when more than one class can be stored, and managed zones are IN only (AUTH-010). Verified as written by the parity browser checks above.'''
+
+[[requirement]]
+id = "UI-008"
+state = "verified"
+tests = ["api::imports::demo_fixture::demo_fixture_records_are_valid_and_canonical_for_the_api"]
+harness = [
+  { suite = "parity", pass = "PASS UI-008 the demo walks the zones list, a zone showing every UI catalog record type across Load more, and the status page under a visible Demo data notice, with no request to the API" },
+]
+note = "Code: ui/src/lib/demo-fixture.json (schema secure-dns-manager.demo-fixture, version 1); ui/src/lib/demoData.ts; ui/src/components/Shell.tsx (data-demo-banner); ui/src/pages/Import.tsx (no write in the demo); src/api/imports/demo_fixture.rs. Non-cargo evidence: ui/src/lib/demoFixture.test.ts, ui/src/lib/demoData.test.ts, ui/src/DemoMode.test.tsx."
+gaps = '''
+Verified as written: the fixture is versioned and deterministic; example.com. holds 128 records covering all 43 types of the UI catalog (10 inactive), with an inactive draft zone and a reverse zone; the cargo test runs every zone and record through the API's own validation and import preparation and requires them unchanged, inside their zone and in canonical wire form; vitest checks catalog coverage both ways, UI form round-trips, inactive and filter states (q, type and active give strict subsets; class cannot, since managed zones are IN only); the parity harness walks the shipped demo in a browser, sees every catalog type and a Demo data notice, and fails on any request to the API. DNSSEC signatures, key bytes and the ZONEMD digest are sample bytes, not cryptographically valid.'''
+
+[[requirement]]
+id = "UI-009"
+state = "implemented-unverified"
+note = "Code: ui/vite.config.ts shipLicenseNotices; ui/THIRD_PARTY_NOTICES.md; ui/LICENSE-SECURE-PROXY-MANAGER. Non-cargo evidence: ui/tests/shipped-notices.mjs (run by npm run build)."
+gaps = '''
+The Vite build emits THIRD_PARTY_NOTICES.md and the adapted MIT license into dist/, and npm run build fails if either is missing or altered or a font directory lacks OFL.txt; a built image was inspected once. No release step inspects a release artifact for the notices.'''
+
+[[requirement]]
+id = "UI-010"
+state = "implemented-unverified"
+note = "Code: ui/src/components/ThemeProvider.tsx:27; ui/src/i18n/I18nProvider.tsx:172; Settings in ui/src/pages/Settings.tsx. Non-cargo evidence: ui/src/pages/Settings.test.tsx."
+gaps = '''
+Theme, locale and density are stored only in localStorage (ui/src/components/ThemeProvider.tsx:30, ui/src/i18n/I18nProvider.tsx:174, TableDensityProvider.tsx), and server capabilities are shown as effective values (Settings in ui/src/pages/Settings.tsx). There are no restart-required or secret/read-only labels, and no test checks that changing a preference sends no server write.'''
+
+[[requirement]]
+id = "UI-011"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS UI-011 UI creates an inactive draft, guides the apex NS, shows the exact refused activation reason, and shows serving state and committed serial read back after each step" },
+  { suite = "parity", pass = "PASS UI shows a duplicate zone name under the name field with the draft kept" },
+  { suite = "api", pass = "PASS cargo-test zone_validation_errors_name_the_field_they_reject" },
+]
+note = "Code: ui/src/pages/Zones.tsx (create opens the new zone; field errors under their field); ui/src/pages/ZoneDetail.tsx (DraftChecklist, hasActiveApexNs, apexNsRecord, activationNotice); src/api/zones.rs (create and update validation errors name their field). Browser evidence against the real server: ui/tests/management-parity.mjs. Non-cargo evidence: ui/src/pages/ZoneOnboarding.test.tsx."
+gaps = '''
+Verified as written: in a browser against the real API, UI create says the zone is an inactive draft and opens it on a draft checklist; activation without an apex NS shows the server's exact reason inline and changes nothing (same ETag); "Add apex NS" opens the record dialog with the apex and type NS; after the NS and after activation the page shows the serving state and the SOA serial equal to what REST reads back. A duplicate name is shown under the name field. Unit tests use a stand-in server (ui/src/test/contractServer.ts) whose serial changes and which refuses a write without the current If-Match, so a stale value or an unpinned write fails.'''
+
+[[requirement]]
+id = "SEC-001"
+state = "verified"
+tests = [
+  "api::health::tests::database_outage_is_reported_separately_from_process_readiness_without_secrets",
+]
+harness = [
+  { suite = "parity", pass = "PASS SEC-001 with PostgreSQL stopped, REST GET /api/v1/health answers 503 with process \"ok\" and database \"unavailable\", and the status page shows process Ready and database Unavailable as separate items, the HTTP 503 degraded notice, and the warnings" },
+  { suite = "parity", pass = "PASS SEC-001 the status page shows the database Ready again and clears the degraded notice after PostgreSQL restarts" },
+]
+note = "Code: src/api/health.rs; src/api.rs. UI: ui/src/pages/Status.tsx."
+gaps = '''
+Verified as written: the cargo test checks that a database outage answers 503 with process ok and database unavailable and no error details (those go only to the server log); the parity harness stops PostgreSQL, checks the same split over HTTP and on the UI status page, and checks recovery after restart. Listener readiness is MGMT-002's gap, not this row's.'''
+
+[[requirement]]
+id = "SEC-002"
+state = "verified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zone_exists" },
+]
+note = "Code: src/api.rs route_layer(authorize) over every management route; src/api/auth.rs constant-time bearer comparison. Test: tests/api_http.rs calls every route and method of the real rdns process, for an existing and a missing zone and record, with no credentials, a wrong token and a non-Bearer scheme; all return the same 401 body."
+gaps = '''
+Verified as written. No liveness-only probe is exposed, so that optional clause has nothing to test.'''
+
+[[requirement]]
+id = "SEC-003"
+state = "implemented-unverified"
+tests = [
+  "api::error_contract_tests::t4_auth_scheme_and_www_authenticate",
+  "config::resolver_config_tests::plain_http_api_on_a_network_address_requires_explicit_deployment_policy",
+  "config::resolver_config_tests::shipped_configurations_pass_validation",
+  "config::resolver_config_tests::t1_unauthenticated_metrics_on_a_network_address_requires_explicit_deployment_policy",
+  "t5_startup_with_short_api_token_fails_before_listeners_bind",
+  "tests::the_token_goes_over_https_or_plain_http_to_loopback_unless_opted_in",
+  "plain_http_to_a_remote_host_is_refused_before_any_request",
+  "plain_http_to_loopback_is_sent_directly_and_never_through_a_proxy",
+  "a_redirect_is_reported_and_never_followed",
+]
+note = "Code: src/api.rs:51; src/api/auth.rs:22; src/server.rs:260; client side check_api_url in src/bin/rdns_admin.rs and mcp/rdns_mcp.py. Non-cargo evidence: mcp/test_rdns_mcp.py McpTransportRuleTests; mcp/test_rdns_mcp_http.py McpTransportSafetyTests."
+gaps = '''
+A plain-HTTP API on a non-loopback address is refused at startup unless [api].allow_plain_http_network records the deployment policy; unauthenticated metrics on non-loopback require [metrics].allow_unauthenticated_network; deploy/rdns.toml sets both for the compose network. Client side (issue #55): rdns-admin and the MCP adapter send the token only over HTTPS or over plain HTTP to a loopback address unless RDNS_ALLOW_PLAIN_HTTP=1, never follow a redirect, and bypass environment HTTP proxies for plain HTTP; tested with a remote http:// URL refused before any request, a redirect to another host and port never reached, and a recording proxy that sees nothing. The web UI is same-origin and not covered here. The token comes from the environment and is compared in constant time (src/api/auth.rs:22); token entropy is checked before any listener binds, exiting non-zero if missing or under 32 bytes without logging its value (t5_startup_with_short_api_token_fails_before_listeners_bind); the Authorization header scheme is matched case-insensitively with WWW-Authenticate challenge on 401 (t4_auth_scheme_and_www_authenticate). Still open: single static token cannot be rotated or revoked without a restart.'''
+
+[[requirement]]
+id = "SEC-004"
+state = "implemented-unverified"
+tests = [
+  "config::resolver_config_tests::recursion_acl_defaults_to_loopback_only_even_when_security_is_omitted",
+  "listener::udp::shutdown_tests::empty_acl_refuses_recursive_misses_and_default_acl_allows_loopback",
+  "security::acl::tests::empty_acl_denies_recursion_for_ipv4_and_ipv6",
+  "security::acl::tests::explicit_any_networks_allow_all_and_produce_health_warnings",
+  "security::acl::tests::invalid_only_acl_fails_closed",
+  "security::rate_limit::tests::unique_source_ips_cannot_grow_a_shard_past_its_cap",
+  "security::rate_limit::tests::ipv6_hosts_in_same_64_share_one_rate_limit_bucket_while_distinct_64s_are_independent",
+  "security::rrl::tests::ipv6_buckets_aggregate_on_56_not_32",
+  "security::rrl::tests::slip_alternates_tc_and_drop_according_to_configured_ratio",
+  "security::rrl::tests::spoofed_flood_cannot_grow_rrl_shard_past_cap",
+  "listener::udp::shutdown_tests::apply_rrl_slips_truncated_tc_response_preserving_question_and_opt_and_counts_metrics",
+  "config::resolver_config_tests::security_config_defaults_and_rejects_invalid_prefix_lengths",
+]
+note = "Code: src/config.rs; src/security/acl.rs; src/security/rate_limit.rs; src/security/rrl.rs; src/listener/udp.rs."
+gaps = '''
+Recursion is denied by default (loopback-only ACL; empty or invalid ACL fails closed), IPv6 per-source rate limiting aggregates by configurable /64, and UDP RRL uses sharded memory-capped /24 IPv4 and /56 IPv6 buckets with configurable TC=1 slip. Remaining gap: no bundled public-resolver profile preset that enforces tighter concurrency/abuse limits when open recursion is opted into.'''
+
+[[requirement]]
+id = "SEC-005"
+state = "implemented-unverified"
+tests = [
+  "api::error_contract_tests::a_request_body_that_does_not_arrive_in_time_is_answered_408_and_closed",
+  "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
+  "api::listener::tests::a_request_head_that_does_not_complete_in_time_is_closed",
+  "api::listener::tests::an_idle_kept_alive_connection_is_closed",
+  "api::listener::tests::connections_beyond_the_cap_are_closed_until_a_slot_is_free",
+  "api::records::tests::t3_zone_record_limit_check",
+  "api::shutdown_tests::api_rejects_over_capacity_without_queuing_and_recovers_slot",
+  "auth::zone_parser::tests::bounded_zone_source_read_stops_at_limit_plus_one_byte",
+  "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
+  "listener::fuzz_lite_tests::pointer_to_self_does_not_panic",
+  "resolver::iterator::tests::delegation_cache_has_a_hard_entry_cap",
+  "resolver::iterator::tests::outbound_attempt_budget_is_shared_across_nested_iterations",
+  "resolver::tcp_pool::tests::a_failed_connection_setup_is_not_retried_on_an_entry_outside_the_pool",
+  "t1_rrset_limit_exceeded_on_post_record",
+  "t1_srv_target_validation_row_read_count",
+  "t2_inactive_rrset_limit_and_activation_conflict",
+  "t2_srv_target_validation_rules",
+  "t3_rrset_limit_exceeded_on_put_record",
+  "t3_srv_target_validation_oracle",
+  "t3_zone_record_limit_exceeded_on_post_record",
+  "t6_pool_exhaustion_gives_503_database_unavailable",
+]
+note = "Code: src/api/imports.rs:20; src/protocol/name.rs:43; src/auth/database.rs:32."
+gaps = '''
+Explicit bounds exist for compression pointers (src/protocol/name.rs:43), zone file size and include depth (src/auth/zone_parser.rs:12-13), API body size and concurrency (src/api.rs), API connections (issue #51: a request head within 10 s, also the idle timeout of a kept-alive connection, an authenticated body within 30 s, at most 256 connections; src/api/listener.rs, tested against the real listener with slow, trickling, idle and excess connections), import records and plan bytes (src/api/imports.rs:20-21), export size (src/api/zones.rs:18) and the DB pool (src/auth/database.rs:32). Step 3 enforced RRset record limit (1,000) and zone record limit (1,000,000) on all writes (active and inactive), returning 409 rrset_limit_exceeded / zone_record_limit_exceeded (t1_rrset_limit_exceeded_on_post_record, t2_inactive_rrset_limit_and_activation_conflict, t3_rrset_limit_exceeded_on_put_record, t3_zone_record_limit_exceeded_on_post_record, t3_zone_record_limit_check). DB pool exhaustion and acquire timeout return 503 database_unavailable with Retry-After: 1 (t6_pool_exhaustion_gives_503_database_unavailable, unreachable_database_gives_503_database_unavailable). Step 4 replaced O(N) full zone scans on record create, update and delete with targeted SRV validation reading only affected SRV records and target names via partial index idx_records_zone_active_rtype; zone limit stays one index scan (t1_srv_target_validation_row_read_count, t2_srv_target_validation_rules, t3_srv_target_validation_oracle). Still open: boundary tests for import record limit, import plan byte limit, and export byte limit.'''
+
+[[requirement]]
+id = "SEC-006"
+state = "verified"
+tests = [
+  "api::error::tests::database_unavailable_has_retry_after_header",
+  "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
+  "api::sql_text_tests::no_source_file_opts_out_of_static_sql",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_database_failure_is_reported_without_database_details" },
+  { suite = "api", pass = "PASS cargo-test a_duplicate_zone_is_a_conflict_without_database_details" },
+]
+note = "Code: sqlx 0.9 accepts only &'static str SQL (SqlSafeStr), so dynamic SQL does not compile; src/api/error.rs returns a generic message for internal errors; src/api/validation.rs map_write_error maps unique violations to a fixed 409. Tests: no source file uses the Assert-SqlSafe escape hatch; over HTTP, a real database failure (renamed table) and a unique violation return bodies without database details."
+gaps = '''
+Verified as written. Operational note: ApiError::internal logs the cause and request ID at error level without leaking SQL or credentials. Step 3 converts sqlx::Error::PoolTimedOut and PoolClosed to 503 database_unavailable with Retry-After: 1 header (t6_pool_exhaustion_gives_503_database_unavailable, unreachable_database_gives_503_database_unavailable).'''
+
+[[requirement]]
+id = "SEC-007"
+state = "verified"
+tests = [
+  "api::auth::tests::unauthenticated_and_wrong_token_are_rejected_with_401_and_request_id",
+  "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
+  "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
+  "api::audit::tests::sanitize_detail_redacts_tokens_secrets_and_sensitive_rdata_keys",
+  "api::audit::tests::extract_zone_from_api_path_parses_zone_routes",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
+]
+note = "Code: migrations/20261214000100_audit_events.sql; migrations/20261214000200_audit_events_outcome.sql; src/api/auth.rs; src/api/audit.rs; src/api/{zones,records,imports}.rs; ui/src/pages/Audit.tsx."
+gaps = '''
+Verified as written: audit records persist authenticated principal, role, operation, explicit outcome (`committed` or `denied`), target resource and zone, UTC timestamp, request ID, and resulting zone revision in append-only PostgreSQL `audit_events` and structured `rdns::audit` logs. Denied 403 RBAC attempts by authenticated principals are persisted with `outcome = "denied"`, and `sanitize_detail` plus the live PostgreSQL API suite verify bearer tokens and sensitive TXT RDATA never leak into audit records.'''
+
+[[requirement]]
+id = "SEC-008"
+state = "implemented-unverified"
+tests = [
+  "api::shutdown_tests::graceful_shutdown_drains_active_http_requests_and_stops_accepting",
+  "control::handler::tests::shutdown_stops_accepting_and_drains_control_connection",
+  "listener::tcp::shutdown_tests::shutdown_stops_accepting_and_drains_open_connection",
+  "listener::tls::shutdown_tests::shutdown_drains_tls_handshake_task",
+  "listener::udp::shutdown_tests::shutdown_stops_udp_workers_and_releases_listener_port",
+  "server::shutdown_tests::service_that_exceeds_shutdown_deadline_is_aborted_and_joined",
+]
+note = "Code: src/server.rs:536; src/api.rs:135; src/listener/tcp.rs:113. Non-cargo evidence: tests/parity/shutdown.py."
+gaps = '''
+On SIGTERM every listener stops accepting and drains, and services still running after the 10 s deadline are aborted (src/server.rs:506-515, 536). Transaction and catalog consistency rely on PostgreSQL rolling back dropped transactions; no test interrupts an in-flight zone/record write or catalog reload during shutdown to verify consistency.'''
+
+[[requirement]]
+id = "SEC-009"
+state = "implemented-unverified"
+tests = [
+  "api::auth::tests::unauthenticated_and_wrong_token_are_rejected_with_401_and_request_id",
+  "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
+  "api::error::tests::redact_error_detail_strips_urls_passwords_and_bearer_tokens",
+  "api::error::tests::internal_error_omits_detail_from_http_response_body",
+]
+note = "Code: src/api/auth.rs; src/api/error.rs."
+gaps = '''
+Bearer-token authentication, read-only role enforcement, credential redaction in internal error logs and HTTP 500 body redaction now have dedicated unit break-tests alongside existing iterator/DoT break-tests. Remaining gap: automated enforcement mapping every security check to a break-test in CI.'''
+
+[[requirement]]
+id = "SEC-010"
+state = "verified"
+tests = [
+  "config::resolver_config_tests::api_tokens_validate_unique_safe_principal_ids_and_roles",
+  "api::auth::tests::dual_admin_tokens_both_authenticate_for_zero_downtime_rotation",
+  "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
+]
+note = "Code: src/config.rs (ApiConfig.operator_id, ApiTokenConfig, ApiRole); src/api/auth.rs (ApiPrincipal, RequestContext); src/api/audit.rs. Verified via unit tests and live PostgreSQL API suite."
+gaps = '''
+Verified as written: operator principal identity (`[api].operator_id` in single-token mode and `[[api.tokens]]` with `id` and `role = "admin" | "readonly"`) is validated, bound to RequestContext without storing bearer tokens or token-derived IDs, and recorded as `actor` on every transactional audit event.'''
+
+[[requirement]]
+id = "SEC-011"
+state = "planned"
+gaps = '''
+The management API has no configuration read or update endpoints (src/api.rs:63-95), so secret status/source metadata, preserve-on-omit updates, explicit rotation/clear and redaction in logs, exports and job results are not implemented. The database URL and API token come from environment variables (src/config.rs:532, src/server.rs:260).'''
+
+[[requirement]]
+id = "SEC-012"
+state = "verified"
+tests = [
+  "config::resolver_config_tests::udp_inflight_limit_rejects_zero_and_values_above_hard_maximum",
+  "listener::udp::shutdown_tests::process_udp_budget_caps_cache_misses_across_multiple_listeners",
+  "udp_listeners_share_one_process_wide_cache_miss_budget",
+]
+note = "Code: src/server.rs creates one udp_inflight semaphore for every configured UDP bind; src/listener/udp.rs drops cache misses with try_acquire. Tests: the real rdns process with two UDP listeners and udp_max_inflight = 1 drops a second listener's miss while the first holds the permit and recovers after release; the listener test checks dropping, the rejection counter, recovery, and that authoritative and cache-hit answers are served while saturated."
+gaps = '''
+Verified as written. Operational note: with a validating resolver (dnssec = true, the default) cache hits are revalidated on the asynchronous path, so a saturated budget also drops cache hits; only the non-validating resolver and authoritative answers stay synchronous.'''
+
+[[requirement]]
+id = "SEC-013"
+state = "implemented-unverified"
+tests = [
+  "listener::tcp::shutdown_tests::idle_and_partial_prefix_tcp_sockets_close_and_release_process_budget",
+  "listener::tcp::shutdown_tests::incomplete_tcp_payload_times_out_and_releases_process_connection_budget",
+  "listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot",
+  "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
+]
+note = "Code: src/listener/stream_context.rs:13; src/server.rs:379; src/listener/tcp.rs:94."
+gaps = '''
+Listener-level sharing between TCP and DoT, per-listener rejection, and release on close or on incomplete TCP frames are tested with an injected budget; the constant ceiling is 768 (512 + 256). A timed-out DoT handshake releasing the shared budget is tested in listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot (injected budget). Still missing for verification: a process-level test that the real 768 ceiling is shared across the TCP and DoT listeners as wired in src/server.rs, and a per-source cap (November 2026 audit TRANS-A-1: one source can hold every slot).'''
+
+[[requirement]]
+id = "SEC-014"
+state = "verified"
+tests = [
+  "control::handler::tests::control_line_accepts_exact_byte_limit_with_newline",
+  "control::handler::tests::overlong_control_line_reads_only_the_bounded_prefix",
+  "control::handler::tests::unix_socket_serves_an_exact_limit_line_and_closes_on_an_oversized_one",
+]
+note = "Code: src/control/handler.rs read_control_command_line (take(limit + 1)) and handle_connection. Tests: exact 4,096-byte boundary and limit + 1 read bound on the reader; over a real Unix socket, an exact-limit command is answered and 1 MiB without a newline, with the write side held open, is rejected and the connection closed. Removing the read limit fails the socket test."
+gaps = '''
+Verified as written on macOS and Linux. Platform note: when the server closes a connection with unread input queued, Linux resets the Unix stream, so the rdns-control client may receive a connection reset instead of the full "ERROR: command too long" line; macOS delivers the line and EOF. Both reject the command and close the connection.'''
+
+[[requirement]]
+id = "OPS-001"
+state = "verified"
+tests = [
+  "telemetry::tests::rcode_class_decodes_standard_and_extended_badvers_without_allocating",
+  "telemetry::tests::latency_histogram_buckets_are_cumulative_and_accurate",
+  "telemetry::tests::registries_are_isolated_per_instance_with_no_global_bleed",
+  "metrics::tests::test_build_metrics",
+  "metrics::tests::live_udp_and_tcp_queries_increment_transport_rcode_path_and_latency_metrics",
+  "metrics::tests::live_http_metrics_scrape_covers_udp_tcp_dot_cache_dnssec_and_upstream_errors",
+]
+note = "Code: src/telemetry.rs; src/metrics.rs; src/listener/{mod,udp,tcp,tls}.rs; src/resolver/recursive.rs; docs/operations.md."
+gaps = '''
+Verified as written: Prometheus output exposes documented units and strictly bounded-cardinality counters and histograms for UDP, TCP and DoT transports, RCODEs, authoritative/recursive/policy paths, cache hits/misses/insertions/evictions, upstream SERVFAIL and timeout errors, and DNSSEC validation outcomes, verified end-to-end via live HTTP `GET /metrics` scraping.'''
+
+[[requirement]]
+id = "OPS-002"
+state = "verified"
+tests = [
+  "metrics::tests::prometheus_output_never_emits_high_cardinality_client_or_qname_labels",
+  "metrics::tests::live_http_metrics_scrape_covers_udp_tcp_dot_cache_dnssec_and_upstream_errors",
+  "metrics::tests::query_logging_is_disabled_by_default_in_configuration",
+  "metrics::tests::t2_metrics_methods",
+  "config::resolver_config_tests::t1_unauthenticated_metrics_on_a_network_address_requires_explicit_deployment_policy",
+  "config::resolver_config_tests::logging_config_defaults_to_opt_in_redacted_query_log_with_bounded_retention",
+  "config::resolver_config_tests::query_log_file_is_created_with_owner_only_0600_permissions",
+  "listener::cached_wire_tests::query_log_redaction_masks_ipv4_ipv6_and_subdomain_labels",
+]
+note = "Code: src/telemetry.rs; src/metrics.rs; src/listener/mod.rs; src/config.rs; rdns.toml.example; docs/operations.md."
+gaps = '''
+Verified as written: Prometheus metrics enforce strictly bounded label keys with zero client IP, arbitrary QNAME, sensitive RDATA, or token leakage; `/metrics` answers GET/HEAD only (405 otherwise) and requires explicit opt-in for non-loopback binding. Query-level logging defaults to off (`query_log = false`), redacts client IPs (/24 IPv4, /48 IPv6, no port) and subdomain labels by default (`query_log_redact = true`), supports a dedicated owner-only (`0600`) query-log file (`query_log_file`), and enforces a bounded documented retention policy (`query_log_retention_days`, 1..=365, default 7) in `docs/operations.md`.'''
+
+[[requirement]]
+id = "OPS-003"
+state = "verified"
+tests = [
+  "auth::database::inner::tests::database_sync_health_preserves_last_loaded_revision_across_errors_and_clears_on_recovery",
+  "config::resolver_config_tests::database_pool_settings_default_and_enforce_bounds",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test corrupted_zone_load_surfaces_load_state_error_and_recovers_without_leaking_credentials" },
+]
+note = "Code: src/auth/database.rs (DatabaseSyncHealth, ZoneLoadStatus); src/api/models.rs (ZoneDto.load_state); src/api/zones.rs; src/api/health.rs (zone_sync); tests/api_http.rs."
+gaps = '''
+Verified as written: zone responses expose active state, SOA serial, last successful load timestamp/revision and last load error (`load_state`), aggregated in `GET /api/v1/health` (`zone_sync`), and verified end-to-end against PostgreSQL 17 for corrupted-row injection, credential non-leakage and recovery.'''
+
+[[requirement]]
+id = "OPS-004"
+state = "verified"
+tests = [
+  "api::runtime::tests::runtime_stats_contract_is_versioned_bounded_and_serializable",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test runtime_stats_reconcile_with_prometheus_metrics_over_interval_and_reset_on_restart" },
+]
+note = "Code: src/runtime.rs (RuntimeIdentity); src/api/runtime.rs; src/metrics.rs (rdns_process_start_time_seconds); ui/src/pages/Analytics.tsx; ui/src/pages/Analytics.test.tsx; tests/api_http.rs; docs/operations.md."
+gaps = '''
+Verified as written: `GET /api/v1/runtime/stats` and Prometheus `/metrics` reconcile 1:1 across all shared cache, UDP, and process-start counters over a fixed live UDP query interval and reset cleanly with a fresh `boot_id` on restart (`runtime_stats_reconcile_with_prometheus_metrics_over_interval_and_reset_on_restart`). The Analytics UI renders exact runtime counters, `boot_id` and start timestamp, and surfaces a reset notice when `boot_id` changes across refreshes (`ui/src/pages/Analytics.test.tsx`).'''
+
+[[requirement]]
+id = "OPS-005"
+state = "verified"
+tests = [
+  "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
+  "api::audit::tests::audit_filters_reject_unknown_query_fields_and_overlong_values",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
+]
+note = "Code: migrations/20261214000100_audit_events.sql (append-only trigger); src/api/audit.rs; src/api/{zones,records,imports}.rs. Verified via unit tests and live PostgreSQL API suite."
+gaps = '''
+Verified as written for append-only audit history through management APIs and PostgreSQL BEFORE UPDATE OR DELETE triggers. Operational note: external immutable export / cryptographic hash chaining is not implemented, so high-assurance tamper-evident auditability is not claimed.'''
+
+[[requirement]]
+id = "PERF-001"
+state = "implemented-unverified"
+note = "Code: bench/reproducible/run.py:303-355; bench/reproducible/run.py:757-760; bench/reproducible/run.py:1192-1264. Non-cargo evidence: bench/reproducible/run.py; bench/reproducible/test_run.py; bench/results/runs."
+gaps = '''
+bench/reproducible/run.py refuses a dirty checkout (bench/reproducible/run.py:757-760) and its manifest (bench/reproducible/run.py:1193-1262) records clean commit, Cargo.lock and binary SHA-256, toolchain, compiled cargo_features (bench/reproducible/run.py:303-321), image IDs, host OS/release and container_kernel (uname -r inside the container, bench/reproducible/run.py:1192-1202), CPU/memory limits, workload and source artifact hashes, warm-up, duration, clients, repetitions and load order. validate_manifest_completeness (bench/reproducible/run.py:324-355) is unit-tested in bench/reproducible/test_run.py and passed with zero missing fields on a live Docker run. Remains implemented-unverified until bench/reproducible/test_run.py is wired into scripts/requirements_gate.py HARNESS_SUITES and benchmark runs execute on a pinned runner (PERF-004).'''
+
+[[requirement]]
+id = "PERF-002"
+state = "implemented-unverified"
+note = "Code: bench/reproducible/run.py:450-480; bench/reproducible/run.py:669-679; bench/reproducible/run.py:1263-1283. Non-cargo evidence: bench/reproducible/run.py; bench/reproducible/test_run.py; bench/results/runs."
+gaps = '''
+Raw dnsperf output and CPU/memory samples are kept per run (bench/reproducible/run.py:240-270, 766-767), failed runs and unhandled exceptions both persist manifest.json (bench/reproducible/run.py:1263-1283), and summaries include QPS, p50/p95/p99, loss and response codes (bench/reproducible/run.py:1294-1337). Peak RSS is captured for the resolver via /proc/1/status VmHWM (required) and cgroup memory.peak when readable (bench/reproducible/run.py:450-480, 669-679). Remaining gaps: authoritative-only target samples still record point-in-time docker stats rather than /proc/1/status VmHWM, and bench/reproducible/test_run.py is not yet wired into HARNESS_SUITES.'''
+
+[[requirement]]
+id = "PERF-003"
+state = "implemented-unverified"
+note = "Code: bench/reproducible/run.py:199-210; bench/reproducible/run.py:912-922; bench/reproducible/run.py:1294-1337. Non-cargo evidence: bench/reproducible/test_run.py; bench/reproducible/run.py."
+gaps = '''
+Target order alternates rDNS/Unbound per repetition (bench/reproducible/run.py:912-922), the in-flight comparison uses an ABBA/BAAB schedule (bench/reproducible/run.py:199-210) checked by test_interleaved_inflight_schedule_is_balanced_and_abba_baab, and summarize() reports qps_stdev, latency_p99_median_seconds and latency_p99_max_seconds alongside min/max/median (bench/reproducible/run.py:1294-1337). Still open: there is no mode interleaving a candidate build against a baseline build in one run, and nothing checks that both runs used the same pinned runner.'''
+
+[[requirement]]
+id = "PERF-004"
+state = "planned"
+gaps = '''
+There is no CI or dedicated-runner configuration. run.py records the host (bench/reproducible/run.py:1199-1210) but does not reject developer machines; retained manifests under bench/results/runs record Darwin on an Apple M4.'''
+
+[[requirement]]
+id = "PERF-005"
+state = "planned"
+gaps = '''
+No variance analysis or approved SLO document exists. evaluate_saturation_gate (bench/reproducible/run.py:68-83) is a fixed zero-loss gate, not a regression threshold derived from measured baseline variance.'''
+
+[[requirement]]
+id = "PERF-006"
+state = "planned"
+gaps = '''
+run.py writes a manifest keyed to commit and binary SHA-256 (bench/reproducible/run.py:1193-1222) but nothing requires one per candidate; there is no deterministic smoke profile (profiles are 'all' and 'rdns-recursive', bench/reproducible/run.py:40-48), and check_release_evidence.py does not look up a benchmark manifest, so a missing or mismatched one blocks nothing.'''
+
+[[requirement]]
+id = "VER-001"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS VER-001 live UI auth gate, logout/re-login, inactive zone creation, apex NS, activation, multi-type create/read/filter/update/deactivate/reactivate/delete, invalid input, and DB/catalog/wire effects" },
+]
+note = "Code: ui/tests/management-parity.mjs:2898-2990; tests/parity/run.sh:75. Verified live on disposable Docker/PostgreSQL/Playwright parity CI job."
+gaps = '''
+Verified as written: enters bearer token through the real UI auth gate, verifies live Sign out clearing sessionStorage and enforcing the auth gate on direct /zones navigation plus re-login, creates a unique inactive zone in the UI, adds apex NS, activates it, creates/reads/filters/updates/deactivates/reactivates/deletes multiple record types in the UI with live wire verification, tests invalid input, and proves database/catalog/wire effects.'''
+
+[[requirement]]
+id = "VER-002"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "Code: ui/tests/management-parity.mjs:815-1061. Verified live on disposable Docker/PostgreSQL parity CI job."
+gaps = '''
+Verified as written: executes an identical zone/record lifecycle and structured error matrix (409 zone_requires_apex_ns, 400 name_outside_zone) sequentially across REST, CLI, and MCP using shared zone, record, and structured error normalizers and asserts deep equality across all three surfaces.'''
+
+[[requirement]]
+id = "VER-003"
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS VER-003 cleanup runs on failure and post-delete verification proves zero fixture rows remain in PostgreSQL or the authoritative DNS catalog" },
+]
+note = "Code: tests/parity/run.sh:17-23; ui/tests/management-parity.mjs:773-813; ui/tests/management-parity.mjs:3217-3228. Verified live on disposable Docker/PostgreSQL parity CI job."
+gaps = '''
+Verified as written: tests/parity/run.sh traps EXIT/INT/TERM to tear down containers and volumes, cleanupZone runs in finally even on test failure (verified live during a failing run) and asserts zero remaining rows in PostgreSQL zones/records tables plus non-authoritative empty SOA/NS DNS wire answers, and propagates cleanup errors on the happy path.'''
+
+[[requirement]]
+id = "VER-004"
+state = "implemented-unverified"
+note = "Code: ui/tests/management-parity.mjs:3014-3110. Non-cargo evidence: ui/tests/management-parity.mjs; tests/release/test_check_release_evidence.py; tests/release/test_requirements_gate.py."
+gaps = '''
+Negative and boundary cases exist (SOA UINT32/zero/overflow at ui/tests/management-parity.mjs:3014-3110, unauthorized credentials, oversized body, invalid RDATA, release-gate rejection tests), but no mapping ties each validation or security rule to a break test, and nothing fails when a rule lands without one. The ledger tests field does not distinguish negative from positive tests.'''
+
+[[requirement]]
+id = "VER-005"
+state = "implemented-unverified"
+note = "Code: scripts/check_release_evidence.py; scripts/requirements_gate.py:90. Non-cargo evidence: scripts/check_release_evidence.py; scripts/requirements_gate.py; scripts/spec_requirements.py; tests/release/test_check_release_evidence.py; tests/release/test_requirements_gate.py; freebsd/release.sh."
+gaps = '''
+check_release_evidence.py requires every SPECS.md ID to appear as evidence or incomplete, and requirements_gate.py run writes per-commit results mapping requirements to cargo test outcomes. requirements_gate.py check enforces ledger citation validity for all path:line references in note and gaps (tested by test_t4_rejects_citation_past_end_of_file and test_t4_rejects_citation_to_missing_file). Neither records NEED/STD source, RFC section or reasoned non-applicability, implementation location, environment, or open defect/waiver, and nothing reports source obligations without a requirement or requirements without a source.'''
+
+[[requirement]]
+id = "VER-006"
+state = "planned"
+gaps = '''
+No waiver record or check exists: scripts/check_release_evidence.py:107-125 accepts incomplete_requirements with a free-text disposition only, and the ledger accepts state waived with no reason, risk, compensating control, approver, expiry or release fields. Neither the manifest checker nor freebsd/release.sh rejects an unapproved or expired waiver.'''
+
+[[requirement]]
+id = "VAL-001"
+state = "planned"
+gaps = '''
+No recorded product-owner walkthrough tied to a build hash exists. ui/tests/ux-audit.mjs is an automated run against demo mode and a mocked API (22, 74-90), not a human acceptance walkthrough.'''
+
+[[requirement]]
+id = "CHG-001"
+state = "planned"
+gaps = '''
+No PR template, hook, CI workflow or script requires rationale, source/driver, affected IDs, compatibility impact and verification impact for a requirement change; the repository has no .github directory. requirements_gate.py check only matches ledger IDs to SPECS.md IDs.'''
+
+[[requirement]]
+id = "CHG-002"
+state = "planned"
+gaps = '''
+Nothing detects a code change that alters acceptance behavior without updating spec/requirements.toml or the status documents in the same change set. requirements_gate.py check covers ID coverage and test-name existence only.'''

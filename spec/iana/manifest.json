@@ -1,0 +1,9 @@
+{
+  "source_uri": "https://www.iana.org/assignments/dns-parameters/dns-parameters.xml",
+  "retrieved_at": "2026-10-27",
+  "registry_last_updated": "2026-10-16",
+  "snapshot_file": "dns-parameters.xml",
+  "snapshot_sha256": "8cf6389cfb7040b3a325f54975dcf7630bc5d749f251482056706520cd785093",
+  "rr_type_registry_id": "dns-parameters-4",
+  "generator": "scripts/check_iana_dns_types.py"
+}

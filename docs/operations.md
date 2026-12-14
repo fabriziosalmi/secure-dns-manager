@@ -1,0 +1,96 @@
+# Management operations and surface parity
+
+This matrix describes the implemented management contract. It separates operations that share the REST backend from client-only conveniences and target features that do not yet exist. A row marked implemented does not imply that every client has been tested together against a disposable live database.
+
+## Capability matrix
+
+| Capability | REST API | Web UI | `rdns-admin` | MCP | Current boundary |
+|---|---|---|---|---|---|
+| Capabilities | `GET /api/v1/capabilities` | Status/capabilities summary | `capabilities` | `dns_capabilities` | Reports server/API schema versions, mode, and per-transport listener/upstream status without secrets |
+| Health check | `GET /api/v1/health` (Bearer token required) | Status page and sidebar indicator | `health` (Bearer token required) | `dns_api_health` (Bearer token required) | Authenticated process, database, per-listener readiness, zone-sync state, and configured warnings |
+| List zones | `GET /api/v1/zones` | Name search, status filter, sortable name and status columns | `zones list` (`--sort`) | `dns_list_zones` (`sort`) | Includes active and inactive zones, `load_state` sync metadata, and cursor pages bound to sort and filters |
+| Read one zone/SOA | `GET /api/v1/zones/{zone}` | Zone detail | `zones get` | `dns_get_zone` | Includes revision, `load_state`, and strong ETag |
+| Create zone | `POST /api/v1/zones` | Form; creates inactive draft | `zones create`; creates inactive draft | `dns_create_zone`; creates inactive draft | Admin role required; activation requires an active apex NS |
+| Update SOA or zone active state | `PATCH /api/v1/zones/{zone}` | Form and activate/deactivate actions | `zones update` | `dns_update_zone` | Admin role and current ETag required |
+| Delete zone | `DELETE /api/v1/zones/{zone}` | Exact zone named in confirmation | `zones delete`; explicit confirmation | `dns_delete_zone`; exact-name confirmation | Admin role and current ETag required; cascades to records |
+| List zone records | `GET /api/v1/zones/{zone}/records` | Search, type/class/status filters, sortable name, type, TTL and status columns | `records list` (`--sort`) | `dns_list_records` (`sort`) | Cursor pages bound to sort, filters and zone revision ([Pagination](api.md#pagination)); response carries parent-zone ETag |
+| Read one record by ID | `GET /api/v1/zones/{zone}/records/{record_id}` | Record detail/edit load | `records get` | `dns_get_record` | Returns one record and current parent-zone ETag under a zone share lock |
+| Create record | `POST /api/v1/zones/{zone}/records` | Type-aware form, active-state checkbox, validation feedback | `records create --active true\|false` (defaults true) | `dns_create_record` with optional `active` (defaults true) | Admin role and current ETag required; managed zones are IN-only |
+| Update record | `PUT /api/v1/zones/{zone}/records/{record_id}` | Edit form | `records update` | `dns_update_record` | Admin role and current ETag required |
+| Delete record | `DELETE /api/v1/zones/{zone}/records/{record_id}` | Exact record named in confirmation | `records delete`; explicit confirmation | `dns_delete_record`; ID confirmation | Admin role and current ETag required |
+| Zone export (JSON v1) | `GET /api/v1/zones/{zone}/export` | Download canonical JSON v1 export | `zones export` | `dns_export_zone` | Snapshot read under `REPEATABLE READ, READ ONLY`; 1 MiB response cap |
+| Zone import preview/apply (JSON v1) | `POST /api/v1/imports/validate`, `POST /api/v1/imports` | Import review/apply flow | `zones import --validate`, `zones import` | `dns_validate_import`, `dns_start_import` | Preview is read-only (`readonly` or `admin`); apply requires `admin`, `X-Import-Plan`, and `If-Match`/`If-None-Match` (max 1 MiB, 10,000 records) |
+| Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters; per-zone stats are not implemented |
+| Audit events | `GET /api/v1/audit` | Audit log page with zone/actor/action filters and cursor paging | `audit list` (`--zone`, `--actor`, `--action`, `--limit`, `--cursor`, `--all`) | `dns_list_audit_events` | Append-only PostgreSQL `audit_events` written transactionally on mutations; read-only across all four surfaces |
+| Theme and language | Not applicable | System/light/dark and Italian/English | Not applicable | Not applicable | Browser-local preferences, not server settings |
+| Read-only demo | Not applicable | Yes | Not applicable | Not applicable | Synthetic data; no network writes; not live-operation evidence |
+| Server-wide settings, async jobs, cache flush API | Not implemented | Not implemented | Not implemented | Not implemented | Planned capabilities (`MGMT-015`, `MGMT-018`, `MGMT-020`) |
+
+## Shared write rules
+
+- The REST API owns persistence and validation. The UI, CLI, and MCP adapters do not connect directly to PostgreSQL.
+- Every route requires Bearer authentication and returns an `X-Request-Id` correlation header. Tokens carry a role (`admin` or `readonly`): `readonly` tokens can call `GET`/`HEAD` routes and `POST /api/v1/imports/validate`, while all mutating routes require `admin` (otherwise HTTP 403).
+- Every committed mutation inserts an append-only row into PostgreSQL `audit_events` (`outcome = "committed"`) inside the same transaction; rolled-back writes leave no orphan audit entries. Forbidden RBAC attempts by authenticated `readonly` principals are persisted with `outcome = "denied"` (`action = "auth.denied"`), and unauthenticated 401 rejections emit structured `rdns::audit` logs. Bearer tokens, passwords, and raw RDATA fields are redacted by default before storage or logging (`SEC-007`).
+
+## Observability, metrics, and query logging policy
+
+### Prometheus metrics (`OPS-001`, `OPS-002`)
+
+When `[metrics].enabled = true`, the server serves Prometheus text format (`0.0.4`) on `GET` and `HEAD /metrics` (rejecting other methods with HTTP 405 `Allow: GET, HEAD`). Non-loopback bindings require explicit `[metrics].allow_unauthenticated_network = true`.
+
+| Metric family | Type | Unit | Bounded labels |
+|---|---|---|---|
+| `rdns_queries_total` | counter | queries | `transport` (`udp`,`tcp`,`dot`), `rcode` (`NOERROR`,`FORMERR`,`SERVFAIL`,`NXDOMAIN`,`NOTIMP`,`REFUSED`,`BADVERS`,`OTHER`) |
+| `rdns_query_path_total` | counter | queries | `path` (`authoritative`,`cache_hit`,`recursive`,`rpz`,`refused_acl`,`rate_limited`,`rrl_slipped`,`rrl_dropped`,`malformed`) |
+| `rdns_query_duration_seconds` | histogram | seconds | `transport`, `le` (10 fixed buckets + `+Inf`) |
+| `rdns_cache_{entries,max_entries,estimated_bytes,max_estimated_bytes}` | gauge | entries / bytes | none |
+| `rdns_cache_{hits,misses,insertions,admission_rejections,evictions}_total` | counter | events | none |
+| `rdns_udp_{inflight_rejections,resolution_timeouts}_total` | counter | queries | none |
+| `rdns_dnssec_validations_total` | counter | validations | `outcome` (`secure`,`insecure`,`bogus`,`indeterminate`) |
+| `rdns_upstream_errors_total` | counter | errors | `kind` (`timeout`,`io_error`,`servfail`) |
+| `rdns_stream_connections_active` / `rdns_stream_rejections_total` | gauge / counter | connections | `transport` (`tcp`,`dot`), `scope` (`listener`,`process`) |
+| `rdns_reloads_total` / `rdns_last_reload_timestamp_seconds` | counter / gauge | reloads / unix seconds | `component` (`rpz`,`tls`,`zones`), `result` (`ok`,`error`) |
+| `rdns_rpz_zone_rules` / `rdns_rpz_zone_hits_total` | gauge / counter | rules / hits | `zone` (configured RPZ zone names only) |
+| `rdns_process_start_time_seconds` | gauge | unix seconds | none |
+
+Metrics never attach client IPs, arbitrary QNAMEs, RDATA, bearer tokens, or other user-controlled values as labels.
+
+### Query-level logging policy (`OPS-002`)
+
+- **Opt-in by default**: `[logging].query_log = false`.
+- **Redacted by default**: `[logging].query_log_redact = true` masks IPv4 sources to `/24`, IPv6 sources to `/48`, omits ephemeral source ports, and strips subdomain labels to the final two-label suffix (`*.example.com.`, or `<redacted>` for root/single-label queries).
+- **Access control**: setting `[logging].query_log_file` opens a dedicated JSONL query log with owner-only `0600` permissions on Unix, isolating query logs from general stdout/stderr operational logs. When writing to stdout/journald, operators must restrict journal/unit read access to the `rdns` service group.
+- **Retention policy**: `[logging].query_log_retention_days` (default `7`, valid `1..=365`) declares the maximum retention window enforced by host `logrotate` (`rotate <N>`, `daily`, `compress`, `create 0600 rdns rdns`) or `systemd-journald` (`MaxRetentionSec=<N>day`).
+
+### Dashboard statistics reconciliation and restart semantics (`OPS-004`)
+
+`GET /api/v1/runtime/stats` reads the same atomic `CacheStore` and `MetricsRegistry` instances that feed Prometheus `/metrics`. Every response includes `boot_id` (unique per process start), `started_at_unix_ms` (matching `rdns_process_start_time_seconds`), and `sampled_at_unix_ms`. Counters are cumulative from process start and reset to zero on restart; the Analytics UI displays `boot_id` and `started_at_unix_ms` and shows an explicit counter-reset notice whenever `boot_id` changes across polls.
+- A new zone is an inactive draft. It needs at least one active apex IN NS record before activation.
+- Every mutation of an existing zone, including record mutations, requires that zone's current strong ETag. Missing preconditions return HTTP 428; stale preconditions return HTTP 412 without applying the write.
+- Record types exposed by the UI and management API are enumerated in [`../ui/src/lib/recordTypes.ts`](../ui/src/lib/recordTypes.ts). Some types have structured presentation editors; others use RFC 3597 `\\# length hex` RDATA while preserving the registered type code. Numeric `TYPE####` input follows RFC 6895 categories: data-type code ranges and private-use codes 65280-65534 are accepted for RFC 3597 data; query/meta types, code 0, OPT/41, and reserved ranges are rejected. This list is a supported subset of the IANA registry. DNSSEC record-management support does not imply that every DNSSEC operation or validation path is complete.
+- Searching, filtering and sorting happen on the server for every surface. The UI sends the API's own `q`, `type`, `class`, `active` and `sort` parameters, shows the rows in the order the API returns them, and reads further pages with the API cursor; it does not filter or sort locally.
+
+## Verification evidence and limits
+
+The following suites cover parts of this matrix:
+
+| Evidence | Command or artifact | What it covers | What it does not prove |
+|---|---|---|---|
+| Rust tests | `cargo test --all-features` | API validation, zone invariants, CLI argument/request construction, DNS wire and resolver unit cases | Browser usability or a PostgreSQL notification-loss recovery bound |
+| UI tests | `cd ui && npm test` | API client ETag behavior, demo behavior, record-type contract, locale/theme settings | Authenticated UI CRUD against a live database |
+| Cross-surface integration | `tests/parity/run.sh` | REST, `rdns-admin`, MCP stdio, authenticated browser UI, selected authoritative UDP answers, PostgreSQL missed-notification recovery, listener backend reconnection, and last-known-good preservation after malformed zone load; local propagation observations have a nine-second test bound | Exhaustive coverage of every record type/RFC case, concurrency, production propagation SLA, or TCP/TLS behavior |
+| MCP tests | `python3 -m unittest discover -s mcp -p 'test*.py' -v` | MCP protocol, HTTP adapter, and safety behavior | Live behavior unless the explicitly gated live suite is configured |
+| API/wire integration | `python3 tests/conformance/dns_api_and_wire.py`; `tests/conformance/negative_soa_ttl_wire.py` (included in `tests/parity/run.sh`) | Authenticated REST CRUD and selected UDP/TCP DNS answers; dedicated AUTH-002 gate checks authoritative negative SOA TTLs for mismatched SOA TTL/MINIMUM | Complete UI/CLI/MCP parity or all DNS RFC cases |
+
+The parity runner prints per-surface evidence for the tested fixture and removes its temporary Compose resources on exit. The exact runtime environment, tested revision, and output must accompany release acceptance; this sampled matrix does not replace the broader release gates in [`../SPECS.md`](../SPECS.md).
+
+On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack observed 821 ms from suppressed notification to the new authoritative UDP answer, 393 ms from forced listener-session termination to a post-reconnect answer, and 4,412 ms from repaired database data to the recovered answer. The same run confirmed that an invalid database snapshot left the previous valid answer served. These timings are a single sample from an uncommitted working tree; the runner enforces a nine-second recovery bound, and neither the sample nor that test bound is a production SLA.
+
+## Related contracts
+
+- [REST API and validation](api.md)
+- [OpenAPI 3.1 contract](../spec/openapi/api-v1.openapi.json)
+- [CLI and MCP setup](../README.md#management-interfaces)
+- [System requirements and release gates](../SPECS.md)
+- [Current DNS conformance ledger](RFC_COMPLIANCE.md)
+- [Engineering roadmap](ROADMAP.md)

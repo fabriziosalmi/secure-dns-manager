@@ -1,0 +1,774 @@
+@import 'tailwindcss';
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+  Table density and header style of rustcd's data-table (components.css):
+  12 px medium column headers on the muted surface, not uppercase; 9 px by
+  10 px cells, 16 px at the row's start and end; 5 px rows when compact.
+  Unlayered, so they win over the cells' utility classes; the phone card
+  layout below (data-stack) is more specific and comes later, so it still
+  wins there.
+*/
+.data-table > table > :is(thead, tbody) > tr > :is(th, td) {
+  padding: 9px 10px;
+}
+.data-table > table > :is(thead, tbody) > tr > :is(th, td):first-child {
+  padding-inline-start: 16px;
+}
+.data-table > table > :is(thead, tbody) > tr > :is(th, td):last-child {
+  padding-inline-end: 16px;
+}
+.data-table > table > thead {
+  background: var(--ds-surface-muted);
+  border-block: 1px solid var(--ds-border);
+}
+.data-table > table > thead > tr > th {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: var(--ds-muted);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.data-table > table > thead > tr > th[aria-sort] {
+  color: var(--ds-text);
+}
+.data-table[data-density='compact'] > table > :is(thead, tbody) > tr > :is(th, td) {
+  padding-block: 5px;
+}
+
+/*
+  UX-01: a table wrapper is the containing block of everything absolutely
+  positioned inside it, such as the visually hidden "Actions" header label
+  (sr-only). Without it that label is placed against the page, outside the
+  wrapper's scroll area, and widens the whole document on a phone.
+*/
+.data-table {
+  position: relative;
+}
+
+/*
+  UX-05: below 48rem (Tailwind md) a table marked data-stack shows each row as
+  a card laid out on a grid, so nothing needs a sideways scroll and no control
+  is clipped. The table keeps its semantics: its elements carry explicit table
+  roles (table, rowgroup, row, columnheader, rowheader, cell), which browsers
+  otherwise drop from a table whose display changes, so assistive technology
+  still reads every cell with its column header. The sortable headers stay
+  visible as a bar of sort buttons; the other headers are visually hidden,
+  and the cells whose meaning is not evident show their own label (md:hidden).
+  These rules are unlayered, so they win over the cells' utility classes.
+*/
+@media (width < 48rem) {
+  .data-table[data-stack] > table {
+    display: block;
+    min-width: 0;
+  }
+  .data-table[data-stack] > table > thead,
+  .data-table[data-stack] > table > tbody {
+    display: block;
+  }
+  .data-table[data-stack] > table > thead > tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.25rem;
+    padding: 0.625rem 1rem;
+  }
+  .data-table[data-stack] > table > thead > tr > th:has(button) {
+    display: block;
+    width: auto;
+    padding: 0;
+    text-align: start;
+  }
+  .data-table[data-stack] > table > thead > tr > th:not(:has(button)) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-width: 0;
+  }
+  .data-table[data-stack] > table > tbody > tr {
+    display: grid;
+    align-items: center;
+    gap: 0.375rem 0.75rem;
+    padding: 0.75rem 1rem;
+  }
+  .data-table[data-stack] > table > tbody > tr > :is(th, td) {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    text-align: start;
+  }
+  .data-table[data-stack] > table > tbody > tr > [data-col] {
+    grid-area: var(--cell-area);
+  }
+  .data-table[data-stack] [data-col='name'] { --cell-area: name; }
+  .data-table[data-stack] [data-col='actions'] { --cell-area: actions; }
+  .data-table[data-stack] [data-col='status'] { --cell-area: status; }
+  .data-table[data-stack] [data-col='type'] { --cell-area: type; }
+  .data-table[data-stack] [data-col='ttl'] { --cell-area: ttl; }
+  .data-table[data-stack] [data-col='value'] { --cell-area: value; }
+  .data-table[data-stack] [data-col='serial'] { --cell-area: serial; }
+  .data-table[data-stack] [data-col='ns'] { --cell-area: ns; }
+  .data-table[data-stack] [data-col='change'] { --cell-area: change; }
+  .data-table[data-stack] [data-col='before'] { --cell-area: before; }
+  .data-table[data-stack] [data-col='after'] { --cell-area: after; }
+  .data-table[data-stack] > table > tbody > tr > [data-col='actions'] > div {
+    justify-content: flex-end;
+  }
+  .data-table[data-stack='records'] > table > tbody > tr {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      'name name name actions'
+      'type ttl status status'
+      'value value value value';
+  }
+  .data-table[data-stack='zones'] > table > tbody > tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'name actions'
+      'status status'
+      'serial serial'
+      'ns ns';
+  }
+  .data-table[data-stack='preview'] > table > tbody > tr {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    grid-template-areas:
+      'change name name'
+      'type ttl status'
+      'before before before'
+      'after after after';
+  }
+}
+
+/*
+  Inter and JetBrains Mono, vendored as variable woff2 (latin and latin-ext)
+  from @fontsource-variable 5.3.0, OFL-1.1, licence next to the files. The
+  CSP allows font-src 'self' only, so a font CDN is not an option. nginx
+  caches woff2 for a year as immutable: the version is in the directory name,
+  so a new release gets a new path.
+*/
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/inter-5.3.0/inter-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url('/fonts/inter-5.3.0/inter-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('/fonts/jetbrains-mono-5.3.0/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 800;
+  src: url('/fonts/jetbrains-mono-5.3.0/jetbrains-mono-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/*
+  space-y-* with Tailwind v3 semantics. v4 moved the gap to margin-bottom on
+  every child but the last; on an inline first child (the <label> above each
+  input here) a vertical margin does nothing, so v4 collapsed those gaps by a
+  few pixels across the UI. This puts the gap back on top of each following
+  sibling, as v3 did, and zeroes the v4 margin.
+*/
+/*
+  v3's placeholder colour (gray-400). v4 changed the default to the text
+  colour at 50% opacity, which reads darker on every input here.
+*/
+@layer base {
+  input::placeholder,
+  textarea::placeholder {
+    color: #9ca3af;
+  }
+}
+
+@utility space-y-* {
+  /* Cancel v4's own rule, which is :where() (specificity 0) and may be emitted
+     after this one. :not(x-tw-none) adds exactly one element's specificity
+     (0,0,1): enough to beat it, still below a class, so a child's explicit
+     mb-* wins, as it did in v3. */
+  :where(& > :not([hidden])):not(x-tw-none) {
+    margin-block-end: 0;
+  }
+  & > :not([hidden]) ~ :not([hidden]) {
+    margin-block-start: calc(var(--spacing) * --value(number));
+    margin-block-end: 0;
+  }
+}
+
+@theme {
+  /*
+    Tailwind v3 line-heights. v4 sets them as unitless ratios, which a child
+    with its own font-size (text-[10px] inside text-xs) recomputes against that
+    size; v3's absolute values were inherited as is. Restoring them keeps every
+    such child, and the layout around it, at its v3 height.
+  */
+  --text-xs--line-height: 1rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl--line-height: 1.75rem;
+  --text-2xl--line-height: 2rem;
+  --text-3xl--line-height: 2.25rem;
+  --text-4xl--line-height: 2.5rem;
+  --text-5xl--line-height: 1;
+  --text-6xl--line-height: 1;
+  --text-7xl--line-height: 1;
+  --text-8xl--line-height: 1;
+  --text-9xl--line-height: 1;
+
+  /*
+    The v3 palette for the shades this UI uses. v4 redefined the default
+    palette in OKLCH with slightly different values; these keep every colour
+    exactly as it rendered under v3. Generated from tailwindcss@3 colors.
+  */
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-amber-500: #f59e0b;
+  --color-amber-600: #d97706;
+  --color-blue-300: #93c5fd;
+  --color-blue-400: #60a5fa;
+  --color-blue-500: #3b82f6;
+  --color-blue-600: #2563eb;
+  --color-cyan-300: #67e8f9;
+  --color-cyan-400: #22d3ee;
+  --color-cyan-500: #06b6d4;
+  --color-cyan-600: #0891b2;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-emerald-500: #10b981;
+  --color-emerald-600: #059669;
+  --color-gray-200: #e5e7eb;
+  --color-green-400: #4ade80;
+  --color-green-500: #22c55e;
+  --color-green-600: #16a34a;
+  --color-indigo-500: #6366f1;
+  --color-orange-300: #fdba74;
+  --color-orange-400: #fb923c;
+  --color-orange-500: #f97316;
+  --color-orange-600: #ea580c;
+  --color-purple-400: #c084fc;
+  --color-purple-500: #a855f7;
+  --color-purple-600: #9333ea;
+  --color-red-300: #fca5a5;
+  --color-red-400: #f87171;
+  --color-red-500: #ef4444;
+  --color-red-600: #dc2626;
+  --color-sky-500: #0ea5e9;
+  --color-slate-300: #cbd5e1;
+  --color-slate-600: #475569;
+  --color-violet-500: #8b5cf6;
+  --color-yellow-400: #facc15;
+  --color-yellow-500: #eab308;
+
+  --color-border: hsl(var(--border));
+  --color-input: hsl(var(--input));
+  --color-ring: hsl(var(--ring));
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-foreground: hsl(var(--secondary-foreground));
+
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+
+  --color-popover: hsl(var(--popover));
+  --color-popover-foreground: hsl(var(--popover-foreground));
+
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-sm: calc(var(--radius) - 4px);
+
+  /*
+    Design tokens (the redesign). Semantic names, one value per theme in the
+    --ds-* variables below; the shell and components/ui use only these.
+    Red is for blocked and danger, amber for warnings, never decoration.
+  */
+  --color-ground: var(--ds-ground);
+  --color-surface: var(--ds-surface);
+  --color-surface-muted: var(--ds-surface-muted);
+  --color-line: var(--ds-border);
+  --color-line-subtle: var(--ds-border-subtle);
+  --color-line-strong: var(--ds-border-strong);
+  --color-ink: var(--ds-text);
+  --color-ink-secondary: var(--ds-text-secondary);
+  --color-ink-muted: var(--ds-muted);
+  --color-ink-subtle: var(--ds-subtle);
+  --color-accent: var(--ds-accent);
+  --color-accent-solid: var(--ds-accent-solid);
+  --color-accent-solid-hover: var(--ds-accent-solid-hover);
+  --color-accent-foreground: var(--ds-accent-foreground);
+  --color-accent-subtle: var(--ds-accent-subtle);
+  --color-accent-line: var(--ds-accent-border);
+  --color-danger: var(--ds-danger);
+  --color-danger-strong: var(--ds-danger-strong);
+  --color-danger-subtle: var(--ds-danger-bg);
+  --color-danger-line: var(--ds-danger-border);
+  --color-warning: var(--ds-warning);
+  --color-warning-strong: var(--ds-warning-strong);
+  --color-warning-ink: var(--ds-warning-text);
+  --color-warning-subtle: var(--ds-warning-bg);
+  --color-warning-line: var(--ds-warning-border);
+  --color-success: var(--ds-success);
+  --color-success-strong: var(--ds-success-strong);
+  --color-success-subtle: var(--ds-success-bg);
+  --color-chart-neutral: var(--ds-neutral-bar);
+  --color-backdrop: var(--ds-backdrop);
+  --shadow-overlay: var(--ds-shadow-lg);
+  --color-series-1: var(--ds-series-1);
+  --color-series-2: var(--ds-series-2);
+  --color-series-3: var(--ds-series-3);
+  --color-series-4: var(--ds-series-4);
+
+  --radius-control: 8px;
+  --radius-panel: 12px;
+  /* h-control: rustcd's --h-control, the height of a button or a form field. */
+  --spacing-control: var(--h-control);
+
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --animate-fade-in-up: fade-in-up 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-shimmer: shimmer 1.8s ease-in-out infinite;
+  --animate-glow-pulse: glow-pulse 3s ease-in-out infinite;
+  --animate-status-ping: status-ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+@utility glass-surface {
+  /* Glass surface: the core aerospace panel */
+  background: var(--glass-bg);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+
+  &:hover {
+    border-color: var(--glass-hover-border);
+    box-shadow: var(--glass-hover-shadow);
+  }
+}
+
+@utility skeleton-shimmer {
+  /* Shimmer skeleton replacement */
+  background: linear-gradient(
+    90deg,
+    hsl(var(--secondary)) 25%,
+    hsl(var(--secondary) / 0.5) 50%,
+    hsl(var(--secondary)) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.8s ease-in-out infinite;
+}
+
+@utility status-dot {
+  /* Status indicator with ping ring */
+  @apply relative;
+  &::after {
+    content: '';
+    @apply absolute inset-0 rounded-full;
+    background: inherit;
+    animation: status-ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+}
+
+@utility progress-glow {
+  /* Animated progress bar */
+  transform-origin: left;
+  animation: bar-fill 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@utility page-enter {
+  /* Page entrance animation */
+  animation: fade-in-up 0.35s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@utility stagger-child {
+  /* Stagger children: set --stagger-index via style */
+  animation: fade-in-up 0.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: calc(var(--stagger-index, 0) * 60ms);
+}
+
+@utility btn-press {
+  /* Button micro-interaction */
+  @apply transition-all duration-150;
+  &:active {
+    transform: scale(0.97);
+  }
+}
+
+@utility focus-ring {
+  /* Focus ring animation */
+  @apply transition-all duration-200;
+  &:focus {
+    @apply outline-hidden ring-2 ring-primary/40 ring-offset-2 ring-offset-background;
+  }
+}
+
+@utility glow-emerald {
+  /* Glow variants for progress bars */
+  box-shadow:
+    0 0 8px rgba(16, 185, 129, 0.4),
+    0 0 20px rgba(16, 185, 129, 0.15);
+}
+
+@utility glow-yellow {
+  box-shadow:
+    0 0 8px rgba(234, 179, 8, 0.4),
+    0 0 20px rgba(234, 179, 8, 0.15);
+}
+
+@utility glow-destructive {
+  box-shadow:
+    0 0 8px rgba(239, 68, 68, 0.4),
+    0 0 20px rgba(239, 68, 68, 0.15);
+}
+
+@utility glow-primary {
+  box-shadow:
+    0 0 8px rgba(59, 130, 246, 0.4),
+    0 0 20px rgba(59, 130, 246, 0.15);
+}
+
+@utility row-hover {
+  /* Table row hover slide */
+  @apply transition-colors duration-150;
+  /* Highlight rows on hover with colour only; never move/scale data that is
+     being read (no transform). */
+  &:hover {
+    @apply bg-muted/40;
+  }
+}
+
+@utility ambient-glow {
+  /* Ambient background glow */
+  background: radial-gradient(
+    ellipse at 50% 40%,
+    rgba(59, 130, 246, 0.08) 0%,
+    transparent 70%
+  );
+}
+
+@utility custom-scrollbar {
+  /* Scrollbar styling */
+  &::-webkit-scrollbar {
+    width: 4px;
+  }
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  &::-webkit-scrollbar-thumb {
+    background: hsl(var(--secondary));
+    border-radius: 2px;
+  }
+  &::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.3);
+  }
+}
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 224 71.4% 4.1%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 71.4% 4.1%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 224 71.4% 4.1%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --accent: 210 40% 96.1%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214.3 31.8% 91.4%;
+    --input: 214.3 31.8% 91.4%;
+    --ring: 221.2 83.2% 53.3%;
+    --radius: 0.5rem;
+
+    /* Light glassmorphism overlay variables */
+    --glass-bg: rgba(0, 0, 0, 0.015);
+    --glass-border: rgba(0, 0, 0, 0.07);
+    --glass-shadow: 0 0 0 1px rgba(0, 0, 0, 0.01) inset, 0 1px 2px rgba(0, 0, 0, 0.05), 0 0 20px rgba(59, 130, 246, 0.01);
+    --glass-hover-border: rgba(0, 0, 0, 0.12);
+    --glass-hover-shadow: 0 0 0 1px rgba(0, 0, 0, 0.02) inset, 0 2px 8px rgba(0, 0, 0, 0.08), 0 0 30px rgba(59, 130, 246, 0.03);
+
+    /* Light chart tooltip variables */
+
+    /* Design tokens, light. Text pairs measured at 4.5:1 or more on surface
+       and ground (WCAG 1.4.3); bars and dots at 3:1 where they carry meaning. */
+    --ds-ground: #F7F8FA;
+    --ds-surface: #FFFFFF;
+    --ds-surface-muted: #F9FAFB;
+    --ds-border: #E4E7EC;
+    --ds-border-subtle: #F2F4F7;
+    --ds-border-strong: #D0D5DD;
+    --ds-text: #101828;
+    --ds-text-secondary: #344054;
+    --ds-muted: #475467;
+    --ds-subtle: #667085;
+    --ds-accent: #1D4ED8;
+    --ds-accent-solid: #1D4ED8;
+    --ds-accent-solid-hover: #1E40AF;
+    --ds-accent-foreground: #FFFFFF;
+    --ds-accent-subtle: #EFF4FF;
+    --ds-accent-border: #C7D7FE;
+    --ds-danger: #B42318;
+    --ds-danger-strong: #D92D20;
+    --ds-danger-bg: #FEF3F2;
+    --ds-danger-border: #FECDCA;
+    --ds-warning: #B54708;
+    --ds-warning-strong: #F79009;
+    --ds-warning-text: #7A2E0E;
+    --ds-warning-bg: #FFFAEB;
+    --ds-warning-border: #FEDF89;
+    --ds-success: #067647;
+    --ds-success-strong: #12B76A;
+    --ds-success-bg: #ECFDF3;
+    --ds-neutral-bar: #858F9F; /* 3.27:1 on surface, 3.07:1 on ground; the approved #98A2B3 was 2.58:1, under WCAG 1.4.11 */
+    /* Series of one chart, told apart by lightness and not by hue alone: each a
+       step darker than the one before, from neutral-bar (OKLab L 0.65) to
+       series-4 (0.31), every step at least 0.06 apart and every one at 3:1 or
+       more on surface and ground (tokens.test.ts). */
+    --ds-series-1: #D92D20;
+    --ds-series-2: #B42318;
+    --ds-series-3: #7A271A;
+    --ds-series-4: #55160C;
+    /* rustcd tokens.css: the modal backdrop, the overlay shadow (dialogs,
+       toasts) and the control height. One value for both themes. */
+    --ds-backdrop: rgba(16, 24, 40, 0.45);
+    --ds-shadow-lg: 0 12px 24px rgba(16, 24, 40, 0.18);
+    --h-control: 36px;
+  }
+
+  .dark {
+    --background: 0 0% 4%;
+    --foreground: 0 0% 98%;
+    --card: 0 0% 7%;
+    --card-foreground: 0 0% 98%;
+    --popover: 0 0% 7%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 217 91% 60%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 15%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 0 0% 15%;
+    --muted-foreground: 0 0% 65%;
+    --accent: 0 0% 15%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 0 63% 31%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 15%;
+    --input: 0 0% 15%;
+    --ring: 217 91% 60%;
+
+    /* Dark glassmorphism overlay variables */
+    --glass-bg: rgba(255, 255, 255, 0.02);
+    --glass-border: rgba(255, 255, 255, 0.06);
+    --glass-shadow: 0 0 0 1px rgba(255, 255, 255, 0.03) inset, 0 1px 2px rgba(0, 0, 0, 0.4), 0 0 20px rgba(59, 130, 246, 0.03);
+    --glass-hover-border: rgba(255, 255, 255, 0.1);
+    --glass-hover-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05) inset, 0 2px 8px rgba(0, 0, 0, 0.5), 0 0 30px rgba(59, 130, 246, 0.06);
+
+    /* Dark chart tooltip variables */
+
+    /* Design tokens, dark. Same roles; every text pair re-measured at 4.5:1
+       or more on the dark surface and ground. */
+    --ds-ground: #0C111D;
+    --ds-surface: #161B26;
+    --ds-surface-muted: #1F242F;
+    --ds-border: #333741;
+    --ds-border-subtle: #1F242F;
+    --ds-border-strong: #61646C;
+    --ds-text: #F5F5F6;
+    --ds-text-secondary: #CECFD2;
+    --ds-muted: #94969C;
+    --ds-subtle: #8F9298;
+    --ds-accent: #84ADFF;
+    --ds-accent-solid: #1D4ED8;
+    --ds-accent-solid-hover: #2563EB;
+    --ds-accent-foreground: #FFFFFF;
+    --ds-accent-subtle: #102A56;
+    --ds-accent-border: #1D3A7A;
+    --ds-danger: #F97066;
+    --ds-danger-strong: #F04438;
+    --ds-danger-bg: #3B1613;
+    --ds-danger-border: #7A271A;
+    --ds-warning: #FDB022;
+    --ds-warning-strong: #F79009;
+    --ds-warning-text: #FEDF89;
+    --ds-warning-bg: #33200A;
+    --ds-warning-border: #93370D;
+    --ds-success: #47CD89;
+    --ds-success-strong: #17B26A;
+    --ds-success-bg: #0A2E1F;
+    --ds-neutral-bar: #85888E;
+    /* Dark: each a step lighter than neutral-bar (0.63), up to 0.94. */
+    --ds-series-1: #F97066;
+    --ds-series-2: #FC978E;
+    --ds-series-3: #FDC0BA;
+    --ds-series-4: #FEE4E2;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "rlig" 1, "calt" 1;
+  }
+  body, aside, main, .glass-surface, tr, td, button, input, select, .card, hr, h1, h2, h3, h4, p, span, svg {
+    transition: background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), color 0.25s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  /* Tabular numbers globally on numeric elements */
+  .font-bold,
+  .font-extrabold,
+  .font-mono,
+  td,
+  th,
+  code,
+  kbd {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  /* ── Keyframes ─────────────────────────────────────────────── */
+
+  @keyframes shimmer {
+    0% {
+      background-position: -200% 0;
+    }
+    100% {
+      background-position: 200% 0;
+    }
+  }
+
+  @keyframes glow-pulse {
+    0%,
+    100% {
+      opacity: 0.4;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes status-ping {
+    0% {
+      transform: scale(1);
+      opacity: 0.8;
+    }
+    75% {
+      transform: scale(2.5);
+      opacity: 0;
+    }
+    100% {
+      transform: scale(2.5);
+      opacity: 0;
+    }
+  }
+
+  /* Ends on transform: none, not translateY(0). page-enter and stagger-child
+     keep the last frame (fill-mode both), and any transform other than none
+     makes the element the containing block of its position: fixed
+     descendants: the Clients detail drawer and every ConfirmDialog opened
+     from a page were laid out inside the page box instead of the viewport,
+     cut off at its edge and scrolled with it. */
+  @keyframes fade-in-up {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @keyframes bar-fill {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
+    }
+  }
+
+  /* ── Utility Classes ───────────────────────────────────────── */
+}
+
+/* ── Reduced motion ────────────────────────────────────────────
+   Honor the OS "reduce motion" setting: neutralize every CSS keyframe
+   animation, transition, and smooth-scroll in one sweep. Outside @layer so it
+   wins specificity over component utilities. JS-driven motion (the rAF number
+   counter) is handled separately via the useReducedMotion hook. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
