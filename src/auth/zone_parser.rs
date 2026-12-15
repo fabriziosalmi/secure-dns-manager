@@ -2678,7 +2678,7 @@ mod tests {
                 RData::SVCB(data) | RData::HTTPS(data) => {
                     assert_eq!(data.target.to_dotted(), "svc.example.com.");
                 }
-                other => panic!("expected SVCB/HTTPS, got {other:?}"),
+                _ => panic!("expected SVCB/HTTPS variant for {rtype}"),
             }
             assert!(parse_rdata(rtype, &["1", "svc..example.com."], &DnsName::root()).is_err());
             assert!(parse_rdata(rtype, &["1", ".", "port=70000"], &DnsName::root()).is_err());
