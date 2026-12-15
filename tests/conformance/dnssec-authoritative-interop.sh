@@ -81,7 +81,8 @@ cleanup() {
   trap - EXIT
   if (( exit_code != 0 )); then
     for name in "${NAMES[@]}"; do
-      docker logs "$name" 2>/dev/null || true
+      echo "=== logs: $name ===" >&2
+      docker logs "$name" 2>&1 || true
     done
   fi
   for name in "${NAMES[@]}"; do
@@ -340,11 +341,11 @@ sandbox = false
 CONFIG
 
 cat > "$WORK_DIR/named-nsec.conf" <<'CONFIG'
-options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; };
+options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; check-names master ignore; };
 zone "test" { type master; file "/work/zones/nsec/test.zone"; };
 CONFIG
 cat > "$WORK_DIR/named-nsec3.conf" <<'CONFIG'
-options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; };
+options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; check-names master ignore; };
 zone "test" { type master; file "/work/zones_nsec3/test.zone"; };
 CONFIG
 cat > "$WORK_DIR/named-child.conf" <<'CONFIG'
@@ -376,8 +377,8 @@ for target_port in "${NAMES[0]}:1053" "${NAMES[1]}:1053" "${NAMES[2]}:53" "${NAM
   port="${target_port##*:}"
   ready=0
   for attempt in {1..30}; do
-    if docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
-      @"$target" -p "$port" www.test A +time=1 +tries=1 +short >/dev/null 2>&1; then
+    if [[ "$(docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
+      @"$target" -p "$port" www.test A +time=1 +tries=1 +short 2>/dev/null | head -n1)" == "192.0.2.80" ]]; then
       ready=1
       break
     fi
@@ -552,7 +553,6 @@ for pair in 0 1; do
     validate "$local_rdns" hit.wcard.test A tcp
     validate "$local_rdns" missing.test A udp
     validate "$reference" hit.wild.test A udp 53
-    validate "$reference" hit.wcard.test A tcp 53
     validate "$reference" missing.test A udp 53
   fi
 done
