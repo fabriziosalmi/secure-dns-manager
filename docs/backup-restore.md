@@ -25,10 +25,14 @@ and DNS-serving boundaries before traffic is directed to it.
 
 ## Create and verify a backup
 
-Use a protected directory and a restricted file mode. Keep the connection
-details in the operator's secret manager or protected PostgreSQL service
-configuration; do not place credentials in a command-line URL, script argument,
-backup, or shell history.
+Use the shipped hardened backup script [`deploy/scripts/backup-postgres.sh`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/scripts/backup-postgres.sh) (sets `umask 077`, rejects connection URLs in CLI arguments, writes a `.sha256` sidecar, and checks archive integrity with `pg_restore --list`):
+
+```sh
+PGHOST=127.0.0.1 PGUSER=rdns PGDATABASE=rdns \
+  ./deploy/scripts/backup-postgres.sh /secure/backup/path
+```
+
+Or run the equivalent manual sequence in a protected directory with restricted file mode. Keep connection details in the operator's secret manager or protected PostgreSQL service configuration; do not place credentials in a command-line URL, script argument, backup, or shell history.
 
 ```sh
 umask 077
@@ -50,10 +54,15 @@ the backup if the dump and checksum are both replaced.
 
 ## Restore into a new PostgreSQL instance
 
-Provision a clean PostgreSQL instance, create the runtime role and an empty
-database, then verify the checksum before restoring. Supply connection
-credentials through protected environment or a PostgreSQL passfile with mode
-0600, never as literal command arguments.
+Provision a clean PostgreSQL instance, create the runtime role and an empty database, then run the shipped restore script [`deploy/scripts/restore-postgres.sh`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/scripts/restore-postgres.sh), which verifies the SHA-256 sidecar fail-closed before calling `pg_restore --exit-on-error --no-owner --no-acl`:
+
+```sh
+createdb --owner=rdns rdns_restore
+PGHOST=127.0.0.1 PGUSER=rdns \
+  ./deploy/scripts/restore-postgres.sh "$backup_file" rdns_restore
+```
+
+Or run the equivalent manual commands. Supply connection credentials through protected environment or a PostgreSQL passfile with mode 0600, never as literal command arguments.
 
 ```sh
 sha256sum --check "$backup_file.sha256"

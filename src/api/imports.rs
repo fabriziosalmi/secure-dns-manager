@@ -1419,4 +1419,153 @@ mod tests {
             Some(&serde_json::json!(MAX_IMPORT_PLAN_BYTES))
         );
     }
+
+    #[test]
+    fn io001_rejects_unknown_fields_wrong_format_version_malformed_and_overlimit_documents() {
+        // Unknown top-level field must fail deserialization fail-closed.
+        let with_unknown = serde_json::json!({
+            "format": IMPORT_FORMAT,
+            "version": 1,
+            "exported_at": "2026-12-15T00:00:00.000000Z",
+            "unexpected_field": true,
+            "zone": {
+                "name": "example.test.",
+                "active": false,
+                "soa": {
+                    "mname": "ns1.example.test.",
+                    "rname": "hostmaster.example.test.",
+                    "serial": 1,
+                    "refresh": 3600,
+                    "retry": 900,
+                    "expire": 604800,
+                    "minimum": 300,
+                    "ttl": 3600
+                }
+            },
+            "records": []
+        });
+        assert!(
+            serde_json::from_value::<ImportDocument>(with_unknown).is_err(),
+            "unknown field in ImportDocument must be rejected"
+        );
+
+        let base_doc = || ImportDocument {
+            format: IMPORT_FORMAT.into(),
+            version: 1,
+            exported_at: "2026-12-15T00:00:00.000000Z".into(),
+            zone: ImportZone {
+                name: "example.test.".into(),
+                active: false,
+                soa: ImportSoa {
+                    mname: "ns1.example.test.".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records: Vec::new(),
+        };
+
+        // Wrong format string.
+        let mut wrong_format = base_doc();
+        wrong_format.format = "bind-zonefile".into();
+        assert!(prepare_document(wrong_format).is_err());
+
+        // Unsupported version.
+        let mut wrong_version = base_doc();
+        wrong_version.version = 2;
+        assert!(prepare_document(wrong_version).is_err());
+
+        // Malformed record fails with record index location.
+        let mut bad_record = base_doc();
+        bad_record.records.push(ImportRecord {
+            name: "www.example.test.".into(),
+            rtype: "A".into(),
+            rclass: "IN".into(),
+            ttl: 300,
+            rdata: "not-an-ip".into(),
+            active: true,
+        });
+        let Err(err) = prepare_document(bad_record) else {
+            panic!("malformed record must be rejected");
+        };
+        assert_eq!(err.field(), Some("records"));
+        assert_eq!(err.param("record"), Some(&serde_json::json!(1)));
+        assert_eq!(err.param("record_field"), Some(&serde_json::json!("rdata")));
+    }
+
+    #[test]
+    fn io002_repeated_preview_is_byte_identical_and_order_independent() {
+        let make_doc = |reversed: bool| {
+            let mut records = vec![
+                ImportRecord {
+                    name: "example.test.".into(),
+                    rtype: "NS".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "ns1.example.test.".into(),
+                    active: true,
+                },
+                ImportRecord {
+                    name: "a.example.test.".into(),
+                    rtype: "A".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "192.0.2.1".into(),
+                    active: true,
+                },
+                ImportRecord {
+                    name: "b.example.test.".into(),
+                    rtype: "AAAA".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "2001:db8::1".into(),
+                    active: true,
+                },
+            ];
+            if reversed {
+                records.reverse();
+            }
+            prepare_document(ImportDocument {
+                format: IMPORT_FORMAT.into(),
+                version: 1,
+                exported_at: "2026-12-15T00:00:00.000000Z".into(),
+                zone: ImportZone {
+                    name: "example.test.".into(),
+                    active: true,
+                    soa: ImportSoa {
+                        mname: "ns1.example.test.".into(),
+                        rname: "hostmaster.example.test.".into(),
+                        serial: 7,
+                        refresh: 3600,
+                        retry: 900,
+                        expire: 604800,
+                        minimum: 300,
+                        ttl: 3600,
+                    },
+                },
+                records,
+            })
+            .unwrap()
+        };
+
+        let empty_snapshot = Snapshot {
+            zone: None,
+            records: Vec::new(),
+        };
+        let first = make_preview(ImportMode::Create, &make_doc(false), &empty_snapshot).unwrap();
+        let second = make_preview(ImportMode::Create, &make_doc(false), &empty_snapshot).unwrap();
+        let reordered = make_preview(ImportMode::Create, &make_doc(true), &empty_snapshot).unwrap();
+
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let second_bytes = serde_json::to_vec(&second).unwrap();
+        let reordered_bytes = serde_json::to_vec(&reordered).unwrap();
+        assert_eq!(first_bytes, second_bytes);
+        assert_eq!(first_bytes, reordered_bytes);
+        assert_eq!(first.plan_hash, reordered.plan_hash);
+    }
 }

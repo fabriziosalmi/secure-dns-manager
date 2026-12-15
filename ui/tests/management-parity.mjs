@@ -2035,7 +2035,10 @@ try {
     if (response.url().includes('/api/v1/') && response.status() >= 400) {
       const expectedOutageHealth = databaseOutage && response.status() === 503 && new URL(response.url()).pathname === '/api/v1/health';
       if (response.status() >= 500 && !expectedOutageHealth) browserErrors.push(`API HTTP ${response.status()}`);
-      void response.text().then(body => browserApiFailures.push(`${response.status()} ${response.url()}: ${body}`));
+      void response.text().then(
+        body => browserApiFailures.push(`${response.status()} ${response.url()}: ${body}`),
+        () => {},
+      );
     }
   });
   await page.goto(uiUrl, { waitUntil: 'networkidle' });
@@ -2071,7 +2074,8 @@ try {
 
   await page.getByRole('link', { name: 'Settings' }).click();
   await page.getByRole('heading', { name: 'Settings' }).waitFor();
-  // UX-12: the mode and the capability enums read as words.
+  // UX-12 & UI-010: mode/capability enums read as words and server settings are labeled read-only.
+  await page.locator('[data-server-settings-boundary]').waitFor();
   await page.getByText(/Server .* · API v1 · Authoritative and recursive resolver/).waitFor();
   const udpCapability = page.getByRole('row').filter({ hasText: 'UDP' });
   assert.match((await udpCapability.textContent()) ?? '', /4096/);
@@ -2983,6 +2987,8 @@ try {
   await page.goto(`${uiUrl}/zones`, { waitUntil: 'networkidle' });
   await page.getByLabel('Bearer token').waitFor();
   assert.equal(await page.locator('[data-zone-name]').count(), 0, 'VER-001 logged-out /zones rendered zone rows');
+  const loggedOutApiStatus = await page.evaluate(async () => (await fetch('/api/v1/zones')).status);
+  assert.equal(loggedOutApiStatus, 401, `UI-001 logged-out /api/v1/zones must return 401, got ${loggedOutApiStatus}`);
   await page.getByLabel('Bearer token').fill(token);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.getByRole('heading', { name: 'DNS zones' }).waitFor();

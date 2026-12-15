@@ -52,6 +52,7 @@ HARNESS_SUITES = {
     "api": ["sh", "tests/api/run.sh"],
     "arch": ["python3", "scripts/check_architecture_boundaries.py"],
     "bench": ["python3", "bench/reproducible/test_run.py", "--harness-pass"],
+    "deploy": ["python3", "tests/deploy/test_wave2_distribution.py", "--harness-pass"],
     "evidence": ["python3", "scripts/requirements_gate.py", "evidence-index"],
     "governance": ["python3", "scripts/check_change_governance.py"],
     "iana": ["python3", "scripts/check_iana_dns_types.py"],
