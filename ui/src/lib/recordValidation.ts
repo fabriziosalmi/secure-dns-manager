@@ -15,6 +15,16 @@ export interface RecordValidationIssue {
   message: MessageKey;
 }
 
+type Fields = Record<string, string>;
+type FieldValidator = (fields: Fields) => MessageKey | null;
+
+const CERT_TYPES = new Set(['PKIX', 'SPKI', 'PGP', 'IPKIX', 'ISPKI', 'IPGP', 'ACPKIX', 'IACPKIX', 'URI', 'OID']);
+const GENERIC_MNEMONIC_TYPES = new Set(['NSEC', 'NSEC3', 'DNAME', 'NAPTR', 'SSHFP', 'TLSA', 'SMIMEA', 'OPENPGPKEY', 'URI']);
+const DS_DIGEST_BYTES: Record<string, number> = { '1': 20, '2': 32, '4': 48 };
+const SSHFP_DIGEST_BYTES: Record<string, number> = { '1': 20, '2': 32 };
+const TLSA_DIGEST_BYTES: Record<string, number> = { '1': 32, '2': 64 };
+const ZONEMD_DIGEST_BYTES: Record<string, number> = { '1': 48, '2': 64 };
+
 function validIpv4(value: string): boolean {
   const parts = value.split('.');
   return parts.length === 4 && parts.every(part => /^\d{1,3}$/.test(part) && (part === '0' || !part.startsWith('0')) && Number(part) <= 255);
@@ -92,6 +102,197 @@ function validUriTarget(value: string): boolean {
   return !/%(?![\da-f]{2})/i.test(value);
 }
 
+function validNsec3Salt(salt: string): boolean {
+  return salt === '-' || /^(?:[\da-f]{2}){1,255}$/i.test(salt);
+}
+
+function isEvenHex(value: string): boolean {
+  return /^(?:[\da-f]{2})+$/i.test(value);
+}
+
+const requireFqdn = (key: string): FieldValidator => fields =>
+  fields[key]?.endsWith('.') ? null : 'targetNeedsFqdn';
+
+function validateWks(fields: Fields): MessageKey | null {
+  if (!validIpv4(fields.address ?? '')) return 'invalidIpv4';
+  const protocol = fields.protocol ?? '';
+  if (!/^(?:\d{1,3}|[A-Za-z][A-Za-z0-9_-]*)$/.test(protocol) || (/^\d+$/.test(protocol) && Number(protocol) > 255)) {
+    return 'invalidWksProtocol';
+  }
+  const services = (fields.services ?? '').trim().split(/\s+/).filter(Boolean);
+  if (services.some(service => !/^(?:\d{1,5}|[A-Za-z][A-Za-z0-9-]*)$/.test(service) || (/^\d+$/.test(service) && Number(service) > 65535))) {
+    return 'invalidWksService';
+  }
+  return null;
+}
+
+function validateIsdn(fields: Fields): MessageKey | null {
+  const address = fields.address ?? '';
+  const subaddress = fields.subaddress ?? '';
+  if (address.length < 1 || address.length > 255 || Array.from(address).some(ch => ch.charCodeAt(0) > 0x7f)) {
+    return 'invalidISDNAddress';
+  }
+  if (subaddress && (subaddress.length > 255 || !/^[\da-f]+$/i.test(subaddress))) {
+    return 'invalidISDNSubaddress';
+  }
+  return null;
+}
+
+function validateTxt(fields: Fields): MessageKey | null {
+  const text = fields.text ?? '';
+  // RFC 3597 generic data is left to the server's generic parser.
+  if (text.trimStart().startsWith('\\#')) return null;
+  const parsed = parseTxtPresentation(text);
+  return parsed.ok ? null : parsed.issue;
+}
+
+function validateNsec(fields: Fields): MessageKey | null {
+  if (!fields.nextName?.endsWith('.')) return 'targetNeedsFqdn';
+  const bitmapTypes = (fields.typesPresent ?? '').trim().split(/\s+/);
+  if (!bitmapTypes.length || bitmapTypes.some(type => !isSupportedDnssecBitmapType(type))) {
+    return 'invalidNsecBitmapType';
+  }
+  return null;
+}
+
+function validateNsec3(fields: Fields): MessageKey | null {
+  if (!validNsec3Salt(fields.salt ?? '')) return 'invalidNsec3Salt';
+  if (!validNsec3Hash(fields.nextHash ?? '', fields.algorithm ?? '')) return 'invalidNsec3Hash';
+  const bitmap = (fields.typesPresent ?? '').trim();
+  if (bitmap && bitmap.split(/\s+/).some(type => !isSupportedDnssecBitmapType(type))) {
+    return 'invalidNsecBitmapType';
+  }
+  return null;
+}
+
+function validateNsec3Param(fields: Fields): MessageKey | null {
+  if (fields.flags !== '0') return 'nsec3ParamFlagsMustBeZero';
+  return validNsec3Salt(fields.salt ?? '') ? null : 'invalidNsec3Salt';
+}
+
+function validateNaptr(fields: Fields): MessageKey | null {
+  if (!fields.replacement?.endsWith('.')) return 'targetNeedsFqdn';
+  if (!/^[A-Za-z0-9]*$/.test(fields.flags ?? '')) return 'naptrFlagsInvalid';
+  if (['flags', 'service', 'regexp'].some(key => new TextEncoder().encode(fields[key] ?? '').length > 255)) {
+    return 'invalidCharacterStringLength';
+  }
+  if ((fields.regexp ?? '') !== '' && fields.replacement !== '.') {
+    return 'naptrSubstitutionExclusive';
+  }
+  return null;
+}
+
+function validateDsDigest(fields: Fields): MessageKey | null {
+  const digest = fields.digest ?? '';
+  if (!isEvenHex(digest)) return 'invalidDsDigest';
+  const expected = DS_DIGEST_BYTES[fields.digestType ?? ''];
+  return expected && digest.length !== expected * 2 ? 'invalidDsDigestLength' : null;
+}
+
+function validateCds(fields: Fields): MessageKey | null {
+  const isDelete = fields.keyTag === '0' && fields.algorithm === '0' && fields.digestType === '0' && fields.digest === '0';
+  if (isDelete) return null;
+  if (fields.algorithm === '0' || fields.digestType === '0') return 'invalidCdsDeleteSignal';
+  return validateDsDigest(fields);
+}
+
+function validateDnskey(fields: Fields): MessageKey | null {
+  if (fields.protocol !== '3') return 'dnskeyProtocolMustBe3';
+  return validBase64(fields.publicKey ?? '') ? null : 'invalidBase64';
+}
+
+function validateCdnskey(fields: Fields): MessageKey | null {
+  const isDelete = fields.flags === '0' && fields.protocol === '3' && fields.algorithm === '0' && fields.publicKey === '0';
+  if (isDelete) return null;
+  if (fields.algorithm === '0') return 'invalidCdnskeyDeleteSignal';
+  return validateDnskey(fields);
+}
+
+function validateCert(fields: Fields): MessageKey | null {
+  const certType = fields.certificateType?.toUpperCase() ?? '';
+  if (!CERT_TYPES.has(certType) && (!/^\d+$/.test(certType) || Number(certType) > 65_535)) {
+    return 'invalidCertType';
+  }
+  return validBase64(fields.certificate ?? '') ? null : 'invalidCertData';
+}
+
+function validateHexWithLength(
+  raw: string,
+  expectedBytes: number | undefined,
+  lengthError: MessageKey,
+  minHexLen = 0,
+): MessageKey | null {
+  if (!isEvenHex(raw)) return 'invalidHexData';
+  if (raw.length < minHexLen || (expectedBytes !== undefined && raw.length !== expectedBytes * 2)) {
+    return lengthError;
+  }
+  return null;
+}
+
+const PRE_NUMERIC_VALIDATORS: Record<string, FieldValidator> = {
+  A: fields => (validIpv4(fields.address ?? '') ? null : 'invalidIpv4'),
+  AAAA: fields => (validIpv6(fields.address ?? '') ? null : 'invalidIpv6'),
+  NS: requireFqdn('target'),
+  CNAME: requireFqdn('target'),
+  PTR: requireFqdn('target'),
+  DNAME: requireFqdn('target'),
+  MD: requireFqdn('target'),
+  MF: requireFqdn('target'),
+  MB: requireFqdn('target'),
+  MG: requireFqdn('target'),
+  MR: requireFqdn('target'),
+  MINFO: fields => (fields.mailboxName?.endsWith('.') && fields.errorMailboxName?.endsWith('.') ? null : 'targetNeedsFqdn'),
+  MX: requireFqdn('exchange'),
+  AFSDB: requireFqdn('hostname'),
+  RT: requireFqdn('intermediateHost'),
+  X25: fields => (/^[0-9]{4,255}$/.test(fields.address ?? '') ? null : 'invalidX25Address'),
+  WKS: validateWks,
+  ISDN: validateIsdn,
+  TXT: validateTxt,
+  SRV: requireFqdn('target'),
+  SVCB: fields => (fields.target === '.' || fields.target?.endsWith('.') ? null : 'targetNeedsFqdn'),
+  HTTPS: fields => (fields.target === '.' || fields.target?.endsWith('.') ? null : 'targetNeedsFqdn'),
+  NSEC: validateNsec,
+  NSEC3: validateNsec3,
+  NSEC3PARAM: validateNsec3Param,
+  NAPTR: validateNaptr,
+};
+
+const POST_NUMERIC_VALIDATORS: Record<string, FieldValidator> = {
+  DS: validateDsDigest,
+  CDS: validateCds,
+  DNSKEY: validateDnskey,
+  CDNSKEY: validateCdnskey,
+  CERT: validateCert,
+  OPENPGPKEY: fields => (validBase64(fields.publicKey ?? '') ? null : 'invalidOpenPgpKey'),
+  URI: fields => (validUriTarget(fields.uriTarget ?? '') ? null : 'invalidUriTarget'),
+  ZONEMD: fields => validateHexWithLength(fields.digest ?? '', ZONEMD_DIGEST_BYTES[fields.hashAlgorithm ?? ''], 'invalidZonemdDigestLength', 24),
+  SSHFP: fields => validateHexWithLength(fields.fingerprint ?? '', SSHFP_DIGEST_BYTES[fields.fingerprintType ?? ''], 'invalidFingerprintLength'),
+  TLSA: fields => validateHexWithLength(fields.associationData ?? '', TLSA_DIGEST_BYTES[fields.matchingType ?? ''], 'invalidAssociationDataLength'),
+  SMIMEA: fields => validateHexWithLength(fields.associationData ?? '', TLSA_DIGEST_BYTES[fields.matchingType ?? ''], 'invalidAssociationDataLength'),
+};
+
+function validateNumericFields(normalizedType: string, fields: Fields): MessageKey | null {
+  const schema = RECORD_INPUTS[normalizedType as RecordType];
+  for (const field of schema?.fields ?? []) {
+    if (!field.numeric) continue;
+    const value = fields[field.key] ?? '';
+    const numeric = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(numeric) || numeric < field.numeric.min || numeric > field.numeric.max) {
+      return 'invalidRecordNumber';
+    }
+  }
+  return null;
+}
+
+function validateGenericRdataSyntax(normalizedType: string, fields: Fields): MessageKey | null {
+  if (!GENERIC_MNEMONIC_TYPES.has(normalizedType) && !normalizedType.startsWith('TYPE')) return null;
+  const trimmed = fields.rdata?.trim();
+  if (!trimmed?.startsWith('\\#')) return null;
+  const match = /^\\#\s+(\d+)\s*([\da-f]*)$/i.exec(trimmed);
+  return !match || Number(match[1]) * 2 !== match[2].length ? 'invalidGenericRdata' : null;
+}
+
 export function validateRecordInput(input: RecordValidationInput): RecordValidationIssue | null {
   const normalizedType = input.type.toUpperCase();
   if (!validOwnerName(input.name.trim())) return { field: 'name', message: 'invalidDnsName' };
@@ -104,143 +305,11 @@ export function validateRecordInput(input: RecordValidationInput): RecordValidat
     return { field: 'ttl', message: 'invalidTtl' };
   }
 
-  if (normalizedType === 'A' && !validIpv4(input.fields.address ?? '')) return { field: 'rdata', message: 'invalidIpv4' };
-  if (normalizedType === 'AAAA' && !validIpv6(input.fields.address ?? '')) return { field: 'rdata', message: 'invalidIpv6' };
-  if (['NS', 'CNAME', 'PTR', 'DNAME'].includes(normalizedType) && !input.fields.target?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (['MD', 'MF', 'MB', 'MG', 'MR'].includes(normalizedType) && !input.fields.target?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'MINFO' && (!input.fields.mailboxName?.endsWith('.') || !input.fields.errorMailboxName?.endsWith('.'))) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'MX' && !input.fields.exchange?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'AFSDB' && !input.fields.hostname?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'RT' && !input.fields.intermediateHost?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'X25') {
-    const address = input.fields.address ?? '';
-    if (!/^[0-9]{4,255}$/.test(address)) return { field: 'rdata', message: 'invalidX25Address' };
-  }
-  if (normalizedType === 'WKS') {
-    if (!validIpv4(input.fields.address ?? '')) return { field: 'rdata', message: 'invalidIpv4' };
-    const protocol = input.fields.protocol ?? '';
-    if (!/^(?:\d{1,3}|[A-Za-z][A-Za-z0-9_-]*)$/.test(protocol) || (/^\d+$/.test(protocol) && Number(protocol) > 255)) {
-      return { field: 'rdata', message: 'invalidWksProtocol' };
-    }
-    const services = (input.fields.services ?? '').trim().split(/\s+/).filter(Boolean);
-    if (services.some(service => !/^(?:\d{1,5}|[A-Za-z][A-Za-z0-9-]*)$/.test(service) || (/^\d+$/.test(service) && Number(service) > 65535))) {
-      return { field: 'rdata', message: 'invalidWksService' };
-    }
-  }
-  if (normalizedType === 'ISDN') {
-    const address = input.fields.address ?? '';
-    const subaddress = input.fields.subaddress ?? '';
-    if (address.length < 1 || address.length > 255 || Array.from(address).some(character => character.charCodeAt(0) > 0x7f)) {
-      return { field: 'rdata', message: 'invalidISDNAddress' };
-    }
-    if (subaddress && (subaddress.length > 255 || !/^[\da-f]+$/i.test(subaddress))) {
-      return { field: 'rdata', message: 'invalidISDNSubaddress' };
-    }
-  }
-  if (normalizedType === 'TXT') {
-    const text = input.fields.text ?? '';
-    // RFC 3597 generic data is left to the server's generic parser.
-    if (!text.trimStart().startsWith('\\#')) {
-      const parsed = parseTxtPresentation(text);
-      if (!parsed.ok) return { field: 'rdata', message: parsed.issue };
-    }
-  }
-  if (normalizedType === 'SRV' && !input.fields.target?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (['SVCB', 'HTTPS'].includes(normalizedType) && input.fields.target !== '.' && !input.fields.target?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-  if (normalizedType === 'NSEC') {
-    if (!input.fields.nextName?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-    const bitmapTypes = (input.fields.typesPresent ?? '').trim().split(/\s+/);
-    if (!bitmapTypes.length || bitmapTypes.some(type => !isSupportedDnssecBitmapType(type))) return { field: 'rdata', message: 'invalidNsecBitmapType' };
-  }
-  if (normalizedType === 'NSEC3') {
-    const salt = input.fields.salt ?? '';
-    if (salt !== '-' && (!/^(?:[\da-f]{2}){1,255}$/i.test(salt))) return { field: 'rdata', message: 'invalidNsec3Salt' };
-    if (!validNsec3Hash(input.fields.nextHash ?? '', input.fields.algorithm ?? '')) return { field: 'rdata', message: 'invalidNsec3Hash' };
-    const bitmap = (input.fields.typesPresent ?? '').trim();
-    if (bitmap && bitmap.split(/\s+/).some(type => !isSupportedDnssecBitmapType(type))) return { field: 'rdata', message: 'invalidNsecBitmapType' };
-  }
-  if (normalizedType === 'NSEC3PARAM') {
-    if (input.fields.flags !== '0') return { field: 'rdata', message: 'nsec3ParamFlagsMustBeZero' };
-    const salt = input.fields.salt ?? '';
-    if (salt !== '-' && !/^(?:[\da-f]{2}){1,255}$/i.test(salt)) return { field: 'rdata', message: 'invalidNsec3Salt' };
-  }
-  if (normalizedType === 'NAPTR') {
-    if (!input.fields.replacement?.endsWith('.')) return { field: 'rdata', message: 'targetNeedsFqdn' };
-    if (!/^[A-Za-z0-9]*$/.test(input.fields.flags ?? '')) return { field: 'rdata', message: 'naptrFlagsInvalid' };
-    if (['flags', 'service', 'regexp'].some(key => new TextEncoder().encode(input.fields[key] ?? '').length > 255)) {
-      return { field: 'rdata', message: 'invalidCharacterStringLength' };
-    }
-    if ((input.fields.regexp ?? '') !== '' && input.fields.replacement !== '.') {
-      return { field: 'rdata', message: 'naptrSubstitutionExclusive' };
-    }
-  }
+  const rdataError =
+    PRE_NUMERIC_VALIDATORS[normalizedType]?.(input.fields)
+    ?? validateNumericFields(normalizedType, input.fields)
+    ?? POST_NUMERIC_VALIDATORS[normalizedType]?.(input.fields)
+    ?? validateGenericRdataSyntax(normalizedType, input.fields);
 
-  const schema = RECORD_INPUTS[normalizedType as RecordType];
-  for (const field of schema?.fields ?? []) {
-    if (field.numeric) {
-      const value = input.fields[field.key] ?? '';
-      const numeric = Number(value);
-      if (!/^\d+$/.test(value) || !Number.isSafeInteger(numeric) || numeric < field.numeric.min || numeric > field.numeric.max) {
-        return { field: 'rdata', message: 'invalidRecordNumber' };
-      }
-    }
-  }
-  const cdsDeleteSignal = normalizedType === 'CDS' && input.fields.keyTag === '0' && input.fields.algorithm === '0' && input.fields.digestType === '0' && input.fields.digest === '0';
-  if (normalizedType === 'CDS' && (input.fields.algorithm === '0' || input.fields.digestType === '0') && !cdsDeleteSignal) {
-    return { field: 'rdata', message: 'invalidCdsDeleteSignal' };
-  }
-  if (normalizedType === 'DS' || normalizedType === 'CDS' && !cdsDeleteSignal) {
-    const digest = input.fields.digest ?? '';
-    if (!/^(?:[\da-f]{2})+$/i.test(digest)) return { field: 'rdata', message: 'invalidDsDigest' };
-    const expectedBytes: Record<string, number> = { '1': 20, '2': 32, '4': 48 };
-    const expected = expectedBytes[input.fields.digestType ?? ''];
-    if (expected && digest.length !== expected * 2) return { field: 'rdata', message: 'invalidDsDigestLength' };
-  }
-  const cdnskeyDeleteSignal = normalizedType === 'CDNSKEY' && input.fields.flags === '0' && input.fields.protocol === '3' && input.fields.algorithm === '0' && input.fields.publicKey === '0';
-  if (normalizedType === 'CDNSKEY' && input.fields.algorithm === '0' && !cdnskeyDeleteSignal) {
-    return { field: 'rdata', message: 'invalidCdnskeyDeleteSignal' };
-  }
-  if (normalizedType === 'DNSKEY' || normalizedType === 'CDNSKEY' && !cdnskeyDeleteSignal) {
-    if (input.fields.protocol !== '3') return { field: 'rdata', message: 'dnskeyProtocolMustBe3' };
-    if (!validBase64(input.fields.publicKey ?? '')) return { field: 'rdata', message: 'invalidBase64' };
-  }
-  if (normalizedType === 'CERT') {
-    const certType = input.fields.certificateType?.toUpperCase() ?? '';
-    const certTypes = new Set(['PKIX', 'SPKI', 'PGP', 'IPKIX', 'ISPKI', 'IPGP', 'ACPKIX', 'IACPKIX', 'URI', 'OID']);
-    if (!certTypes.has(certType) && (!/^\d+$/.test(certType) || Number(certType) > 65_535)) {
-      return { field: 'rdata', message: 'invalidCertType' };
-    }
-    if (!validBase64(input.fields.certificate ?? '')) return { field: 'rdata', message: 'invalidCertData' };
-  }
-  if (normalizedType === 'OPENPGPKEY' && !validBase64(input.fields.publicKey ?? '')) {
-    return { field: 'rdata', message: 'invalidOpenPgpKey' };
-  }
-  if (normalizedType === 'URI' && !validUriTarget(input.fields.uriTarget ?? '')) {
-    return { field: 'rdata', message: 'invalidUriTarget' };
-  }
-  if (normalizedType === 'ZONEMD') {
-    const digest = input.fields.digest ?? '';
-    if (!/^(?:[\da-f]{2})+$/i.test(digest)) return { field: 'rdata', message: 'invalidHexData' };
-    const algorithm = input.fields.hashAlgorithm;
-    const expected = algorithm === '1' ? 48 : algorithm === '2' ? 64 : undefined;
-    if (digest.length < 24 || (expected !== undefined && digest.length !== expected * 2)) return { field: 'rdata', message: 'invalidZonemdDigestLength' };
-  }
-  if (normalizedType === 'SSHFP') {
-    const fingerprint = input.fields.fingerprint ?? '';
-    if (!/^(?:[\da-f]{2})+$/i.test(fingerprint)) return { field: 'rdata', message: 'invalidHexData' };
-    const expected = { '1': 20, '2': 32 }[input.fields.fingerprintType as '1' | '2'];
-    if (expected && fingerprint.length !== expected * 2) return { field: 'rdata', message: 'invalidFingerprintLength' };
-  }
-  if (normalizedType === 'TLSA' || normalizedType === 'SMIMEA') {
-    const association = input.fields.associationData ?? '';
-    if (!/^(?:[\da-f]{2})+$/i.test(association)) return { field: 'rdata', message: 'invalidHexData' };
-    const expected = { '1': 32, '2': 64 }[input.fields.matchingType as '1' | '2'];
-    if (expected && association.length !== expected * 2) return { field: 'rdata', message: 'invalidAssociationDataLength' };
-  }
-  const genericMnemonic = ['DNAME', 'NAPTR', 'SSHFP', 'TLSA', 'SMIMEA', 'OPENPGPKEY', 'URI'].includes(normalizedType);
-  if ((normalizedType === 'NSEC' || normalizedType === 'NSEC3' || genericMnemonic || normalizedType.startsWith('TYPE')) && input.fields.rdata?.trim().startsWith('\\#')) {
-    const match = /^\\#\s+(\d+)\s*([\da-f]*)$/i.exec(input.fields.rdata.trim());
-    if (!match || Number(match[1]) * 2 !== match[2].length) return { field: 'rdata', message: 'invalidGenericRdata' };
-  }
-  return null;
+  return rdataError ? { field: 'rdata', message: rdataError } : null;
 }

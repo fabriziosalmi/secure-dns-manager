@@ -70,197 +70,227 @@ export const RECORD_INPUTS: Record<RecordType, RecordInputSpec> = {
   MINFO: { placeholder: 'hostmaster.example.com. errors.example.com.', hint: 'rdataHintMINFO', fields: [field('mailboxName', 'minfoResponsibleMailbox', 'hostmaster.example.com. or .'), field('errorMailboxName', 'minfoErrorMailbox', 'errors.example.com. or .')] },
 };
 
-export function decodeRecordFields(type: RecordType, rdata: string): Record<string, string> {
-  const singleNameTypes: readonly RecordType[] = ['MD', 'MF', 'MB', 'MG', 'MR'];
-  if (singleNameTypes.includes(type) && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    const decoded = wire && decodeUncompressedNameAt(wire);
-    if (wire && decoded && decoded.next === wire.length) return { target: decoded.name };
+type FieldDecoder = (rdata: string) => Record<string, string> | null;
+
+function decodeSingleNameWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  const decoded = wire && decodeUncompressedNameAt(wire);
+  return wire && decoded && decoded.next === wire.length ? { target: decoded.name } : null;
+}
+
+function decodeMinfoWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  const first = wire && decodeUncompressedNameAt(wire);
+  const second = wire && first && decodeUncompressedNameAt(wire, first.next);
+  return wire && first && second?.next === wire.length
+    ? { mailboxName: first.name, errorMailboxName: second.name }
+    : null;
+}
+
+function decodeWksWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 5) return null;
+  const services: string[] = [];
+  for (let octet = 5; octet < wire.length; octet += 1) {
+    for (let bit = 0; bit < 8; bit += 1) {
+      if ((wire[octet] & (0x80 >> bit)) !== 0) services.push(String((octet - 5) * 8 + bit));
+    }
   }
-  if (type === 'MINFO' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    const first = wire && decodeUncompressedNameAt(wire);
-    const second = wire && first && decodeUncompressedNameAt(wire, first.next);
-    if (wire && first && second?.next === wire.length) return { mailboxName: first.name, errorMailboxName: second.name };
+  return { address: Array.from(wire.subarray(0, 4)).join('.'), protocol: String(wire[4]), services: services.join(' ') };
+}
+
+function decodeRtWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  const intermediateHost = wire && wire.length >= 3 ? decodeUncompressedName(wire.subarray(2)) : null;
+  return wire && intermediateHost ? { preference: String((wire[0] << 8) | wire[1]), intermediateHost } : null;
+}
+
+function decodeIsdnWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 2 || wire[0] === 0 || wire[0] + 1 > wire.length) return null;
+  const addressEnd = wire[0] + 1;
+  const addressBytes = wire.subarray(1, addressEnd);
+  if (!addressBytes.every(byte => byte <= 0x7f)) return null;
+  if (addressEnd === wire.length) return { address: String.fromCharCode(...addressBytes), subaddress: '' };
+  if (addressEnd + 1 < wire.length && wire[addressEnd] > 0 && addressEnd + 1 + wire[addressEnd] === wire.length) {
+    const subaddressBytes = wire.subarray(addressEnd + 1);
+    if (subaddressBytes.every(byte => byte < 128)) {
+      return { address: String.fromCharCode(...addressBytes), subaddress: String.fromCharCode(...subaddressBytes) };
+    }
   }
-  if (singleNameTypes.includes(type)) return { target: rdata.trim() };
-  if (type === 'MINFO') {
+  return null;
+}
+
+function decodeCsyncWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 9) return null;
+  const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  const types = decodeTypeBitmap(wire, 6);
+  const flags = view.getUint16(4);
+  return types?.length && flags <= 3 ? { serial: String(view.getUint32(0)), flags: String(flags), typesPresent: types.join(' ') } : null;
+}
+
+function decodeNsec3ParamWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 5 || wire[4] !== wire.length - 5) return null;
+  const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  return { algorithm: String(wire[0]), flags: String(wire[1]), iterations: String(view.getUint16(2)), salt: wire[4] ? bytesToHex(wire.subarray(5)) : '-' };
+}
+
+function decodeZonemdWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 18) return null;
+  const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
+  return { serial: String(view.getUint32(0)), scheme: String(wire[4]), hashAlgorithm: String(wire[5]), digest: bytesToHex(wire.subarray(6)) };
+}
+
+function decodeDnameWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  const target = wire && decodeUncompressedName(wire);
+  return target ? { target } : null;
+}
+
+function decodeOpenPgpKeyWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  return wire ? { publicKey: encodeBase64(wire) } : null;
+}
+
+function decodeUriWire(rdata: string): Record<string, string> | null {
+  const wire = decodeGenericRdata(rdata);
+  if (!wire || wire.length < 5 || !wire.subarray(4).every(byte => byte < 128)) return null;
+  return { priority: String((wire[0] << 8) | wire[1]), weight: String((wire[2] << 8) | wire[3]), uriTarget: new TextDecoder().decode(wire.subarray(4)) };
+}
+
+function decodeLocText(rdata: string): Record<string, string> | null {
+  const values = rdata.trim().split(/\s+/);
+  const readAngle = (start: number, directions: string): [Record<string, string>, number] | null => {
+    const degrees = values[start];
+    if (degrees === undefined) return null;
+    let minutes = '0';
+    let seconds = '0';
+    let directionAt = start + 1;
+    const directionPattern = new RegExp(`^[${directions}]$`, 'i');
+    if (!directionPattern.test(values[directionAt] ?? '')) {
+      minutes = values[directionAt++];
+      if (!directionPattern.test(values[directionAt] ?? '')) seconds = values[directionAt++];
+    }
+    const direction = values[directionAt];
+    if (!directionPattern.test(direction ?? '')) return null;
+    return [{ degrees, minutes, seconds, direction: direction.toUpperCase() }, directionAt + 1];
+  };
+  const lat = readAngle(0, 'NS');
+  const lon = lat && readAngle(lat[1], 'EW');
+  if (!lat || !lon || !values[lon[1]]) return null;
+  return {
+    latitudeDegrees: lat[0].degrees, latitudeMinutes: lat[0].minutes, latitudeSeconds: lat[0].seconds, latitudeDirection: lat[0].direction,
+    longitudeDegrees: lon[0].degrees, longitudeMinutes: lon[0].minutes, longitudeSeconds: lon[0].seconds, longitudeDirection: lon[0].direction,
+    altitude: values[lon[1]], size: values[lon[1] + 1] ?? '1m', horizontalPrecision: values[lon[1] + 2] ?? '10000m', verticalPrecision: values[lon[1] + 3] ?? '10m',
+  };
+}
+
+const WIRE_DECODERS: Partial<Record<RecordType, FieldDecoder>> = {
+  MD: decodeSingleNameWire,
+  MF: decodeSingleNameWire,
+  MB: decodeSingleNameWire,
+  MG: decodeSingleNameWire,
+  MR: decodeSingleNameWire,
+  MINFO: decodeMinfoWire,
+  WKS: decodeWksWire,
+  RT: decodeRtWire,
+  ISDN: decodeIsdnWire,
+  CSYNC: decodeCsyncWire,
+  NSEC3PARAM: decodeNsec3ParamWire,
+  NSEC3: decodeNsec3Wire,
+  NSEC: decodeNsecWire,
+  ZONEMD: decodeZonemdWire,
+  DNAME: decodeDnameWire,
+  LOC: decodeLocWire,
+  NAPTR: decodeNaptrWire,
+  CERT: decodeCertWire,
+  CDS: decodeCdsWire,
+  CDNSKEY: decodeCdnskeyWire,
+  OPENPGPKEY: decodeOpenPgpKeyWire,
+  URI: decodeUriWire,
+};
+
+const TEXT_DECODERS: Partial<Record<RecordType, FieldDecoder>> = {
+  MD: rdata => ({ target: rdata.trim() }),
+  MF: rdata => ({ target: rdata.trim() }),
+  MB: rdata => ({ target: rdata.trim() }),
+  MG: rdata => ({ target: rdata.trim() }),
+  MR: rdata => ({ target: rdata.trim() }),
+  MINFO: rdata => {
     const [mailboxName = '', errorMailboxName = ''] = rdata.trim().split(/\s+/);
     return { mailboxName, errorMailboxName };
-  }
-  if (type === 'WKS' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 5) {
-      const services: string[] = [];
-      for (let octet = 5; octet < wire.length; octet += 1) {
-        for (let bit = 0; bit < 8; bit += 1) {
-          if ((wire[octet] & (0x80 >> bit)) !== 0) services.push(String((octet - 5) * 8 + bit));
-        }
-      }
-      return { address: Array.from(wire.subarray(0, 4)).join('.'), protocol: String(wire[4]), services: services.join(' ') };
-    }
-  }
-  if (type === 'WKS') {
+  },
+  WKS: rdata => {
     const [address = '', protocol = '', ...services] = rdata.trim().split(/\s+/);
     return { address, protocol, services: services.join(' ') };
-  }
-  if (type === 'RT' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    const intermediateHost = wire && wire.length >= 3 ? decodeUncompressedName(wire.subarray(2)) : null;
-    if (wire && intermediateHost) return { preference: String((wire[0] << 8) | wire[1]), intermediateHost };
-  }
-  if (type === 'ISDN' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 2 && wire[0] > 0 && wire[0] + 1 <= wire.length) {
-      const addressEnd = wire[0] + 1;
-      const addressBytes = wire.subarray(1, addressEnd);
-      const addressValid = addressBytes.every(byte => byte <= 0x7f);
-      if (addressValid && addressEnd === wire.length) return { address: String.fromCharCode(...addressBytes), subaddress: '' };
-      if (addressValid && addressEnd + 1 < wire.length && wire[addressEnd] > 0 && addressEnd + 1 + wire[addressEnd] === wire.length) {
-        const subaddressBytes = wire.subarray(addressEnd + 1);
-        if (subaddressBytes.every(byte => byte < 128)) return { address: String.fromCharCode(...addressBytes), subaddress: String.fromCharCode(...subaddressBytes) };
-      }
-    }
-  }
-  if (type === 'ISDN') {
+  },
+  ISDN: rdata => {
     const match = /^"((?:[^"\\]|\\.)*)"(?:\s+"((?:[^"\\]|\\.)*)")?$/.exec(rdata.trim());
-    if (match) return { address: unescapeNaptrString(match[1]), subaddress: match[2] === undefined ? '' : unescapeNaptrString(match[2]) };
-  }
-  if (type === 'CSYNC' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 9) {
-      const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
-      const types = decodeTypeBitmap(wire, 6);
-      const flags = view.getUint16(4);
-      if (types?.length && flags <= 3) return { serial: String(view.getUint32(0)), flags: String(flags), typesPresent: types.join(' ') };
-    }
-  }
-  if (type === 'CSYNC') {
+    return match ? { address: unescapeNaptrString(match[1]), subaddress: match[2] === undefined ? '' : unescapeNaptrString(match[2]) } : null;
+  },
+  CSYNC: rdata => {
     const values = rdata.trim().split(/\s+/);
-    if (values.length >= 3) return { serial: values[0], flags: values[1], typesPresent: values.slice(2).join(' ') };
-  }
-  if (type === 'NSEC3PARAM' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 5 && wire[4] === wire.length - 5) {
-      const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
-      return { algorithm: String(wire[0]), flags: String(wire[1]), iterations: String(view.getUint16(2)), salt: wire[4] ? bytesToHex(wire.subarray(5)) : '-' };
-    }
-  }
-  if (type === 'NSEC3PARAM') {
+    return values.length >= 3 ? { serial: values[0], flags: values[1], typesPresent: values.slice(2).join(' ') } : null;
+  },
+  NSEC3PARAM: rdata => {
     const values = rdata.trim().split(/\s+/);
-    if (values.length === 4) return { algorithm: values[0], flags: values[1], iterations: values[2], salt: values[3] };
-  }
-  if (type === 'NSEC3' && rdata.trim().startsWith('\\#')) {
-    const decoded = decodeNsec3Wire(rdata);
-    if (decoded) return decoded;
-  }
-  if (type === 'NSEC3') {
+    return values.length === 4 ? { algorithm: values[0], flags: values[1], iterations: values[2], salt: values[3] } : null;
+  },
+  NSEC3: rdata => {
     const values = rdata.trim().split(/\s+/);
-    if (values.length >= 5) return { algorithm: values[0], flags: values[1], iterations: values[2], salt: values[3], nextHash: values[4], typesPresent: values.slice(5).join(' ') };
-  }
-  if (type === 'NSEC' && rdata.trim().startsWith('\\#')) {
-    const decoded = decodeNsecWire(rdata);
-    if (decoded) return decoded;
-  }
-  if (type === 'NSEC') {
+    return values.length >= 5 ? { algorithm: values[0], flags: values[1], iterations: values[2], salt: values[3], nextHash: values[4], typesPresent: values.slice(5).join(' ') } : null;
+  },
+  NSEC: rdata => {
     const match = /^(\S+)\s+(.+)$/.exec(rdata.trim());
-    if (match) return { nextName: match[1], typesPresent: match[2].trim().replace(/\s+/g, ' ') };
-  }
-  if (type === 'ZONEMD' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 18) {
-      const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
-      return { serial: String(view.getUint32(0)), scheme: String(wire[4]), hashAlgorithm: String(wire[5]), digest: bytesToHex(wire.subarray(6)) };
-    }
-  }
-  if (type === 'ZONEMD') {
+    return match ? { nextName: match[1], typesPresent: match[2].trim().replace(/\s+/g, ' ') } : null;
+  },
+  ZONEMD: rdata => {
     const values = rdata.trim().split(/\s+/);
-    if (values.length >= 4) return { serial: values[0], scheme: values[1], hashAlgorithm: values[2], digest: values.slice(3).join('') };
-  }
-  if (type === 'DNAME' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    const target = wire && decodeUncompressedName(wire);
-    if (target) return { target };
-  }
-  if (type === 'LOC' && rdata.trim().startsWith('\\#')) {
-    const decoded = decodeLocWire(rdata);
-    if (decoded) return decoded;
-  }
-  if (type === 'LOC') {
+    return values.length >= 4 ? { serial: values[0], scheme: values[1], hashAlgorithm: values[2], digest: values.slice(3).join('') } : null;
+  },
+  LOC: decodeLocText,
+  CERT: rdata => {
     const values = rdata.trim().split(/\s+/);
-    const readAngle = (start: number, directions: string): [Record<string, string>, number] | null => {
-      const degrees = values[start];
-      if (degrees === undefined) return null;
-      let minutes = '0';
-      let seconds = '0';
-      let directionAt = start + 1;
-      const directionPattern = new RegExp(`^[${directions}]$`, 'i');
-      if (!directionPattern.test(values[directionAt] ?? '')) {
-        minutes = values[directionAt++];
-        if (!directionPattern.test(values[directionAt] ?? '')) seconds = values[directionAt++];
-      }
-      const direction = values[directionAt];
-      if (!directionPattern.test(direction ?? '')) return null;
-      return [{ degrees, minutes, seconds, direction: direction.toUpperCase() }, directionAt + 1];
-    };
-    const lat = readAngle(0, 'NS');
-    const lon = lat && readAngle(lat[1], 'EW');
-    if (lat && lon && values[lon[1]]) {
-      return {
-        latitudeDegrees: lat[0].degrees, latitudeMinutes: lat[0].minutes, latitudeSeconds: lat[0].seconds, latitudeDirection: lat[0].direction,
-        longitudeDegrees: lon[0].degrees, longitudeMinutes: lon[0].minutes, longitudeSeconds: lon[0].seconds, longitudeDirection: lon[0].direction,
-        altitude: values[lon[1]], size: values[lon[1] + 1] ?? '1m', horizontalPrecision: values[lon[1] + 2] ?? '10000m', verticalPrecision: values[lon[1] + 3] ?? '10m',
-      };
-    }
-  }
-  if (type === 'NAPTR' && rdata.trim().startsWith('\\#')) {
-    const decoded = decodeNaptrWire(rdata);
+    return values.length >= 4 ? { certificateType: values[0], keyTag: values[1], algorithm: values[2], certificate: values.slice(3).join('') } : null;
+  },
+  NAPTR: rdata => {
+    const match = /^(\d+)\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"\s+(\S+)$/.exec(rdata.trim());
+    return match ? { order: match[1], preference: match[2], flags: unescapeNaptrString(match[3]), service: unescapeNaptrString(match[4]), regexp: unescapeNaptrString(match[5]), replacement: match[6] } : null;
+  },
+  SVCB: rdata => {
+    const match = /^(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(rdata.trim());
+    return match ? { priority: match[1], target: match[2], params: match[3] ?? '' } : null;
+  },
+  HTTPS: rdata => {
+    const match = /^(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(rdata.trim());
+    return match ? { priority: match[1], target: match[2], params: match[3] ?? '' } : null;
+  },
+  CAA: rdata => {
+    const match = /^(\d+)\s+(\S+)\s+(?:"((?:[^"\\]|\\.)*)"|(.*))$/.exec(rdata.trim());
+    return match ? { flags: match[1], tag: match[2], value: (match[3] ?? match[4] ?? '').replace(/\\(["\\])/g, '$1') } : null;
+  },
+  HINFO: rdata => {
+    const match = /^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$/.exec(rdata.trim());
+    return match ? { cpu: match[1].replace(/\\(["\\])/g, '$1'), os: match[2].replace(/\\(["\\])/g, '$1') } : null;
+  },
+  URI: rdata => {
+    const match = /^(\d+)\s+(\d+)\s+"((?:[^"\\]|\\.)*)"$/.exec(rdata.trim());
+    return match ? { priority: match[1], weight: match[2], uriTarget: unescapeUriTarget(match[3]) } : null;
+  },
+};
+
+export function decodeRecordFields(type: RecordType, rdata: string): Record<string, string> {
+  if (rdata.trim().startsWith('\\#')) {
+    const decoded = WIRE_DECODERS[type]?.(rdata);
     if (decoded) return decoded;
   }
-  if (type === 'CERT' && rdata.trim().startsWith('\\#')) {
-    const decoded = decodeCertWire(rdata);
-    if (decoded) return decoded;
-  }
-  if ((type === 'CDS' || type === 'CDNSKEY') && rdata.trim().startsWith('\\#')) {
-    const decoded = type === 'CDS' ? decodeCdsWire(rdata) : decodeCdnskeyWire(rdata);
-    if (decoded) return decoded;
-  }
-  if (type === 'OPENPGPKEY' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire) return { publicKey: encodeBase64(wire) };
-  }
-  if (type === 'URI' && rdata.trim().startsWith('\\#')) {
-    const wire = decodeGenericRdata(rdata);
-    if (wire && wire.length >= 5 && wire.subarray(4).every(byte => byte < 128)) {
-      return { priority: String((wire[0] << 8) | wire[1]), weight: String((wire[2] << 8) | wire[3]), uriTarget: new TextDecoder().decode(wire.subarray(4)) };
-    }
-  }
-  if (type === 'CERT') {
-    const values = rdata.trim().split(/\s+/);
-    if (values.length >= 4) return { certificateType: values[0], keyTag: values[1], algorithm: values[2], certificate: values.slice(3).join('') };
-  }
+  const textDecoded = TEXT_DECODERS[type]?.(rdata);
+  if (textDecoded) return textDecoded;
   const fields = RECORD_INPUTS[type].fields;
   if (fields.length === 1) return { [fields[0].key]: rdata };
-  if (type === 'NAPTR') {
-    const match = /^(\d+)\s+(\d+)\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"\s+(\S+)$/.exec(rdata.trim());
-    if (match) return { order: match[1], preference: match[2], flags: unescapeNaptrString(match[3]), service: unescapeNaptrString(match[4]), regexp: unescapeNaptrString(match[5]), replacement: match[6] };
-  }
-  if (type === 'SVCB' || type === 'HTTPS') {
-    const match = /^(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(rdata.trim());
-    if (match) return { priority: match[1], target: match[2], params: match[3] ?? '' };
-  }
-  if (type === 'CAA') {
-    const match = /^(\d+)\s+(\S+)\s+(?:"((?:[^"\\]|\\.)*)"|(.*))$/.exec(rdata.trim());
-    if (match) return { flags: match[1], tag: match[2], value: (match[3] ?? match[4] ?? '').replace(/\\(["\\])/g, '$1') };
-  }
-  if (type === 'HINFO') {
-    const match = /^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$/.exec(rdata.trim());
-    if (match) return { cpu: match[1].replace(/\\(["\\])/g, '$1'), os: match[2].replace(/\\(["\\])/g, '$1') };
-  }
-  if (type === 'URI') {
-    const match = /^(\d+)\s+(\d+)\s+"((?:[^"\\]|\\.)*)"$/.exec(rdata.trim());
-    if (match) return { priority: match[1], weight: match[2], uriTarget: unescapeUriTarget(match[3]) };
-  }
   const values = rdata.trim().split(/\s+/);
   return Object.fromEntries(fields.map((item, index) => [item.key, values[index] ?? '']));
 }
@@ -493,44 +523,62 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function quoteDnsCharacterString(value: string): string {
+  return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function quoteIsdnCharacterString(value: string): string {
+  return `"${Array.from(value).map(character => {
+    const code = character.charCodeAt(0);
+    if (code < 0x20 || code > 0x7e) return `\\${String(code).padStart(3, '0')}`;
+    return character === '"' || character === '\\' ? `\\${character}` : character;
+  }).join('')}"`;
+}
+
+function normalizeTokenList(value: string | undefined): string {
+  return (value ?? '').trim().replace(/\s+/g, ' ');
+}
+
+function joinValues(values: Record<string, string>, keys: string[]): string {
+  return keys.map(key => values[key] ?? '').join(' ').trim();
+}
+
+type RecordEncoder = (values: Record<string, string>) => string;
+
+const encodeMailboxTarget: RecordEncoder = values => values.target ?? '';
+
+const RECORD_ENCODERS: Partial<Record<RecordType, RecordEncoder>> = {
+  WKS: values => `${values.address ?? ''} ${values.protocol ?? ''} ${normalizeTokenList(values.services)}`.trim(),
+  MD: encodeMailboxTarget,
+  MF: encodeMailboxTarget,
+  MB: encodeMailboxTarget,
+  MG: encodeMailboxTarget,
+  MR: encodeMailboxTarget,
+  MINFO: values => joinValues(values, ['mailboxName', 'errorMailboxName']),
+  ISDN: values => `${quoteIsdnCharacterString(values.address ?? '')}${values.subaddress ? ` ${quoteIsdnCharacterString(values.subaddress)}` : ''}`,
+  CSYNC: values => `${values.serial ?? ''} ${values.flags ?? ''} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NSEC3PARAM: values => joinValues(values, ['algorithm', 'flags', 'iterations', 'salt']),
+  NSEC3: values => `${joinValues(values, ['algorithm', 'flags', 'iterations', 'salt', 'nextHash'])} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NSEC: values => `${values.nextName ?? ''} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NAPTR: values => `${values.order ?? ''} ${values.preference ?? ''} ${quoteDnsCharacterString(values.flags ?? '')} ${quoteDnsCharacterString(values.service ?? '')} ${quoteDnsCharacterString(values.regexp ?? '')} ${values.replacement ?? ''}`.trim(),
+  CERT: values => `${values.certificateType ?? ''} ${values.keyTag ?? ''} ${values.algorithm ?? ''} ${(values.certificate ?? '').replace(/\s+/g, '')}`.trim(),
+  CDS: values => joinValues(values, ['keyTag', 'algorithm', 'digestType', 'digest']),
+  CDNSKEY: values => joinValues(values, ['flags', 'protocol', 'algorithm', 'publicKey']),
+  OPENPGPKEY: values => (values.publicKey ?? '').replace(/\s+/g, ''),
+  ZONEMD: values => `${values.serial ?? ''} ${values.scheme ?? ''} ${values.hashAlgorithm ?? ''} ${(values.digest ?? '').replace(/\s+/g, '')}`.trim(),
+  URI: values => `${values.priority ?? ''} ${values.weight ?? ''} "${values.uriTarget ?? ''}"`.trim(),
+  LOC: values => joinValues(values, [
+    'latitudeDegrees', 'latitudeMinutes', 'latitudeSeconds', 'latitudeDirection',
+    'longitudeDegrees', 'longitudeMinutes', 'longitudeSeconds', 'longitudeDirection',
+    'altitude', 'size', 'horizontalPrecision', 'verticalPrecision',
+  ]),
+  CAA: values => `${values.flags ?? ''} ${values.tag ?? ''} ${quoteDnsCharacterString(values.value ?? '')}`.trim(),
+  HINFO: values => `${quoteDnsCharacterString(values.cpu ?? '')} ${quoteDnsCharacterString(values.os ?? '')}`,
+};
+
 export function encodeRecordFields(type: RecordType, values: Record<string, string>): string {
-  if (type === 'WKS') return `${values.address ?? ''} ${values.protocol ?? ''} ${(values.services ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (['MD', 'MF', 'MB', 'MG', 'MR'].includes(type)) return values.target ?? '';
-  if (type === 'MINFO') return `${values.mailboxName ?? ''} ${values.errorMailboxName ?? ''}`.trim();
-  if (type === 'ISDN') {
-    const quote = (value: string) => `"${Array.from(value).map(character => {
-      const code = character.charCodeAt(0);
-      if (code < 0x20 || code > 0x7e) return `\\${String(code).padStart(3, '0')}`;
-      return character === '"' || character === '\\' ? `\\${character}` : character;
-    }).join('')}"`;
-    return `${quote(values.address ?? '')}${values.subaddress ? ` ${quote(values.subaddress)}` : ''}`;
-  }
-  if (type === 'CSYNC') return `${values.serial ?? ''} ${values.flags ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NSEC3PARAM') return `${values.algorithm ?? ''} ${values.flags ?? ''} ${values.iterations ?? ''} ${values.salt ?? ''}`.trim();
-  if (type === 'NSEC3') return `${values.algorithm ?? ''} ${values.flags ?? ''} ${values.iterations ?? ''} ${values.salt ?? ''} ${values.nextHash ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NSEC') return `${values.nextName ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NAPTR') {
-    const quote = (value: string) => `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${values.order ?? ''} ${values.preference ?? ''} ${quote(values.flags ?? '')} ${quote(values.service ?? '')} ${quote(values.regexp ?? '')} ${values.replacement ?? ''}`.trim();
-  }
-  if (type === 'CERT') {
-    return `${values.certificateType ?? ''} ${values.keyTag ?? ''} ${values.algorithm ?? ''} ${(values.certificate ?? '').replace(/\s+/g, '')}`.trim();
-  }
-  if (type === 'CDS') return `${values.keyTag ?? ''} ${values.algorithm ?? ''} ${values.digestType ?? ''} ${values.digest ?? ''}`.trim();
-  if (type === 'CDNSKEY') return `${values.flags ?? ''} ${values.protocol ?? ''} ${values.algorithm ?? ''} ${values.publicKey ?? ''}`.trim();
-  if (type === 'OPENPGPKEY') return (values.publicKey ?? '').replace(/\s+/g, '');
-  if (type === 'ZONEMD') return `${values.serial ?? ''} ${values.scheme ?? ''} ${values.hashAlgorithm ?? ''} ${(values.digest ?? '').replace(/\s+/g, '')}`.trim();
-  if (type === 'URI') return `${values.priority ?? ''} ${values.weight ?? ''} "${values.uriTarget ?? ''}"`.trim();
-  if (type === 'LOC') return `${values.latitudeDegrees ?? ''} ${values.latitudeMinutes ?? ''} ${values.latitudeSeconds ?? ''} ${values.latitudeDirection ?? ''} ${values.longitudeDegrees ?? ''} ${values.longitudeMinutes ?? ''} ${values.longitudeSeconds ?? ''} ${values.longitudeDirection ?? ''} ${values.altitude ?? ''} ${values.size ?? ''} ${values.horizontalPrecision ?? ''} ${values.verticalPrecision ?? ''}`.trim();
-  if (type === 'CAA') {
-    const value = values.value ?? '';
-    const quoted = `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${values.flags ?? ''} ${values.tag ?? ''} ${quoted}`.trim();
-  }
-  if (type === 'HINFO') {
-    const quote = (value: string) => `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${quote(values.cpu ?? '')} ${quote(values.os ?? '')}`;
-  }
+  const encoder = RECORD_ENCODERS[type];
+  if (encoder) return encoder(values);
   return RECORD_INPUTS[type].fields.map(item => values[item.key] ?? '').join(' ').trim();
 }
 

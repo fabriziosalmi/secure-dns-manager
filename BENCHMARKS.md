@@ -1,10 +1,37 @@
-# Historical rDNS Performance Benchmarks
+# Secure DNS Manager Performance Benchmarks
 
-> **Evidence limit:** These measurements identify rDNS as v1.17.17 but the archived report does not retain the tested source commit or binary SHA-256. Treat them as historical workload evidence only; they do not support performance claims for the current tree or a release build. Current-build acceptance requires the build manifest and retained raw results specified in `SPECS.md` and `docs/ROADMAP.md`.
+> Documentation portal: https://fabriziosalmi.github.io/secure-dns-manager/benchmarks
 
-> Read the same data with charts at https://zerosandonesllc.github.io/rDNS/benchmarks/
+## Dedicated Linux Baseline (v1.18.0 / `6cd9eb4`, 18/18 Lossless)
 
-Benchmark results comparing rDNS against Unbound 1.19, the industry-standard recursive DNS resolver, using `dnsperf` with cached queries over UDP on the same machine. **Both servers use all cores** — earlier revisions of this document compared against a single-threaded Unbound, which is not a fair throughput test; the numbers below are all-cores-vs-all-cores.
+Measured via `.github/workflows/benchmark.yml` (run `#49536193880`, `--reject-developer-host`, `--profile-set all`, `--duration 10`, `--repetitions 3`, 32 clients, 2 sender threads, 3,000 QPS offered cap) on an isolated Docker RFC 2544 network (`2 vCPU`, `1 GiB RAM` per container) running on GitHub-hosted Linux `ubuntu-24.04` (`x86_64`, kernel `7.0.0-1018-aws`).
+
+- **Source provenance:** clean commit `6cd9eb43bf0bce9db6f6dac52b2fbec0201080c3` (`git_dirty: false`)
+- **Binary SHA-256:** `0cb5cf7861d7f073262c029201ffe0283b61c954b93aa9e65d184e404d4333fa`
+- **`Cargo.lock` SHA-256:** `2d59556d2ac77def6b055b94784b1e95510821d7971109933359aaa5937ee7d8`
+- **Gate status:** `passed`, **18/18 measured samples lossless**, 0 failures, 100% `NOERROR`
+- **Measured process memory (`VmHWM` / cgroup peak):** `authority` `16,192 KiB` (`15.8 MiB`, cgroup `12.9 MiB`); `resolver` peak `145,868 KiB` (`142.4 MiB`, cgroup `139.7 MiB`, well below the 256 MiB cache ceiling and 1 GiB container limit).
+
+| Profile / Target | Completed QPS (median) | `qps_stdev` | p50 (ms) | p95 (ms) | p99 (ms) | Lossless |
+|---|---:|---:|---:|---:|---:|:---:|
+| `authoritative-udp` (`rdns`) | 2,999.99 | 0.0006 | 0.044 | 0.067 | 0.087 | 3 / 3 |
+| `authoritative-tcp` (`rdns`) | 3,000.00 | 0.0296 | 0.043 | 0.069 | 0.077 | 3 / 3 |
+| `recursive-cache-hit` (`rdns`) | 3,000.00 | 0.0008 | 0.038 | 0.058 | 0.075 | 3 / 3 |
+| `recursive-cache-hit` (`Unbound`) | 2,999.99 | 0.0052 | 0.036 | 0.051 | 0.063 | 3 / 3 |
+| `recursive-miss-fwd` (`rdns`) | 2,999.99 | 0.0100 | 0.131 | 0.195 | 0.303 | 3 / 3 |
+| `recursive-miss-fwd` (`Unbound`) | 2,999.99 | 0.0014 | 0.089 | 0.143 | 0.255 | 3 / 3 |
+
+Key observations:
+- `authoritative-tcp` reaches `0.043 ms` p50 and `0.077 ms` p99 on Linux (matching UDP `0.044 ms` / `0.087 ms`, a 250x reduction from the pre-fix `10.751 ms` Nagle/Delayed-ACK stall).
+- `recursive-cache-hit` tracks within 2 microseconds of Unbound on p50 (`0.038 ms` vs `0.036 ms`).
+
+---
+
+## Historical rDNS Performance Benchmarks (v1.17.17 Archive)
+
+> **Evidence limit:** The archived results below identify upstream rDNS as v1.17.17 without retaining the tested source commit or binary SHA-256. Treat them as historical context only; current-build verification uses the reproducible Linux baseline above and the manifest harness in `bench/reproducible/run.py`.
+
+Benchmark results comparing rDNS against Unbound 1.19, the industry-standard recursive DNS resolver, using `dnsperf` with cached queries over UDP on the same machine. **Both servers use all cores**; earlier revisions compared against a single-threaded Unbound, whereas the archived numbers below are all-cores-vs-all-cores.
 
 ## Test Environment
 
