@@ -155,4 +155,55 @@ describe('global settings', () => {
     expect(container.textContent).toContain('Query UDP simultanee');
     expect(container.textContent).toContain('Timeout handshake TLS (s)');
   });
+
+  it('keeps theme, locale, and density browser-local with zero server write calls and labels server capabilities read-only (UI-010)', async () => {
+    setToken('test-token');
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      schema_version: 1,
+      server_version: '1.19.0',
+      api_schema_version: 'v1',
+      mode: 'both',
+      transports: {
+        udp: { listener: { implementation: 'implemented', state: 'enabled', addresses: ['127.0.0.1:53'] }, upstream: { implementation: 'implemented', state: 'enabled' } },
+        tcp: { listener: { implementation: 'implemented', state: 'enabled', addresses: ['127.0.0.1:53'] }, upstream: { implementation: 'implemented', state: 'enabled' } },
+        dot: { listener: { implementation: 'partially_supported', state: 'disabled' }, upstream: { implementation: 'unsupported', state: 'disabled' } },
+        doh: { listener: { implementation: 'unsupported', state: 'disabled' }, upstream: { implementation: 'unsupported', state: 'disabled' } },
+        doq: { listener: { implementation: 'unsupported', state: 'disabled' }, upstream: { implementation: 'unsupported', state: 'disabled' } },
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.setItem('rdns_locale', 'en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root?.render(settingsTree()));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 0)));
+
+    const boundary = container.querySelector('[data-server-settings-boundary]');
+    expect(boundary?.textContent).toContain('Read-only');
+    expect(boundary?.textContent).toContain('restart');
+
+    const callsBefore = fetchMock.mock.calls.length;
+    const themeSelect = container.querySelector('#theme-setting') as HTMLSelectElement;
+    const localeSelect = container.querySelector('#locale-setting') as HTMLSelectElement;
+    const densitySelect = container.querySelector('#table-density-setting') as HTMLSelectElement;
+    await act(async () => {
+      themeSelect.value = 'dark';
+      themeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      densitySelect.value = 'compact';
+      densitySelect.dispatchEvent(new Event('change', { bubbles: true }));
+      localeSelect.value = 'it';
+      localeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(localStorage.getItem('rdns_theme')).toBe('dark');
+    expect(localStorage.getItem('rdns_table_density')).toBe('compact');
+    expect(localStorage.getItem('rdns_locale')).toBe('it');
+    expect(container.querySelector('[data-server-settings-boundary]')?.textContent).toContain('sola lettura');
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+    const writeCalls = fetchMock.mock.calls.filter(([, init]) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      return method !== 'GET' && method !== 'HEAD';
+    });
+    expect(writeCalls).toEqual([]);
+  });
 });

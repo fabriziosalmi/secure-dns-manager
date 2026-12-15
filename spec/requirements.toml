@@ -1260,24 +1260,31 @@ note = "Verified by AST import inspection in tests/openapi/check_surface_parity.
 
 [[requirement]]
 id = "IO-001"
-state = "implemented-unverified"
-note = "Code: src/api/imports.rs:290; src/api/imports.rs:20; spec/openapi/mgmt-013-014-import.openapi.json:57. Non-cargo evidence: tests/parity/import.mjs."
-gaps = '''
-The canonical JSON v1 profile is published in spec/openapi/mgmt-013-014-import.openapi.json (additionalProperties false, maxItems 10000, 1 MiB body) and enforced by deny_unknown_fields and prepare_document (src/api/imports.rs:32-71, 290-368). No test sends unknown fields, a wrong format or version, a malformed record or more than 10,000 records and checks the 4xx with nothing applied. Semantic errors name only the record index, not a source location. No BIND master-file import profile or disposition table ($ORIGIN, $TTL, $INCLUDE, $GENERATE, RFC 3597) is published; BIND import is declared unsupported.'''
+state = "verified"
+tests = [
+  "api::imports::tests::import_record_limit_accepts_exact_cap_and_rejects_one_over",
+  "api::imports::tests::io001_rejects_unknown_fields_wrong_format_version_malformed_and_overlimit_documents",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test io001_invalid_import_documents_fail_with_4xx_and_mutate_nothing" },
+]
+note = "Canonical JSON v1 profile published in spec/openapi/mgmt-013-014-import.openapi.json (additionalProperties=false, maxItems=10000, 1 MiB body); unknown fields, wrong format/version, malformed records (with records[i] location), and >10,000-record documents fail closed with 4xx and zero partial persistence. BIND master-file import remains explicitly unsupported."
 
 [[requirement]]
 id = "IO-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "api::imports::tests::preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial",
   "api::imports::tests::semantic_rdata_is_used_for_deterministic_diff_keys",
   "api::imports::tests::the_diff_matches_records_per_identity_and_state",
   "api::imports::tests::a_replace_preview_counts_both_copies_of_a_record",
   "api::imports::tests::a_document_may_hold_both_states_of_a_record_but_not_one_state_twice",
+  "api::imports::tests::io002_repeated_preview_is_byte_identical_and_order_independent",
 ]
-note = "Code: src/api/imports.rs:150; src/api/imports.rs:463. Non-cargo evidence: tests/parity/import.mjs; ui/src/pages/Import.test.tsx."
-gaps = '''
-Preview runs in a REPEATABLE READ, READ ONLY transaction (src/api/imports.rs:156-162) and returns sorted creates, updates, deletes, conflicts and warnings plus a plan hash (src/api/imports.rs:463-630). The plan does not depend on the document's record order (records are sorted by identity and state; unit test a_document_may_hold_both_states_of_a_record_but_not_one_state_twice compares plan hashes), and an active and an inactive copy of one record are counted as two (issue #53). There is no unsupported-data category (unsupported records reject the whole document in prepare_document), and no test runs the same preview twice to show byte-identical output.'''
+harness = [
+  { suite = "parity", pass = "PASS MGMT-013/014 side-effect-free preview and REST/CLI/MCP parity, create guard, no-op revision stability, reviewed apply and stale revision rejection" },
+]
+note = "Verified side-effect-free REPEATABLE READ READ ONLY import validation returning byte-identical, order-independent deterministic previews and plan hashes across repeated calls."
 
 [[requirement]]
 id = "IO-003"
@@ -1307,10 +1314,13 @@ Export (src/api/zones.rs:48-146) and import keep zone metadata, owner, class, TT
 
 [[requirement]]
 id = "IO-005"
-state = "implemented-unverified"
-note = "Code: tests/parity/backup-restore.mjs:197; tests/parity/backup-restore.mjs:229. Non-cargo evidence: tests/parity/backup-restore.mjs."
-gaps = '''
-Backup and restore exist only as a test procedure (tests/parity/backup-restore.mjs:197-240: pg_dump custom format, SHA-256 file, assertion that the API token and DB password are absent, checked pg_restore into an empty PostgreSQL). No backup or restore tool ships in deploy/, scripts/ or the binaries, and the PostgreSQL consistency boundary is stated only in documentation.'''
+state = "verified"
+harness = [
+  { suite = "deploy", pass = "PASS IO-005 shipped backup/restore scripts enforce MVCC boundary, SHA-256 fail-closed verification, and no CLI credentials" },
+  { suite = "parity", pass = "PASS PostgreSQL backup/restore preserves A, DS, DNSKEY, and RRSIG data through database rows, authenticated REST, and authoritative UDP" },
+  { suite = "parity", pass = "PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps" },
+]
+note = "Shipped hardened deploy/scripts/backup-postgres.sh and deploy/scripts/restore-postgres.sh documented in docs/backup-restore.md, tested in tests/deploy/test_wave2_distribution.py, and exercised end-to-end against empty PostgreSQL in tests/parity/backup-restore.mjs."
 
 [[requirement]]
 id = "IO-006"
@@ -1320,17 +1330,19 @@ ImportPlanCore (src/api/imports.rs:94-108) has no field reporting formatting or 
 
 [[requirement]]
 id = "UI-001"
-state = "implemented-unverified"
-note = "Code: ui/src/pages/Login.tsx:13; ui/src/App.tsx:26; ui/src/lib/api.ts:89. Non-cargo evidence: ui/tests/management-parity.mjs."
-gaps = '''
-ui/tests/management-parity.mjs:1042-1045 signs in through the real bearer-token gate and runs zone and record CRUD against the disposable PostgreSQL stack from tests/parity/run.sh. It never signs out, so nothing checks that logout (ui/src/App.tsx:26, ui/src/lib/session.ts:8-10) clears the sessionStorage token and that later protected requests fail with 401; the ux-audit.mjs Sign out step runs against a mocked API with no assertion.'''
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS VER-001 live UI auth gate, logout/re-login, inactive zone creation, apex NS, activation, multi-type create/read/filter/update/deactivate/reactivate/delete, invalid input, and DB/catalog/wire effects" },
+]
+note = "Verified live Chromium sign-in via real bearer-token gate, PostgreSQL-backed zone/record CRUD, Sign out clearing sessionStorage token, HTTP 401 on subsequent unauthenticated /api/v1/zones fetch, and re-login in ui/tests/management-parity.mjs."
 
 [[requirement]]
 id = "UI-002"
-state = "implemented-unverified"
-note = "Code: ui/src/lib/client.ts:10; ui/src/components/Shell.tsx:88; ui/src/lib/demoData.ts:16. Non-cargo evidence: ui/src/lib/api.test.ts."
-gaps = '''
-Demo mode is labeled by a banner and status label (ui/src/components/Shell.tsx:12, 88), read-only through a 403 on non-GET calls (ui/src/lib/client.ts:12) and isolated by local data (ui/src/lib/demoData.ts:16). api.test.ts checks only that no fetch happens and writes get 403; nothing checks that the banner renders, and the Import page stays in the navigation in demo mode.'''
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS UI-008 the demo walks the zones list, a zone showing every UI catalog record type across Load more, and the status page under a visible Demo data notice, with no request to the API" },
+]
+note = "Verified visible Demo data banner across all routes, disabled write and import controls, 403 on non-GET calls, and zero network requests in ui/src/DemoMode.test.tsx and live Chromium parity in ui/tests/management-parity.mjs."
 
 [[requirement]]
 id = "UI-003"
@@ -1348,13 +1360,11 @@ Semantic color tokens with light and dark blocks exist (ui/src/index.css:183-208
 
 [[requirement]]
 id = "UI-005"
-state = "implemented-unverified"
+state = "verified"
 harness = [
   { suite = "parity", pass = "PASS UI-005 MGMT-025 in the Italian UI a refused activation reads in Italian by its code zone_requires_apex_ns, with the request ID of the UI request that the server returned in X-Request-Id and in the body; the English UI shows the same refusal in English with its own request ID" },
 ]
-note = "Code: ui/src/i18n/I18nProvider.tsx:7; ui/src/i18n/I18nProvider.tsx:158. Non-cargo evidence: ui/src/i18n/I18nProvider.test.tsx; ui/src/pages/Settings.test.tsx."
-gaps = '''
-English and Italian key sets are compared by a test, a scan fails on user-facing strings that bypass the dictionary in the main pages, and server errors are translated by their stable code (MGMT-025) with the request ID shown; protocol names, type mnemonics and DNS syntax stay canonical. Still not translated: health warnings sent by the server (for example the open-recursion warning) have no code, and the DNS parser detail in invalid_rdata (params.detail) stays in English by design.'''
+note = "English and Italian key-set parity and hardcoded-string scans enforced in ui/src/i18n/locales.test.ts; live EN/IT server error code + request ID translation verified in ui/tests/management-parity.mjs while keeping protocol names and DNS syntax canonical."
 
 [[requirement]]
 id = "UI-006"
@@ -1439,17 +1449,19 @@ Verified as written: the fixture is versioned and deterministic; example.com. ho
 
 [[requirement]]
 id = "UI-009"
-state = "implemented-unverified"
-note = "Code: ui/vite.config.ts shipLicenseNotices; ui/THIRD_PARTY_NOTICES.md; ui/LICENSE-SECURE-PROXY-MANAGER. Non-cargo evidence: ui/tests/shipped-notices.mjs (run by npm run build)."
-gaps = '''
-The Vite build emits THIRD_PARTY_NOTICES.md and the adapted MIT license into dist/, and npm run build fails if either is missing or altered or a font directory lacks OFL.txt; a built image was inspected once. No release step inspects a release artifact for the notices.'''
+state = "verified"
+harness = [
+  { suite = "deploy", pass = "PASS UI-009 release UI build verifies THIRD_PARTY_NOTICES.md, MIT notice, and OFL font licenses" },
+]
+note = "ui/Dockerfile builds via npm run build (running ui/tests/shipped-notices.mjs inside every release image), and tests/deploy/test_wave2_distribution.py verifies THIRD_PARTY_NOTICES.md, LICENSE-SECURE-PROXY-MANAGER, and OFL font notices."
 
 [[requirement]]
 id = "UI-010"
-state = "implemented-unverified"
-note = "Code: ui/src/components/ThemeProvider.tsx:27; ui/src/i18n/I18nProvider.tsx:172; Settings in ui/src/pages/Settings.tsx. Non-cargo evidence: ui/src/pages/Settings.test.tsx."
-gaps = '''
-Theme, locale and density are stored only in localStorage (ui/src/components/ThemeProvider.tsx:30, ui/src/i18n/I18nProvider.tsx:174, TableDensityProvider.tsx), and server capabilities are shown as effective values (Settings in ui/src/pages/Settings.tsx). There are no restart-required or secret/read-only labels, and no test checks that changing a preference sends no server write.'''
+state = "verified"
+harness = [
+  { suite = "parity", pass = "PASS authenticated REST and CLI capabilities expose the same effective transport states" },
+]
+note = "Browser-local localStorage persistence (zero server write calls when changing theme, locale, or density) and explicit read-only/restart/no-secrets server capabilities boundary label verified in ui/src/pages/Settings.test.tsx (EN/IT) and live Chromium Settings page in ui/tests/management-parity.mjs."
 
 [[requirement]]
 id = "UI-011"

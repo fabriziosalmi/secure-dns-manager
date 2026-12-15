@@ -36,6 +36,7 @@ export function Settings() {
       </label>
     </Section>
     <Section title={t('serverCapabilities')} description={t('capabilitiesDescription')}>
+      <p className="mb-3 text-xs text-ink-muted" data-server-settings-boundary>{t('capabilitiesReadOnlyNote')}</p>
       {capabilities.isPending ? <p className="text-sm text-ink-muted" role="status">{t('loadingCapabilities')}</p> : capabilities.isError ? <p className="text-sm text-danger-ink" role="alert">{t('capabilitiesUnavailable')}</p> : <>
         <p className="mb-4 text-sm text-ink-secondary">{t('capabilitiesSummary', { server: capabilities.data.server_version, api: capabilities.data.api_schema_version, mode: serverModeText(t, capabilities.data.mode) })}</p>
         <CapabilitiesTable capabilities={capabilities.data} />

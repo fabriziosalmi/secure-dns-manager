@@ -7210,3 +7210,101 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert_eq!(features["async_jobs"], "unsupported");
     assert_eq!(features["runtime_settings_api"], "unsupported");
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn io001_invalid_import_documents_fail_with_4xx_and_mutate_nothing() {
+    let api = start().await;
+    let zone = unique("io001");
+
+    let valid_base = |extra: Option<(&str, Value)>, format: &str, version: i64, rdata: &str| {
+        let mut obj = serde_json::Map::new();
+        obj.insert("format".into(), json!(format));
+        obj.insert("version".into(), json!(version));
+        obj.insert("exported_at".into(), json!("2026-12-15T00:00:00.000000Z"));
+        if let Some((k, v)) = extra {
+            obj.insert(k.into(), v);
+        }
+        obj.insert(
+            "zone".into(),
+            json!({
+                "name": zone,
+                "active": false,
+                "soa": {
+                    "mname": format!("ns1.{zone}"),
+                    "rname": format!("hostmaster.{zone}"),
+                    "serial": 1,
+                    "refresh": 3600,
+                    "retry": 900,
+                    "expire": 604800,
+                    "minimum": 300,
+                    "ttl": 3600,
+                }
+            }),
+        );
+        obj.insert(
+            "records".into(),
+            json!([{
+                "name": format!("www.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": rdata,
+                "active": true,
+            }]),
+        );
+        Value::Object(obj)
+    };
+
+    for bad_doc in [
+        valid_base(
+            Some(("unknown_field", json!(1))),
+            "secure-dns-manager.zone-export",
+            1,
+            "192.0.2.1",
+        ),
+        valid_base(None, "unsupported-format", 1, "192.0.2.1"),
+        valid_base(None, "secure-dns-manager.zone-export", 2, "192.0.2.1"),
+        valid_base(None, "secure-dns-manager.zone-export", 1, "not-an-ip"),
+    ] {
+        let preview = api
+            .call(
+                Method::POST,
+                "/api/v1/imports/validate?mode=create",
+                Some(bad_doc.clone()),
+                None,
+            )
+            .await;
+        assert!(
+            preview.status.is_client_error(),
+            "expected 4xx on invalid preview, got {} {}",
+            preview.status,
+            preview.text
+        );
+        let apply = api
+            .call(
+                Method::POST,
+                "/api/v1/imports?mode=create",
+                Some(json!({ "document": bad_doc, "plan_hash": "0".repeat(64) })),
+                None,
+            )
+            .await;
+        assert!(
+            apply.status.is_client_error(),
+            "expected 4xx on invalid apply, got {} {}",
+            apply.status,
+            apply.text
+        );
+    }
+
+    // Confirm no partial zone was created in PostgreSQL.
+    let get = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(get.status, StatusCode::NOT_FOUND, "{}", get.text);
+}

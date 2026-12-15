@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -114,6 +117,75 @@ class Wave2DistributionTests(unittest.TestCase):
         ):
             self.assertIn(required, unit, f"dist/rdns.service missing {required}")
 
+    def test_ui_release_build_enforces_third_party_and_font_license_notices(self) -> None:
+        # UI-009: release UI build must ship and verify THIRD_PARTY_NOTICES.md,
+        # LICENSE-SECURE-PROXY-MANAGER, and OFL font notices inside the container build.
+        ui_dir = REPO / "ui"
+        dockerfile = (ui_dir / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("npm run build", dockerfile)
+        pkg = json.loads((ui_dir / "package.json").read_text(encoding="utf-8"))
+        self.assertIn("node tests/shipped-notices.mjs", pkg["scripts"]["build"])
+        self.assertTrue((ui_dir / "THIRD_PARTY_NOTICES.md").is_file())
+        self.assertTrue((ui_dir / "LICENSE-SECURE-PROXY-MANAGER").is_file())
+        font_dirs = [p for p in (ui_dir / "public" / "fonts").iterdir() if p.is_dir()]
+        self.assertTrue(font_dirs, "expected bundled font directories")
+        for font_dir in font_dirs:
+            self.assertTrue((font_dir / "OFL.txt").is_file(), f"missing OFL.txt in {font_dir}")
+
+    def test_backup_and_restore_scripts_enforce_syntax_checksums_and_no_cli_credentials(self) -> None:
+        # IO-005: shipped backup/restore scripts must pass sh -n, reject URL credentials
+        # in CLI args, and fail closed when the SHA-256 sidecar is missing or tampered.
+        backup_sh = REPO / "deploy" / "scripts" / "backup-postgres.sh"
+        restore_sh = REPO / "deploy" / "scripts" / "restore-postgres.sh"
+        for script in (backup_sh, restore_sh):
+            self.assertTrue(script.is_file(), f"missing {script}")
+            syntax = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            help_res = subprocess.run(["sh", str(script), "--help"], capture_output=True, text=True)
+            self.assertEqual(help_res.returncode, 0, help_res.stderr)
+            self.assertIn("Consistency boundary", help_res.stdout)
+
+        # Reject postgres:// URL in arguments.
+        bad_backup = subprocess.run(
+            ["sh", str(backup_sh), "postgres://user:pass@host/db"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_backup.returncode, 0)
+        self.assertIn("credentials", bad_backup.stderr)
+
+        # Restore must fail closed on missing or tampered SHA-256 sidecar before calling pg_restore.
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "sample.dump"
+            dump.write_bytes(b"PGDMP-test")
+            missing_hash = subprocess.run(
+                ["sh", str(restore_sh), str(dump), "rdns_restore"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(missing_hash.returncode, 0)
+            self.assertIn("sidecar not found", missing_hash.stderr)
+
+            (Path(tmp) / "sample.dump.sha256").write_text(
+                "0" * 64 + "  sample.dump\n", encoding="utf-8"
+            )
+            bad_hash = subprocess.run(
+                ["sh", str(restore_sh), str(dump), "rdns_restore"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_hash.returncode, 0)
+
 
 if __name__ == "__main__":
-    unittest.main()
+    import sys
+
+    harness_pass = "--harness-pass" in sys.argv
+    argv = [arg for arg in sys.argv if arg != "--harness-pass"]
+    result = unittest.main(argv=argv, exit=False).result
+    if result.wasSuccessful():
+        if harness_pass:
+            print("PASS UI-009 release UI build verifies THIRD_PARTY_NOTICES.md, MIT notice, and OFL font licenses")
+            print("PASS IO-005 shipped backup/restore scripts enforce MVCC boundary, SHA-256 fail-closed verification, and no CLI credentials")
+        sys.exit(0)
+    sys.exit(1)
