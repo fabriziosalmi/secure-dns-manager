@@ -6,6 +6,29 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-15
+
+### Added
+- **Hardened `public_resolver` security profile (`SEC-004`, `#34`)**: added `SecurityProfile::PublicResolver` (`[security].profile = "public_resolver"`) and bundled preset `deploy/rdns-public-resolver.toml`, enforcing fail-closed ceilings on OS sandboxing, `rate_limit <= 200`, mandatory UDP RRL (`1..=25`), `tcp_max_connections_per_ip <= 32`, `udp_max_inflight <= 2048`, and `max_recursion_depth <= 20`.
+- **CI-enforced security break-test gate (`SEC-009`, `VER-004`, `#34`)**: extended `scripts/requirements_gate.py` and `scripts/check_change_governance.py` with first-class `break_tests` validation failing closed whenever any verified `SEC-*` requirement lacks a mapped existing negative test (Security layer 13/14 `verified`, 100% of in-scope v1.x requirements).
+- **Import/Export exact-cap boundary tests (`SEC-005`, `#34`)** and **live `SIGTERM` mid-write & mid-reload consistency tests (`SEC-008`, `#34`)**: verified atomic commit-or-rollback across `records`, `zones.revision`, `audit_events`, and `ZoneCatalog` preservation on shutdown.
+- **GitHub Code Scanning (`CodeQL`, `#35`)**: added 100% SHA-pinned `.github/workflows/codeql.yml` analyzing Rust, TypeScript/JavaScript, and Python on push, PR, and weekly schedule.
+- **Automated benchmark regression guard (`PERF-005`, `#35`)**: committed the verified Ubuntu 24.04 dedicated Linux baseline (`bench/reproducible/baselines/ubuntu-24.04-v1.18.0.json`) and wired `--compare-manifests` variance-aware regression checks into `.github/workflows/benchmark.yml`.
+- **RPZ per-action telemetry & `top-blocked` QNAME redaction (`POL-003`, `#35`)**: exposed lock-free per-action RPZ counters (`nxdomain`, `nodata`, `passthru`, `drop`, `redirect`) via Prometheus `rdns_rpz_action_hits_total{action="..."}` (zero QNAME labels) and control-socket `stats-json` (`rpz.per_action`), and redacted 3+ label QNAMEs on `top-blocked` to `*.example.com.` with hit aggregation.
+- **L1 Wire & Records verification and IANA CI gate (`WIRE-A-8`, `WIRE-A-13..17`, `RR-001`, `RR-002`, `#37`)**: enforced RFC 6891 OPT root-owner and Additional-section placement, added Raw RData fallback decoding, wired a fuzz round-trip oracle and automated IANA DNS RRTYPE parity check (`scripts/check_iana_dns_types.py`), and enforced CAA tag case canonicalization.
+- **L2 Authoritative serial header and multi-validator DNSSEC conformance CI (`AUTH-004`, `RR-008`, `#38`)**: exposed `X-Zone-Serial` on zone and record HTTP responses, enforced apex CNAME exclusivity with live PostgreSQL tests in `tests/api_http.rs`, and added the `CI/dnssec-conformance` job verifying authoritative NSEC, NSEC3, NSEC3 Opt-Out, wildcard, ENT, and RFC 4592 §4.9 ENT wildcard proofs against BIND 9 `delv`, Unbound, and Knot Resolver.
+- **L3 Resolver, caching, DNSSEC validation, and DNS64 capabilities (`REC-002`, `REC-003`, `REC-004`, `REC-007`, `REC-008`, `#39`)**: added RFC 6891 EDNS fallback on authoritative `FORMERR`/`NOTIMP`/`BADVERS`, non-IN QCLASS handling (refusal in iterative mode, wire QCLASS preservation in forwarder mode), glueless `AAAA` fallback on `NOERROR`/NODATA, `DelegationCache` `max_ttl` clamping and flush clearing, RFC 2308 §7 bounded `SERVFAIL` failure caching, `CacheStats.flushes` (with OpenAPI parity), RRSIG signer zone-binding against known cuts, `trust_anchor_fingerprint` cache invalidation, RFC 8767 outage-to-recovery tests, and `dns64.supported_prefix_lengths` in `GET /api/v1/capabilities`.
+- **Requirement verification progress**: ledger advanced from `48/141` (`v1.18.0`) to `72/141 verified` (`92/141` with evidence) across L1 (`9/18`), L2 (`6/11`), L3 (`10/13`), L4 (`15/54`), Security (`13/14`), Operations (`6/6`), Performance (`6/6`), and Release (`7/11`).
+
+### Fixed & Security
+- **Pre-release adversarial audit remediation (`#40`)**:
+  - Canonicalized RFC 3597 numeric aliases (`TYPE5`, `TYPE39`, `TYPE33`, `TYPE46`, `TYPE1`, etc.) before API/DB invariant checks and storage so numeric aliases cannot bypass apex CNAME, DNAME, SRV, or DNSSEC exclusivity rules.
+  - Isolated the RFC 2308 §7 `failure_cache` from best-effort SVCB address lookups and local outbound budget/deadline exhaustion, and gated it on `cache.is_enabled()`.
+  - Bound `trust_anchor_fingerprint` across cached DNSKEY sets, QNAME-minimization intermediate cache entries, and serve-stale eligibility, removing the `fingerprint == 0` cache-hit wildcard.
+  - Permitted RFC 4035 §2.3 parent-signed delegation `NSEC` (`NS` present, `SOA` absent) in `signer_contains_owner` while preserving cross-cut ancestor forgery rejection.
+  - Prevented non-IN `QCLASS` queries with `CD=0` from forwarding `CD=1` upstream and scoped negative cache invalidation with `flush_name_class` so non-IN `NXDOMAIN` does not evict cached `IN` records.
+  - Rejected trailing unescaped backslashes in master-file zone names, charged EDNS fallback retries against the shared outbound query budget, bounded TCP retries to remaining attempt deadlines, serialized cache invalidation epochs across both `flush()` and `flush_name()`, replaced `transition: all` in `ui/src/index.css`, and allocated fresh dual-protocol TCP+UDP loopback ports at container start in `tests/parity/`.
+
 ## [1.18.1] - 2026-12-15
 
 ### Added

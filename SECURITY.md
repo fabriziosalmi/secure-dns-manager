@@ -6,8 +6,8 @@ Security fixes are provided for the latest `1.x` minor release:
 
 | Version | Supported |
 |---|---|
-| `1.18.x` | Yes |
-| `< 1.18.0` | No |
+| `1.19.x` | Yes |
+| `< 1.19.0` | No |
 
 ## Reporting a Vulnerability
 
