@@ -2565,9 +2565,27 @@ fn dns_answers(port: u16, name: &str, qtype: u16) -> (Vec<(Vec<u8>, u16, Vec<u8>
     query.extend_from_slice(&name_wire(name));
     query.extend_from_slice(&qtype.to_be_bytes());
     query.extend_from_slice(&[0, 1]);
-    socket.send_to(&query, ("127.0.0.1", port)).unwrap();
     let mut packet = vec![0; 65535];
-    let length = socket.recv(&mut packet).unwrap();
+    let mut length = 0;
+    for attempt in 0..3 {
+        socket.send_to(&query, ("127.0.0.1", port)).unwrap();
+        match socket.recv(&mut packet) {
+            Ok(n) => {
+                length = n;
+                break;
+            }
+            Err(err)
+                if attempt < 2
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(err) => panic!("UDP query failed after retry: {err}"),
+        }
+    }
     packet.truncate(length);
     assert_eq!(&packet[..2], &[0x7a, 0x11]);
     let answers = u16::from_be_bytes([packet[6], packet[7]]);
@@ -7387,6 +7405,38 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
         ]
     });
 
+    // F-01 break-test: a readonly principal can validate an import plan without
+    // persisting any row in import_previews or receiving a preview_id.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let ro_validate = api
+        .client
+        .post(format!("{}/api/v1/imports/validate?mode=create", api.base))
+        .bearer_auth(RO_TOKEN)
+        .json(&doc)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_validate.status(), StatusCode::OK);
+    let ro_body: Value = ro_validate.json().await.unwrap();
+    assert!(
+        ro_body["preview_id"].is_null(),
+        "readonly validate must not issue a preview_id: {ro_body}"
+    );
+    assert!(
+        ro_body["preview_expires_at"].is_null(),
+        "readonly validate must not set preview_expires_at: {ro_body}"
+    );
+    let ro_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM import_previews WHERE zone_name = $1")
+            .bind(&zone)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ro_rows, 0,
+        "readonly validate must not persist rows into import_previews"
+    );
+
     let preview = api.preview("create", &doc).await;
     let plan_hash = preview.body["plan_hash"].as_str().unwrap().to_string();
     let preview_id = preview.body["preview_id"].as_str().unwrap().to_string();
@@ -7442,7 +7492,6 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
     assert_eq!(bogus_id.body["code"], "import_preview_invalid");
 
     // Break-test 3: expired X-Import-Preview-Id -> 412 import_preview_expired.
-    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
     sqlx::query(
         "UPDATE import_previews SET expires_at = now() - interval '5 seconds' WHERE preview_id = $1",
     )
@@ -7473,6 +7522,47 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
     // Fresh preview succeeds and creates the zone with exact source serial 100.
     let fresh_preview = api.preview("create", &doc).await;
     let fresh_id = fresh_preview.body["preview_id"].as_str().unwrap();
+    let fresh_plan = fresh_preview.body["plan_hash"].as_str().unwrap();
+
+    // F-04 break-test: a preview issued to a different principal is rejected with
+    // 412 import_preview_invalid, and once restored the committed audit event records preview_id.
+    let original_actor: String =
+        sqlx::query_scalar("SELECT actor FROM import_previews WHERE preview_id = $1")
+            .bind(fresh_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE import_previews SET actor = 'other-admin' WHERE preview_id = $1")
+        .bind(fresh_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let wrong_actor = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&doc),
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", fresh_plan),
+                ("X-Import-Preview-Id", fresh_id),
+            ],
+        )
+        .await;
+    assert_eq!(
+        wrong_actor.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        wrong_actor.text
+    );
+    assert_eq!(wrong_actor.body["code"], "import_preview_invalid");
+    sqlx::query("UPDATE import_previews SET actor = $1 WHERE preview_id = $2")
+        .bind(&original_actor)
+        .bind(fresh_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let created = api
         .send(
             Method::POST,
@@ -7480,16 +7570,24 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
             Some(&doc),
             &[
                 ("If-None-Match", "*"),
-                (
-                    "X-Import-Plan",
-                    fresh_preview.body["plan_hash"].as_str().unwrap(),
-                ),
+                ("X-Import-Plan", fresh_plan),
                 ("X-Import-Preview-Id", fresh_id),
             ],
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
     assert_eq!(created.body["effective_serial"], 100);
+
+    let audited_preview_id: Option<String> = sqlx::query_scalar(
+        "SELECT detail->>'preview_id' FROM audit_events \
+         WHERE action = 'import.create' AND zone_name = $1 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&zone)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audited_preview_id.as_deref(), Some(fresh_id));
 
     // IO-004: exported records carry numeric rtype_code and re-import as a semantic no-op.
     let exported = api.export(&zone).await;
@@ -7517,6 +7615,7 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
     let noop_id = noop_preview.body["preview_id"].as_str().unwrap();
     let noop_plan = noop_preview.body["plan_hash"].as_str().unwrap();
     let noop_etag = noop_preview.body["base_etag"].as_str().unwrap();
+    let idem_key = format!("idem-preview-{}", unique("f02"));
     let noop = api
         .send(
             Method::POST,
@@ -7526,11 +7625,39 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
                 ("If-Match", noop_etag),
                 ("X-Import-Plan", noop_plan),
                 ("X-Import-Preview-Id", noop_id),
+                ("Idempotency-Key", &idem_key),
             ],
         )
         .await;
     assert_eq!(noop.status, StatusCode::OK, "{}", noop.text);
     assert_eq!(noop.body["changed"], false);
+
+    // F-02 break-test: reusing the same Idempotency-Key with a different
+    // X-Import-Preview-Id must fail with 409 idempotency_key_conflict instead of
+    // silently replaying the cached response from the earlier preview.
+    let second_preview = api.preview("replace", &exported).await;
+    let second_id = second_preview.body["preview_id"].as_str().unwrap();
+    assert_ne!(second_id, noop_id);
+    let idem_conflict = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&exported),
+            &[
+                ("If-Match", noop_etag),
+                ("X-Import-Plan", noop_plan),
+                ("X-Import-Preview-Id", second_id),
+                ("Idempotency-Key", &idem_key),
+            ],
+        )
+        .await;
+    assert_eq!(
+        idem_conflict.status,
+        StatusCode::CONFLICT,
+        "{}",
+        idem_conflict.text
+    );
+    assert_eq!(idem_conflict.body["code"], "idempotency_key_conflict");
 
     // Break-test 4: reusing the consumed preview_id even after a no-op (same ETag!) -> 412 import_preview_reused.
     let reused = api

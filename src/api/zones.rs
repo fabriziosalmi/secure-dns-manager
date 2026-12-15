@@ -203,9 +203,7 @@ pub(super) async fn export_zone(
             .map(|record| {
                 let rtype_code = crate::auth::database::parse_rtype(&record.rtype)
                     .map(u16::from)
-                    .map_err(|error| {
-                        ApiError::bad_request(ErrorCode::InvalidRecordType, error.to_string())
-                    })?;
+                    .map_err(ApiError::internal)?;
                 Ok(ZoneExportRecord {
                     rdata: present_stored_rdata(&record.rtype, record.rdata),
                     name: record.name,

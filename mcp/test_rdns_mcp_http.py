@@ -69,7 +69,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             document,
         ))
         if self.path == "/api/v1/imports/validate?mode=replace":
-            payload = {"schema_version": 1, "mode": "replace", "zone": "integration.example.", "base_etag": '"zone-3-revision-8"', "plan_hash": "sha256:reviewed", "preview_id": "prev_reviewed1234567890abcdef12345678", "preview_expires_at": "2026-12-15T23:59:00.000000Z", "creates": 0, "updates": 0, "deletes": 0, "record_changes": [], "soa_changes": [], "conflicts": [], "warnings": [], "canonicalization_notices": []}
+            payload = {"schema_version": 1, "mode": "replace", "zone": "integration.example.", "base_etag": '"zone-3-revision-8"', "plan_hash": "sha256:" + ("a" * 64), "preview_id": "prev_0123456789abcdef0123456789abcdef", "preview_expires_at": "2026-12-15T23:59:00.000000Z", "creates": 0, "updates": 0, "deletes": 0, "record_changes": [], "soa_changes": [], "conflicts": [], "warnings": [], "canonicalization_notices": []}
         elif self.path == "/api/v1/imports?mode=replace":
             payload = {"schema_version": 1, "mode": "replace", "changed": True, "creates": 0, "updates": 0, "deletes": 0}
         else:
@@ -190,11 +190,11 @@ class McpHttpIntegrationTests(unittest.TestCase):
             "name": "dns_validate_import", "arguments": {"document": document, "mode": "replace"},
         })
         self.assertFalse(preview["result"]["isError"])
-        self.assertEqual(json.loads(preview["result"]["content"][0]["text"])["plan_hash"], "sha256:reviewed")
+        self.assertEqual(json.loads(preview["result"]["content"][0]["text"])["plan_hash"], "sha256:" + ("a" * 64))
         applied = self.request("tools/call", {
             "name": "dns_start_import", "arguments": {
-                "document": document, "mode": "replace", "plan_hash": "sha256:reviewed",
-                "preview_id": "prev_reviewed1234567890abcdef12345678",
+                "document": document, "mode": "replace", "plan_hash": "sha256:" + ("a" * 64),
+                "preview_id": "prev_0123456789abcdef0123456789abcdef",
                 "if_match": '"zone-3-revision-8"',
             },
         })
@@ -213,7 +213,7 @@ class McpHttpIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(ApiHandler.post_requests, [
             ("/api/v1/imports/validate?mode=replace", f"Bearer {TEST_TOKEN}", None, None, None, document),
-            ("/api/v1/imports?mode=replace", f"Bearer {TEST_TOKEN}", "sha256:reviewed", "prev_reviewed1234567890abcdef12345678", '"zone-3-revision-8"', document),
+            ("/api/v1/imports?mode=replace", f"Bearer {TEST_TOKEN}", "sha256:" + ("a" * 64), "prev_0123456789abcdef0123456789abcdef", '"zone-3-revision-8"', document),
         ])
 
         denied_delete = self.request(

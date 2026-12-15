@@ -6,10 +6,21 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+PREVIEW_ID_RE = re.compile(r"^prev_[0-9a-f]{32}\Z")
+PLAN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+HEADER_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,128}\Z")
+
+
+def validate_header_value(name: str, value: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"{name} has an invalid format or unsafe characters")
+    return value
 
 API_URL = os.environ.get("RDNS_API_URL", "http://127.0.0.1:8080").rstrip("/")
 TOKEN = os.environ.get("RDNS_API_TOKEN", "")
@@ -314,21 +325,19 @@ def call_tool(name: str, args: dict):
         return api("POST", f"/api/v1/imports/validate?{query}", args["document"])
     if name == "dns_start_import":
         mode = args["mode"]
-        if not args["plan_hash"].startswith("sha256:"):
-            raise ValueError("plan_hash from dns_validate_import is required")
-        preview_id = args.get("preview_id", "").strip()
-        if not preview_id:
-            raise ValueError("preview_id from dns_validate_import is required")
+        plan_hash = validate_header_value("plan_hash", args["plan_hash"], PLAN_HASH_RE)
+        preview_id = validate_header_value("preview_id", args.get("preview_id", ""), PREVIEW_ID_RE)
         headers = {
-            "X-Import-Plan": args["plan_hash"],
+            "X-Import-Plan": plan_hash,
             "X-Import-Preview-Id": preview_id,
         }
         if mode == "create":
             headers["If-None-Match"] = "*"
         else:
-            if not args.get("if_match"):
+            raw_if_match = args.get("if_match")
+            if not raw_if_match:
                 raise ValueError("if_match from the reviewed preview is required for replace mode")
-            headers["If-Match"] = args["if_match"]
+            headers["If-Match"] = validate_header_value("if_match", raw_if_match, HEADER_TOKEN_RE)
         return api("POST", f"/api/v1/imports?{urllib.parse.urlencode({'mode': mode})}", args["document"], headers)
     if name == "dns_create_zone":
         data = {key: value for key, value in args.items() if key != "name"}

@@ -2,6 +2,8 @@
 
 use super::ApiState;
 use super::audit::{self, AuditEventRecord};
+use crate::config::ApiRole;
+
 use super::auth::RequestContext;
 use super::error::{ApiError, ErrorCode};
 use super::extract::{ApiJson, ApiQuery};
@@ -25,6 +27,9 @@ const MAX_IMPORT_RECORDS: usize = 10_000;
 const MAX_IMPORT_PLAN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CANONICALIZATION_NOTICES: usize = 200;
 const IMPORT_PREVIEW_TTL_SECONDS: i64 = 900;
+const MAX_ACTIVE_PREVIEWS_PER_ACTOR: i64 = 64;
+const MAX_ACTIVE_PREVIEWS_GLOBAL: i64 = 4_096;
+const PREVIEW_PRUNE_BATCH: i64 = 500;
 const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -210,15 +215,59 @@ fn generate_preview_id() -> Result<String, ApiError> {
 async fn issue_preview_token(
     pool: &sqlx::PgPool,
     preview: &ImportPreview,
+    actor: &str,
 ) -> Result<(String, String), ApiError> {
     let preview_id = generate_preview_id()?;
-    // Opportunistically prune long-expired rows without blocking preview issuance.
-    let _ = sqlx::query("DELETE FROM import_previews WHERE expires_at < now() - interval '1 hour'")
-        .execute(pool)
-        .await;
+    // Bounded opportunistic prune so expired rows never cause unbounded DELETE scans.
+    let _ = sqlx::query(
+        r#"DELETE FROM import_previews
+           WHERE ctid IN (
+               SELECT ctid FROM import_previews
+               WHERE expires_at < now() - interval '1 hour'
+               LIMIT $1
+           )"#,
+    )
+    .bind(PREVIEW_PRUNE_BATCH)
+    .execute(pool)
+    .await;
+
+    // Evict oldest unconsumed previews for this principal above the per-actor cap.
+    let _ = sqlx::query(
+        r#"DELETE FROM import_previews
+           WHERE ctid IN (
+               SELECT ctid FROM import_previews
+               WHERE actor = $1 AND consumed_at IS NULL AND expires_at > now()
+               ORDER BY created_at DESC
+               OFFSET $2
+           )"#,
+    )
+    .bind(actor)
+    .bind(MAX_ACTIVE_PREVIEWS_PER_ACTOR - 1)
+    .execute(pool)
+    .await;
+
+    // Enforce global active preview cap fail-closed to prevent table/WAL bloat.
+    let active_total = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::BIGINT FROM import_previews WHERE consumed_at IS NULL AND expires_at > now()",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if active_total >= MAX_ACTIVE_PREVIEWS_GLOBAL {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Overloaded,
+            "too many active import previews; retry shortly",
+        )
+        .with_header(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("5"),
+        ));
+    }
+
     let expires_at = sqlx::query_scalar::<_, String>(
-        r#"INSERT INTO import_previews (preview_id, plan_hash, zone_name, mode, base_etag, expires_at)
-           VALUES ($1, $2, $3, $4, $5, now() + ($6::bigint * interval '1 second'))
+        r#"INSERT INTO import_previews (preview_id, plan_hash, zone_name, mode, base_etag, actor, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now() + ($7::bigint * interval '1 second'))
            RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
     )
     .bind(&preview_id)
@@ -226,6 +275,7 @@ async fn issue_preview_token(
     .bind(&preview.core.zone)
     .bind(preview.core.mode.as_str())
     .bind(preview.core.base_etag.as_deref())
+    .bind(actor)
     .bind(IMPORT_PREVIEW_TTL_SECONDS)
     .fetch_one(pool)
     .await
@@ -239,6 +289,7 @@ struct StoredImportPreview {
     zone_name: String,
     mode: String,
     base_etag: Option<String>,
+    actor: String,
     expired: bool,
     consumed: bool,
 }
@@ -247,9 +298,10 @@ async fn consume_preview_token(
     tx: &mut Transaction<'_, Postgres>,
     preview_id: &str,
     preview: &ImportPreview,
+    actor: &str,
 ) -> Result<(), ApiError> {
     let row = sqlx::query_as::<_, StoredImportPreview>(
-        r#"SELECT plan_hash, zone_name, mode, base_etag,
+        r#"SELECT plan_hash, zone_name, mode, base_etag, actor,
                   (expires_at <= now()) AS expired,
                   (consumed_at IS NOT NULL) AS consumed
            FROM import_previews
@@ -282,14 +334,15 @@ async fn consume_preview_token(
         )
         .with_param("header", "X-Import-Preview-Id"));
     }
-    if row.plan_hash != preview.plan_hash
+    if row.actor != actor
+        || row.plan_hash != preview.plan_hash
         || row.zone_name != preview.core.zone
         || row.mode != preview.core.mode.as_str()
         || row.base_etag != preview.core.base_etag
     {
         return Err(ApiError::precondition_failed(
             ErrorCode::ImportPreviewInvalid,
-            "X-Import-Preview-Id is bound to a different plan, zone, mode, or revision",
+            "X-Import-Preview-Id is bound to a different principal, plan, zone, mode, or revision",
         )
         .with_param("header", "X-Import-Preview-Id"));
     }
@@ -304,6 +357,7 @@ async fn consume_preview_token(
 
 pub(super) async fn validate_import(
     State(state): State<ApiState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiQuery(query): ApiQuery<ImportModeQuery>,
     ApiJson(document): ApiJson<ImportDocument>,
 ) -> Result<Json<ImportPreview>, ApiError> {
@@ -316,12 +370,16 @@ pub(super) async fn validate_import(
     let snapshot = load_snapshot(&mut tx, &prepared.zone.name, false).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     let mut preview = make_preview(query.mode, &prepared, &snapshot)?;
-    if preview.core.conflicts.is_empty() {
-        let (preview_id, expires_at) = issue_preview_token(&state.pool, &preview).await?;
+    check_plan_size(&preview)?;
+    // Only admin principals can apply imports; keep ReadOnly previews strictly
+    // zero-write against PostgreSQL (F-01).
+    if preview.core.conflicts.is_empty() && ctx.role == ApiRole::Admin {
+        let (preview_id, expires_at) =
+            issue_preview_token(&state.pool, &preview, ctx.principal_id.as_ref()).await?;
         preview.preview_id = Some(preview_id);
         preview.preview_expires_at = Some(expires_at);
+        check_plan_size(&preview)?;
     }
-    check_plan_size(&preview)?;
     Ok(Json(preview))
 }
 
@@ -370,7 +428,13 @@ pub(super) async fn apply_import(
                 "X-Import-Preview-Id from the reviewed preview is required",
             )
         })?;
-    consume_preview_token(&mut tx, supplied_preview_id, &preview).await?;
+    consume_preview_token(
+        &mut tx,
+        supplied_preview_id,
+        &preview,
+        ctx.principal_id.as_ref(),
+    )
+    .await?;
 
     let (zone, changed) = match query.mode {
         ImportMode::Create => {
@@ -433,6 +497,7 @@ pub(super) async fn apply_import(
             zone_revision: Some(zone.revision),
             detail: serde_json::json!({
                 "zone_id": zone.id,
+                "preview_id": supplied_preview_id,
                 "creates": preview.core.creates,
                 "updates": preview.core.updates,
                 "deletes": preview.core.deletes,
@@ -572,7 +637,7 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
         &zone.soa.ttl,
     )?;
 
-    let mut records = Vec::with_capacity(document.records.len());
+    let mut records = Vec::new();
     let mut identities = BTreeSet::new();
     for (index, record) in document.records.into_iter().enumerate() {
         let raw_name = record.name.clone();
