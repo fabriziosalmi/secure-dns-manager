@@ -117,6 +117,7 @@ pub async fn serve(
 fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Duration) -> Router {
     let request_slots = Arc::new(Semaphore::new(max_inflight_requests));
     let protected = Router::new()
+        .route("/api/v1/openapi.json", get(capabilities::openapi))
         .route("/api/v1/capabilities", get(capabilities::get))
         .route("/api/v1/health", get(health::health))
         .route(

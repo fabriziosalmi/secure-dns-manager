@@ -1483,4 +1483,17 @@ mod audit_cli_tests {
         assert!(Cli::try_parse_from(["rdns-admin", "audit", "list", "--limit", "0"]).is_err());
         assert!(Cli::try_parse_from(["rdns-admin", "audit", "list", "--limit", "1001"]).is_err());
     }
+
+    #[test]
+    fn cli_reads_token_from_env_only_and_rejects_cli_token_flag() {
+        // CLI-001: bearer tokens must come only from RDNS_API_TOKEN (never a CLI argument
+        // that would leak into process listings), and --timeout must remain bounded.
+        assert!(
+            Cli::try_parse_from(["rdns-admin", "--token", "secret", "health"]).is_err(),
+            "rdns-admin must reject --token CLI flag"
+        );
+        let parsed = Cli::try_parse_from(["rdns-admin", "--timeout", "15", "health"]).unwrap();
+        assert_eq!(parsed.timeout, 15);
+        assert!(Cli::try_parse_from(["rdns-admin", "--timeout", "0", "health"]).is_err());
+    }
 }

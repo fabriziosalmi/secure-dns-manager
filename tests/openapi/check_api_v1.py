@@ -139,7 +139,7 @@ def main() -> None:
             assert op_id and op_id not in seen_operation_ids, f"duplicate/missing operationId on {method} {path}"
             seen_operation_ids.add(op_id)
             assert op.get("security") == [{"bearerAuth": []}], f"{op_id} missing bearerAuth"
-            assert re.fullmatch(r"(?:MGMT|DIAG|OPS)-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
+            assert re.fullmatch(r"(?:MGMT|DIAG|OPS|API)-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
             assert op.get("x-idempotency"), f"{op_id} missing x-idempotency"
             assert op.get("x-auth-policy"), f"{op_id} missing x-auth-policy"
             assert op.get("x-resource-limit"), f"{op_id} missing x-resource-limit"

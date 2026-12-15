@@ -194,6 +194,35 @@ def api(method: str, path: str, data: dict | None = None, headers: dict | None =
 
 
 TOOL_SCHEMAS = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+
+_READONLY_TOOLS = {
+    "dns_capabilities",
+    "dns_api_health",
+    "dns_runtime_stats",
+    "dns_query_diagnostics",
+    "dns_list_audit_events",
+    "dns_verify_audit_chain",
+    "dns_list_zones",
+    "dns_get_zone",
+    "dns_export_zone",
+    "dns_validate_import",
+    "dns_list_records",
+    "dns_get_record",
+}
+_DESTRUCTIVE_TOOLS = {
+    "dns_delete_zone",
+    "dns_delete_record",
+    "dns_flush_cache",
+    "dns_start_import",
+}
+for _tool in TOOLS:
+    _is_ro = _tool["name"] in _READONLY_TOOLS
+    _tool["annotations"] = {
+        "readOnlyHint": _is_ro,
+        "destructiveHint": _tool["name"] in _DESTRUCTIVE_TOOLS,
+        "idempotentHint": _is_ro,
+        "openWorldHint": False,
+    }
 # The JSON Schema types the tool schemas declare, mapped to the Python type
 # json.loads produces for each. bool is an int subclass, so "integer"
 # excludes it explicitly.
@@ -369,9 +398,14 @@ def handle(message: dict):
         reply(request_id, result)
     elif method == "tools/call":
         try:
-            result = call_tool(params.get("name", ""), params.get("arguments") or {})
-            text = "Request completed" if result is None else json.dumps(result, indent=2)
-            result = {"content": [{"type": "text", "text": text}], "isError": False}
+            payload = call_tool(params.get("name", ""), params.get("arguments") or {})
+            text = "Request completed" if payload is None else json.dumps(payload, indent=2)
+            structured = payload if isinstance(payload, dict) else {"ok": True, "data": payload}
+            result = {
+                "content": [{"type": "text", "text": text}],
+                "structuredContent": structured,
+                "isError": False,
+            }
             if modern_request:
                 result.update({"resultType": "complete", "_meta": {SERVER_INFO_META_KEY: {"name": "rdns-management", "version": "1.0.0"}}})
             reply(request_id, result)
