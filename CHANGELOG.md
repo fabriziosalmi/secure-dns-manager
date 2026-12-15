@@ -6,6 +6,18 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-15
+
+### Added
+- Recorded the official dedicated Linux Ubuntu 24.04 reproducible benchmark baseline (`#49536193880`, commit `6cd9eb4`, 18/18 lossless across all 6 profiles, `authoritative-tcp` p50 `0.043 ms` / p99 `0.077 ms`, `VmHWM` peaks `15.8 MiB` authority / `142.4 MiB` resolver) in `BENCHMARKS.md` and `docs/benchmarks.md` (`#32`).
+- Added contributor and issue templates: `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, and `.github/ISSUE_TEMPLATE/feature_request.md` (`#32`).
+
+### Changed
+- Replaced QEMU-emulated ARM64 container builds in `.github/workflows/release.yml` with native per-architecture runners (`ubuntu-24.04` + `ubuntu-24.04-arm` + `oci-merge`), cutting full multi-arch OCI build time from ~40m to ~5m43s (7.1x faster) (`#31`).
+- Grouped weekly Dependabot updates in `.github/dependabot.yml` and batched Cargo, Web UI npm, and GitHub Actions dependency updates (`#31`).
+- Synchronized VitePress documentation branding and navigation links for Secure DNS Manager with upstream `rDNS` attribution (`#31`).
+- Decomposed top cyclomatic complexity hotspots in `ui/src/lib/recordValidation.ts` (`validateRecordInput` CCN `160 -> <= 20`), `ui/src/lib/recordTypes.ts` (`decodeRecordFields` CCN `134 -> <= 20`, `encodeRecordFields` CCN `85 -> <= 20`), and `bench/reproducible/run.py` (`main` CCN `135 -> 25`, NLOC `591 -> 143`) with full test parity (`#32`).
+
 ## [1.18.0] - 2026-12-14
 
 ### Added
