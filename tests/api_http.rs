@@ -2565,9 +2565,27 @@ fn dns_answers(port: u16, name: &str, qtype: u16) -> (Vec<(Vec<u8>, u16, Vec<u8>
     query.extend_from_slice(&name_wire(name));
     query.extend_from_slice(&qtype.to_be_bytes());
     query.extend_from_slice(&[0, 1]);
-    socket.send_to(&query, ("127.0.0.1", port)).unwrap();
     let mut packet = vec![0; 65535];
-    let length = socket.recv(&mut packet).unwrap();
+    let mut length = 0;
+    for attempt in 0..3 {
+        socket.send_to(&query, ("127.0.0.1", port)).unwrap();
+        match socket.recv(&mut packet) {
+            Ok(n) => {
+                length = n;
+                break;
+            }
+            Err(err)
+                if attempt < 2
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(err) => panic!("UDP query failed after retry: {err}"),
+        }
+    }
     packet.truncate(length);
     assert_eq!(&packet[..2], &[0x7a, 0x11]);
     let answers = u16::from_be_bytes([packet[6], packet[7]]);
@@ -7562,7 +7580,7 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
 
     let audited_preview_id: Option<String> = sqlx::query_scalar(
         "SELECT detail->>'preview_id' FROM audit_events \
-         WHERE action = 'import.create' AND target_zone = $1 \
+         WHERE action = 'import.create' AND zone_name = $1 \
          ORDER BY id DESC LIMIT 1",
     )
     .bind(&zone)
