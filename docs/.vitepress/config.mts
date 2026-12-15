@@ -1,8 +1,8 @@
 import { defineConfig } from 'vitepress'
 
 export default defineConfig({
-  title: 'Secure DNS Manager (rDNS)',
-  description: 'Authoritative and recursive DNS server in Rust with REST, CLI, MCP, and React UI.',
+  title: 'Secure DNS Manager',
+  description: 'Enterprise authoritative and recursive DNS platform in Rust (built on rDNS) with PostgreSQL, REST API, CLI, MCP, and React UI.',
   base: '/secure-dns-manager/',
   cleanUrls: true,
   ignoreDeadLinks: false,
@@ -14,7 +14,7 @@ export default defineConfig({
   ],
   themeConfig: {
     logo: '/logo.svg',
-    siteTitle: 'rDNS',
+    siteTitle: 'Secure DNS Manager',
     search: {
       provider: 'local'
     },
@@ -60,7 +60,7 @@ export default defineConfig({
     ],
     footer: {
       message: 'Released under the MIT License.',
-      copyright: 'Secure DNS Manager (rDNS)'
+      copyright: 'Secure DNS Manager (built on rDNS)'
     }
   }
 })
