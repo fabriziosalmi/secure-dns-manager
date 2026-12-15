@@ -210,7 +210,7 @@ pub(super) async fn export_zone(
             .collect(),
     };
     let bytes = serde_json::to_vec(&document).map_err(ApiError::internal)?;
-    check_export_serialized_size(bytes.len())?;
+    check_export_serialized_size(&bytes)?;
     let mut response = super::etag::response(Body::from(bytes), current.id, current.revision);
     response.headers_mut().insert(
         CONTENT_TYPE,
@@ -567,8 +567,8 @@ fn check_export_estimated_size(
     Ok(())
 }
 
-fn check_export_serialized_size(bytes_len: usize) -> Result<(), ApiError> {
-    if bytes_len > MAX_ZONE_EXPORT_BYTES {
+fn check_export_serialized_size(bytes: &[u8]) -> Result<(), ApiError> {
+    if bytes.len() > MAX_ZONE_EXPORT_BYTES {
         return Err(ApiError::payload_too_large(
             ErrorCode::ZoneExportTooLarge,
             format!(
@@ -602,9 +602,11 @@ mod tests {
             Some(&serde_json::json!(MAX_ZONE_EXPORT_BYTES))
         );
 
-        check_export_serialized_size(MAX_ZONE_EXPORT_BYTES)
+        let exact_bytes = vec![b'a'; MAX_ZONE_EXPORT_BYTES];
+        check_export_serialized_size(&exact_bytes)
             .expect("serialized export at exact MAX_ZONE_EXPORT_BYTES must pass");
-        let ser_err = check_export_serialized_size(MAX_ZONE_EXPORT_BYTES + 1)
+        let over_bytes = vec![b'a'; MAX_ZONE_EXPORT_BYTES + 1];
+        let ser_err = check_export_serialized_size(&over_bytes)
             .expect_err("serialized export at MAX_ZONE_EXPORT_BYTES + 1 must fail");
         assert_eq!(ser_err.code(), ErrorCode::ZoneExportTooLarge);
         assert_eq!(
