@@ -65,9 +65,15 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
   fi
 done
 IMAGE="rdns-dnssec-conformance:$$"
+OWN_IMAGE=1
+if [[ -n "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  IMAGE="$RDNS_PREBUILT_IMAGE"
+  OWN_IMAGE=0
+fi
 NETWORK="rdns-dnssec-conformance-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-conformance.XXXXXX")"
 WORK_DIR="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WORK_DIR")"
+chmod 0755 "$WORK_DIR"
 NAMES=(rdns-dnssec-nsec-$$ rdns-dnssec-nsec3-$$ bind-dnssec-nsec-$$ bind-dnssec-nsec3-$$ unbound-dnssec-$$ bind-dnssec-child-$$ rdns-dnssec-knot-parent-$$ knot-dnssec-$$)
 
 cleanup() {
@@ -75,14 +81,17 @@ cleanup() {
   trap - EXIT
   if (( exit_code != 0 )); then
     for name in "${NAMES[@]}"; do
-      docker logs "$name" 2>/dev/null || true
+      echo "=== logs: $name ===" >&2
+      docker logs "$name" 2>&1 || true
     done
   fi
   for name in "${NAMES[@]}"; do
     docker rm -f "$name" >/dev/null 2>&1 || true
   done
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  if (( OWN_IMAGE == 1 )); then
+    docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  fi
   if (( exit_code != 0 )) && [[ -n "${RDNS_DNSSEC_ARTIFACT_DIR:-}" ]]; then
     if [[ -e "$RDNS_DNSSEC_ARTIFACT_DIR" ]]; then
       echo "Refusing to overwrite DNSSEC artifact directory: $RDNS_DNSSEC_ARTIFACT_DIR" >&2
@@ -93,7 +102,11 @@ cleanup() {
       echo "dnssec_failure_artifacts=$RDNS_DNSSEC_ARTIFACT_DIR" >&2
     fi
   fi
-  rm -rf "$WORK_DIR"
+  rm -rf "$WORK_DIR" 2>/dev/null || {
+    docker run --platform linux/amd64 --rm -v "$WORK_DIR:/work" --entrypoint /bin/sh "$BIND_IMAGE" \
+      -c 'rm -rf /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  }
   exit "$exit_code"
 }
 trap cleanup EXIT
@@ -111,17 +124,28 @@ bind_image=$BIND_IMAGE
 unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST
 EOF
 
+UNBOUND_REF="madnuttah/unbound@${UNBOUND_IMAGE_DIGEST}"
+if ! docker image inspect "$UNBOUND_IMAGE" >/dev/null 2>&1; then
+  docker pull "$UNBOUND_REF" >/dev/null
+  docker tag "$UNBOUND_REF" "$UNBOUND_IMAGE"
+fi
 UNBOUND_REPO_DIGESTS="$(docker image inspect --format '{{json .RepoDigests}}' "$UNBOUND_IMAGE")"
 if [[ "$UNBOUND_REPO_DIGESTS" != *"$UNBOUND_IMAGE_DIGEST"* ]]; then
   echo "Cached Unbound image digest does not match the pinned test image" >&2
   echo "expected=$UNBOUND_IMAGE_DIGEST actual=$UNBOUND_REPO_DIGESTS" >&2
   exit 1
 fi
+if ! docker image inspect "$KNOT_IMAGE" >/dev/null 2>&1; then
+  docker pull "$KNOT_IMAGE" >/dev/null
+fi
 KNOT_REPO_DIGESTS="$(docker image inspect --format '{{json .RepoDigests}}' "$KNOT_IMAGE")"
 if [[ "$KNOT_REPO_DIGESTS" != *"${KNOT_IMAGE##*@}"* ]]; then
   echo "Cached Knot Resolver image digest does not match the pinned test image" >&2
   echo "expected=${KNOT_IMAGE##*@} actual=$KNOT_REPO_DIGESTS" >&2
   exit 1
+fi
+if ! docker image inspect "$BIND_IMAGE" >/dev/null 2>&1; then
+  docker pull --platform linux/amd64 "$BIND_IMAGE" >/dev/null
 fi
 
 mkdir -p "$WORK_DIR/zones/nsec" "$WORK_DIR/zones_nsec3" "$WORK_DIR/child"
@@ -136,6 +160,9 @@ parent = [
     "@ IN NS ns.test.", "ns IN A 192.0.2.53", "www IN A 192.0.2.80",
     "mail IN MX 10 mail.test.", "mail IN A 192.0.2.25",
     "_alias IN CNAME www.test.", '_txt IN TXT "independent BIND DNSSEC fixture"',
+    "*.wild IN A 192.0.2.200",
+    "deep.ent IN A 192.0.2.201",
+    "sub.*.wcard IN A 192.0.2.202",
 ]
 child = [
     "$ORIGIN child.test.", "$TTL 300",
@@ -192,6 +219,7 @@ docker run --platform linux/amd64 --rm \
     else
       dnssec-signzone -3 DEADBEEF -S -K /work/zones_nsec3/keys -o test. -f /work/zones_nsec3/test.zone /work/db.test
     fi
+    chmod -R a+rwX /work
   '
 
 python3 - "$WORK_DIR" "${SIGNING_ALGORITHMS[*]}" <<'PY'
@@ -313,11 +341,11 @@ sandbox = false
 CONFIG
 
 cat > "$WORK_DIR/named-nsec.conf" <<'CONFIG'
-options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; };
+options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; check-names master ignore; };
 zone "test" { type master; file "/work/zones/nsec/test.zone"; };
 CONFIG
 cat > "$WORK_DIR/named-nsec3.conf" <<'CONFIG'
-options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; };
+options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; dnssec-validation no; check-names master ignore; };
 zone "test" { type master; file "/work/zones_nsec3/test.zone"; };
 CONFIG
 cat > "$WORK_DIR/named-child.conf" <<'CONFIG'
@@ -325,27 +353,41 @@ options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 
 zone "child.test" { type master; file "/work/child/db.child"; };
 CONFIG
 
-docker build -t "$IMAGE" "$ROOT_DIR"
+chmod 0755 "$WORK_DIR" "$WORK_DIR/zones" "$WORK_DIR/zones/nsec" "$WORK_DIR/zones_nsec3" "$WORK_DIR/child"
+chmod 0644 "$WORK_DIR"/rdns.toml "$WORK_DIR"/named-*.conf "$WORK_DIR"/unbound-*.conf "$WORK_DIR"/anchor*.conf
+if (( OWN_IMAGE == 1 )); then
+  docker build -t "$IMAGE" "$ROOT_DIR"
+fi
 docker network create --internal --subnet 198.18.0.0/24 "$NETWORK" >/dev/null
-docker run -d --rm --name "${NAMES[0]}" --network "$NETWORK" \
+docker run -d --name "${NAMES[0]}" --network "$NETWORK" \
   -v "$WORK_DIR/zones/nsec:/etc/rdns/zones:ro" -v "$WORK_DIR/rdns.toml:/run/rdns.toml:ro" \
   "$IMAGE" --config /run/rdns.toml >/dev/null
-docker run -d --rm --name "${NAMES[1]}" --network "$NETWORK" \
+docker run -d --name "${NAMES[1]}" --network "$NETWORK" \
   -v "$WORK_DIR/zones_nsec3:/etc/rdns/zones:ro" -v "$WORK_DIR/rdns.toml:/run/rdns.toml:ro" \
   "$IMAGE" --config /run/rdns.toml >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[2]}" --network "$NETWORK" \
+docker run --platform linux/amd64 -d --name "${NAMES[2]}" --network "$NETWORK" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-nsec.conf -g >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[3]}" --network "$NETWORK" \
+docker run --platform linux/amd64 -d --name "${NAMES[3]}" --network "$NETWORK" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-nsec3.conf -g >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[5]}" --network "$NETWORK" --ip 198.18.0.54 \
+docker run --platform linux/amd64 -d --name "${NAMES[5]}" --network "$NETWORK" --ip 198.18.0.54 \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-child.conf -g >/dev/null
 
-for attempt in {1..30}; do
-  if docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
-    @"${NAMES[0]}" -p 1053 www.test A +time=1 +tries=1 +short >/dev/null 2>&1; then
-    break
+for target_port in "${NAMES[0]}:1053" "${NAMES[1]}:1053" "${NAMES[2]}:53" "${NAMES[3]}:53"; do
+  target="${target_port%%:*}"
+  port="${target_port##*:}"
+  ready=0
+  for attempt in {1..30}; do
+    if [[ "$(docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
+      @"$target" -p "$port" www.test A +time=1 +tries=1 +short 2>/dev/null | head -n1)" == "192.0.2.80" ]]; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if (( ready == 0 )); then
+    echo "authoritative container $target:$port did not become ready" >&2
+    exit 1
   fi
-  sleep 1
 done
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
@@ -491,19 +533,28 @@ validate() {
 for pair in 0 1; do
   local_rdns="${NAMES[$pair]}"
   reference="${NAMES[$((pair + 2))]}"
+  is_optout_pair=0
+  if (( pair == 1 && NSEC3_OPTOUT == 1 )); then
+    is_optout_pair=1
+  fi
   validate "$local_rdns" www.test A udp
   validate "$local_rdns" mail.test MX tcp
   validate "$local_rdns" _alias.test CNAME udp
   validate "$local_rdns" _txt.test TXT tcp
-  if [[ "$IS_NSEC3" != 1 ]]; then
-    validate "$local_rdns" missing.test A udp
-  fi
+  validate "$local_rdns" ent.test A tcp
   validate "$local_rdns" www.test AAAA tcp
-  # The reference authority must validate the same negative controls too.
-  if [[ "$IS_NSEC3" != 1 ]]; then
+  validate "$reference" ent.test A tcp 53
+  validate "$reference" www.test AAAA tcp 53
+  if (( is_optout_pair == 0 )); then
+    # NSEC and NSEC3 non-Opt-Out authenticate wildcard expansion, wildcard
+    # NODATA, ENT wildcard NODATA (RFC 4592 §4.9), and NXDOMAIN as fully validated.
+    validate "$local_rdns" hit.wild.test A udp
+    validate "$local_rdns" hit.wild.test AAAA tcp
+    validate "$local_rdns" hit.wcard.test A tcp
+    validate "$local_rdns" missing.test A udp
+    validate "$reference" hit.wild.test A udp 53
     validate "$reference" missing.test A udp 53
   fi
-  validate "$reference" www.test AAAA tcp 53
 done
 
 # Pin each algorithm independently so a passing mixed-algorithm zone cannot
@@ -542,16 +593,43 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
     -v "$WORK_DIR:/work:ro" --entrypoint unbound "$UNBOUND_IMAGE" \
     -d -c /work/unbound-active.conf >/dev/null
 
-  query_names=(www.test missing.test child.test)
-  if [[ "$IS_NSEC3" == 1 ]]; then
-    query_names=(www.test child.test)
-  fi
+  query_names=(www.test hit.wild.test ent.test hit.wcard.test missing.test child.test)
   for query_name in "${query_names[@]}"; do
     expected_proof=""
+    expect_ad=1
     if [[ "$query_name" == www.test ]]; then
       query_type=A
       expected_status=NOERROR
       expected_rrsig="RRSIG[[:space:]]+A[[:space:]]+$algorithm([[:space:]]|$)"
+    elif [[ "$query_name" == hit.wild.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      expected_rrsig="RRSIG[[:space:]]+A[[:space:]]+$algorithm([[:space:]]|$)"
+      expected_proof='^hit\.wild\.test\..*[[:space:]]A[[:space:]]192\.0\.2\.200([[:space:]]|$)'
+      # RFC 5155 §9.2: under NSEC3 Opt-Out, a wildcard answer whose closer-match
+      # denial is covered by an Opt-Out NSEC3 span validates as Insecure (AD=0).
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
+    elif [[ "$query_name" == ent.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      if [[ "$IS_NSEC3" == 1 ]]; then
+        expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+      else
+        expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
+      fi
+    elif [[ "$query_name" == hit.wcard.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      if [[ "$IS_NSEC3" == 1 ]]; then
+        expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+      else
+        expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
+      fi
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
     elif [[ "$query_name" == child.test ]]; then
       query_type=DS
       expected_status=NOERROR
@@ -562,11 +640,18 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
         expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
         expected_proof='child\.test\..*[[:space:]]NSEC[[:space:]]'
       fi
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
     else
       query_type=A
       expected_status=NXDOMAIN
       if [[ "$IS_NSEC3" == 1 ]]; then
         expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+        if (( NSEC3_OPTOUT == 1 )); then
+          expected_proof="[[:space:]]NSEC3[[:space:]]+1[[:space:]]+1[[:space:]]"
+          expect_ad=0
+        fi
       else
         expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
       fi
@@ -580,7 +665,7 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
       if grep -Eq "status: $expected_status" <<< "$output" \
         && grep -Eq "$expected_rrsig" <<< "$output" \
         && { [[ -z "$expected_proof" ]] || grep -Eq "$expected_proof" <<< "$output"; }; then
-        if [[ "$query_name" == child.test && "$UNBOUND_UPSTREAM" == rdns-nsec3 ]]; then
+        if (( expect_ad == 0 )); then
           if ! grep -Eq 'flags:.*[[:space:]]ad([[:space:];]|$)' <<< "$output"; then
             ready=1
             break

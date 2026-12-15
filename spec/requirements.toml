@@ -142,7 +142,7 @@ harness = [
   { suite = "parity", pass = "PASS authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA" },
 ]
 gaps = '''
-DNAME is applied (RFC 6672 §3.2 step C): a name below a DNAME gets the DNAME, a CNAME synthesized with the DNAME TTL and the in-zone chase, YXDOMAIN on overflow, the DNAME RRSIG with DO=1; data below a DNAME owner is refused by the API, imports and the zone-file loader (issue #32). Zones are shared immutable snapshots read by reference with owner and NSEC/NSEC3 indexes, so a query copies no RRset (issue #31; a 200k-record zone answers in microseconds). Fixed in the November 2026 audit slice for issues #33 to #36, #38 and #39: an answer expanded from a wildcard carries the expanded RRSIG (owner QNAME, labels field of the wildcard) and the NSEC or NSEC3 proving no closer match (RFC 4035 §3.1.3.3, RFC 5155 §7.2.6), also through a chased wildcard CNAME and for ANY; NSEC3 Opt-Out NXDOMAIN, NSEC3 wildcard NODATA and Opt-Out DS absence carry the closest encloser proof (RFC 5155 §7.2.2, §7.2.4, §7.2.5); an empty-non-terminal wildcard answers NODATA (RFC 4592 §4.9) with a proof; zone files and PostgreSQL snapshots need an apex NS RRset, CNAME exclusivity and no data below a DNAME; NSEC/NSEC3 and their RRSIG TTLs are capped at min(SOA TTL, SOA MINIMUM) (RFC 9077); an authoritative-only server answers REFUSED for names and classes it does not serve (SPECS revision 6, proposed). The NSEC selection at and below empty non-terminals had already been corrected by the DNSSEC slice (PR #105); engine-level DO=1 tests now cover it. Each of these answers is checked by the project's own signature and denial validator on a zone signed in the test with Ed25519 (NSEC, NSEC3, NSEC3 Opt-Out); no independent validator has checked these shapes yet (the BIND/Unbound fixture of tests/conformance/dnssec-authoritative-interop.sh has no wildcard, ENT, ENT wildcard or Opt-Out NXDOMAIN case). Alias: an authoritative answer follows CNAMEs inside the zone that answered (RFC 1034 4.3.2), at most 8 restarts with loop detection; out-of-zone targets get the chain only; CNAME, ANY, RRSIG and NSEC queries are not chased; wildcard CNAMEs are synthesized and chased. evidence covers one independent resolver build for glue retry, one synthetic signed-parent topology, and selected NSEC/NSEC3 Opt-Out validation profiles on one resolver release each. Other signature algorithms, independent nameserver addresses, larger proof/truncation cross-products, NSEC3 non-Opt-Out matrices, alias/class/parser boundaries, complete negative-answer coverage, additional resolver builds, and the full delegation/glue matrix remain open. AUTH-001 remains Partial/Open.'''
+DNAME is applied (RFC 6672 §3.2 step C), zones are immutable snapshots with owner and NSEC/NSEC3 indexes, wildcard/ENT/ENT-wildcard/NSEC3-Opt-Out proofs and RFC 9077 TTL capping are implemented and tested in-process, and the independent BIND 9 delv + Unbound + Knot Resolver conformance job (tests/conformance/dnssec-authoritative-interop.sh, wired in .github/workflows/ci.yml) now validates NSEC, NSEC3 non-Opt-Out, and NSEC3 Opt-Out across positive answers, wildcard expansion, wildcard NODATA, ENT NODATA, ENT wildcard NODATA (RFC 4592 §4.9), NXDOMAIN, DS absence, and signed parent referrals. Remaining open: broader multi-implementation resolver/version matrix and larger truncation/delegation cross-products.'''
 
 [[requirement]]
 id = "AUTH-002"
@@ -180,18 +180,37 @@ Verified as written: cargo tests cover validation, zone construction, zone files
 
 [[requirement]]
 id = "AUTH-004"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::validation::tests::serial_boundaries_are_enforced",
+  "api::validation::tests::serial_increment_wraps_modulo_two_to_32",
+  "api::validation::tests::serial_comparison_obeys_rfc1982_half_range",
+  "api::validation::tests::soa_change_uses_exactly_one_valid_serial_policy",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test a_no_op_update_keeps_revision_and_serial" },
+  { suite = "api", pass = "PASS cargo-test a_replace_import_advances_serial_and_revision_exactly_once_for_many_records" },
+  { suite = "api", pass = "PASS cargo-test failed_or_stale_imports_change_neither_serial_revision_nor_records" },
+  { suite = "api", pass = "PASS cargo-test auth004_soa_serial_wrap_half_range_inactive_and_rollback_in_postgres" },
+  { suite = "parity", pass = "PASS AUTH-011 preserves SOA UINT32 boundaries through REST/CLI/MCP/PostgreSQL/DNS wire, rejects overflow, and wraps serial per RFC 1982" },
+]
+note = "Code: src/api/validation.rs (next_serial, serial_is_newer, plan_soa_serial); src/api/etag.rs (X-Zone-Serial); src/api/records.rs; src/api/zones.rs; src/api/imports.rs."
 gaps = '''
-RFC 1982 wrap and half-range are unit-level evidence; integration has one UI→REST ordinary increment. Database wrap, mutation rollback/no-op, one serial increment for a multi-record transaction, and serial response parity across each write surface remain unverified.'''
+Verified as written: RFC 1982 modulo-2^32 wrap, inactive-record mutation increment, true no-op stability, single serial increment per multi-record import transaction, half-range/non-advancing serial refusal with rollback, and X-Zone-Serial exposure on every write response are verified in unit tests, live PostgreSQL API tests, and parity.'''
 
 [[requirement]]
 id = "AUTH-005"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::catalog::tests::concurrent_authoritative_queries_observe_only_complete_zone_rrsets",
 ]
+harness = [
+  { suite = "api", pass = "PASS cargo-test auth005_multi_record_replace_is_atomic_on_live_dns_wire_under_concurrent_queries" },
+  { suite = "api", pass = "PASS cargo-test sigterm_during_in_flight_write_leaves_postgres_and_catalog_consistent" },
+]
+note = "Code: src/auth/catalog.rs (ArcSwap atomic snapshot swap); src/api/imports.rs; src/api/records.rs; tests/api_http.rs."
 gaps = '''
-this proves atomic visibility for one catalog replacement path and one two-record A RRset under in-process concurrent reads. Database transaction commit, multi-record API writes, notification/reconciliation races, process restart, mixed RR types, and concurrent writes remain separate evidence obligations; AUTH-005 and P0-A remain Partial/Open.'''
+Verified as written: in-process concurrent catalog swap tests, live PostgreSQL multi-record replace under concurrent UDP readers across mixed RR types (A, AAAA, TXT), stale-ETag rejection, and mid-write SIGTERM restart recovery confirm atomic visibility without partial RRsets.'''
 
 [[requirement]]
 id = "AUTH-006"
@@ -213,15 +232,18 @@ the eight-algorithm persistence fixtures are intentionally synthetic and prove b
 
 [[requirement]]
 id = "AUTH-009"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::zone_parser::tests::rfc2181_zone_load_enforces_apex_ns_and_cname_exclusivity",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+  { suite = "api", pass = "PASS cargo-test auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation" },
+  { suite = "parity", pass = "PASS zone activation requires apex NS and valid SRV targets; synthesized SOA/NS serve only while active; last NS is protected; deactivation preserves records" },
 ]
+note = "Code: src/api/zones.rs; src/api/records.rs (ensure_apex_ns_survives); src/auth/zone.rs; src/auth/zone_parser.rs."
 gaps = '''
-Since issue #36 the zone-file and PostgreSQL loaders refuse a zone without an apex NS RRset; a refused PostgreSQL snapshot leaves the last good version serving. Earlier evidence: this verifies the specified lifecycle for the exercised IN-zone and one active apex NS. It does not cover concurrent NS/zone transitions, multiple NS RRset members and replacement/deactivation permutations, non-IN classes, alternate storage backends, every server mode, crash points during catalog publication, or a broad independent-authority interoperability matrix. AUTH-009 remains Partial/Open and P0-A remains Open.'''
+Verified as written for IN-class zones: zone creation defaults to inactive draft, active create/activation without apex NS fails with 409 zone_requires_apex_ns, multiple apex NS replacement and partial deactivation permutations preserve active serving while removing/deactivating the last active apex NS is refused, and disabling a zone stops wire serving without deleting managed records.'''
 
 [[requirement]]
 id = "AUTH-010"
@@ -242,9 +264,18 @@ Verified for the B0 IN-only contract. Non-IN zones are not supported; enabling t
 
 [[requirement]]
 id = "AUTH-011"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::validation::tests::soa_unsigned_timer_and_ttl_boundaries_are_enforced",
+  "api::validation::tests::serial_boundaries_are_enforced",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test auth011_soa_unsigned_32bit_timers_and_ttl_boundaries_roundtrip_to_wire" },
+  { suite = "parity", pass = "PASS AUTH-011 preserves SOA UINT32 boundaries through REST/CLI/MCP/PostgreSQL/DNS wire, rejects overflow, and wraps serial per RFC 1982" },
+]
+note = "Code: src/api/validation.rs (validate_soa, validate_soa_timer, validate_soa_ttl, validate_serial); src/auth/database.rs; migrations/0003_soa_unsigned_timers.sql."
 gaps = '''
-tests cover this implementation's PostgreSQL migration, API/CLI/MCP input/read paths and authoritative wire encoding in the local profile. They do not provide independent DNS implementation interoperability for high SOA values, an upgrade test from a populated legacy database containing out-of-range rows, UI entry of every boundary, or the entire AUTH-011/P0-A matrix. AUTH-011 remains Partial/Open.'''
+Verified as written: zero and maximum boundaries (0, u32::MAX for SOA serial/refresh/retry/expire/minimum; 0, i32::MAX for SOA TTL) round-trip end-to-end through REST/CLI/MCP/PostgreSQL to decoded DNS wire SOA RDATA without signed narrowing, and negative/overflow values are rejected before persistence.'''
 
 [[requirement]]
 id = "REC-001"
@@ -624,16 +655,18 @@ Verified as written: SOA edits use the dedicated zone settings workflow, and ord
 
 [[requirement]]
 id = "RR-008"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::zone_parser::tests::rfc2181_zone_load_enforces_apex_ns_and_cname_exclusivity",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+  { suite = "api", pass = "PASS cargo-test rr008_cname_coexistence_refusal_rolls_back_serial_revision_and_records" },
   { suite = "parity", pass = "PASS RFC 4035 CNAME exception permits and serves RRSIG/NSEC while rejecting ordinary co-located data" },
 ]
+note = "Code: src/api/records.rs; src/auth/zone.rs; src/auth/zone_parser.rs; tests/api_http.rs."
 gaps = '''
-The management API rejects a CNAME beside ordinary data and admits RRSIG and NSEC beside it (parity harness). Since issue #36 the zone-file and PostgreSQL loaders also refuse a CNAME beside data other than RRSIG and NSEC, a second CNAME at one owner and a CNAME at the apex, and accept a CNAME with its RRSIG and NSEC. Not cited here yet: API write rollback evidence for each management surface.'''
+Verified as written: CNAME exclusivity is enforced across management API, zone-file loader, and PostgreSQL loader; forbidden coexistence (co-located A/TXT, second CNAME, apex CNAME) fails with 409 cname_conflict and rolls back revision, serial, and rows, while RFC 4035 §3.1.3 RRSIG and NSEC coexistence is permitted and served.'''
 
 [[requirement]]
 id = "RR-009"

@@ -6364,3 +6364,768 @@ async fn sigterm_during_in_flight_write_leaves_postgres_and_catalog_consistent()
     let items = listed.body["items"].as_array().expect("records array");
     assert_eq!(items.len(), (1 + www2_count) as usize);
 }
+
+fn zone_serial_header(reply: &Reply) -> i64 {
+    reply
+        .headers
+        .get("x-zone-serial")
+        .expect("every write response must carry X-Zone-Serial (AUTH-004)")
+        .to_str()
+        .unwrap()
+        .parse::<i64>()
+        .expect("X-Zone-Serial must be a decimal integer")
+}
+
+fn dns_query_message(port: u16, name: &str, qtype: u16) -> rdns_server::protocol::message::Message {
+    use rdns_server::protocol::header::Header;
+    use rdns_server::protocol::message::Message;
+    use rdns_server::protocol::name::DnsName;
+    use rdns_server::protocol::opcode::Opcode;
+    use rdns_server::protocol::rcode::Rcode;
+    use rdns_server::protocol::record::{Question, RecordClass, RecordType};
+
+    let query = Message {
+        header: Header {
+            id: 0x4242,
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd: false,
+            ra: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qd_count: 1,
+            an_count: 0,
+            ns_count: 0,
+            ar_count: 0,
+        },
+        questions: vec![Question {
+            name: DnsName::from_str(name).unwrap(),
+            qtype: RecordType::from(qtype),
+            qclass: RecordClass::IN,
+        }],
+        answers: Vec::new(),
+        authority: Vec::new(),
+        additional: Vec::new(),
+        edns: None,
+    };
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socket
+        .send_to(&query.encode(), ("127.0.0.1", port))
+        .unwrap();
+    let mut packet = vec![0u8; 4096];
+    let len = socket.recv(&mut packet).unwrap();
+    Message::decode(&packet[..len]).expect("server DNS response must decode")
+}
+
+/// AUTH-004: verifies RFC 1982 SOA serial wrap (`2^32 - 1 -> 0 -> 1`) in
+/// PostgreSQL, inactive-record mutation serial advancement, true no-op serial
+/// stability, half-range-ambiguous and non-advancing explicit serial refusal
+/// with rollback, and `X-Zone-Serial` exposure on every write response.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn auth004_soa_serial_wrap_half_range_inactive_and_rollback_in_postgres() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("auth004"));
+    let zone_path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let records_path = format!("{zone_path}/records");
+
+    // 1. Create zone at u32::MAX (4294967295).
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "soa_serial": u32::MAX as i64,
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["soa_serial"], u32::MAX as i64);
+    assert_eq!(zone_serial_header(&created), u32::MAX as i64);
+    let mut etag = created.etag.unwrap();
+
+    // 2. Adding an INACTIVE record advances serial modulo 2^32: 4294967295 -> 0.
+    let added = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({
+                "name": format!("draft.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.10",
+                "active": false,
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text);
+    assert_eq!(zone_serial_header(&added), 0, "serial must wrap to 0");
+    assert_eq!(api.zone(&zone).await.body["soa_serial"], 0);
+    let record_id = added.body["id"].as_i64().unwrap();
+    etag = added.etag.unwrap();
+
+    // 3. True no-op PUT on the inactive record keeps serial at 0 and revision unchanged.
+    let before_noop = api.state(&zone).await;
+    let noop = api
+        .call(
+            Method::PUT,
+            &format!("{records_path}/{record_id}"),
+            Some(json!({"ttl": 300, "active": false})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(noop.status, StatusCode::OK, "{}", noop.text);
+    assert_eq!(zone_serial_header(&noop), 0);
+    assert_eq!(api.state(&zone).await, before_noop);
+
+    // 4. Mutating the inactive record advances 0 -> 1.
+    let mutated = api
+        .call(
+            Method::PUT,
+            &format!("{records_path}/{record_id}"),
+            Some(json!({"ttl": 600, "active": false})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(mutated.status, StatusCode::OK, "{}", mutated.text);
+    assert_eq!(zone_serial_header(&mutated), 1);
+    assert_eq!(api.zone(&zone).await.body["soa_serial"], 1);
+    etag = mutated.etag.unwrap();
+
+    // 5. Reject non-advancing explicit serial and half-range-ambiguous serial (1 + 2^31).
+    let before_bad_serial = api.state(&zone).await;
+    for bad_serial in [1i64, 0x8000_0001i64] {
+        let refused = api
+            .call(
+                Method::PATCH,
+                &zone_path,
+                Some(json!({"soa_refresh": 7200, "soa_serial": bad_serial})),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "serial {bad_serial} must be rejected: {}",
+            refused.text
+        );
+        assert_eq!(
+            api.state(&zone).await,
+            before_bad_serial,
+            "refused serial {bad_serial} must leave zone state unchanged"
+        );
+    }
+
+    // 6. Explicit forward serial within RFC 1982 half-range succeeds and exposes X-Zone-Serial.
+    let explicit = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({"soa_refresh": 7200, "soa_serial": 10})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(explicit.status, StatusCode::OK, "{}", explicit.text);
+    assert_eq!(explicit.body["soa_serial"], 10);
+    assert_eq!(zone_serial_header(&explicit), 10);
+    etag = explicit.etag.unwrap();
+
+    // 7. Deleting the inactive record advances 10 -> 11 and exposes X-Zone-Serial on 204.
+    let deleted = api
+        .call(
+            Method::DELETE,
+            &format!("{records_path}/{record_id}?confirm={record_id}"),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text);
+    assert_eq!(zone_serial_header(&deleted), 11);
+    assert_eq!(api.zone(&zone).await.body["soa_serial"], 11);
+}
+
+/// AUTH-005: a multi-record replace import transitioning mixed RR types (`A`,
+/// `AAAA`, `TXT`) from v1 to v2 commits atomically in PostgreSQL and swaps
+/// atomically in the serving catalog so concurrent UDP readers observe only
+/// complete v1 or complete v2 answers (never empty or torn RRsets).
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn auth005_multi_record_replace_is_atomic_on_live_dns_wire_under_concurrent_queries() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("auth005"));
+    let zone_path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.add_record(
+        &zone,
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": format!("ns1.{zone}"), "active": true}),
+    )
+    .await;
+    api.add_record(
+        &zone,
+        json!({"name": format!("a.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": true}),
+    )
+    .await;
+    api.add_record(
+        &zone,
+        json!({"name": format!("b.{zone}"), "rtype": "AAAA", "rclass": "IN", "ttl": 300, "rdata": "2001:db8::1", "active": true}),
+    )
+    .await;
+    api.add_record(
+        &zone,
+        json!({"name": format!("c.{zone}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": "\"v1\"", "active": true}),
+    )
+    .await;
+    let etag = api.zone(&zone).await.etag.unwrap();
+    let act = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({"active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK, "{}", act.text);
+
+    // Wait until live UDP listener serves v1.
+    let a_name = format!("a.{zone}");
+    let b_name = format!("b.{zone}");
+    let c_name = format!("c.{zone}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (answers, rcode, aa) = dns_answers(dns_port, &a_name, 1);
+        if rcode == 0 && aa && answers.len() == 1 && answers[0].2 == [192, 0, 2, 1] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "v1 A record was not served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Export current zone and build an atomic v2 replace document.
+    let mut doc = api.export(&zone).await;
+    let serial_before = doc["zone"]["soa"]["serial"].as_i64().unwrap();
+    for rec in doc["records"].as_array_mut().unwrap() {
+        match rec["rtype"].as_str().unwrap() {
+            "A" => rec["rdata"] = json!("192.0.2.2"),
+            "AAAA" => rec["rdata"] = json!("2001:db8::2"),
+            "TXT" => rec["rdata"] = json!("\"v2\""),
+            _ => {}
+        }
+    }
+    let preview = api.preview("replace", &doc).await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+
+    // Hammer the UDP listener concurrently while applying the replace import.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::clone(&stop);
+    let a_reader = a_name.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut seen = 0usize;
+        while !stop_reader.load(Ordering::Relaxed) {
+            let (answers, rcode, aa) = dns_answers(dns_port, &a_reader, 1);
+            assert_eq!(
+                rcode, 0,
+                "concurrent reader saw non-NOERROR during atomic swap"
+            );
+            assert!(aa, "concurrent reader saw AA=0 during atomic swap");
+            assert_eq!(
+                answers.len(),
+                1,
+                "concurrent reader saw empty/partial RRset"
+            );
+            assert!(
+                answers[0].2 == [192, 0, 2, 1] || answers[0].2 == [192, 0, 2, 2],
+                "concurrent reader saw corrupted RDATA: {:?}",
+                answers[0].2
+            );
+            seen += 1;
+        }
+        seen
+    });
+
+    let applied = api.apply_replace(&doc, &preview).await;
+    assert_eq!(zone_serial_header(&applied), serial_before + 1);
+    assert_eq!(applied.body["effective_serial"], serial_before + 1);
+
+    // Wait for v2 to become visible on wire across all three mixed RR types.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (a_ans, a_rc, a_aa) = dns_answers(dns_port, &a_name, 1);
+        let (b_ans, b_rc, b_aa) = dns_answers(dns_port, &b_name, 28);
+        let (c_ans, c_rc, c_aa) = dns_answers(dns_port, &c_name, 16);
+        if a_rc == 0
+            && a_aa
+            && a_ans.len() == 1
+            && a_ans[0].2 == [192, 0, 2, 2]
+            && b_rc == 0
+            && b_aa
+            && b_ans.len() == 1
+            && b_ans[0].2 == [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+            && c_rc == 0
+            && c_aa
+            && c_ans.len() == 1
+            && c_ans[0].2 == b"\x02v2"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "v2 mixed RRset did not appear on wire"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let queries_observed = reader.await.unwrap();
+    assert!(
+        queries_observed > 0,
+        "concurrent reader must execute queries"
+    );
+
+    // A stale-ETag replay of the preview fails with 412 without disturbing v2.
+    let stale = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&doc),
+            &[
+                ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+            ],
+        )
+        .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text
+    );
+    let (a_ans, a_rc, a_aa) = dns_answers(dns_port, &a_name, 1);
+    assert!(a_rc == 0 && a_aa && a_ans.len() == 1 && a_ans[0].2 == [192, 0, 2, 2]);
+}
+
+/// AUTH-009: verifies draft-by-default creation, refusal of active creation
+/// and activation without apex NS, multiple apex NS replacement/deactivation
+/// permutations, refusal to remove/deactivate the last active apex NS, and
+/// zone deactivation removing wire serving while preserving managed data.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("auth009"));
+    let zone_path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let records_path = format!("{zone_path}/records");
+
+    // 1. Active create without apex NS is refused; default create is inactive draft.
+    let active_create = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "active": true,
+            })),
+            None,
+        )
+        .await;
+    assert_error(
+        &active_create,
+        StatusCode::CONFLICT,
+        "zone_created_inactive",
+        None,
+    );
+
+    let created = api.create_zone(&zone).await;
+    assert_eq!(created.body["active"], false);
+    let mut etag = created.etag.unwrap();
+    let act_no_ns = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({"active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_error(
+        &act_no_ns,
+        StatusCode::CONFLICT,
+        "zone_requires_apex_ns",
+        None,
+    );
+    let draft_resp = dns_query_message(dns_port, &zone, 2);
+    assert!(
+        !draft_resp.header.aa,
+        "inactive draft must not answer authoritatively"
+    );
+
+    // 2. Add two active apex NS records and activate.
+    let ns1 = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns1.status, StatusCode::CREATED, "{}", ns1.text);
+    let ns1_id = ns1.body["id"].as_i64().unwrap();
+    etag = ns1.etag.unwrap();
+
+    let ns2 = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns2.example.net.", "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns2.status, StatusCode::CREATED, "{}", ns2.text);
+    let ns2_id = ns2.body["id"].as_i64().unwrap();
+    etag = ns2.etag.unwrap();
+
+    let activated = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({"active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+    etag = activated.etag.unwrap();
+
+    // Wait for both NS records on wire.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let msg = dns_query_message(dns_port, &zone, 2);
+        if msg.header.aa && msg.answers.len() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "two apex NS records were not served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 3. Deactivating ns1 succeeds because ns2 remains active.
+    let deact_ns1 = api
+        .call(
+            Method::PUT,
+            &format!("{records_path}/{ns1_id}"),
+            Some(json!({"active": false})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(deact_ns1.status, StatusCode::OK, "{}", deact_ns1.text);
+    etag = deact_ns1.etag.unwrap();
+
+    // 4. Deactivating or deleting the last active apex NS (ns2) is refused.
+    let deact_ns2 = api
+        .call(
+            Method::PUT,
+            &format!("{records_path}/{ns2_id}"),
+            Some(json!({"active": false})),
+            Some(&etag),
+        )
+        .await;
+    assert_error(&deact_ns2, StatusCode::CONFLICT, "last_apex_ns", None);
+    let del_ns2 = api
+        .call(
+            Method::DELETE,
+            &format!("{records_path}/{ns2_id}?confirm={ns2_id}"),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_error(&del_ns2, StatusCode::CONFLICT, "last_apex_ns", None);
+
+    // 5. Replacing ns2 in place with ns3 while staying active succeeds.
+    let replace_ns2 = api
+        .call(
+            Method::PUT,
+            &format!("{records_path}/{ns2_id}"),
+            Some(json!({"rdata": "ns3.example.net.", "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(replace_ns2.status, StatusCode::OK, "{}", replace_ns2.text);
+    etag = replace_ns2.etag.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let msg = dns_query_message(dns_port, &zone, 2);
+        if msg.header.aa
+            && msg.answers.len() == 1
+            && matches!(
+                &msg.answers[0].rdata,
+                rdns_server::protocol::rdata::RData::NS(n) if n.to_dotted() == "ns3.example.net."
+            )
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replaced ns3 apex NS was not served"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 6. Disabling the zone removes it from authoritative wire answers without deleting records.
+    let disabled = api
+        .call(
+            Method::PATCH,
+            &zone_path,
+            Some(json!({"active": false})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.text);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let msg = dns_query_message(dns_port, &zone, 2);
+        if !msg.header.aa && msg.header.rcode == rdns_server::protocol::rcode::Rcode::Refused {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "disabled zone kept answering authoritatively"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let listed = api.call(Method::GET, &records_path, None, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    assert_eq!(
+        listed.body["items"].as_array().unwrap().len(),
+        2,
+        "disabling a zone must preserve all managed records"
+    );
+}
+
+/// AUTH-011: verifies unsigned 32-bit SOA serial/timer boundaries (`0` and
+/// `u32::MAX`) and RFC 2181 SOA TTL boundaries (`0` and `i32::MAX`) end-to-end
+/// through validation, PostgreSQL persistence, REST readback, and live DNS wire
+/// decoding, plus pre-persistence rejection of negative and overflow values.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn auth011_soa_unsigned_32bit_timers_and_ttl_boundaries_roundtrip_to_wire() {
+    use rdns_server::protocol::rdata::RData;
+
+    let (api, dns_port) = start_with_dns().await;
+    let bad_zone = format!("{}.example.", unique("auth011bad"));
+    for (field, value) in [
+        ("soa_serial", -1i64),
+        ("soa_serial", u32::MAX as i64 + 1),
+        ("soa_refresh", -1),
+        ("soa_refresh", u32::MAX as i64 + 1),
+        ("soa_retry", -1),
+        ("soa_retry", u32::MAX as i64 + 1),
+        ("soa_expire", -1),
+        ("soa_expire", u32::MAX as i64 + 1),
+        ("soa_minimum", -1),
+        ("soa_minimum", u32::MAX as i64 + 1),
+        ("soa_ttl", -1),
+        ("soa_ttl", i32::MAX as i64 + 1),
+    ] {
+        let mut payload = json!({
+            "name": bad_zone,
+            "soa_mname": format!("ns1.{bad_zone}"),
+            "soa_rname": format!("hostmaster.{bad_zone}"),
+        });
+        payload[field] = json!(value);
+        let rejected = api
+            .call(Method::POST, "/api/v1/zones", Some(payload), None)
+            .await;
+        assert!(
+            rejected.status == StatusCode::BAD_REQUEST
+                || rejected.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "out-of-range {field}={value} must fail before persistence with 400/422: {} {}",
+            rejected.status,
+            rejected.text
+        );
+        assert_eq!(
+            rejected.body["field"].as_str(),
+            Some(field),
+            "out-of-range {field}={value} must name rejected field: {}",
+            rejected.text
+        );
+    }
+    let missing = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}", bad_zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // Zero boundary and u32::MAX / i32::MAX boundary end-to-end to DNS wire.
+    for (label, u32_val, ttl_val) in [("zero", 0u32, 0u32), ("max", u32::MAX, i32::MAX as u32)] {
+        let zone = format!("{}.example.", unique(&format!("auth011{label}")));
+        let zone_path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+        // Adding apex NS + activating advances serial by 1 (NS create); start
+        // one step below target serial so the served SOA lands on exact `u32_val`.
+        let initial_serial = i64::from(u32_val.wrapping_sub(1));
+        let created = api
+            .call(
+                Method::POST,
+                "/api/v1/zones",
+                Some(json!({
+                    "name": zone,
+                    "soa_mname": format!("ns1.{zone}"),
+                    "soa_rname": format!("hostmaster.{zone}"),
+                    "soa_serial": initial_serial,
+                    "soa_refresh": u32_val as i64,
+                    "soa_retry": u32_val as i64,
+                    "soa_expire": u32_val as i64,
+                    "soa_minimum": u32_val as i64,
+                    "soa_ttl": ttl_val as i64,
+                })),
+                None,
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+        api.add_record(
+            &zone,
+            json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}),
+        )
+        .await;
+        let etag = api.zone(&zone).await.etag.unwrap();
+        let activated = api
+            .call(
+                Method::PATCH,
+                &zone_path,
+                Some(json!({"active": true})),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+        assert_eq!(activated.body["soa_serial"], u32_val as i64);
+        assert_eq!(activated.body["soa_refresh"], u32_val as i64);
+        assert_eq!(activated.body["soa_retry"], u32_val as i64);
+        assert_eq!(activated.body["soa_expire"], u32_val as i64);
+        assert_eq!(activated.body["soa_minimum"], u32_val as i64);
+        assert_eq!(activated.body["soa_ttl"], ttl_val as i64);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let msg = dns_query_message(dns_port, &zone, 6);
+            if msg.header.aa && msg.answers.len() == 1 {
+                let rr = &msg.answers[0];
+                assert_eq!(rr.ttl, ttl_val, "{label}: SOA RR TTL mismatch on wire");
+                let RData::SOA(soa) = &rr.rdata else {
+                    panic!("expected SOA RDATA");
+                };
+                assert_eq!(soa.serial, u32_val, "{label}: SOA serial mismatch");
+                assert_eq!(soa.refresh, u32_val, "{label}: SOA refresh mismatch");
+                assert_eq!(soa.retry, u32_val, "{label}: SOA retry mismatch");
+                assert_eq!(soa.expire, u32_val, "{label}: SOA expire mismatch");
+                assert_eq!(soa.minimum, u32_val, "{label}: SOA minimum mismatch");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: SOA was not served on wire"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// RR-008: verifies CNAME exclusivity across the management API with explicit
+/// rollback assertions (revision, SOA serial, and records unchanged on every
+/// refused coexistence write) while permitting RFC 4035 RRSIG and NSEC beside
+/// a CNAME.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rr008_cname_coexistence_refusal_rolls_back_serial_revision_and_records() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("rr008"));
+    let records_path = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    api.add_record(
+        &zone,
+        json!({"name": format!("alias.{zone}"), "rtype": "CNAME", "rclass": "IN", "ttl": 300, "rdata": "target.example.net.", "active": true}),
+    )
+    .await;
+
+    let etag = api.zone(&zone).await.etag.unwrap();
+    let snapshot = api.state(&zone).await;
+
+    // Co-located A, TXT, second CNAME, and apex CNAME must all fail with 409
+    // cname_conflict and roll back completely (no serial, revision, or row drift).
+    for forbidden in [
+        json!({"name": format!("alias.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.5", "active": true}),
+        json!({"name": format!("alias.{zone}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": "\"blocked\"", "active": true}),
+        json!({"name": format!("alias.{zone}"), "rtype": "CNAME", "rclass": "IN", "ttl": 300, "rdata": "other.example.net.", "active": true}),
+        json!({"name": zone, "rtype": "CNAME", "rclass": "IN", "ttl": 300, "rdata": "apex.example.net.", "active": true}),
+    ] {
+        let refused = api
+            .call(Method::POST, &records_path, Some(forbidden), Some(&etag))
+            .await;
+        assert_error(
+            &refused,
+            StatusCode::CONFLICT,
+            "cname_conflict",
+            Some("name"),
+        );
+        assert_eq!(
+            api.state(&zone).await,
+            snapshot,
+            "refused CNAME coexistence must roll back revision, serial, and records"
+        );
+    }
+
+    // RFC 4035 §3.1.3: RRSIG and NSEC beside CNAME must succeed.
+    let rrsig = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({
+                "name": format!("alias.{zone}"),
+                "rtype": "RRSIG",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "CNAME 15 2 300 20261201000000 20261001000000 12345 example. AQID",
+                "active": true,
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(rrsig.status, StatusCode::CREATED, "{}", rrsig.text);
+    let etag = rrsig.etag.unwrap();
+
+    let nsec = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({
+                "name": format!("alias.{zone}"),
+                "rtype": "NSEC",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("next.{zone} CNAME RRSIG NSEC"),
+                "active": true,
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(nsec.status, StatusCode::CREATED, "{}", nsec.text);
+}
