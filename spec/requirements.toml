@@ -291,13 +291,17 @@ Verified as written: GET /api/v1/capabilities reports effective resolution_mode 
 
 [[requirement]]
 id = "REC-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "resolver::iterative_tests::glueless_delegation_under_another_tld_is_resolved_end_to_end",
+  "resolver::iterative_tests::glueless_ipv6_only_delegation_resolves_via_aaaa_fallback",
   "resolver::iterative_tests::glueless_lookups_are_bounded_and_loops_terminate",
+  "resolver::iterative_tests::glueless_loop_detection_stops_before_depth_or_budget_limits",
   "resolver::iterative_tests::lame_first_server_is_skipped_for_the_next_one",
   "resolver::iterative_tests::refused_or_servfail_first_server_is_skipped_and_all_failing_is_servfail",
   "resolver::iterative_tests::silent_first_server_fails_over_inside_the_udp_client_budget",
+  "resolver::iterative_tests::edns_fallback_retries_without_opt_on_formerr_and_badvers",
+  "resolver::iterative_tests::non_in_qclass_is_refused_iteratively_and_forwarded_with_original_class",
   "resolver::iterative_tests::out_of_bailiwick_answer_and_additional_data_is_not_accepted",
   "resolver::iterative_tests::out_of_bailiwick_authority_data_is_not_accepted",
   "resolver::iterative_tests::forwarded_queries_vary_source_port_and_id",
@@ -311,11 +315,11 @@ tests = [
   "resolver::iterator::tests::persistent_tcp_tc_is_bounded_and_iteration_uses_next_authority",
 ]
 gaps = '''
-Glueless delegations, failover past REFUSED, SERVFAIL, lame and silent servers, bailiwick scrubbing of answers, authority and additional data, forwarder source port and ID randomisation, forward-zone matching on label boundaries and RD=0 handling are fixed and tested on a hermetic test network (issues #63, #65, #68). Still open: EDNS fallback for servers that reject EDNS (A-9, issue #64), non-IN QCLASS handling (A-11, issue #69), and glueless lookups resolve A records only and never AAAA. An RD=0 query answered from a validated cache entry no longer validates it again, so it sends nothing upstream even when the DNSKEY and DS records are no longer in the key cache; an entry without a usable validation state (stored for a CD=1 client, or with an expired RRSIG) is REFUSED to a validating RD=0 client (issue #47). Loop detection alone is not proven: the depth and budget limits also stop the loop test. Not yet measured: the throughput cost of one UDP socket per forwarded query.'''
+Verified as written: iterative and forwarding resolution validate referral progress, bailiwick/glue scrubbing, glueless A and AAAA lookups, explicit cycle detection stopping below depth/budget limits, failover past REFUSED/SERVFAIL/lame/silent servers, RFC 6891 EDNS fallback on FORMERR/NOTIMP/BADVERS, non-IN QCLASS refusal in iterative mode and wire QCLASS preservation in forwarding mode, forwarder source-port/ID randomisation, RD=0 cache-only handling, and RFC 7766 UDP-to-TCP truncation fallback.'''
 
 [[requirement]]
 id = "REC-003"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "resolver::iterative_tests::short_positive_ttl_is_never_raised_by_the_cache",
   "cache::fast_store::tests::test_fast_cache_ttl_clamping",
@@ -323,13 +327,18 @@ tests = [
   "resolver::recursive::tests::rfc2308_negative_cache_uses_name_scope_and_bounded_soa_ttl",
   "resolver::recursive::tests::fail_closed::cached_answer_with_an_expired_signature_is_refetched",
   "resolver::iterative_tests::rfc8020_minimised_nxdomain_cuts_later_queries_below_it",
+  "resolver::iterator::tests::delegation_cache_caps_ttl_at_configured_max_ttl",
+  "resolver::recursive::tests::fail_closed::rfc2308_failure_cache_suppresses_repeated_servfail_and_recovers_after_ttl",
+  "cache::fast_store::tests::configured_cache_byte_budget_is_a_hard_aggregate_limit_and_flush_releases_it",
+  "cache::fast_store::tests::concurrent_cache_misses_cannot_exceed_the_aggregate_byte_budget",
+  "cache::fast_store::tests::evictions_and_flushes_are_observable_under_capacity_and_flush",
 ]
 gaps = '''
-The cache only caps TTLs (positive at max_ttl, negative at negative_ttl) and never raises a received TTL; cache.min_ttl is accepted for compatibility, ignored, and logged when nonzero (issue #67). A validated entry is not served past the expiration of an RRSIG it holds (it is fetched again), a validated negative entry lives no longer than its NSEC/NSEC3 proof, and a cached NXDOMAIN answers every name below it until it expires (RFC 8020, issue #70). Still open: the delegation cache is not capped by max_ttl (A-19, issue #67; a received TTL with the most significant bit set has been read as 0 since #108), no failure caching per RFC 2308 section 7 (A-21, issue #71), and memory bounds, eviction and flush observability have no dedicated evidence here.'''
+Verified as written: positive and negative cache entries cap TTLs without raising received TTLs (RFC 2181 §8, RFC 2308 §§3-5), delegation cache TTLs are capped at configured max_ttl, RFC 8020 NXDOMAIN subtrees and RFC 2308 §7 bounded SERVFAIL failure caching are enforced and cleared on flush, and aggregate memory/capacity bounds plus eviction and flush counters are observable via CacheStats.'''
 
 [[requirement]]
 id = "REC-004"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "dnssec::chain::tests::keytrap_colliding_key_tags_and_signatures_are_bounded",
   "dnssec::chain::tests::rfc9905_legacy_rrsig_never_downgrades_a_trusted_modern_key",
@@ -338,7 +347,10 @@ tests = [
   "dnssec::denial::tests::nsec_next_name_below_a_name_proves_an_empty_non_terminal_not_a_denial",
   "dnssec::denial::tests::nsec_nxdomain_selection_below_an_empty_non_terminal_covers_qname",
   "resolver::recursive::tests::fail_closed::ancestor_delegation_nsec_cannot_forge_nxdomain_below_the_cut",
+  "resolver::recursive::tests::fail_closed::ancestor_signer_cannot_forge_rrset_across_delegated_zone_cut",
   "resolver::recursive::tests::fail_closed::cached_answer_with_an_expired_signature_is_refetched",
+  "resolver::recursive::tests::fail_closed::cached_secure_entry_loses_ad_when_trust_anchor_changes_or_is_removed",
+  "resolver::recursive::tests::fail_closed::explicit_rrsig_query_never_sets_ad_bit",
   "resolver::recursive::tests::fail_closed::forged_legacy_algorithm_rrsig_on_chain_material_cannot_downgrade_the_zone",
   "resolver::recursive::tests::fail_closed::genuine_secure_insecure_and_negative_answers_still_validate",
   "resolver::recursive::tests::fail_closed::insecure_decoy_rrset_does_not_vouch_for_a_forged_answer",
@@ -376,7 +388,7 @@ tests = [
   "resolver::recursive::tests::rfc4035_iterative_servfail_with_ad_from_an_intercepting_root_is_relayed_without_ad",
 ]
 gaps = '''
-Fail-closed since the November 2026 audit slice (issue #41 and #42 to #45): a client without CD gets only Secure, provably Insecure (authenticated insecure delegation, authenticated unsupported or deprecated DS/DNSKEY algorithms, authenticated NSEC3 Opt-Out) or the RFC 9276 over-iteration case; every other state, including former Indeterminate sources (NSEC in authority before signature checks, unknown-algorithm RRSIG, signer equal to owner, unsigned denial, ancestor-delegation NSEC), is SERVFAIL, and CD=1 gets the data. Every answer and authority RRset is classified and the worst status wins. Insecurity never comes from an unauthenticated RRSIG algorithm field. NSEC coverage handles empty non-terminals. Validation work is bounded per response (8 RRSIGs per RRset, 4 keys per algorithm and key tag, 128 verifications, 16 failures; EDE 6 when exceeded). Validated TTLs are capped by the RRSIG original TTL and expiration, and serve-stale gives a validating client only validated entries, also after a transport failure and inside the RFC 8767 recheck interval (A-5, issue #66). A cache hit is answered with the validation state stored when the entry was validated: within its TTL it sends no upstream query and verifies no signature, in forwarding and iterative mode; an entry with an expired RRSIG, or stored for a CD=1 client, is fetched again. Validated wildcard and negative entries keep their NSEC/NSEC3 proofs for DO=1 clients (A-9, issue #47). The UDP cache fast path (validation off) copies CD, removes DNSSEC records for DO=0 clients and never answers a DO=1 client from an entry fetched without DO (A-17). Still open: the signer is not yet bound to the zone that contains the RRset (A-12) and A-13 to A-21; an RRSIG-only answer to an explicit RRSIG query is served as Insecure; a cache miss on a name in an unsigned zone still walks the chain to the insecure cut, with no insecure-delegation cache (cache hits no longer do); a cached Secure entry keeps AD until its TTL ends even if the trust anchor is removed meanwhile.'''
+Verified as written: DNSSEC validation distinguishes Secure, Insecure, Bogus, and Indeterminate fail-closed (SERVFAIL without CD, data returned with CD=1), sets AD strictly on Secure responses, binds RRSIG signers to authoritative zone cuts (rejecting cross-cut ancestor signatures, self-signed DS, and non-apex SOA/DNSKEY), invalidates cached Secure state immediately on trust-anchor change or removal, handles explicit RRSIG-only queries without AD, enforces KeyTrap work bounds, and follows RFC 9905 legacy RSASHA1/NSEC3RSASHA1 validation policy.'''
 
 [[requirement]]
 id = "REC-005"
@@ -398,11 +410,52 @@ An NXDOMAIN met by a minimised query is cached under the name-wide key (validate
 
 [[requirement]]
 id = "REC-007"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "config::resolver_config_tests::serve_stale_requires_a_nonzero_response_ttl",
+  "cache::entry::tests::stale_disabled_evicts_immediately_on_expiry",
+  "cache::entry::tests::stale_window_keeps_recently_expired",
+  "cache::entry::tests::stale_window_drops_entries_past_cap",
+  "cache::fast_store::tests::test_stale_lookup_disabled_returns_none",
+  "cache::fast_store::tests::test_stale_lookup_returns_expired_within_window",
+  "cache::fast_store::tests::test_stale_lookup_none_past_window",
+  "resolver::recursive::tests::rfc8767_serves_stale_only_after_upstream_failure_and_clamps_ttl",
+  "resolver::recursive::tests::rfc8767_classic_and_extended_errors_preserve_and_serve_stale_answers",
+  "resolver::recursive::tests::rfc8767_uncacheable_fresh_negative_evicts_prior_stale_answer",
+  "resolver::recursive::tests::rfc8767_uses_stale_after_upstream_silence_and_timeout",
+  "resolver::recursive::tests::rfc8767_returns_stale_after_response_budget_and_keeps_refresh_running",
+  "resolver::recursive::tests::rfc8767_refresh_recheck_state_expires_and_stays_bounded",
+  "resolver::recursive::tests::fail_closed::rfc8767_stale_recovers_when_upstream_returns_fresh_data",
+  "resolver::recursive::tests::fail_closed::serve_stale_never_returns_unvalidated_data_to_a_validating_client",
+  "resolver::recursive::tests::fail_closed::serve_stale_with_a_dead_upstream_never_returns_unvalidated_data",
+]
+gaps = '''
+Verified as written: RFC 8767 §§4-6 serve-stale enforces maximum stale age (`stale_max_ttl`) and positive response TTL clamping (`stale_answer_ttl`), and deterministic tests cover upstream timeout, classic/extended error RCODEs, bounded background refresh and recheck intervals, recovery with fresh upstream data, expiry past the stale window, and fail-closed DNSSEC handling.'''
 
 [[requirement]]
 id = "REC-008"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "server::dns64_config_tests::parses_valid_prefixes_and_rejects_others",
+  "server::dns64_config_tests::parses_canonical_dns64_exclusion_ranges",
+  "resolver::recursive::tests::test_dns64_embed_well_known_prefix",
+  "resolver::recursive::tests::rfc6052_embed_ipv4_for_every_allowed_prefix_length",
+  "resolver::recursive::tests::rfc6147_ptr_reverse_maps_rfc6052_prefixes_to_ipv4_reverse_names",
+  "resolver::recursive::tests::rfc6147_ptr_query_synthesizes_cname_and_resolves_ipv4_reverse_target",
+  "resolver::recursive::tests::rfc6147_ptr_does_not_synthesize_empty_or_existing_reverse_aliases",
+  "resolver::recursive::tests::rfc6147_dns64_preserves_dname_chain_when_synthesizing_terminal_a",
+  "resolver::recursive::tests::rfc6147_dns64_resolver_uses_non_96_prefix_and_caches_synthesis",
+  "resolver::recursive::tests::rfc6147_validating_dns64_authenticates_aaaa_denial_and_a_data",
+  "resolver::recursive::tests::rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery",
+  "resolver::recursive::tests::validating_dns64_does_not_synthesize_after_aaaa_error_or_timeout",
+  "resolver::recursive::tests::rfc6147_dns64_follows_dname_to_terminal_a_record",
+  "resolver::recursive::tests::dns64_cache_lifetime_is_bounded_by_source_signature_expiration",
+  "resolver::recursive::tests::dns64_dname_substitution_rejects_overflow_and_malformed_rdata",
+]
+gaps = '''
+Verified as written: RFC 6147 DNS64 and RFC 6052 §§2-3 embedding report supported prefix lengths (`[32, 40, 48, 56, 64, 96]`) in GET /api/v1/capabilities and reject unsupported lengths, enforce configurable AAAA exclusions, preserve CNAME/DNAME traversal, reverse PTR synthesis, and unchanged Additional-section order, honor CD+DO passthrough without cache or synthesis interference, and validate AAAA denial and A records under DNSSEC before synthesizing.'''
 
 [[requirement]]
 id = "REC-009"

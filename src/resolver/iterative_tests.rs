@@ -1315,3 +1315,334 @@ async fn rfc8020_minimised_nxdomain_cuts_later_queries_below_it() {
         auth.questions()
     );
 }
+
+/// REC-002 / A-9, RFC 6891 §§6.2.2 and 7: when an authoritative server rejects
+/// EDNS with FORMERR (1) or extended BADVERS (16), iterative resolution retries
+/// plain DNS without OPT on the same server and resolves the answer.
+#[tokio::test]
+async fn edns_fallback_retries_without_opt_on_formerr_and_badvers() {
+    use crate::protocol::edns::EdnsOpt;
+
+    let root_v = virtual_address(198, 41, 0, 4);
+    let auth_v = virtual_address(192, 0, 2, 64);
+
+    let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+        Some(referral(
+            query,
+            "legacy.test.",
+            &["ns.legacy.test."],
+            vec![a_record(
+                "ns.legacy.test.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 64),
+            )],
+        ))
+    }))
+    .await;
+
+    let seen_edns = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let seen_edns_ref = Arc::clone(&seen_edns);
+    let auth = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let asked = qname(query).to_dotted();
+        let has_opt = query.edns.is_some();
+        seen_edns_ref.lock().unwrap().push((asked.clone(), has_opt));
+        if has_opt {
+            let mut reply = response(query, true, Rcode::NoError);
+            if asked == "formerr.legacy.test." {
+                reply.header.rcode = Rcode::FormErr;
+            } else {
+                // Extended RCODE 16 (BADVERS): lower 4 bits 0, upper 8 bits 1.
+                reply.edns = Some(EdnsOpt {
+                    udp_payload_size: 1232,
+                    extended_rcode: 1,
+                    version: 0,
+                    dnssec_ok: false,
+                    z: 0,
+                    options: Vec::new(),
+                });
+            }
+            return Some(finish(reply));
+        }
+        let ip = if asked == "formerr.legacy.test." {
+            Ipv4Addr::new(192, 0, 2, 11)
+        } else {
+            Ipv4Addr::new(192, 0, 2, 12)
+        };
+        Some(authoritative_answer(query, vec![a_record(&asked, 300, ip)]))
+    }))
+    .await;
+
+    let routes = HashMap::from([(root_v, root.address), (auth_v, auth.address)]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    for (qname_str, expected_ip) in [
+        ("formerr.legacy.test.", Ipv4Addr::new(192, 0, 2, 11)),
+        ("badvers.legacy.test.", Ipv4Addr::new(192, 0, 2, 12)),
+    ] {
+        let response = with_test_network(
+            routes.clone(),
+            resolver.resolve(&name(qname_str), RecordType::A, RecordClass::IN, false),
+        )
+        .await;
+        assert_eq!(response.header.rcode, Rcode::NoError, "{qname_str}");
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|rr| rr.rtype == RecordType::A && rr.rdata == RData::A(expected_ip)),
+            "{qname_str}: expected {expected_ip}, got {:?}",
+            response.answers
+        );
+    }
+
+    let log = seen_edns.lock().unwrap().clone();
+    assert!(
+        log.contains(&("formerr.legacy.test.".to_string(), true))
+            && log.contains(&("formerr.legacy.test.".to_string(), false)),
+        "expected OPT then plain retry for FORMERR: {log:?}"
+    );
+    assert!(
+        log.contains(&("badvers.legacy.test.".to_string(), true))
+            && log.contains(&("badvers.legacy.test.".to_string(), false)),
+        "expected OPT then plain retry for BADVERS: {log:?}"
+    );
+}
+
+/// REC-002 / A-11: iterative resolution uses class-IN root hints and must
+/// refuse non-IN queries instead of sending IN queries upstream; forwarding
+/// mode preserves the wire QCLASS and isolates its cache from class IN.
+#[tokio::test]
+async fn non_in_qclass_is_refused_iteratively_and_forwarded_with_original_class() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record("in.test.", 300, Ipv4Addr::new(192, 0, 2, 77))],
+        ))
+    }))
+    .await;
+    let routes = HashMap::from([(root_v, root.address)]);
+    let cache = CacheStore::new(1000, 0, 86400, 300);
+    let iterative = iterative_resolver(root_v, cache.clone());
+
+    let refused = with_test_network(
+        routes.clone(),
+        iterative.resolve(
+            &name("version.bind."),
+            RecordType::TXT,
+            RecordClass::CH,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(refused.header.rcode, Rcode::Refused);
+    assert!(refused.header.ra);
+    assert!(!refused.header.ad);
+    assert_eq!(
+        root.count(),
+        0,
+        "iterative resolver must not query IN roots for non-IN QCLASS"
+    );
+    assert!(
+        cache
+            .lookup_internal(&CacheKey::new(
+                name("version.bind."),
+                RecordType::TXT,
+                RecordClass::IN
+            ))
+            .is_none()
+    );
+
+    // Forwarding mode sends the exact non-IN QCLASS on the wire.
+    let seen_classes = Arc::new(Mutex::new(Vec::<RecordClass>::new()));
+    let seen_classes_ref = Arc::clone(&seen_classes);
+    let forwarder = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let q = &query.questions[0];
+        seen_classes_ref.lock().unwrap().push(q.qclass);
+        let mut reply = response(query, false, Rcode::NoError);
+        reply.header.ra = true;
+        reply.answers.push(ResourceRecord {
+            name: q.name.clone(),
+            rtype: RecordType::TXT,
+            rclass: q.qclass,
+            ttl: 60,
+            rdata: RData::TXT(vec![format!("{:?}", q.qclass).into_bytes()]),
+        });
+        Some(finish(reply))
+    }))
+    .await;
+    let fwd_cache = CacheStore::new(1000, 0, 86400, 300);
+    let fwd_resolver = Resolver::new(
+        fwd_cache.clone(),
+        vec![forwarder.address],
+        16,
+        DnssecValidator::new(false),
+        false,
+        30,
+    );
+    let ch_reply = fwd_resolver
+        .resolve(&name("info.test."), RecordType::TXT, RecordClass::CH, false)
+        .await;
+    assert_eq!(ch_reply.header.rcode, Rcode::NoError);
+    assert_eq!(ch_reply.answers.len(), 1);
+    assert_eq!(ch_reply.answers[0].rclass, RecordClass::CH);
+    assert_eq!(*seen_classes.lock().unwrap(), vec![RecordClass::CH]);
+    assert!(
+        fwd_cache
+            .lookup_internal(&CacheKey::new(
+                name("info.test."),
+                RecordType::TXT,
+                RecordClass::IN
+            ))
+            .is_none(),
+        "CH cache entry must not populate IN cache"
+    );
+}
+
+/// REC-002: glueless NS resolution falls back to AAAA when the nameserver has
+/// only IPv6 addresses (A returns NOERROR/NODATA).
+#[tokio::test]
+async fn glueless_ipv6_only_delegation_resolves_via_aaaa_fallback() {
+    use std::net::Ipv6Addr;
+
+    let root_v = virtual_address(198, 41, 0, 4);
+    let ns_tld_v = virtual_address(192, 0, 2, 10);
+    let target_v6 = SocketAddr::new(
+        Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x0053).into(),
+        53,
+    );
+
+    let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let asked = qname(query).to_dotted();
+        if asked.ends_with("v6only.test.") {
+            Some(referral(
+                query,
+                "v6only.test.",
+                &["ns6.ipv6ns.net."],
+                Vec::new(),
+            ))
+        } else {
+            Some(referral(
+                query,
+                "ipv6ns.net.",
+                &["ns.ipv6ns.net."],
+                vec![a_record(
+                    "ns.ipv6ns.net.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 10),
+                )],
+            ))
+        }
+    }))
+    .await;
+
+    let ns_tld = FakeServer::spawn(Arc::new(|query: &Message| {
+        let asked = qname(query).to_dotted();
+        let qtype = query.questions[0].qtype;
+        if asked == "ns6.ipv6ns.net." && qtype == RecordType::AAAA {
+            Some(authoritative_answer(
+                query,
+                vec![ResourceRecord {
+                    name: name("ns6.ipv6ns.net."),
+                    rtype: RecordType::AAAA,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::AAAA(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x0053)),
+                }],
+            ))
+        } else {
+            // NOERROR/NODATA for A on the IPv6-only NS triggers AAAA fallback.
+            Some(authoritative_answer(query, Vec::new()))
+        }
+    }))
+    .await;
+
+    let target = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(authoritative_answer(
+            query,
+            vec![a_record(
+                &qname(query).to_dotted(),
+                300,
+                Ipv4Addr::new(192, 0, 2, 206),
+            )],
+        ))
+    }))
+    .await;
+
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (ns_tld_v, ns_tld.address),
+        (target_v6, target.address),
+    ]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    let response = with_test_network(
+        routes,
+        resolver.resolve(
+            &name("www.v6only.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert!(
+        response.answers.iter().any(|rr| {
+            rr.name == name("www.v6only.test.")
+                && rr.rdata == RData::A(Ipv4Addr::new(192, 0, 2, 206))
+        }),
+        "expected IPv6-only glueless delegation to resolve: {:?}",
+        response.answers
+    );
+    assert!(
+        ns_tld
+            .questions()
+            .iter()
+            .any(|(asked, qtype)| asked == "ns6.ipv6ns.net." && *qtype == RecordType::AAAA),
+        "expected AAAA fallback lookup for ns6.ipv6ns.net.: {:?}",
+        ns_tld.questions()
+    );
+}
+
+/// REC-002: explicit cycle detection (`ns_lookup_stack.contains`) stops a
+/// 2-hop glueless cycle (`ns.a.test` -> `ns.b.test` -> `ns.a.test`) well before
+/// hitting `MAX_GLUELESS_DEPTH` (6) or `MAX_NS_LOOKUPS_PER_REQUEST` (16).
+#[tokio::test]
+async fn glueless_loop_detection_stops_before_depth_or_budget_limits() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        let asked = qname(query).to_dotted();
+        if asked.ends_with("a.test.") {
+            Some(referral(query, "a.test.", &["ns.b.test."], Vec::new()))
+        } else {
+            Some(referral(query, "b.test.", &["ns.a.test."], Vec::new()))
+        }
+    }))
+    .await;
+
+    let routes = HashMap::from([(root_v, root.address)]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+
+    let response = with_test_network(
+        routes,
+        resolver.resolve(&name("www.a.test."), RecordType::A, RecordClass::IN, false),
+    )
+    .await;
+    assert_eq!(response.header.rcode, Rcode::ServFail);
+    // With QNAME minimisation on, each lookup sends ("test.", A) then the
+    // second-level name:
+    //   1. www.a.test -> referral to ns.b.test (glueless hop #1)
+    //   2. ns.b.test  -> referral to ns.a.test (glueless hop #2)
+    //   3. ns.a.test  -> referral to ns.b.test (already on ns_lookup_stack -> stopped!)
+    // Stopping at 6 root queries (2 glueless hops) proves explicit cycle
+    // detection fires well below MAX_GLUELESS_DEPTH (6 -> >=14 queries) and
+    // MAX_NS_LOOKUPS_PER_REQUEST (16).
+    assert_eq!(
+        root.count(),
+        6,
+        "cycle detection must stop after 2 glueless hops (6 minimised root queries), saw {}: {:?}",
+        root.count(),
+        root.questions()
+    );
+}

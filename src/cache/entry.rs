@@ -61,6 +61,11 @@ pub struct CacheEntry {
     /// of a validated entry. Past it, the cached validation state no longer
     /// holds and the entry is not served to a validating client.
     pub signatures_expire_at: Option<u32>,
+    /// Fingerprint of the active trust anchor set when this entry was
+    /// validated (`0` when unvalidated or no trust anchor was active). A
+    /// mismatch invalidates cached validation state immediately without
+    /// waiting for TTL expiry (REC-004).
+    pub trust_anchor_fingerprint: u64,
     /// Original TTL in seconds (as received)
     pub original_ttl: u32,
     /// When this entry was inserted
@@ -296,6 +301,7 @@ impl CacheEntry {
             dns64_synthesized: false,
             dnssec_ok: false,
             signatures_expire_at: None,
+            trust_anchor_fingerprint: 0,
             original_ttl: ttl,
             inserted_at: Instant::now(),
             wire: OnceLock::new(),

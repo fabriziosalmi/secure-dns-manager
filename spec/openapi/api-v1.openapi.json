@@ -861,6 +861,18 @@
           "api_schema_version": { "type": "string", "const": "v1" },
           "mode": { "type": "string", "enum": ["resolver", "authoritative", "both"] },
           "resolution_mode": { "type": "string", "enum": ["iterative", "forwarder", "none"] },
+          "dns64": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "supported_prefix_lengths"],
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "supported_prefix_lengths": {
+                "type": "array",
+                "items": { "type": "integer", "enum": [32, 40, 48, 56, 64, 96] }
+              }
+            }
+          },
           "transports": {
             "type": "object",
             "required": ["udp", "tcp", "dot", "doh", "doq"],
@@ -1162,7 +1174,7 @@
         "additionalProperties": false,
         "required": [
           "entries", "max_entries", "estimated_bytes", "max_estimated_bytes",
-          "hits", "misses", "insertions", "rejected_admissions", "evictions"
+          "hits", "misses", "insertions", "rejected_admissions", "evictions", "flushes"
         ],
         "properties": {
           "entries": { "type": "integer", "minimum": 0 },
@@ -1173,7 +1185,8 @@
           "misses": { "type": "integer", "minimum": 0 },
           "insertions": { "type": "integer", "minimum": 0 },
           "rejected_admissions": { "type": "integer", "minimum": 0 },
-          "evictions": { "type": "integer", "minimum": 0 }
+          "evictions": { "type": "integer", "minimum": 0 },
+          "flushes": { "type": "integer", "minimum": 0 }
         }
       },
       "UdpStats": {

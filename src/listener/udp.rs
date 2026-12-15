@@ -2388,8 +2388,10 @@ mod shutdown_tests {
         }
         .encode();
 
-        let mut second_query = query.clone();
-        second_query[..2].copy_from_slice(&0x5012_u16.to_be_bytes());
+        let mut second_msg = Message::decode(&query).unwrap();
+        second_msg.header.id = 0x5012;
+        second_msg.questions[0].name = DnsName::from_str("capacity-two.example").unwrap();
+        let second_query = second_msg.encode();
         client.send_to(&query, addr_one).await.unwrap();
         client.send_to(&second_query, addr_two).await.unwrap();
         let mut packet = [0u8; 2048];

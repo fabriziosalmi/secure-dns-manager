@@ -63,16 +63,18 @@ pub async fn query_server(
     .await
 }
 
-pub(super) async fn query_server_with_dnssec(
-    question_name: &DnsName,
-    question_type: RecordType,
+pub(crate) fn should_fallback_without_edns(response: &Message) -> bool {
+    // RFC 6891 §§6.2.2 and 7: retry plain DNS without OPT when a server
+    // rejects EDNS with FORMERR (1), NOTIMP (4), or extended BADVERS (16).
+    matches!(response.rcode_value(), 1 | 4 | 16)
+}
+
+async fn exchange_server_query(
+    query: Message,
     server: SocketAddr,
     timeout: Duration,
-    dnssec_ok: bool,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    #[cfg(test)]
-    let server = test_network_address(server)?;
     let socket = UdpSocket::bind(if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -80,11 +82,8 @@ pub(super) async fn query_server_with_dnssec(
     })
     .await?;
 
-    // Build query message
-    let id: u16 = rand_id();
-    let query = build_query(id, question_name, question_type, dnssec_ok);
+    let id = query.header.id;
     let wire = query.encode();
-
     socket.send_to(&wire, server).await?;
 
     // RFC 5452 §9.1: accept only a response from the queried address and
@@ -121,6 +120,41 @@ pub(super) async fn query_server_with_dnssec(
             anyhow::bail!("upstream TCP DNS response is also truncated");
         }
         response = tcp;
+    }
+
+    Ok(response)
+}
+
+pub(super) async fn query_server_with_dnssec(
+    question_name: &DnsName,
+    question_type: RecordType,
+    server: SocketAddr,
+    timeout: Duration,
+    dnssec_ok: bool,
+    tcp_pool: &TcpUpstreamPool,
+) -> anyhow::Result<Message> {
+    #[cfg(test)]
+    let server = test_network_address(server)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let query = build_query(rand_id(), question_name, question_type, dnssec_ok);
+    let response = exchange_server_query(query, server, timeout, tcp_pool).await?;
+
+    if should_fallback_without_edns(&response) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            tracing::debug!(
+                %server,
+                rcode = response.rcode_value(),
+                "Authoritative server rejected EDNS; retrying without OPT"
+            );
+            let plain_query = build_query_without_edns(rand_id(), question_name, question_type);
+            if let Ok(plain_response) =
+                exchange_server_query(plain_query, server, remaining, tcp_pool).await
+            {
+                return Ok(plain_response);
+            }
+        }
     }
 
     Ok(response)
@@ -194,12 +228,23 @@ const MAX_SERVER_PENALTY_MS: u32 = 10_000;
 /// order, so the choice among comparable servers stays unpredictable.
 const SERVER_RTT_BAND_MS: u32 = 100;
 
-#[derive(Clone, Default)]
+const DEFAULT_DELEGATION_MAX_TTL: u32 = 86_400;
+
+#[derive(Clone)]
 pub(crate) struct DelegationCache {
     entries: Arc<RwLock<HashMap<DnsName, CachedDelegation>>>,
     /// Smoothed round-trip time per authoritative server, raised on every
     /// failed or lame answer (RFC 1034 §5.3.3 step 3, RFC 1035 §7.2).
     server_health: Arc<RwLock<HashMap<SocketAddr, ServerHealth>>>,
+    /// Upper bound on cached delegation lifetime, matching the resolver cache's
+    /// configured `max_ttl` (REC-003, RFC 2181 §8).
+    max_ttl: u32,
+}
+
+impl Default for DelegationCache {
+    fn default() -> Self {
+        Self::with_max_ttl(DEFAULT_DELEGATION_MAX_TTL)
+    }
 }
 
 #[derive(Clone)]
@@ -215,6 +260,27 @@ struct ServerHealth {
 }
 
 impl DelegationCache {
+    pub(crate) fn with_max_ttl(max_ttl: u32) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            server_health: Arc::new(RwLock::new(HashMap::new())),
+            max_ttl,
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.entries.write().clear();
+        self.server_health.write().clear();
+    }
+
+    pub(crate) fn contains_zone(&self, zone: &DnsName) -> bool {
+        let now = tokio::time::Instant::now();
+        self.entries
+            .read()
+            .get(zone)
+            .is_some_and(|delegation| delegation.expires_at > now)
+    }
+
     /// Order servers for one zone: random order first, then a stable sort by
     /// round-trip-time band, so measured fast servers come first, servers
     /// that recently failed come last, and ties stay random.
@@ -340,6 +406,7 @@ impl DelegationCache {
     }
 
     fn insert(&self, zone: DnsName, servers: Vec<SocketAddr>, ttl: u32) {
+        let ttl = ttl.min(self.max_ttl);
         if ttl == 0 || servers.is_empty() {
             return;
         }
@@ -1188,7 +1255,7 @@ async fn query_zone(
     }
 }
 
-/// Resolve the IPv4 addresses of a name server named by a delegation
+/// Resolve the IPv4 and IPv6 addresses of a name server named by a delegation
 /// without in-bailiwick glue (RFC 1034 §5.3.3 step 2). The lookup shares the
 /// request's outbound and time budgets, is bounded in depth and count, and
 /// never starts while the same NS name is already being resolved.
@@ -1204,16 +1271,24 @@ async fn resolve_ns_addresses(
         tracing::debug!(%ns_name, "Glueless NS lookup skipped: loop or depth limit");
         return None;
     }
-    let key = CacheKey::new(ns_name.clone(), RecordType::A, RecordClass::IN);
-    if let Some(entry) = config
-        .answer_cache
-        .as_ref()
-        .and_then(|cache| cache.lookup_internal(&key))
-        .filter(|entry| !entry.negative)
-    {
-        let addresses = ns_addresses(ns_name, &entry.answers);
-        if !addresses.is_empty() {
-            return Some((addresses, entry.remaining_ttl()));
+    if let Some(cache) = config.answer_cache.as_ref() {
+        let mut cached_addresses = Vec::new();
+        let mut cached_ttl = u32::MAX;
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let key = CacheKey::new(ns_name.clone(), qtype, RecordClass::IN);
+            if let Some(entry) = cache.lookup_internal(&key).filter(|entry| !entry.negative) {
+                let addresses = ns_addresses(ns_name, &entry.answers);
+                if !addresses.is_empty() {
+                    cached_addresses.extend(addresses);
+                    cached_ttl = cached_ttl.min(entry.remaining_ttl());
+                }
+            }
+        }
+        cached_addresses.sort_unstable();
+        cached_addresses.dedup();
+        cached_addresses.truncate(MAX_REFERRAL_SERVERS_PER_ZONE);
+        if !cached_addresses.is_empty() {
+            return Some((cached_addresses, cached_ttl));
         }
     }
     if !reserve_attempt(&context.ns_lookup_budget, MAX_NS_LOOKUPS_PER_REQUEST) {
@@ -1238,30 +1313,42 @@ async fn resolve_ns_addresses(
         ns_lookup_budget: Arc::clone(&context.ns_lookup_budget),
         ns_lookup_stack,
     };
-    let response = match iterate_in_context(
-        ns_name,
-        RecordType::A,
-        &lookup_config,
-        tcp_pool,
-        &lookup_context,
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            tracing::debug!(%ns_name, %error, "Glueless NS lookup failed");
-            return None;
+    let mut qtype = RecordType::A;
+    loop {
+        if tokio::time::Instant::now() >= context.deadline {
+            break;
         }
-    };
-    let addresses = ns_addresses(ns_name, &response.answers);
-    let ttl = response
-        .answers
-        .iter()
-        .filter(|record| record.name == *ns_name && record.rtype == RecordType::A)
-        .map(|record| record.ttl)
-        .min()
-        .unwrap_or(0);
-    (!addresses.is_empty()).then_some((addresses, ttl))
+        let response =
+            match iterate_in_context(ns_name, qtype, &lookup_config, tcp_pool, &lookup_context)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::debug!(%ns_name, %qtype, %error, "Glueless NS lookup failed");
+                    break;
+                }
+            };
+        let addresses = ns_addresses(ns_name, &response.answers);
+        if !addresses.is_empty() {
+            let ttl = response
+                .answers
+                .iter()
+                .filter(|record| record.name == *ns_name && record.rtype == qtype)
+                .map(|record| record.ttl)
+                .min()
+                .unwrap_or(0);
+            return Some((addresses, ttl));
+        }
+        // Only fall back from A to AAAA when the NS owner exists without an A
+        // RRset (NOERROR/NODATA, i.e. an IPv6-only nameserver); NXDOMAIN or
+        // error responses mean no AAAA can exist either.
+        if qtype == RecordType::A && response.header.rcode == Rcode::NoError {
+            qtype = RecordType::AAAA;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 fn servfail_response(name: &DnsName, qtype: RecordType) -> Message {
@@ -1307,6 +1394,7 @@ fn ns_addresses(
         .filter(|record| record.name == *ns_name && record.rclass == RecordClass::IN)
         .filter_map(|record| match record.rdata {
             RData::A(ip) => Some(SocketAddr::new(ip.into(), 53)),
+            RData::AAAA(ip) => Some(SocketAddr::new(ip.into(), 53)),
             _ => None,
         })
         .collect();
@@ -1797,6 +1885,19 @@ pub fn follow_cnames(
 }
 
 fn build_query(id: u16, name: &DnsName, rtype: RecordType, dnssec_ok: bool) -> Message {
+    build_query_with_edns(id, name, rtype, Some(dnssec_ok))
+}
+
+fn build_query_without_edns(id: u16, name: &DnsName, rtype: RecordType) -> Message {
+    build_query_with_edns(id, name, rtype, None)
+}
+
+fn build_query_with_edns(
+    id: u16,
+    name: &DnsName,
+    rtype: RecordType,
+    edns_dnssec_ok: Option<bool>,
+) -> Message {
     use crate::protocol::header::Header;
     use crate::protocol::opcode::Opcode;
     use crate::protocol::record::Question;
@@ -1826,7 +1927,7 @@ fn build_query(id: u16, name: &DnsName, rtype: RecordType, dnssec_ok: bool) -> M
         answers: vec![],
         authority: vec![],
         additional: vec![],
-        edns: Some(super::outbound_query_edns(dnssec_ok)),
+        edns: edns_dnssec_ok.map(super::outbound_query_edns),
     }
 }
 
@@ -2172,6 +2273,39 @@ mod tests {
             cache.insert(zone, vec![server], 300);
         }
         assert_eq!(cache.entries.read().len(), MAX_CACHED_DELEGATIONS);
+    }
+
+    /// REC-003 / A-19: delegation cache entries must respect the configured
+    /// `max_ttl` ceiling and never outlive it.
+    #[test]
+    fn delegation_cache_caps_ttl_at_configured_max_ttl() {
+        let zone = DnsName::from_str("capped.example.").unwrap();
+        let server = "127.0.0.1:53004".parse().unwrap();
+
+        let zero_cap = DelegationCache::with_max_ttl(0);
+        zero_cap.insert(zone.clone(), vec![server], 86_400);
+        assert!(
+            !zero_cap.contains_zone(&zone),
+            "max_ttl=0 must not retain delegation entries"
+        );
+
+        let cap_secs = 60u32;
+        let capped = DelegationCache::with_max_ttl(cap_secs);
+        let before = tokio::time::Instant::now();
+        capped.insert(zone.clone(), vec![server], 86_400);
+        let entry = capped
+            .entries
+            .read()
+            .get(&zone)
+            .cloned()
+            .expect("delegation entry inserted");
+        let remaining = entry.expires_at.saturating_duration_since(before);
+        assert!(
+            remaining <= Duration::from_secs(u64::from(cap_secs) + 1),
+            "delegation TTL {remaining:?} exceeded max_ttl={cap_secs}s"
+        );
+        capped.clear();
+        assert!(!capped.contains_zone(&zone));
     }
 
     #[tokio::test]
@@ -3838,6 +3972,7 @@ mod tests {
                         crate::resolver::forwarder::query_forwarder(
                             &name,
                             RecordType::TXT,
+                            RecordClass::IN,
                             server,
                             query_timeout,
                             false,

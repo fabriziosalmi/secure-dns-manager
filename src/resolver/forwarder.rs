@@ -1,6 +1,6 @@
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
-use crate::protocol::record::RecordType;
+use crate::protocol::record::{RecordClass, RecordType};
 use crate::resolver::tcp_pool::TcpUpstreamPool;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -17,9 +17,32 @@ pub async fn forward(
     dnssec_ok: bool,
     checking_disabled: bool,
 ) -> anyhow::Result<Message> {
+    forward_with_class(
+        question_name,
+        question_type,
+        RecordClass::IN,
+        forwarders,
+        timeout,
+        dnssec_ok,
+        checking_disabled,
+    )
+    .await
+}
+
+/// Forward a DNS query with an explicit QCLASS to the configured forwarders.
+pub(crate) async fn forward_with_class(
+    question_name: &DnsName,
+    question_type: RecordType,
+    question_class: RecordClass,
+    forwarders: &[SocketAddr],
+    timeout: Duration,
+    dnssec_ok: bool,
+    checking_disabled: bool,
+) -> anyhow::Result<Message> {
     forward_with_tcp_pool(
         question_name,
         question_type,
+        question_class,
         forwarders,
         timeout,
         dnssec_ok,
@@ -38,9 +61,11 @@ pub async fn forward(
 /// `timeout`. The first NOERROR or NXDOMAIN answer wins. When every forwarder
 /// failed, the first error response received is returned so its RCODE reaches
 /// the caller; with no response at all the last transport error is returned.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_with_tcp_pool(
     question_name: &DnsName,
     question_type: RecordType,
+    question_class: RecordClass,
     forwarders: &[SocketAddr],
     timeout: Duration,
     dnssec_ok: bool,
@@ -71,6 +96,7 @@ pub(crate) async fn forward_with_tcp_pool(
                 let result = query_forwarder(
                     &name,
                     question_type,
+                    question_class,
                     server,
                     remaining,
                     dnssec_ok,
@@ -158,30 +184,12 @@ pub(super) fn response_matches_query(response: &Message, query: &Message) -> boo
         && response.questions == query.questions
 }
 
-/// One forwarded exchange over UDP, retried over TCP when truncated.
-///
-/// RFC 5452 §9.2: each query uses a new UDP socket on an ephemeral port
-/// chosen at random by the operating system and a random 16-bit ID, so both
-/// change on every query and nothing is reused for the life of the process.
-/// The socket is connected to the forwarder, so the kernel delivers only
-/// datagrams from the queried address and port, and a datagram completes
-/// the exchange only when its ID, QR bit, opcode and question match the
-/// query (RFC 5452 §9.1). A response can never be matched on the socket of
-/// another query.
-pub(crate) async fn query_forwarder(
-    question_name: &DnsName,
-    question_type: RecordType,
+async fn exchange_forwarder_query(
+    query: Message,
     server: SocketAddr,
     timeout: Duration,
-    dnssec_ok: bool,
-    checking_disabled: bool,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    use crate::protocol::header::Header;
-    use crate::protocol::opcode::Opcode;
-    use crate::protocol::rcode::Rcode;
-    use crate::protocol::record::{Question, RecordClass};
-
     let socket = UdpSocket::bind(if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -189,36 +197,6 @@ pub(crate) async fn query_forwarder(
     })
     .await?;
     socket.connect(server).await?;
-
-    let id = super::iterator::rand_id();
-
-    let query = Message {
-        header: Header {
-            id,
-            qr: false,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: true,
-            ra: false,
-            ad: false,
-            cd: checking_disabled,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: vec![Question {
-            name: question_name.clone(),
-            qtype: question_type,
-            qclass: RecordClass::IN,
-        }],
-        answers: vec![],
-        authority: vec![],
-        additional: vec![],
-        edns: Some(super::outbound_query_edns(dnssec_ok)),
-    };
 
     let wire = query.encode();
     socket.send(&wire).await?;
@@ -243,6 +221,78 @@ pub(crate) async fn query_forwarder(
     retry_truncated_response(query, response, server, timeout, tcp_pool).await
 }
 
+fn build_forwarder_query(
+    question_name: &DnsName,
+    question_type: RecordType,
+    question_class: RecordClass,
+    checking_disabled: bool,
+    edns_dnssec_ok: Option<bool>,
+) -> Message {
+    use crate::protocol::header::Header;
+    use crate::protocol::opcode::Opcode;
+    use crate::protocol::rcode::Rcode;
+    use crate::protocol::record::Question;
+
+    Message {
+        header: Header {
+            id: super::iterator::rand_id(),
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd: true,
+            ra: false,
+            ad: false,
+            cd: checking_disabled,
+            rcode: Rcode::NoError,
+            qd_count: 1,
+            an_count: 0,
+            ns_count: 0,
+            ar_count: 0,
+        },
+        questions: vec![Question {
+            name: question_name.clone(),
+            qtype: question_type,
+            qclass: question_class,
+        }],
+        answers: vec![],
+        authority: vec![],
+        additional: vec![],
+        edns: edns_dnssec_ok.map(super::outbound_query_edns),
+    }
+}
+
+/// One forwarded exchange over UDP, retried over TCP when truncated.
+///
+/// RFC 5452 §9.2: each query uses a new UDP socket on an ephemeral port
+/// chosen at random by the operating system and a random 16-bit ID, so both
+/// change on every query and nothing is reused for the life of the process.
+/// The socket is connected to the forwarder, so the kernel delivers only
+/// datagrams from the queried address and port, and a datagram completes
+/// the exchange only when its ID, QR bit, opcode and question match the
+/// query (RFC 5452 §9.1). A response can never be matched on the socket of
+/// another query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn query_forwarder(
+    question_name: &DnsName,
+    question_type: RecordType,
+    question_class: RecordClass,
+    server: SocketAddr,
+    timeout: Duration,
+    dnssec_ok: bool,
+    checking_disabled: bool,
+    tcp_pool: &TcpUpstreamPool,
+) -> anyhow::Result<Message> {
+    let query = build_forwarder_query(
+        question_name,
+        question_type,
+        question_class,
+        checking_disabled,
+        Some(dnssec_ok),
+    );
+    exchange_forwarder_query(query, server, timeout, tcp_pool).await
+}
+
 /// Single-shot forward with its own TCP pool.
 #[cfg(test)]
 async fn forward_single(
@@ -256,6 +306,7 @@ async fn forward_single(
     query_forwarder(
         question_name,
         question_type,
+        RecordClass::IN,
         server,
         timeout,
         dnssec_ok,
@@ -300,6 +351,7 @@ mod tests {
             query_forwarder(
                 name,
                 rtype,
+                RecordClass::IN,
                 self.server,
                 timeout,
                 dnssec_ok,

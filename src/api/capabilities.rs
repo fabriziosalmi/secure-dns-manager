@@ -16,6 +16,7 @@ pub(crate) fn payload(
     tcp_addresses: &[std::net::SocketAddr],
     dot_addresses: Option<&[std::net::SocketAddr]>,
     resolver_enabled: bool,
+    dns64_enabled: bool,
     udp_inflight_limit: usize,
     tcp_per_source_limit: usize,
     query_timeout_ms: u64,
@@ -82,6 +83,10 @@ pub(crate) fn payload(
         "api_schema_version": "v1",
         "mode": mode,
         "resolution_mode": resolution_mode,
+        "dns64": {
+            "enabled": resolver_enabled && dns64_enabled,
+            "supported_prefix_lengths": [32, 40, 48, 56, 64, 96],
+        },
         "transports": {
             "udp": {
                 "listener": udp_listener,
@@ -145,6 +150,7 @@ mod tests {
             &tcp,
             Some(&dot),
             true,
+            true,
             4096,
             64,
             0,
@@ -154,6 +160,11 @@ mod tests {
         assert_eq!(value["api_schema_version"], "v1");
         assert_eq!(value["mode"], "both");
         assert_eq!(value["resolution_mode"], "iterative");
+        assert_eq!(value["dns64"]["enabled"], true);
+        assert_eq!(
+            value["dns64"]["supported_prefix_lengths"],
+            serde_json::json!([32, 40, 48, 56, 64, 96])
+        );
         assert_eq!(
             value["transports"]["tcp"]["limits"]["per_source_connections"],
             64
@@ -194,8 +205,24 @@ mod tests {
     #[test]
     fn capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode()
     {
-        let value = payload("authoritative", "none", &[], &[], None, false, 1024, 64, 0);
+        let value = payload(
+            "authoritative",
+            "none",
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            1024,
+            64,
+            0,
+        );
         assert_eq!(value["resolution_mode"], "none");
+        assert_eq!(value["dns64"]["enabled"], false);
+        assert_eq!(
+            value["dns64"]["supported_prefix_lengths"],
+            serde_json::json!([32, 40, 48, 56, 64, 96])
+        );
         assert_eq!(value["transports"]["udp"]["listener"]["state"], "disabled");
         assert_eq!(value["transports"]["tcp"]["listener"]["state"], "disabled");
         assert_eq!(value["transports"]["dot"]["listener"]["state"], "disabled");
@@ -208,7 +235,18 @@ mod tests {
 
     #[test]
     fn resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl() {
-        let value = payload("both", "forwarder", &[], &[], None, false, 1024, 64, 0);
+        let value = payload(
+            "both",
+            "forwarder",
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
         assert_eq!(value["mode"], "both");
         assert_eq!(value["resolution_mode"], "forwarder");
         assert_eq!(
@@ -221,7 +259,18 @@ mod tests {
 
     #[test]
     fn capabilities_report_configured_resource_limits_and_query_timeout_override() {
-        let value = payload("both", "iterative", &[], &[], None, true, 2048, 32, 12_500);
+        let value = payload(
+            "both",
+            "iterative",
+            &[],
+            &[],
+            None,
+            true,
+            false,
+            2048,
+            32,
+            12_500,
+        );
         assert_eq!(
             value["transports"]["udp"]["limits"]["udp_max_inflight"],
             2048
