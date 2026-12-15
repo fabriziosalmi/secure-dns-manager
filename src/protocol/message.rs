@@ -47,6 +47,16 @@ pub enum MessageError {
     #[error("multiple OPT records in message")]
     MultipleOpt,
 
+    /// RFC 6891 §6.1.1: OPT is a pseudo-RR allowed only in the additional
+    /// section (never in answer or authority).
+    #[error("OPT record is only allowed in the additional section")]
+    OptOutsideAdditional,
+
+    /// RFC 6891 §6.1.1: the OPT pseudo-RR MUST have the root domain (`.`) as
+    /// its owner name.
+    #[error("OPT record owner name must be root ('.'), got '{0}'")]
+    OptNonRootOwner(String),
+
     #[error("{section} section contains {count} entries; DNS allows at most 65535")]
     SectionCountOverflow { section: &'static str, count: usize },
 
@@ -91,6 +101,9 @@ impl Message {
         for _ in 0..header.an_count {
             let (rr, consumed) = ResourceRecord::decode(buf, offset)?;
             offset += consumed;
+            if rr.rtype == RecordType::OPT {
+                return Err(MessageError::OptOutsideAdditional);
+            }
             answers.push(rr);
         }
 
@@ -99,6 +112,9 @@ impl Message {
         for _ in 0..header.ns_count {
             let (rr, consumed) = ResourceRecord::decode(buf, offset)?;
             offset += consumed;
+            if rr.rtype == RecordType::OPT {
+                return Err(MessageError::OptOutsideAdditional);
+            }
             authority.push(rr);
         }
 
@@ -111,6 +127,9 @@ impl Message {
             offset += consumed;
 
             if rr.rtype == RecordType::OPT {
+                if !rr.name.is_root() {
+                    return Err(MessageError::OptNonRootOwner(rr.name.to_dotted()));
+                }
                 if edns.is_some() {
                     return Err(MessageError::MultipleOpt);
                 }
@@ -622,10 +641,46 @@ mod tests {
         }
 
         for (index, wire) in cases.iter().enumerate() {
-            assert!(
-                std::panic::catch_unwind(|| Message::decode(wire)).is_ok(),
-                "decoder panicked on deterministic malformed-wire case {index}"
-            );
+            let decoded = std::panic::catch_unwind(|| Message::decode(wire))
+                .unwrap_or_else(|_| panic!("decoder panicked on malformed-wire case {index}"));
+            if let Ok(message) = decoded {
+                let encoded = std::panic::catch_unwind(|| message.try_encode())
+                    .unwrap_or_else(|_| panic!("encoder panicked on case {index}"));
+                if let Ok(encoded) = encoded {
+                    let roundtrip = Message::decode(&encoded).unwrap_or_else(|err| {
+                        panic!("re-encoded wire message failed to decode on case {index}: {err}")
+                    });
+                    assert_eq!(
+                        roundtrip.header, message.header,
+                        "header mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.questions, message.questions,
+                        "questions mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.answers, message.answers,
+                        "answers mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.authority, message.authority,
+                        "authority mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.additional, message.additional,
+                        "additional mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.edns, message.edns,
+                        "edns mismatch on case {index}"
+                    );
+                    assert_eq!(
+                        roundtrip.try_encode().unwrap(),
+                        encoded,
+                        "re-encode must be idempotent on case {index}"
+                    );
+                }
+            }
         }
     }
 
@@ -954,5 +1009,159 @@ mod tests {
         // NAPTR with no room left for its replacement name.
         let wire = response_with_answer_rdata(35, &[0, 1, 0, 1, 0, 0, 0]);
         assert!(Message::decode(&wire).is_err());
+    }
+
+    #[test]
+    fn wire_a16_rejects_opt_outside_additional_and_non_root_opt_owner() {
+        // RFC 6891 §6.1.1: OPT in answer section must be rejected.
+        let mut in_answer = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        in_answer.extend_from_slice(&name_wire("example.com"));
+        in_answer.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+        EdnsOpt::default().encode_rr(&mut in_answer);
+        assert!(
+            matches!(
+                Message::decode(&in_answer),
+                Err(MessageError::OptOutsideAdditional)
+            ),
+            "OPT in answer section must be rejected"
+        );
+
+        // RFC 6891 §6.1.1: OPT in authority section must be rejected.
+        let mut in_authority = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 1, 0, 0];
+        in_authority.extend_from_slice(&name_wire("example.com"));
+        in_authority.extend_from_slice(&[0, 1, 0, 1]);
+        EdnsOpt::default().encode_rr(&mut in_authority);
+        assert!(
+            matches!(
+                Message::decode(&in_authority),
+                Err(MessageError::OptOutsideAdditional)
+            ),
+            "OPT in authority section must be rejected"
+        );
+
+        // RFC 6891 §6.1.1: OPT in additional section with non-root owner must be rejected.
+        let mut non_root = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 1];
+        non_root.extend_from_slice(&name_wire("example.com"));
+        non_root.extend_from_slice(&[0, 1, 0, 1]);
+        non_root.extend_from_slice(&name_wire("opt.example.com"));
+        non_root.extend_from_slice(&u16::from(RecordType::OPT).to_be_bytes());
+        non_root.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size
+        non_root.extend_from_slice(&0u32.to_be_bytes()); // ext-rcode/version/flags
+        non_root.extend_from_slice(&0u16.to_be_bytes()); // rdlength
+        assert!(
+            matches!(
+                Message::decode(&non_root),
+                Err(MessageError::OptNonRootOwner(ref owner)) if owner == "opt.example.com."
+            ),
+            "OPT with non-root owner must be rejected"
+        );
+    }
+
+    #[test]
+    fn wire_a8_upstream_rr_failing_zone_admission_does_not_fail_whole_message() {
+        // Build an upstream response with a valid A answer and an additional
+        // HTTPS RR whose SvcParam dohpath fails strict RFC 9461 zone admission
+        // (missing `{dns}` variable), plus a CAA RR with a non-alphanumeric
+        // tag and an X25 RR with non-digit bytes.
+        let bad_https_rdata: Vec<u8> = vec![
+            0x00, 0x01, // priority = 1
+            0x00, // target = "."
+            0x00, 0x07, // key = 7 (dohpath)
+            0x00, 0x0a, // length = 10
+            b'/', b'd', b'n', b's', b'-', b'q', b'u', b'e', b'r', b'y',
+        ];
+        // Break-test: strict zone-admission decoder MUST still reject this RR.
+        assert!(
+            RData::decode(
+                RecordType::HTTPS,
+                &bad_https_rdata,
+                0,
+                bad_https_rdata.len()
+            )
+            .is_err()
+        );
+
+        let bad_caa_rdata = b"\x00\x06issue-ca.example".to_vec();
+        assert!(RData::decode(RecordType::CAA, &bad_caa_rdata, 0, bad_caa_rdata.len()).is_err());
+
+        let bad_x25_rdata = b"\x0412a4".to_vec();
+        assert!(RData::decode(RecordType::X25, &bad_x25_rdata, 0, bad_x25_rdata.len()).is_err());
+
+        // Construct wire response: 1 question, 1 valid A answer, 3 additional RRs + OPT.
+        let mut wire = vec![0x55, 0x66, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 4];
+        wire.extend_from_slice(&name_wire("example.com"));
+        wire.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+        // Answer: example.com. IN A 192.0.2.9
+        wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9]);
+        // Additional 1: HTTPS failing RFC 9461 zone admission
+        wire.extend_from_slice(&[0xc0, 0x0c]);
+        wire.extend_from_slice(&u16::from(RecordType::HTTPS).to_be_bytes());
+        wire.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        wire.extend_from_slice(&(bad_https_rdata.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&bad_https_rdata);
+        // Additional 2: CAA with hyphenated tag
+        wire.extend_from_slice(&[0xc0, 0x0c]);
+        wire.extend_from_slice(&u16::from(RecordType::CAA).to_be_bytes());
+        wire.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        wire.extend_from_slice(&(bad_caa_rdata.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&bad_caa_rdata);
+        // Additional 3: X25 with non-digit character
+        wire.extend_from_slice(&[0xc0, 0x0c]);
+        wire.extend_from_slice(&u16::from(RecordType::X25).to_be_bytes());
+        wire.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        wire.extend_from_slice(&(bad_x25_rdata.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&bad_x25_rdata);
+        // Additional 4: valid OPT
+        EdnsOpt::default().encode_rr(&mut wire);
+
+        let decoded = Message::decode(&wire)
+            .expect("forwarded response must decode despite zone-admission-invalid additional RRs");
+        assert_eq!(decoded.answers.len(), 1);
+        assert_eq!(
+            decoded.answers[0].rdata,
+            RData::A(std::net::Ipv4Addr::new(192, 0, 2, 9))
+        );
+        assert_eq!(decoded.additional.len(), 3);
+        assert_eq!(
+            decoded.additional[0].rdata,
+            RData::Raw {
+                type_code: u16::from(RecordType::HTTPS),
+                data: bad_https_rdata.clone(),
+            }
+        );
+        assert_eq!(
+            decoded.additional[1].rdata,
+            RData::Raw {
+                type_code: u16::from(RecordType::CAA),
+                data: bad_caa_rdata.clone(),
+            }
+        );
+        assert_eq!(
+            decoded.additional[2].rdata,
+            RData::Raw {
+                type_code: u16::from(RecordType::X25),
+                data: bad_x25_rdata.clone(),
+            }
+        );
+        // Round-trip re-encode preserves exact octets.
+        let reencoded = decoded.try_encode().expect("round-trip encode");
+        let reparsed = Message::decode(&reencoded).expect("round-trip decode");
+        assert_eq!(reparsed.answers, decoded.answers);
+        assert_eq!(reparsed.additional, decoded.additional);
+
+        // RFC 3597 §5: IN-only type A carried in CH class with 2-byte RDATA stays opaque.
+        let mut ch_wire = vec![0x77, 0x88, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        ch_wire.extend_from_slice(&name_wire("chaos.example"));
+        ch_wire.extend_from_slice(&[0, 1, 0, 3]); // QTYPE=A, QCLASS=CH
+        ch_wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 3, 0, 0, 0, 60, 0, 2, 0xde, 0xad]);
+        let ch_decoded =
+            Message::decode(&ch_wire).expect("CH-class A with 2-byte RDATA must decode as opaque");
+        assert_eq!(
+            ch_decoded.answers[0].rdata,
+            RData::Raw {
+                type_code: 1,
+                data: vec![0xde, 0xad],
+            }
+        );
     }
 }

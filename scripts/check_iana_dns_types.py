@@ -414,6 +414,9 @@ def main() -> int:
         f"code categories {category_counts}; lifecycles {lifecycle_counts}; "
         f"SHA-256 {document['source_sha256']})"
     )
+    print(
+        "PASS RR-001 pinned IANA DNS RRTYPE snapshot matches manifest SHA-256 and all product surfaces"
+    )
     return 0
 
 

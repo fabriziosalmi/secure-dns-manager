@@ -974,4 +974,68 @@ mod tests {
             .unwrap();
         upstream.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn forwarder_accepts_upstream_rr_failing_zone_admission_and_rejects_misplaced_opt() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = udp.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            let (len, peer) = udp.recv_from(&mut packet).await.unwrap();
+            let query = Message::decode(&packet[..len]).unwrap();
+
+            // 1. WIRE-A-16: send an invalid response carrying OPT in the answer
+            //    section first; forwarder must discard it and keep waiting.
+            let mut bad_opt_wire = Vec::new();
+            bad_opt_wire.extend_from_slice(&query.header.id.to_be_bytes());
+            bad_opt_wire.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            query.questions[0].name.encode(&mut bad_opt_wire);
+            bad_opt_wire.extend_from_slice(&[0, 1, 0, 1]);
+            crate::protocol::edns::EdnsOpt::default().encode_rr(&mut bad_opt_wire);
+            udp.send_to(&bad_opt_wire, peer).await.unwrap();
+
+            // 2. WIRE-A-8: send a valid response carrying a valid A answer plus
+            //    an HTTPS additional RR whose dohpath lacks `{dns}` (fails
+            //    authoritative zone admission, valid on the wire).
+            let bad_https_rdata: &[u8] = &[
+                0x00, 0x01, 0x00, 0x00, 0x07, 0x00, 0x0a, b'/', b'd', b'n', b's', b'-', b'q', b'u',
+                b'e', b'r', b'y',
+            ];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&query.header.id.to_be_bytes());
+            wire.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 1]);
+            query.questions[0].name.encode(&mut wire);
+            wire.extend_from_slice(&[0, 1, 0, 1]);
+            wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42]);
+            wire.extend_from_slice(&[0xc0, 0x0c]);
+            wire.extend_from_slice(&u16::from(RecordType::HTTPS).to_be_bytes());
+            wire.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+            wire.extend_from_slice(&(bad_https_rdata.len() as u16).to_be_bytes());
+            wire.extend_from_slice(bad_https_rdata);
+            udp.send_to(&wire, peer).await.unwrap();
+        });
+
+        let name = DnsName::from_str("wire-a8.example.test").unwrap();
+        let response = forward_single(
+            &name,
+            RecordType::A,
+            server,
+            Duration::from_secs(2),
+            false,
+            false,
+        )
+        .await
+        .expect("forwarder must skip misplaced OPT and accept opaque non-zone-admissible RR");
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::A(std::net::Ipv4Addr::new(192, 0, 2, 42))
+        );
+        assert_eq!(response.additional.len(), 1);
+        assert!(matches!(
+            response.additional[0].rdata,
+            RData::Raw { type_code: 65, .. }
+        ));
+        upstream.await.unwrap();
+    }
 }

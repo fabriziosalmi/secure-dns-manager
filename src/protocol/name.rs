@@ -394,7 +394,6 @@ impl DnsName {
     }
 
     /// Check if this name is the root.
-    #[cfg(test)]
     pub fn is_root(&self) -> bool {
         self.labels.is_empty()
     }
@@ -462,7 +461,12 @@ fn parse_escape(input: &[u8], offset: usize) -> Result<(u8, usize), NameError> {
     if offset + 1 >= input.len() {
         return Err(NameError::InvalidEscape);
     }
-    if offset + 3 < input.len() && input[offset + 1..offset + 4].iter().all(u8::is_ascii_digit) {
+    if input[offset + 1].is_ascii_digit() {
+        if offset + 3 >= input.len()
+            || !input[offset + 1..offset + 4].iter().all(u8::is_ascii_digit)
+        {
+            return Err(NameError::InvalidEscape);
+        }
         let value = (input[offset + 1] - b'0') as u16 * 100
             + (input[offset + 2] - b'0') as u16 * 10
             + (input[offset + 3] - b'0') as u16;
@@ -914,5 +918,27 @@ mod tests {
         }
         let per_decode = started.elapsed() / rounds;
         println!("WIRE-A-3 64 KiB loop frame: {per_decode:?} per decode");
+    }
+
+    #[test]
+    fn wire_a13_rejects_short_or_out_of_range_decimal_escapes_in_names() {
+        for invalid in [
+            r"\1.example.com.",
+            r"\12.example.com.",
+            r"\1a.example.com.",
+            r"\12x.example.com.",
+            r"foo\9.example.com.",
+            r"\256.example.com.",
+            r"\999.example.com.",
+            r"trailing\",
+        ] {
+            assert!(
+                matches!(DnsName::from_str(invalid), Err(NameError::InvalidEscape)),
+                "expected InvalidEscape for {invalid:?}"
+            );
+        }
+        // Valid 3-digit decimal escapes and non-digit escapes remain accepted.
+        let valid = DnsName::from_str(r"\065\.b\\c.example.com.").unwrap();
+        assert_eq!(valid.wire_labels()[0], b"A.b\\c");
     }
 }

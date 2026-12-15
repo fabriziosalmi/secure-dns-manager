@@ -1,5 +1,5 @@
 use super::name::{CompressionMap, DnsName};
-use super::rdata::RData;
+use super::rdata::{RData, RDataError};
 
 /// DNS record types (RFC 1035 + extensions)
 // Variant names are the RFC mnemonics (AAAA, CNAME, SOA, ...), not Rust acronyms.
@@ -285,7 +285,7 @@ impl ResourceRecord {
             return Err(RecordError::TooShort);
         }
 
-        let rdata = RData::decode(rtype, buf, rdata_start, rdlength)?;
+        let rdata = decode_wire_rdata(rtype, rclass, buf, rdata_start, rdlength)?;
 
         Ok((
             Self {
@@ -328,6 +328,60 @@ impl ResourceRecord {
         let rdlen = (buf.len() - rdata_start) as u16;
         buf[len_pos..len_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
         Ok(())
+    }
+}
+
+/// Decode RDATA from a received DNS wire message (WIRE-A-8).
+///
+/// Structural framing errors (`TooShort`, `TrailingData`, invalid/looping
+/// `DnsName`) remain fatal message errors. Semantic zone-admission checks on
+/// uncompressed types (`X25`, `ISDN`, `CAA`, `SVCB`, `HTTPS`) and IN-only
+/// types carried in a non-IN class fall back to opaque `RData::Raw` so a
+/// single non-zone-admissible upstream RR does not discard an entire
+/// forwarded response (RFC 3597 §5).
+fn decode_wire_rdata(
+    rtype: RecordType,
+    rclass: RecordClass,
+    buf: &[u8],
+    rdata_start: usize,
+    rdlength: usize,
+) -> Result<RData, RecordError> {
+    let rdata_end = rdata_start + rdlength;
+    match RData::decode(rtype, buf, rdata_start, rdlength) {
+        Ok(rdata) => Ok(rdata),
+        Err(RDataError::Invalid(_))
+            if matches!(
+                rtype,
+                RecordType::X25
+                    | RecordType::ISDN
+                    | RecordType::CAA
+                    | RecordType::SVCB
+                    | RecordType::HTTPS
+            ) =>
+        {
+            Ok(RData::Raw {
+                type_code: u16::from(rtype),
+                data: buf[rdata_start..rdata_end].to_vec(),
+            })
+        }
+        Err(_)
+            if rclass != RecordClass::IN
+                && matches!(
+                    rtype,
+                    RecordType::A
+                        | RecordType::AAAA
+                        | RecordType::SRV
+                        | RecordType::SVCB
+                        | RecordType::HTTPS
+                        | RecordType::CAA
+                ) =>
+        {
+            Ok(RData::Raw {
+                type_code: u16::from(rtype),
+                data: buf[rdata_start..rdata_end].to_vec(),
+            })
+        }
+        Err(err) => Err(RecordError::RData(err)),
     }
 }
 

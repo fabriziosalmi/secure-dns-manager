@@ -125,7 +125,7 @@ pub(super) fn validate_record(
     };
     if rtype == RecordType::Unknown(17) && !input.rdata.trim_start().starts_with("\\#") {
         for target in input.rdata.split_whitespace() {
-            if !target.ends_with('.') {
+            if !has_unescaped_trailing_dot(target) {
                 return Err(ApiError::bad_request_field(
                     ErrorCode::FqdnRequired,
                     "rdata",
@@ -134,7 +134,7 @@ pub(super) fn validate_record(
             }
         }
     }
-    if target.is_some_and(|target| !target.ends_with('.')) {
+    if target.is_some_and(|target| !has_unescaped_trailing_dot(target)) {
         return Err(ApiError::bad_request_field(
             ErrorCode::FqdnRequired,
             "rdata",
@@ -181,6 +181,18 @@ pub(super) fn canonical_rdata_wire(rtype: &str, rdata: &str) -> Result<Vec<u8>, 
         .try_encode_canonical(&mut wire)
         .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
     Ok(wire)
+}
+
+fn has_unescaped_trailing_dot(name: &str) -> bool {
+    if !name.ends_with('.') {
+        return false;
+    }
+    let backslashes = name[..name.len() - 1]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    backslashes.is_multiple_of(2)
 }
 
 pub(super) fn canonical_dns_name(value: &str, allow_root: bool) -> Result<String, ApiError> {
@@ -1209,5 +1221,311 @@ mod tests {
         assert!(plan_soa_serial(8, Some(8), true).is_err());
         assert!(plan_soa_serial(8, Some(7), false).is_err());
         assert!(plan_soa_serial(8, Some(0x8000_0008), false).is_err());
+    }
+
+    #[test]
+    fn rr002_api_preserves_caa_tag_case_and_accepts_rfc3597_class1() {
+        let stored = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "CAA".into(),
+                rclass: "CLASS1".into(),
+                ttl: 300,
+                rdata: "0 ISSUE \"ca.example\"".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .expect("CLASS1 normalizes to IN and uppercase CAA tag is preserved");
+        assert_eq!(stored.rclass, "IN");
+        let parsed = parse_rdata_str(RecordType::CAA, &stored.rdata).unwrap();
+        let crate::protocol::rdata::RData::CAA(caa) = parsed else {
+            panic!("expected CAA");
+        };
+        assert_eq!(caa.tag, "ISSUE");
+
+        // Generic \# CAA with uppercase tag also preserves tag case through format_rdata.
+        let mut wire = Vec::new();
+        crate::protocol::rdata::RData::CAA(crate::protocol::rdata::CaaData {
+            flags: 0,
+            tag: "ISSUEWILD".into(),
+            value: b"ca.example".to_vec(),
+        })
+        .encode(&mut wire);
+        let stored_generic = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "TYPE257".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: generic(&wire),
+                active: true,
+            },
+            "example.com.",
+        )
+        .unwrap();
+        assert!(
+            stored_generic.rdata.contains("ISSUEWILD"),
+            "generic CAA must preserve tag case: {}",
+            stored_generic.rdata
+        );
+        // Non-IN RFC 3597 class is still rejected on B0 IN-only zones.
+        assert!(
+            validate_record(
+                CreateRecord {
+                    name: "www.example.com.".into(),
+                    rtype: "A".into(),
+                    rclass: "CLASS3".into(),
+                    ttl: 300,
+                    rdata: "192.0.2.1".into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rr012_api_validates_all_rfc9460_appendix_d_vectors_and_rejects_d3_failures() {
+        fn decode_hex(s: &str) -> Vec<u8> {
+            let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            (0..clean.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        let valid_vectors: &[(&str, &str, &str)] = &[
+            (
+                "HTTPS",
+                "0 foo.example.com.",
+                "0000 03666f6f076578616d706c6503636f6d00",
+            ),
+            ("SVCB", "1 .", "0001 00"),
+            (
+                "SVCB",
+                "16 foo.example.com. port=53",
+                "0010 03666f6f076578616d706c6503636f6d00 0003 0002 0035",
+            ),
+            (
+                "SVCB",
+                "1 foo.example.com. key667=hello",
+                "0001 03666f6f076578616d706c6503636f6d00 029b 0005 68656c6c6f",
+            ),
+            (
+                "SVCB",
+                r#"1 foo.example.com. key667="hello\210qoo""#,
+                "0001 03666f6f076578616d706c6503636f6d00 029b 0009 68656c6c6fd2716f6f",
+            ),
+            (
+                "SVCB",
+                r#"1 foo.example.com. ipv6hint="2001:db8::1,2001:db8::53:1""#,
+                "0001 03666f6f076578616d706c6503636f6d00 0006 0020 20010db8000000000000000000000001 20010db8000000000000000000530001",
+            ),
+            (
+                "SVCB",
+                r#"1 example.com. ipv6hint="2001:db8:122:344::192.0.2.33""#,
+                "0001 076578616d706c6503636f6d00 0006 0010 20010db8012203440000 0000c0000221",
+            ),
+            (
+                "SVCB",
+                "16 foo.example.org. alpn=h2,h3-19 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1",
+                "0010 03666f6f076578616d706c65036f726700 0000 0004 0001 0004 0001 0009 02 6832 05 68332d3139 0004 0004 c0000201",
+            ),
+            (
+                "SVCB",
+                r#"16 foo.example.org. alpn="f\\\\oo\\,bar,h2""#,
+                "0010 03666f6f076578616d706c65036f726700 0001 000c 08 665c6f6f2c626172 02 6832",
+            ),
+            (
+                "SVCB",
+                r"16 foo.example.org. alpn=f\\\092oo\092,bar,h2",
+                "0010 03666f6f076578616d706c65036f726700 0001 000c 08 665c6f6f2c626172 02 6832",
+            ),
+        ];
+
+        for &(rtype_str, presentation, expected_hex) in valid_vectors {
+            let expected_wire = decode_hex(expected_hex);
+            let stored = validate_record(
+                CreateRecord {
+                    name: "svc.example.com.".into(),
+                    rtype: rtype_str.into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: presentation.into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|e| {
+                panic!("RFC 9460 valid vector rejected ({rtype_str} {presentation}): {e:?}")
+            });
+            let rtype = parse_rtype(&stored.rtype).unwrap();
+            let parsed = parse_rdata_str(rtype, &stored.rdata).unwrap();
+            let mut actual_wire = Vec::new();
+            parsed.encode(&mut actual_wire);
+            assert_eq!(
+                actual_wire, expected_wire,
+                "wire mismatch for {presentation}"
+            );
+
+            // Generic \# form through the API also round-trips to the exact wire octets.
+            let stored_generic = validate_record(
+                CreateRecord {
+                    name: "svc.example.com.".into(),
+                    rtype: rtype_str.into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: generic(&expected_wire),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|e| panic!("RFC 9460 generic vector rejected ({rtype_str}): {e:?}"));
+            let reparsed = parse_rdata_str(rtype, &stored_generic.rdata).unwrap();
+            let mut reparsed_wire = Vec::new();
+            reparsed.encode(&mut reparsed_wire);
+            assert_eq!(reparsed_wire, expected_wire);
+        }
+
+        // RFC 9460 Appendix D.3 failure vectors must all be rejected by the API.
+        for invalid in [
+            "1 foo.example.com. key123=abc key123=def",
+            "1 foo.example.com. mandatory",
+            "1 foo.example.com. alpn",
+            "1 foo.example.com. port",
+            "1 foo.example.com. ipv4hint",
+            "1 foo.example.com. ipv6hint",
+            "1 foo.example.com. no-default-alpn=abc",
+            "1 foo.example.com. mandatory=key123",
+            "1 foo.example.com. mandatory=mandatory",
+            "1 foo.example.com. mandatory=key123,key123 key123=abc",
+        ] {
+            assert!(
+                validate_record(
+                    CreateRecord {
+                        name: "svc.example.com.".into(),
+                        rtype: "SVCB".into(),
+                        rclass: "IN".into(),
+                        ttl: 300,
+                        rdata: invalid.into(),
+                        active: true,
+                    },
+                    "example.com.",
+                )
+                .is_err(),
+                "RFC 9460 D.3 invalid vector must be rejected: {invalid}"
+            );
+        }
+        // API requires FQDN for SVCB/HTTPS target names even when valid in root zone files.
+        assert!(
+            validate_record(
+                CreateRecord {
+                    name: "svc.example.com.".into(),
+                    rtype: "SVCB".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "1 svc.example.com".into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rr006_spf_v1_uses_txt_and_legacy_type99_is_opaque_only() {
+        // RFC 7208 §3.1: SPF v1 is provisioned as TXT.
+        let spf_txt = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "TXT".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\"v=spf1 mx -all\"".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .expect("SPF v1 via TXT must be accepted");
+        assert_eq!(spf_txt.rtype, "TXT");
+
+        // Legacy SPF mnemonic is NOT offered as a normal structured workflow.
+        assert!(
+            validate_record(
+                CreateRecord {
+                    name: "example.com.".into(),
+                    rtype: "SPF".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "\"v=spf1 mx -all\"".into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .is_err()
+        );
+
+        // Legacy RRTYPE 99 may only be stored via explicit RFC 3597 opaque syntax.
+        // 12 bytes: length octet 0x0b + "v=spf1 -all" (11 bytes).
+        let legacy_opaque = validate_record(
+            CreateRecord {
+                name: "example.com.".into(),
+                rtype: "TYPE99".into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "\\# 12 0b763d73706631202d616c6c".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .expect("explicit RFC 3597 opaque TYPE99 must be allowed as legacy opaque data");
+        assert_eq!(legacy_opaque.rtype, "TYPE99");
+        assert!(legacy_opaque.rdata.starts_with("\\#"));
+    }
+
+    #[test]
+    fn rr009_api_validates_ttl_bounds_and_canonical_duplicate_semantics() {
+        // Negative TTL is rejected with field "ttl"; RFC 2181 max (i32::MAX) is accepted.
+        let neg_err = validate_record(
+            CreateRecord {
+                name: "www.example.com.".into(),
+                rtype: "A".into(),
+                rclass: "IN".into(),
+                ttl: -1,
+                rdata: "192.0.2.1".into(),
+                active: true,
+            },
+            "example.com.",
+        )
+        .unwrap_err();
+        assert!(format!("{neg_err:?}").contains("field: Some(\"ttl\")"));
+
+        assert!(
+            validate_record(
+                CreateRecord {
+                    name: "www.example.com.".into(),
+                    rtype: "A".into(),
+                    rclass: "IN".into(),
+                    ttl: i32::MAX,
+                    rdata: "192.0.2.1".into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .is_ok()
+        );
+
+        // Canonical wire equality catches case/formatting variants as duplicates.
+        assert_eq!(
+            canonical_rdata_wire("MX", "10 Mail.Example.COM.").unwrap(),
+            canonical_rdata_wire("MX", "10 mail.example.com.").unwrap()
+        );
+        assert_eq!(
+            canonical_rdata_wire("AAAA", "2001:0db8:0000:0000:0000:0000:0000:0001").unwrap(),
+            canonical_rdata_wire("AAAA", "2001:db8::1").unwrap()
+        );
     }
 }

@@ -3233,9 +3233,24 @@ async fn every_error_category_carries_a_stable_code_field_and_request_id() {
         .await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
     let etag = first.etag.unwrap();
+    let v6 = api
+        .send(
+            Method::POST,
+            &records,
+            Some(&add(format!("v6.{zone}"), "AAAA", 300, "2001:0db8::1")),
+            &[("If-Match", &etag)],
+        )
+        .await;
+    assert_eq!(v6.status, StatusCode::CREATED, "{}", v6.text);
+    let etag = v6.etag.unwrap();
     for (record, code, field) in [
         (
             add(format!("www.{zone}"), "A", 300, "192.0.2.1"),
+            "record_exists",
+            None,
+        ),
+        (
+            add(format!("v6.{zone}"), "AAAA", 300, "2001:db8::1"),
             "record_exists",
             None,
         ),

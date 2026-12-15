@@ -486,19 +486,37 @@ mod inner {
             "URI" => Ok(RecordType::Unknown(256)),
             "SVCB" => Ok(RecordType::SVCB),
             "HTTPS" => Ok(RecordType::HTTPS),
-            value if value.starts_with("TYPE") => value[4..]
-                .parse::<u16>()
-                .map(RecordType::from)
-                .map_err(|_| anyhow::anyhow!("Invalid record type: {}", s)),
+            value if value.starts_with("TYPE") => {
+                let digits = &value[4..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    anyhow::bail!("Invalid record type: {}", s);
+                }
+                digits
+                    .parse::<u16>()
+                    .map(RecordType::from)
+                    .map_err(|_| anyhow::anyhow!("Invalid record type: {}", s))
+            }
             _ => anyhow::bail!("Unknown record type: {}", s),
         }
     }
 
     pub fn parse_rclass(s: &str) -> anyhow::Result<RecordClass> {
-        match s.to_uppercase().as_str() {
+        let upper = s.to_ascii_uppercase();
+        match upper.as_str() {
             "IN" => Ok(RecordClass::IN),
             "CH" => Ok(RecordClass::CH),
             "HS" => Ok(RecordClass::HS),
+            "ANY" => Ok(RecordClass::ANY),
+            value if value.starts_with("CLASS") => {
+                let digits = &value[5..];
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    anyhow::bail!("Unknown record class: {}", s);
+                }
+                digits
+                    .parse::<u16>()
+                    .map(RecordClass::from)
+                    .map_err(|_| anyhow::anyhow!("Unknown record class: {}", s))
+            }
             _ => anyhow::bail!("Unknown record class: {}", s),
         }
     }
@@ -729,7 +747,7 @@ mod inner {
             else {
                 panic!("expected CAA RDATA");
             };
-            assert_eq!(caa.tag, "issue");
+            assert_eq!(caa.tag, "ISSUE");
             let RData::CAA(escaped) =
                 parse_rdata_str(RecordType::CAA, "0 issue \"ca.example authority\\032team\"")
                     .expect("CAA escaped value")

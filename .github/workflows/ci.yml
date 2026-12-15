@@ -49,6 +49,8 @@ jobs:
         run: cargo test --all-features --locked
       - name: Requirement ledger matches SPECS.md and names existing tests
         run: python3 scripts/requirements_gate.py check
+      - name: IANA DNS RRTYPE inventory parity check (RR-001)
+        run: python3 scripts/check_iana_dns_types.py
       - name: Architecture boundary check
         run: python3 scripts/check_architecture_boundaries.py
       - name: OpenAPI contract anti-drift checks
@@ -57,7 +59,7 @@ jobs:
             python3 "$check"
           done
       - name: Release and gate script tests
-        run: python3 -m unittest tests/release/test_requirements_gate.py tests/release/test_check_release_evidence.py
+        run: python3 -m unittest tests/release/test_requirements_gate.py tests/release/test_check_release_evidence.py tests/release/test_check_iana_dns_types.py
       - name: MCP adapter tests
         run: python3 -m unittest discover -s mcp -p 'test_rdns_mcp*.py'
       - name: Reproducible benchmark harness tests

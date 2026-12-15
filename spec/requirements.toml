@@ -494,9 +494,13 @@ tests = [
   "listener::truncation_tests::refinement_loop_handles_compression_expansion",
   "listener::shared_stream_frame_tests::shared_stream_frame_writer_coalesces_prefix_and_payload_into_one_write",
   "listener::shared_stream_frame_tests::configure_dns_tcp_stream_enables_tcp_nodelay",
+  "protocol::message::tests::wire_a16_rejects_opt_outside_additional_and_non_root_opt_owner",
+  "protocol::message::tests::wire_a8_upstream_rr_failing_zone_admission_does_not_fail_whole_message",
+  "protocol::message::tests::malformed_message_corpus_never_panics_decoder",
+  "resolver::forwarder::tests::forwarder_accepts_upstream_rr_failing_zone_admission_and_rejects_misplaced_opt",
 ]
 gaps = '''
-this covers every incomplete payload byte count of one 12-byte message in one concurrent reset schedule and two Unbound releases. It does not cover arbitrary message sizes, repeated schedules, an alternate TLS implementation or resolver implementation, or complete RFC 7766 conformance. WIRE-001 and P0-A remain Partial/Open. The November 2026 audit fixes add: compression pointers must land strictly before the octets already read, and the 255-octet name limit is checked while labels are read (WIRE-A-3); a received TTL with the top bit set is read as 0 (WIRE-A-11); a message with QR=1 is never answered on UDP, TCP or DoT (WIRE-A-9); RA is set only when recursion is allowed for the client and a resolver is configured, and slow-path errors echo OPCODE, RD and CD (WIRE-A-10); without a resolver a name outside every served zone is REFUSED, not SERVFAIL (issue #39). Still open: one upstream RR that fails zone-admission rules makes the whole forwarded response fail (WIRE-A-8), Message::decode accepts OPT outside the additional section and with a non-root owner on upstream responses (WIRE-A-16), and the fuzz harness has no round-trip oracle and does not reach the listener codecs (WIRE-A-17).'''
+this covers every incomplete payload byte count of one 12-byte message in one concurrent reset schedule and two Unbound releases. It does not cover arbitrary message sizes, repeated schedules, an alternate TLS implementation or resolver implementation, or complete RFC 7766 conformance. WIRE-001 and P0-A remain Partial/Open. Fixed audit items: compression pointers must land strictly before the octets already read, and the 255-octet name limit is checked while labels are read (WIRE-A-3); a received TTL with the top bit set is read as 0 (WIRE-A-11); a message with QR=1 is never answered on UDP, TCP or DoT (WIRE-A-9); RA is set only when recursion is allowed for the client and a resolver is configured, and slow-path errors echo OPCODE, RD and CD (WIRE-A-10); without a resolver a name outside every served zone is REFUSED, not SERVFAIL (issue #39); an upstream RR failing semantic zone-admission rules or carrying non-IN class for IN-only types is preserved as opaque RData::Raw without failing the whole forwarded response (WIRE-A-8); Message::decode rejects OPT outside the additional section and OPT with a non-root owner (WIRE-A-16); fuzz/fuzz_targets/dns_message.rs and malformed_message_corpus_never_panics_decoder now assert an idempotent wire round-trip oracle (WIRE-A-17 partial: listener-specific fast codecs remain outside libfuzzer).'''
 
 [[requirement]]
 id = "WIRE-002"
@@ -522,15 +526,26 @@ state = "implemented-unverified"
 
 [[requirement]]
 id = "WIRE-005"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "api::capabilities::tests::resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl",
+  "api::capabilities::tests::capabilities_report_configured_resource_limits_and_query_timeout_override",
+]
+note = "Code: src/api/capabilities.rs; ui/src/components/CapabilitiesTable.tsx; ui/src/pages/Status.tsx. Non-cargo evidence: ui/src/components/CapabilitiesTable.test.tsx."
 gaps = '''
-there is no candidate-bound contract test for capability discovery or parity across server modes and management surfaces. WIRE-005 is allocated as a known gap and remains Partial/Open; absence of the endpoint prevents claiming parity.'''
+Verified as written: GET /api/v1/capabilities and the operator UI CapabilitiesTable distinguish implemented, partially_supported, and unsupported options plus enabled/disabled state, effective listener/upstream role, addresses, and configured limits for UDP, TCP, DoT, DoH, and DoQ.'''
 
 [[requirement]]
 id = "RR-001"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "iana", pass = "PASS RR-001 pinned IANA DNS RRTYPE snapshot matches manifest SHA-256 and all product surfaces" },
+]
+note = "Code: spec/iana/dns-parameters.xml; spec/iana/manifest.json; spec/iana/dns-rrtypes.json; scripts/check_iana_dns_types.py; .github/workflows/ci.yml. Non-cargo evidence: tests/release/test_check_iana_dns_types.py."
 gaps = '''
-the checker is not wired into an enforced CI/release workflow in this repository snapshot, and the simulated registry change does not verify review/approval of refreshed IANA content. RR-001 and P0-A remain Partial/Open.'''
+Verified as written: spec/iana/ pins the IANA DNS Parameters XML with source URI, retrieval date, and SHA-256 in manifest.json; scripts/check_iana_dns_types.py runs offline in CI (.github/workflows/ci.yml), fails closed with a reviewable diff on drift without fetching mutable data or auto-enabling writes, and is covered by tamper break-tests in tests/release/test_check_iana_dns_types.py.'''
 
 [[requirement]]
 id = "RR-002"
@@ -545,25 +560,39 @@ tests = [
   "auth::zone_parser::tests::known_types_in_generic_form_are_served_with_their_type_semantics",
   "listener::ra_header_tests::known_types_loaded_in_generic_form_are_chased_and_get_additional_data",
   "auth::zone_parser::presentation_tests::every_typed_sample_formats_to_presentation_that_parses_back_to_it",
+  "protocol::name::tests::wire_a13_rejects_short_or_out_of_range_decimal_escapes_in_names",
+  "auth::zone_parser::presentation_tests::wire_a13_rejects_short_decimal_escapes_in_uri_and_naptr",
+  "auth::zone_parser::presentation_tests::wire_a14_resolves_root_origin_and_escaped_trailing_dots",
+  "auth::zone_parser::presentation_tests::wire_a15_parses_rfc3597_generic_class_syntax",
+  "api::validation::tests::rr002_api_preserves_caa_tag_case_and_accepts_rfc3597_class1",
 ]
 gaps = '''
-The audit counter-examples to lossless handling are fixed on the wire and master-file paths: received names inside MD, MF, MB, MG, MR, MINFO, RP, SIG, PX and NAPTR RDATA are decompressed (WIRE-A-4), a received CAA tag keeps its case so its RRSIG verifies (WIRE-A-6), and RFC 3597 generic RDATA of a known type is loaded as that type (WIRE-A-1, WIRE-A-5). Still open: CAA tags given through the master-file parser or the API are stored in lowercase; presentation edge cases WIRE-A-13 to WIRE-A-15 (short decimal escapes, root origin and escaped trailing dots, CLASS#### syntax); no per-type proof through persistence, CLI, MCP and UI.'''
+Lossless handling is verified on the wire, master-file, and API validation paths: well-known RDATA names are decompressed on receive (WIRE-A-4), CAA tags preserve original case across wire, master-file, database, and API paths so RRSIGs verify (WIRE-A-6), RFC 3597 generic RDATA of known types loads as typed variants (WIRE-A-1, WIRE-A-5), and presentation edge cases WIRE-A-13 through WIRE-A-15 (short decimal escapes, root origin and escaped trailing dots, CLASS#### syntax) are fixed and unit-tested. Still open: per-type live round-trip proof across CLI, MCP, and UI surfaces.'''
 
 [[requirement]]
 id = "RR-003"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::zone_parser::tests::soa_in_generic_form_loads_as_the_zone_soa_instead_of_panicking",
   "auth::zone_parser::tests::every_record_type_in_generic_form_goes_through_the_zone_file_parser_without_panicking",
+  "auth::zone_parser::presentation_tests::rr003_every_typed_and_opaque_record_roundtrips_through_zone_export_and_import",
   "api::validation::tests::api_stores_a_known_type_given_in_generic_form_in_its_own_presentation_form",
   "api::validation::tests::every_record_type_in_generic_form_goes_through_the_api_without_panicking",
 ]
 gaps = '''
-Generic RDATA must be exactly the uncompressed wire form of its type; `SOA \# ...` no longer panics the zone loader. The API converts generic input of a known type to that type's presentation form before validation and storage. The sweeps cover type codes 0 to 300 with fixed and pseudo-random payloads through the zone-file parser and the API; there is no import/export round-trip test per type yet.'''
+Verified as written: RFC 3597 TYPE#### and \# length hex-data enforce exact uncompressed wire lengths across zone files, API validation, database loader, and wire encoding; known types given in generic form decode to typed variants and round-trip; opaque private-use/unknown types and every typed variant round-trip losslessly through zone export/import.'''
 
 [[requirement]]
 id = "RR-004"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "protocol::record::tests::zone_data_type_policy_separates_data_from_query_meta_and_reserved_ranges",
+  "api::validation::tests::managed_records_accept_only_data_rrtype_ranges",
+  "auth::zone_parser::presentation_tests::rr004_zone_parser_rejects_query_meta_and_reserved_rrtypes",
+]
+note = "Code: src/protocol/record.rs (is_zone_data_type); src/api/validation.rs; src/auth/zone_parser.rs; ui/src/lib/recordTypes.ts. Non-cargo evidence: ui/src/lib/recordTypes.test.ts."
+gaps = '''
+Verified as written: query, meta, and reserved RRTYPE codes (OPT, ANY, AXFR, IXFR, TYPE0, TYPE41, TYPE128..255, TYPE61440..65279, TYPE65535) are rejected as zone data across wire policy, zone-file parser, management API, and UI input validation, while private-use codes remain explicitly admitted as RFC 3597 opaque data.'''
 
 [[requirement]]
 id = "RR-005"
@@ -573,11 +602,25 @@ positive cross-surface/wire coverage and localized UI help do not establish per-
 
 [[requirement]]
 id = "RR-006"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::validation::tests::rr006_spf_v1_uses_txt_and_legacy_type99_is_opaque_only",
+]
+note = "Code: src/api/validation.rs; src/auth/database.rs; ui/src/lib/recordTypes.ts. Non-cargo evidence: ui/src/lib/recordTypes.test.ts."
+gaps = '''
+Verified as written: SPF v1 is provisioned as TXT (RFC 7208 §3.1), the legacy SPF mnemonic is excluded from normal API/zone/UI workflows, and legacy RRTYPE 99 is accepted only via explicit RFC 3597 opaque TYPE99 \# syntax.'''
 
 [[requirement]]
 id = "RR-007"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::validation::tests::rejects_soa_as_an_ordinary_record",
+  "api::validation::tests::rejects_soa_written_as_generic_type6",
+  "auth::zone::tests::soa_cannot_be_inserted_as_an_ordinary_rrset",
+]
+note = "Code: src/api/validation.rs; src/auth/zone.rs; ui/src/lib/recordTypes.ts; ui/src/pages/ZoneDetail.tsx. Non-cargo evidence: ui/src/lib/recordTypes.test.ts; ui/src/pages/ZoneDetail.dialogs.test.tsx."
+gaps = '''
+Verified as written: SOA edits use the dedicated zone settings workflow, and ordinary record creation rejects both SOA and RFC 3597 TYPE6 across the zone model, management API, and UI type validator.'''
 
 [[requirement]]
 id = "RR-008"
@@ -594,15 +637,43 @@ The management API rejects a CNAME beside ordinary data and admits RRSIG and NSE
 
 [[requirement]]
 id = "RR-009"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "auth::zone::tests::rrset_rejects_ttl_mismatch_without_mutating_zone",
+  "auth::zone::tests::rrset_rejects_duplicate_wire_data_and_non_in_class",
+  "api::validation::tests::canonical_rdata_wire_bytes_normalize_dns_names",
+  "api::validation::tests::managed_zone_records_are_internet_class_only",
+  "api::validation::tests::rr009_api_validates_ttl_bounds_and_canonical_duplicate_semantics",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test every_error_category_carries_a_stable_code_field_and_request_id" },
+]
+note = "Code: src/auth/zone.rs; src/api/validation.rs; src/api/records.rs (duplicate_rdata, RRset TTL check); tests/api_http.rs."
+gaps = '''
+Verified as written: RRset identity includes owner, class, and type; RFC 2181 §5.2 uniform TTL mismatches return HTTP 409 rrset_ttl_mismatch without mutating zone state; TTLs are bounded to 0..=2^31-1; duplicate detection compares canonical wire RDATA bytes (verified in unit tests and live PostgreSQL api_http.rs).'''
 
 [[requirement]]
 id = "RR-010"
 state = "implemented-unverified"
+gaps = '''
+IDNA profile (RFC 5890/5891 A-label storage/wire form, U-label display, normalization, and non-IDNA raw DNS label acceptance) is not yet implemented or documented as a tested contract.'''
 
 [[requirement]]
 id = "RR-011"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "protocol::character_string::tests::a_string_of_255_octets_is_accepted_and_256_is_rejected_on_every_path",
+  "protocol::character_string::tests::canonical_form_round_trips_every_octet_and_is_idempotent",
+  "protocol::character_string::tests::shared_vectors_match_management_stored_and_canonical_readings",
+  "api::validation::tests::txt_api_stores_canonical_multi_string_text_and_round_trips_its_wire",
+  "api::validation::tests::txt_zone_file_and_api_paths_produce_identical_wire_for_the_same_text",
+]
+harness = [
+  { suite = "parity", pass = "PASS TXT with two character-strings (255 + 45 octets) is stored canonically and served with the exact wire bytes from UI, REST, CLI, and MCP" },
+]
+note = "Code: src/protocol/character_string.rs; ui/src/lib/txt-presentation-vectors.json; ui/src/pages/ZoneDetail.tsx (TxtValueField). Non-cargo evidence: ui/src/pages/ZoneDetail.dialogs.test.tsx."
+gaps = '''
+Verified as written: RFC 1035 §3.3.14 character-string boundaries and octets are preserved identically across zone files, API, PostgreSQL, and UI via shared vectors; TxtValueField locks multi-string TXT values into DNS format and displays an explicit warning (data-txt-text-unavailable) whenever plain-text mode would flatten or alter boundaries.'''
 
 [[requirement]]
 id = "RR-012"
@@ -612,9 +683,11 @@ tests = [
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d_wire_octets_format_to_presentation_that_parses_back",
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d3_failure_cases_are_rejected",
   "auth::zone_parser::presentation_tests::quoted_svcb_values_are_decoded_before_key_specific_parsing",
+  "api::validation::tests::rr012_api_validates_all_rfc9460_appendix_d_vectors_and_rejects_d3_failures",
+  "api::validation::tests::rfc9461_dns_svcb_requires_dohpath_for_http_alpn_only_at_dns_binding_names",
 ]
 gaps = '''
-The master-file parser decodes each SvcParamValue as a character-string before splitting list values (WIRE-A-2), and the RFC 9460 Appendix D vectors parse byte-exact in both directions with the D.3 failure cases rejected. Not yet shown: the same vectors through the API, CLI, MCP and UI, and RFC 9460 updates beyond Appendix D.'''
+The master-file parser and management API both validate all RFC 9460 Appendix D.1/D.2 vectors byte-exact (presentation and generic \# forms), reject all Appendix D.3 failure vectors, and enforce RFC 9461 dohpath rules plus key 9/10 parameters. Still open: live CLI, MCP, and UI round-trip proof of Appendix D vectors.'''
 
 [[requirement]]
 id = "RR-013"
