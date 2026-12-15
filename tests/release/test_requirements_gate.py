@@ -250,6 +250,21 @@ class RepositoryLedgerTests(unittest.TestCase):
         entries = load_ledger(ROOT / "spec/requirements.toml")["requirement"]
         self.assertIn(f"| **All** | **{len(entries)}** |", status_markdown(entries))
 
+    def test_evidence_index_maps_every_requirement_and_catches_missing(self):
+        from requirements_gate import build_evidence_index
+
+        index, errors = build_evidence_index(
+            ROOT / "SPECS.md",
+            ROOT / "spec/requirements.toml",
+            commit="0" * 40,
+            dirty=False,
+        )
+        self.assertEqual([], errors)
+        self.assertEqual(index["total_requirements"], 141)
+        self.assertEqual(index["missing_requirements"], [])
+        self.assertEqual(index["orphan_requirements"], [])
+        self.assertTrue(all("rfcs" in row and "source_section" in row for row in index["requirements"]))
+
 
 if __name__ == "__main__":
     unittest.main()

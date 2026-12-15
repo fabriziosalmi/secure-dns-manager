@@ -611,11 +611,21 @@ mod inner {
                 let ip: Ipv6Addr = rdata.trim().parse()?;
                 Ok(RData::AAAA(ip))
             }
-            RecordType::NS => Ok(RData::NS(DnsName::from_str(rdata.trim())?)),
-            RecordType::CNAME => Ok(RData::CNAME(DnsName::from_str(rdata.trim())?)),
-            RecordType::PTR => Ok(RData::PTR(DnsName::from_str(rdata.trim())?)),
+            RecordType::NS | RecordType::CNAME | RecordType::PTR => {
+                let parts: Vec<&str> = rdata.split_whitespace().collect();
+                if parts.len() != 1 {
+                    anyhow::bail!("Invalid {:?} rdata: {}", rtype, rdata);
+                }
+                let target = DnsName::from_str(parts[0])?;
+                Ok(match rtype {
+                    RecordType::NS => RData::NS(target),
+                    RecordType::CNAME => RData::CNAME(target),
+                    RecordType::PTR => RData::PTR(target),
+                    _ => unreachable!(),
+                })
+            }
             RecordType::MX => {
-                let parts: Vec<&str> = rdata.trim().splitn(2, ' ').collect();
+                let parts: Vec<&str> = rdata.split_whitespace().collect();
                 if parts.len() != 2 {
                     anyhow::bail!("Invalid MX rdata: {}", rdata);
                 }

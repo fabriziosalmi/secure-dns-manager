@@ -1,6 +1,41 @@
 use crate::protocol::name::DnsName;
 use crate::protocol::rdata::RData;
+use serde::Deserialize;
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Explicit RPZ rule-matching precedence (`POL-002`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpzPrecedence {
+    /// Exact QName rules beat wildcard rules across zones; ties are broken by
+    /// first configured zone order (default).
+    #[default]
+    ExactFirst,
+    /// First configured policy zone order takes priority over exact vs wildcard
+    /// matching (e.g. an earlier allowlist wildcard overrides a later exact block).
+    FirstZone,
+}
+
+/// Optional per-zone policy action override (`POL-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpzActionOverride {
+    NxDomain,
+    NoData,
+    Passthru,
+    Drop,
+}
+
+impl From<RpzActionOverride> for PolicyAction {
+    fn from(value: RpzActionOverride) -> Self {
+        match value {
+            RpzActionOverride::NxDomain => PolicyAction::NxDomain,
+            RpzActionOverride::NoData => PolicyAction::NoData,
+            RpzActionOverride::Passthru => PolicyAction::Passthru,
+            RpzActionOverride::Drop => PolicyAction::Drop,
+        }
+    }
+}
 
 /// RPZ policy action to apply when a rule matches.
 #[derive(Debug, Clone, PartialEq, Eq)]

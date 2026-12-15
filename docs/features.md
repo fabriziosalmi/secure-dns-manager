@@ -55,12 +55,17 @@ All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 
 
 ## RPZ Filtering
 
-Block or redirect domains via Response Policy Zones (QNAME triggers). RPZ policy files are loaded locally and can be reloaded manually; remote or periodic transfer is not implemented.
+Block, drop, pass through, or redirect domains via Response Policy Zones (QNAME exact and wildcard triggers). Startup fails closed by default (`fail_closed = true`) so malformed or missing policy files abort startup instead of running unprotected; reloads validate every file before swapping live state. Matching precedence (`precedence = "exact_first"` default or `"first_zone"`) and optional per-zone action overrides (`action_override = "nxdomain" | "nodata" | "passthru" | "drop"`) are explicitly configurable.
 
 ```toml
+[rpz]
+fail_closed = true
+precedence = "exact_first"
+
 [[rpz.zones]]
 name = "rpz.local"
 file = "/etc/rdns/rpz/blocklist.rpz"
+# Optional: action_override = "drop"
 ```
 
 ## Sharded Cache with Serve-Stale
@@ -98,3 +103,17 @@ group = "rdns"
 - Bounded-cardinality Prometheus `/metrics` (`GET` and `HEAD` only; `405` on other methods).
 - Opt-in redacted query logging (`query_log = false` by default, IPv4 `/24` and IPv6 `/48` client redaction, owner-only `0600` log file, bounded retention).
 - Local Unix-socket control CLI (`rdns-control stats`, `flush-cache`, `flush-name`).
+
+## Architecture Domain Boundaries
+
+Module dependency boundaries are enforced in CI by `scripts/check_architecture_boundaries.py` (`ARCH-005`):
+
+| Domain | Paths | Forbidden dependencies |
+|---|---|---|
+| Protocol primitives | `src/protocol/` | `api`, `auth`, `resolver`, `listener`, `rpz`, `cache`, `control`, `metrics`, `ui`, `mcp`, `sqlx`, `postgres` |
+| DNSSEC | `src/dnssec/` | `api`, `auth`, `listener`, `control`, `metrics`, `ui`, `mcp`, `sqlx`, `postgres` |
+| Cache & RPZ | `src/cache/`, `src/rpz/` | `api`, `auth`, `listener`, `control`, `ui`, `mcp`, `sqlx`, `postgres` |
+| Recursive resolver | `src/resolver/` | `api`, `control`, `ui`, `mcp`, `sqlx`, `postgres` |
+| Query listeners | `src/listener/` | `auth::database`, `sqlx`, `postgres` (query path answers strictly from memory) |
+| Authoritative core | `src/auth/{zone,zone_parser,zone_tree,engine,catalog}.rs` | `api`, `resolver`, `listener`, `control`, `ui`, `mcp`, `sqlx`, `postgres` (persistence isolated to `src/auth/database.rs`) |
+| Management clients | `src/bin/rdns_admin.rs`, `mcp/rdns_mcp.py`, `ui/src/` | Direct PostgreSQL drivers or `postgres://` connections (REST API only) |

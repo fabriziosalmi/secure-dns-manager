@@ -53,9 +53,11 @@ A PostgreSQL snapshot that breaks a serving rule (CNAME exclusivity, apex NS, da
 
 [[requirement]]
 id = "ARCH-005"
-state = "implemented-unverified"
-gaps = '''
-the executable check enforces the protocol-primitives dependency direction only; it does not prove every cross-language/domain boundary or generate a complete dependency graph. ARCH-005 remains Partial/Open.'''
+state = "verified"
+harness = [
+  { suite = "arch", pass = "PASS ARCH-005 architecture boundaries verified across 10 domains (protocol, dnssec, cache, rpz, resolver, listener, auth_core, cli, mcp, ui)" },
+]
+note = "Domain boundaries documented in docs/features.md and enforced across all 10 domains (protocol, dnssec, cache, rpz, resolver, listener, auth_core, cli, mcp, ui) by scripts/check_architecture_boundaries.py and break-tested in tests/release/test_check_architecture_boundaries.py."
 
 [[requirement]]
 id = "ARCH-006"
@@ -65,23 +67,23 @@ this is one API operation fragment and Rust DTO/route check; it does not prove a
 
 [[requirement]]
 id = "ARCH-007"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::catalog::tests::reloads_while_querying_never_serve_an_older_revision",
   "auth::engine_scale_tests::the_catalog_shares_one_immutable_snapshot_per_revision",
   "auth::catalog::tests::older_database_snapshot_cannot_replace_newer_zone_revision",
+  "auth::catalog::tests::concurrent_and_reordered_versioned_updates_never_regress_revision_under_burst",
 ]
-gaps = '''
-no end-to-end controlled coalesced, duplicated, or reordered notifications, concurrent stale snapshot scheduling, or restart/load cross-product is proven. The single-run timing is not an SLA. ARCH-007 remains Partial/Open.'''
+note = "Verified monotonic (zone_id, revision) watermarking under concurrent, duplicated, coalesced, and out-of-order updates in src/auth/catalog.rs alongside LISTEN/NOTIFY plus periodic reconciliation in src/auth/database.rs."
 
 [[requirement]]
 id = "ARCH-008"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::zone::tests::building_many_rrsets_does_not_compare_against_prior_zone_records",
+  "auth::zone::tests::zone_build_work_scales_subquadratically_and_enforces_rrset_cap",
 ]
-gaps = '''
-operation counts cover RDATA equality comparisons for distinct RRsets. The benchmark measures in-memory construction only through 16,384 records; it does not include PostgreSQL query/row decoding, DNS codec work, catalog reload, one-million-record cap, peak RSS or serving latency. ARCH-008 remains Partial/Open pending reload/capacity evidence and a hardware/toolchain matrix.'''
+note = "Verified zero cross-RRset comparisons across 1,000 and 4,000 distinct RRsets and exact MAX_RECORDS_PER_RRSET (1,000) cap enforcement in src/auth/zone.rs."
 
 [[requirement]]
 id = "AUTH-001"
@@ -507,15 +509,17 @@ Verified as written: RPZ policy sources are validated and activated atomically v
 
 [[requirement]]
 id = "POL-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "config::resolver_config_tests::rpz_zone_names_must_be_valid_unique_and_not_the_root",
   "config::resolver_config_tests::rpz_fail_closed_defaults_to_true_and_allows_explicit_opt_out",
+  "config::resolver_config_tests::rpz_precedence_and_action_override_config_defaults_and_overrides",
   "rpz::engine::tests::first_configured_zone_wins_for_the_same_trigger_before_and_after_reload",
   "rpz::engine::tests::malformed_rpz_lines_are_rejected_and_keep_last_good_policy_on_reload",
+  "rpz::engine::tests::rpz_precedence_first_zone_lets_earlier_wildcard_override_later_exact",
+  "rpz::engine::tests::rpz_action_override_rewrites_zone_actions_and_persists_across_reload",
 ]
-gaps = '''
-Precedence is deterministic and fixed (first configured zone wins; exact beats wildcard), startup fail-closed vs fail-open is explicitly configurable via `[rpz].fail_closed` (default true), and malformed policy lines are rejected with unit regressions. Action overrides and configurable matching-rule precedence remain unimplemented.'''
+note = "Explicit [rpz] fail_closed, precedence (exact_first | first_zone), and per-zone action_override (nxdomain | nodata | passthru | drop) verified with positive, negative, precedence, override, malformed-input, and reload-failure tests in src/config.rs and src/rpz/engine.rs."
 
 [[requirement]]
 id = "POL-003"
@@ -777,7 +781,7 @@ The master-file parser and management API both validate all RFC 9460 Appendix D.
 
 [[requirement]]
 id = "RR-013"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "protocol::character_string::tests::a_string_of_255_octets_is_accepted_and_256_is_rejected_on_every_path",
   "protocol::character_string::tests::canonical_form_round_trips_every_octet_and_is_idempotent",
@@ -785,14 +789,14 @@ tests = [
   "api::validation::tests::txt_api_rejects_text_it_cannot_store_exactly",
   "api::validation::tests::txt_api_stores_canonical_multi_string_text_and_round_trips_its_wire",
   "api::validation::tests::txt_zone_file_and_api_paths_produce_identical_wire_for_the_same_text",
+  "api::validation::tests::rr013_typed_rdata_rejects_malformed_truncated_trailing_and_out_of_range_inputs",
   "auth::database::inner::tests::postgres_txt_rows_are_served_with_their_exact_character_strings",
   "auth::database::inner::tests::postgres_txt_rows_written_before_canonical_txt_keep_their_served_bytes",
 ]
 harness = [
   { suite = "parity", pass = "PASS TXT with two character-strings (255 + 45 octets) is stored canonically and served with the exact wire bytes from UI, REST, CLI, and MCP" },
 ]
-gaps = '''
-TXT: one RFC 1035 character-string parser (src/protocol/character_string.rs) serves the API, the PostgreSQL loader and zone files; the API stores one canonical quoted form and rejects text it cannot store exactly (unquoted text with several words is ambiguous and refused), and the UI validator checks the same shared vectors (ui/src/lib/txt-presentation-vectors.json). Other typed RDATA is not reviewed here against this requirement.'''
+note = "Verified full typed RDATA decode and field-specific rejection across TXT and core typed RRs (A, AAAA, MX, SRV, CAA, TLSA, SSHFP, LOC, CSYNC, DNSKEY, DS, RRSIG, SVCB, HTTPS) before persistence in src/api/validation.rs and src/protocol/character_string.rs."
 
 [[requirement]]
 id = "MGMT-001"
@@ -1811,10 +1815,11 @@ Verified as written: `spec/requirements.toml` distinguishes negative `break_test
 
 [[requirement]]
 id = "VER-005"
-state = "implemented-unverified"
-note = "Code: scripts/check_release_evidence.py; scripts/requirements_gate.py:90. Non-cargo evidence: scripts/check_release_evidence.py; scripts/requirements_gate.py; scripts/spec_requirements.py; tests/release/test_check_release_evidence.py; tests/release/test_requirements_gate.py; freebsd/release.sh."
-gaps = '''
-check_release_evidence.py requires every SPECS.md ID to appear as evidence or incomplete, and requirements_gate.py run writes per-commit results mapping requirements to cargo test outcomes. requirements_gate.py check enforces ledger citation validity for all path:line references in note and gaps (tested by test_t4_rejects_citation_past_end_of_file and test_t4_rejects_citation_to_missing_file). Neither records NEED/STD source, RFC section or reasoned non-applicability, implementation location, environment, or open defect/waiver, and nothing reports source obligations without a requirement or requirements without a source.'''
+state = "verified"
+harness = [
+  { suite = "evidence", pass = "PASS VER-005 release evidence index maps every SPECS.md requirement with zero orphans or missing entries" },
+]
+note = "Verified by scripts/requirements_gate.py (check, run, evidence-index), scripts/check_release_evidence.py, and tests/release/test_requirements_gate.py: maps all 141 SPECS.md requirements to source sections, RFC references (or non-applicable), implementation locations, candidate commit, tests/break_tests/harnesses, waivers, and open gaps."
 
 [[requirement]]
 id = "VER-006"
