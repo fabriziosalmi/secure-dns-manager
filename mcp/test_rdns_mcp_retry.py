@@ -24,7 +24,7 @@ WRITES = [
     ("dns_create_record", {"zone": "retry.example.", "if_match": ETAG, "name": "www.retry.example.", "rtype": "TXT", "rdata": '"x"'}),
     ("dns_update_record", {"zone": "retry.example.", "id": 7, "if_match": ETAG, "ttl": 600}),
     ("dns_delete_record", {"zone": "retry.example.", "id": 7, "confirm_id": 7, "if_match": ETAG}),
-    ("dns_start_import", {"document": IMPORT_DOCUMENT, "mode": "replace", "plan_hash": "sha256:reviewed", "if_match": ETAG}),
+    ("dns_start_import", {"document": IMPORT_DOCUMENT, "mode": "replace", "plan_hash": "sha256:reviewed", "preview_id": "prev_reviewed1234567890abcdef12345678", "if_match": ETAG}),
 ]
 
 

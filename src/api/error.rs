@@ -158,6 +158,12 @@ error_codes! {
     PreconditionFailed => "precondition_failed",
     /// 412: X-Import-Plan does not match the plan the server computes now.
     ImportPlanStale => "import_plan_stale",
+    /// 412: X-Import-Preview-Id does not match an issued preview for this plan, zone, mode, and revision.
+    ImportPreviewInvalid => "import_preview_invalid",
+    /// 412: X-Import-Preview-Id has expired; validate the document again.
+    ImportPreviewExpired => "import_preview_expired",
+    /// 412: X-Import-Preview-Id has already been consumed; validate the document again.
+    ImportPreviewReused => "import_preview_reused",
     /// 412: the zone changed while a record listing was paged.
     ListingChanged => "listing_changed",
     /// 413: an import document has too many records.

@@ -5,6 +5,12 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Json,
+    Human,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "rdns-admin",
@@ -18,6 +24,12 @@ struct Cli {
     /// Seconds to wait for each API request before failing
     #[arg(long, global = true, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
     timeout: u64,
+    /// Output format: json (default, script-stable) or human (aligned tables/key-value)
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Json)]
+    format: OutputFormat,
+    /// Safe retries on transient network errors or HTTP 503/429 for read-only GET requests (0-5)
+    #[arg(long, global = true, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=5))]
+    retries: u32,
     #[command(subcommand)]
     command: Command,
 }
@@ -174,13 +186,16 @@ enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportModeArg::Create)]
         mode: ImportModeArg,
     },
-    /// Apply a previously reviewed plan hash
+    /// Apply a previously reviewed plan hash and single-use preview identifier
     Apply {
         file: PathBuf,
         #[arg(long, value_enum)]
         mode: ImportModeArg,
         #[arg(long)]
         plan_hash: String,
+        /// Server-issued single-use preview_id returned by zones import validate
+        #[arg(long)]
+        preview_id: String,
         /// Required for --mode replace; use base_etag from the preview
         #[arg(long)]
         if_match: Option<String>,
@@ -406,11 +421,307 @@ struct RecordUpdate {
     active: Option<bool>,
 }
 
+/// Stable CLI exit codes (CLI-001).
+const EXIT_GENERAL: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_AUTH: i32 = 3;
+const EXIT_CONFLICT: i32 = 4;
+const EXIT_NOT_FOUND: i32 = 5;
+const EXIT_NETWORK: i32 = 6;
+
+#[derive(Debug)]
+struct CliError {
+    exit_code: i32,
+    message: String,
+}
+
+impl CliError {
+    fn usage(message: impl Into<String>) -> anyhow::Error {
+        Self {
+            exit_code: EXIT_USAGE,
+            message: message.into(),
+        }
+        .into()
+    }
+
+    fn network(message: impl Into<String>) -> anyhow::Error {
+        Self {
+            exit_code: EXIT_NETWORK,
+            message: message.into(),
+        }
+        .into()
+    }
+
+    fn http(status: StatusCode, message: impl Into<String>) -> anyhow::Error {
+        Self {
+            exit_code: exit_code_for_status(status),
+            message: message.into(),
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn exit_code_for_status(status: StatusCode) -> i32 {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => EXIT_AUTH,
+        StatusCode::NOT_FOUND => EXIT_NOT_FOUND,
+        StatusCode::CONFLICT
+        | StatusCode::PRECONDITION_FAILED
+        | StatusCode::PRECONDITION_REQUIRED => EXIT_CONFLICT,
+        StatusCode::TOO_MANY_REQUESTS
+        | StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT => EXIT_NETWORK,
+        _ => EXIT_GENERAL,
+    }
+}
+
+fn exit_code_for_error(error: &anyhow::Error) -> i32 {
+    if let Some(cli_error) = error.downcast_ref::<CliError>() {
+        return cli_error.exit_code;
+    }
+    if let Some(list_error) = error.downcast_ref::<ListError>() {
+        return exit_code_for_status(list_error.status);
+    }
+    if error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|err| err.is_timeout() || err.is_connect() || err.is_request())
+    {
+        return EXIT_NETWORK;
+    }
+    EXIT_GENERAL
+}
+
+fn parse_retry_after_delay(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(std::time::Duration::from_secs(secs.min(5)))
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Safe retry helper (CLI-001): retries ONLY read-only GET/HEAD requests on
+/// transient transport errors or 429/502/503/504 responses. Mutating methods
+/// (POST/PUT/PATCH/DELETE) are NEVER retried automatically.
+async fn send_with_safe_retries(
+    method: &Method,
+    retries: u32,
+    mut build: impl FnMut() -> reqwest::RequestBuilder,
+) -> anyhow::Result<reqwest::Response> {
+    let max_attempts = if matches!(*method, Method::GET | Method::HEAD) {
+        retries.saturating_add(1)
+    } else {
+        1
+    };
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match build().send().await {
+            Ok(response) => {
+                if attempt < max_attempts && is_retryable_status(response.status()) {
+                    let delay = parse_retry_after_delay(response.headers()).unwrap_or_else(|| {
+                        std::time::Duration::from_millis(100 * (1u64 << (attempt - 1).min(4)))
+                    });
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Ok(response);
+            }
+            Err(error) => {
+                if attempt < max_attempts && (error.is_timeout() || error.is_connect()) {
+                    let delay =
+                        std::time::Duration::from_millis(100 * (1u64 << (attempt - 1).min(4)));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                if error.is_timeout() || error.is_connect() {
+                    return Err(CliError::network(error.to_string()));
+                }
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+fn scalar_cell(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "-".to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        if i + 1 == headers.len() {
+            out.push_str(h);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{h:<width$}", width = widths[i]);
+        }
+    }
+    out.push('\n');
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            if i + 1 == row.len() {
+                out.push_str(cell);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{cell:<width$}", width = widths[i]);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn format_human_value(value: &Value) -> String {
+    if let Some(items) = value.get("items").and_then(Value::as_array) {
+        if items.is_empty() {
+            return "No items.\n".to_string();
+        }
+        let first = &items[0];
+        let mut out = if first.get("soa_serial").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    vec![
+                        scalar_cell(item.get("name")),
+                        scalar_cell(item.get("active")),
+                        scalar_cell(item.get("soa_serial")),
+                        scalar_cell(item.get("revision")),
+                    ]
+                })
+                .collect();
+            format_table(&["NAME", "ACTIVE", "SERIAL", "REVISION"], &rows)
+        } else if first.get("rtype").is_some() && first.get("rdata").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    vec![
+                        scalar_cell(item.get("id")),
+                        scalar_cell(item.get("name")),
+                        scalar_cell(item.get("rtype")),
+                        scalar_cell(item.get("ttl")),
+                        scalar_cell(item.get("active")),
+                        scalar_cell(item.get("rdata")),
+                    ]
+                })
+                .collect();
+            format_table(&["ID", "NAME", "TYPE", "TTL", "ACTIVE", "RDATA"], &rows)
+        } else if first.get("action").is_some() && first.get("actor").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    vec![
+                        scalar_cell(item.get("id")),
+                        scalar_cell(item.get("occurred_at")),
+                        scalar_cell(item.get("actor")),
+                        scalar_cell(item.get("action")),
+                        scalar_cell(item.get("resource_name")),
+                        scalar_cell(item.get("outcome")),
+                    ]
+                })
+                .collect();
+            format_table(
+                &["ID", "TIME", "ACTOR", "ACTION", "RESOURCE", "OUTCOME"],
+                &rows,
+            )
+        } else {
+            let mut buf = String::new();
+            for item in items {
+                buf.push_str(&format!("{item}\n"));
+            }
+            buf
+        };
+        if let Some(Value::String(cursor)) = value.get("next_cursor") {
+            out.push_str(&format!("next_cursor: {cursor}\n"));
+        }
+        return out;
+    }
+
+    if let Some(map) = value.as_object() {
+        let mut out = String::new();
+        for (k, v) in map {
+            match v {
+                Value::Object(inner) => {
+                    out.push_str(&format!("{k}:\n"));
+                    for (ik, iv) in inner {
+                        out.push_str(&format!("  {ik}: {}\n", scalar_cell(Some(iv))));
+                    }
+                }
+                Value::Array(arr) => {
+                    out.push_str(&format!("{k}: ({} items)\n", arr.len()));
+                }
+                _ => {
+                    out.push_str(&format!("{k}: {}\n", scalar_cell(Some(v))));
+                }
+            }
+        }
+        return out;
+    }
+
+    format!("{}\n", scalar_cell(Some(value)))
+}
+
+fn write_output(format: OutputFormat, value: &Value) -> anyhow::Result<()> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    match format {
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(&mut lock, value)?;
+            writeln!(lock)?;
+        }
+        OutputFormat::Human => {
+            write!(lock, "{}", format_human_value(value))?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
+        let code = exit_code_for_error(&error);
         eprintln!("rdns-admin: {error}");
-        std::process::exit(1);
+        std::process::exit(code);
     }
 }
 
@@ -465,11 +776,13 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let base = cli.url.trim_end_matches('/').to_string();
     let timeout = std::time::Duration::from_secs(cli.timeout);
+    let output_format = cli.format;
+    let retries = cli.retries;
     let token = std::env::var("RDNS_API_TOKEN")
         .ok()
         .filter(|value| !value.is_empty());
     if token.is_none() {
-        anyhow::bail!("set RDNS_API_TOKEN in the environment");
+        return Err(CliError::usage("set RDNS_API_TOKEN in the environment"));
     }
     let command = cli.command;
     if let Command::Zones {
@@ -481,6 +794,7 @@ async fn run() -> anyhow::Result<()> {
             token.as_deref().expect("token checked"),
             command,
             timeout,
+            output_format,
         )
         .await;
     }
@@ -530,16 +844,13 @@ async fn run() -> anyhow::Result<()> {
         let url = format!("{base}{path}");
         let token = token.as_deref().expect("token checked");
         let value = if all {
-            list_all(&client, &url, token, &params).await?
+            list_all(&client, &url, token, &params, retries).await?
         } else {
             let mut params = params;
             params.extend(cursor.map(|value| ("cursor", value.to_string())));
-            get_page(&client, &url, token, &params).await?
+            get_page(&client, &url, token, &params, retries).await?
         };
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        serde_json::to_writer_pretty(&mut lock, &value)?;
-        writeln!(lock)?;
+        write_output(output_format, &value)?;
         return Ok(());
     }
     let client = http_client(&base, timeout)?;
@@ -765,19 +1076,26 @@ async fn run() -> anyhow::Result<()> {
     let if_match = if let Some(etag) = explicit_if_match {
         Some(etag)
     } else if let Some(zone_path) = precondition_zone_path(&method, &path) {
-        let mut request = client.get(format!("{base}{zone_path}"));
-        if let Some(token) = token.as_deref() {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await?;
+        let url = format!("{base}{zone_path}");
+        let response = send_with_safe_retries(&Method::GET, retries, || {
+            let mut req = client.get(&url);
+            if let Some(tok) = token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+            req
+        })
+        .await?;
         if !response.status().is_success() {
             let status = response.status();
             let request_id = header_request_id(&response);
             let bytes = response.bytes().await?;
-            anyhow::bail!(
-                "could not read current zone revision: API returned HTTP {status}: {}",
-                api_error_text(&bytes, request_id.as_deref())
-            );
+            return Err(CliError::http(
+                status,
+                format!(
+                    "could not read current zone revision: API returned HTTP {status}: {}",
+                    api_error_text(&bytes, request_id.as_deref())
+                ),
+            ));
         }
         Some(
             response
@@ -789,32 +1107,36 @@ async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
-    let mut request = client.request(method, format!("{base}{path}"));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    if let Some(etag) = if_match {
-        request = request.header(reqwest::header::IF_MATCH, etag);
-    }
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await?;
+    let req_url = format!("{base}{path}");
+    let response = send_with_safe_retries(&method, retries, || {
+        let mut req = client.request(method.clone(), &req_url);
+        if let Some(tok) = token.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(etag) = if_match.as_ref() {
+            req = req.header(reqwest::header::IF_MATCH, etag);
+        }
+        if let Some(payload) = body.as_ref() {
+            req = req.json(payload);
+        }
+        req
+    })
+    .await?;
     let status = response.status();
     let request_id = header_request_id(&response);
     let bytes = response.bytes().await?;
     if !status.is_success() {
-        anyhow::bail!(
-            "API returned HTTP {status}: {}",
-            api_error_text(&bytes, request_id.as_deref())
-        );
+        return Err(CliError::http(
+            status,
+            format!(
+                "API returned HTTP {status}: {}",
+                api_error_text(&bytes, request_id.as_deref())
+            ),
+        ));
     }
     if status != StatusCode::NO_CONTENT && !bytes.is_empty() {
         let value: Value = serde_json::from_slice(&bytes)?;
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        serde_json::to_writer_pretty(&mut lock, &value)?;
-        writeln!(lock)?;
+        write_output(output_format, &value)?;
     }
     Ok(())
 }
@@ -866,13 +1188,12 @@ async fn get_page(
     url: &str,
     token: &str,
     params: &[(&'static str, String)],
+    retries: u32,
 ) -> anyhow::Result<Value> {
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .query(params)
-        .send()
-        .await?;
+    let response = send_with_safe_retries(&Method::GET, retries, || {
+        client.get(url).bearer_auth(token).query(params)
+    })
+    .await?;
     let status = response.status();
     let request_id = header_request_id(&response);
     let bytes = response.bytes().await?;
@@ -906,10 +1227,11 @@ async fn list_all(
     url: &str,
     token: &str,
     params: &[(&'static str, String)],
+    retries: u32,
 ) -> anyhow::Result<Value> {
     let mut attempt = 1;
     loop {
-        match list_pages(client, url, token, params).await {
+        match list_pages(client, url, token, params, retries).await {
             Ok(items) => return Ok(serde_json::json!({"items": items, "next_cursor": null})),
             Err(error)
                 if attempt < LIST_ATTEMPTS
@@ -929,13 +1251,14 @@ async fn list_pages(
     url: &str,
     token: &str,
     params: &[(&'static str, String)],
+    retries: u32,
 ) -> anyhow::Result<Vec<Value>> {
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let mut page_params = params.to_vec();
         page_params.extend(cursor.take().map(|cursor| ("cursor", cursor)));
-        let page = get_page(client, url, token, &page_params).await?;
+        let page = get_page(client, url, token, &page_params, retries).await?;
         let Some(page_items) = page.get("items").and_then(Value::as_array) else {
             anyhow::bail!("API list response has no items array");
         };
@@ -953,6 +1276,7 @@ async fn run_import_command(
     token: &str,
     command: ImportCommand,
     timeout: std::time::Duration,
+    output_format: OutputFormat,
 ) -> anyhow::Result<()> {
     let (file, mode, apply_headers, path) = match command {
         ImportCommand::Validate { file, mode } => (
@@ -965,19 +1289,31 @@ async fn run_import_command(
             file,
             mode,
             plan_hash,
+            preview_id,
             if_match,
         } => {
-            let mut headers = vec![(
-                reqwest::header::HeaderName::from_static("x-import-plan"),
-                plan_hash,
-            )];
+            if preview_id.trim().is_empty() {
+                return Err(CliError::usage(
+                    "--preview-id from the reviewed preview is required",
+                ));
+            }
+            let mut headers = vec![
+                (
+                    reqwest::header::HeaderName::from_static("x-import-plan"),
+                    plan_hash,
+                ),
+                (
+                    reqwest::header::HeaderName::from_static("x-import-preview-id"),
+                    preview_id,
+                ),
+            ];
             match mode {
                 ImportModeArg::Create => headers.push((reqwest::header::IF_NONE_MATCH, "*".into())),
                 ImportModeArg::Replace => headers.push((
                     reqwest::header::IF_MATCH,
                     if_match.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "--if-match from the reviewed preview is required for replace mode"
+                        CliError::usage(
+                            "--if-match from the reviewed preview is required for replace mode",
                         )
                     })?,
                 )),
@@ -985,12 +1321,19 @@ async fn run_import_command(
             (file, mode, headers, "")
         }
     };
-    let bytes = tokio::fs::read(&file).await?;
+    let bytes = tokio::fs::read(&file).await.map_err(|err| {
+        CliError::usage(format!(
+            "could not read import document {}: {err}",
+            file.display()
+        ))
+    })?;
     if bytes.len() > 1024 * 1024 {
-        anyhow::bail!("import document exceeds the 1 MiB request limit");
+        return Err(CliError::usage(
+            "import document exceeds the 1 MiB request limit",
+        ));
     }
     let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow::anyhow!("import document is not valid JSON: {error}"))?;
+        .map_err(|error| CliError::usage(format!("import document is not valid JSON: {error}")))?;
     let endpoint = if path == "validate" {
         format!("{base}/api/v1/imports/validate?mode={}", mode.as_str())
     } else {
@@ -1001,21 +1344,27 @@ async fn run_import_command(
     for (name, value) in apply_headers {
         request = request.header(name, value);
     }
-    let response = request.send().await?;
+    let response = request.send().await.map_err(|err| {
+        if err.is_timeout() || err.is_connect() {
+            CliError::network(err.to_string())
+        } else {
+            err.into()
+        }
+    })?;
     let status = response.status();
     let request_id = header_request_id(&response);
     let body = response.bytes().await?;
     if !status.is_success() {
-        anyhow::bail!(
-            "API returned HTTP {status}: {}",
-            api_error_text(&body, request_id.as_deref())
-        );
+        return Err(CliError::http(
+            status,
+            format!(
+                "API returned HTTP {status}: {}",
+                api_error_text(&body, request_id.as_deref())
+            ),
+        ));
     }
     let value: Value = serde_json::from_slice(&body)?;
-    let stdout = io::stdout();
-    let mut lock = stdout.lock();
-    serde_json::to_writer_pretty(&mut lock, &value)?;
-    writeln!(lock)?;
+    write_output(output_format, &value)?;
     Ok(())
 }
 
@@ -1248,6 +1597,25 @@ mod tests {
             }
         ));
 
+        // API-003: zones import apply must reject missing --preview-id.
+        assert!(
+            Cli::try_parse_from([
+                "rdns-admin",
+                "zones",
+                "import",
+                "apply",
+                "zone.json",
+                "--mode",
+                "replace",
+                "--plan-hash",
+                "sha256:reviewed",
+                "--if-match",
+                "\"zone-4-revision-9\"",
+            ])
+            .is_err(),
+            "zones import apply must require --preview-id"
+        );
+
         let apply = Cli::try_parse_from([
             "rdns-admin",
             "zones",
@@ -1258,6 +1626,8 @@ mod tests {
             "replace",
             "--plan-hash",
             "sha256:reviewed",
+            "--preview-id",
+            "prev_0123456789abcdef0123456789abcdef",
             "--if-match",
             "\"zone-4-revision-9\"",
         ])
@@ -1495,5 +1865,125 @@ mod audit_cli_tests {
         let parsed = Cli::try_parse_from(["rdns-admin", "--timeout", "15", "health"]).unwrap();
         assert_eq!(parsed.timeout, 15);
         assert!(Cli::try_parse_from(["rdns-admin", "--timeout", "0", "health"]).is_err());
+    }
+
+    #[test]
+    fn cli001_format_exit_codes_and_retries_flags() {
+        use super::{
+            CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_GENERAL, EXIT_NETWORK, EXIT_NOT_FOUND,
+            EXIT_USAGE, OutputFormat, exit_code_for_error, exit_code_for_status,
+            format_human_value,
+        };
+        use reqwest::StatusCode;
+
+        let default_cli = Cli::try_parse_from(["rdns-admin", "health"]).unwrap();
+        assert_eq!(default_cli.format, OutputFormat::Json);
+        assert_eq!(default_cli.retries, 0);
+
+        let human_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "--format",
+            "human",
+            "--retries",
+            "3",
+            "zones",
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(human_cli.format, OutputFormat::Human);
+        assert_eq!(human_cli.retries, 3);
+        assert!(Cli::try_parse_from(["rdns-admin", "--retries", "6", "health"]).is_err());
+
+        assert_eq!(exit_code_for_status(StatusCode::UNAUTHORIZED), EXIT_AUTH);
+        assert_eq!(exit_code_for_status(StatusCode::FORBIDDEN), EXIT_AUTH);
+        assert_eq!(exit_code_for_status(StatusCode::NOT_FOUND), EXIT_NOT_FOUND);
+        assert_eq!(exit_code_for_status(StatusCode::CONFLICT), EXIT_CONFLICT);
+        assert_eq!(
+            exit_code_for_status(StatusCode::PRECONDITION_FAILED),
+            EXIT_CONFLICT
+        );
+        assert_eq!(
+            exit_code_for_status(StatusCode::PRECONDITION_REQUIRED),
+            EXIT_CONFLICT
+        );
+        assert_eq!(
+            exit_code_for_status(StatusCode::SERVICE_UNAVAILABLE),
+            EXIT_NETWORK
+        );
+        assert_eq!(exit_code_for_status(StatusCode::BAD_REQUEST), EXIT_GENERAL);
+        assert_eq!(exit_code_for_error(&CliError::usage("bad arg")), EXIT_USAGE);
+
+        let zones_human = format_human_value(&serde_json::json!({
+            "items": [{ "name": "example.test.", "active": true, "soa_serial": 42, "revision": 3 }],
+            "next_cursor": null
+        }));
+        assert!(zones_human.contains("NAME") && zones_human.contains("example.test."));
+        assert!(!zones_human.contains('{'));
+
+        let health_human = format_human_value(&serde_json::json!({ "status": "ok" }));
+        assert_eq!(health_human, "status: ok\n");
+    }
+
+    #[tokio::test]
+    async fn cli001_safe_retries_retry_get_503_and_never_retry_mutating_post() {
+        use super::{http_client, send_with_safe_retries};
+        use reqwest::{Method, StatusCode};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let gh = get_hits.clone();
+        let ph = post_hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET ") {
+                    let hit = gh.fetch_add(1, Ordering::SeqCst);
+                    if hit == 0 {
+                        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    }
+                } else {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            http_client(&format!("http://{addr}"), std::time::Duration::from_secs(5)).unwrap();
+        let get_resp = send_with_safe_retries(&Method::GET, 2, || {
+            client.get(format!("http://{addr}/api/v1/health"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_hits.load(Ordering::SeqCst),
+            2,
+            "GET must retry once after 503"
+        );
+
+        let post_resp = send_with_safe_retries(&Method::POST, 3, || {
+            client.post(format!("http://{addr}/api/v1/zones"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "mutating POST must NEVER be automatically retried"
+        );
+        server.await.unwrap();
     }
 }

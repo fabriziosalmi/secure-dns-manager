@@ -264,10 +264,10 @@ rdns-admin --url http://127.0.0.1:8081 diagnostics query www.example.com --rtype
 rdns-admin --url http://127.0.0.1:8081 cache flush --name www.example.com
 rdns-admin --url http://127.0.0.1:8081 audit verify
 
-# Canonical JSON v1 import (validate is read-only; apply pins plan hash + base ETag)
+# Copy the exact plan hash, single-use preview_id, and base ETag from the preview before applying:
 rdns-admin --url http://127.0.0.1:8081 zones import validate zone.json --mode replace
 rdns-admin --url http://127.0.0.1:8081 zones import apply zone.json --mode replace \
-  --plan-hash sha256:<reviewed-hash> --if-match '<preview-base-etag>'
+  --plan-hash sha256:<reviewed-hash> --preview-id prev_<preview-id> --if-match '<preview-base-etag>'
 
 # Deletes require exact-target confirmation and pin ETag (fails 412 on concurrent edit)
 rdns-admin --url http://127.0.0.1:8081 records delete example.com 42

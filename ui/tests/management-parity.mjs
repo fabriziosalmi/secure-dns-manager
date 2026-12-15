@@ -1527,7 +1527,7 @@ async function verifyImportPreviewTable() {
       shown.push({ combination, rows: (await shownRows()).map(positionTuple) });
     }
     // The same document applied, then each combination read back through the server's own listing.
-    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Import-Plan': preview.plan_hash, 'If-None-Match': '*' };
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Import-Plan': preview.plan_hash, 'X-Import-Preview-Id': preview.preview_id, 'If-None-Match': '*' };
     const applied = await fetch(`${apiUrl}/api/v1/imports?mode=create`, { method: 'POST', headers, body: JSON.stringify(document) });
     assert.equal(applied.status, 201, `applying the import failed: ${applied.status} ${await applied.text()}`);
     created = true;

@@ -16,6 +16,13 @@ import type { RecordChange } from '../lib/importPreview';
 import { ImportPreviewTable } from '../components/ImportPreviewTable';
 
 type ImportMode = 'create' | 'replace';
+interface CanonicalizationNotice {
+  scope: string;
+  owner: string;
+  field: string;
+  before: string;
+  after: string;
+}
 interface ImportPreview {
   mode: ImportMode;
   zone: string;
@@ -32,7 +39,10 @@ interface ImportPreview {
   conflict_codes?: string[];
   warnings: string[];
   warning_codes?: string[];
+  canonicalization_notices?: CanonicalizationNotice[];
   plan_hash: string;
+  preview_id?: string | null;
+  preview_expires_at?: string | null;
 }
 interface ImportResult {
   zone: { name: string };
@@ -67,8 +77,11 @@ export function Import() {
   });
   const apply = useMutation({
     mutationFn: () => {
-      if (!document || !preview) throw new Error(t('importPreviewRequired'));
-      const headers = new Headers({ 'X-Import-Plan': preview.plan_hash });
+      if (!document || !preview || !preview.preview_id) throw new Error(t('importPreviewRequired'));
+      const headers = new Headers({
+        'X-Import-Plan': preview.plan_hash,
+        'X-Import-Preview-Id': preview.preview_id,
+      });
       if (mode === 'create') headers.set('If-None-Match', '*');
       else if (preview.base_etag) headers.set('If-Match', preview.base_etag);
       return api<ImportResult>(`/imports?mode=${mode}`, {
@@ -119,7 +132,7 @@ export function Import() {
     return code && isMessageKey(key) && preview ? t(key, { source: preview.source_serial, effective: preview.effective_serial }) : text;
   };
 
-  const canApply = Boolean(preview && preview.conflicts.length === 0 && !apply.isPending
+  const canApply = Boolean(preview && preview.preview_id && preview.conflicts.length === 0 && !apply.isPending
     && (preview.deletes === 0 || confirmDeletes)
     && (mode === 'create' || preview.base_etag));
 
@@ -165,6 +178,7 @@ export function Import() {
         </div>
         {preview.conflicts.length > 0 && <div role="alert" className="mx-5 mb-4 rounded-control border border-danger-line bg-danger-subtle px-8 py-3 text-sm text-danger"><ul className="list-disc">{preview.conflicts.map((issue, index) => <li key={issue} data-import-conflict={preview.conflict_codes?.[index]}>{previewText('importConflict', preview.conflict_codes?.[index], issue)}</li>)}</ul></div>}
         {preview.warnings.length > 0 && <ul className="mx-5 mb-4 list-disc rounded-control border border-warning-line bg-warning-subtle px-8 py-3 text-sm text-warning">{preview.warnings.map((warning, index) => <li key={warning} data-import-warning={preview.warning_codes?.[index]}>{previewText('importWarning', preview.warning_codes?.[index], warning)}</li>)}</ul>}
+        {preview.canonicalization_notices && preview.canonicalization_notices.length > 0 && <div data-canonicalization-notices className="mx-5 mb-4 rounded-control border border-line bg-surface-muted px-4 py-3 text-xs text-ink-muted"><ul className="space-y-1 font-mono">{preview.canonicalization_notices.map((notice, index) => <li key={`${notice.scope}-${notice.owner}-${notice.field}-${index}`}>{notice.scope} {notice.owner} ({notice.field}): {notice.before} → {notice.after}</li>)}</ul></div>}
         {preview.soa_changes.length > 0 && <div role="region" aria-label={t('importSoaChanges')} tabIndex={0} className="mx-5 mb-5 overflow-x-auto rounded-panel border border-line outline-none focus-visible:ring-2 focus-visible:ring-accent"><table className="w-full text-left text-sm"><thead className="bg-surface-muted text-xs font-medium text-ink-muted"><tr><th className="px-4 py-2">{t('field')}</th><th className="px-4 py-2">{t('current')}</th><th className="px-4 py-2">{t('imported')}</th><th className="px-4 py-2">{t('importEffective')}</th></tr></thead><tbody>{preview.soa_changes.map(change => <tr key={change.field} className="border-t border-line-subtle"><th scope="row" className="px-4 py-2 font-medium">{change.field}</th><td className="px-4 py-2 font-mono">{String(change.current)}</td><td className="px-4 py-2 font-mono">{String(change.imported)}</td><td className="px-4 py-2 font-mono">{String(change.effective)}</td></tr>)}</tbody></table></div>}
         <div className="px-5 pb-5">
           {preview.record_changes.length === 0 ? <p className="rounded-control border border-line bg-surface-muted p-4 text-sm text-ink-muted">{t('importNoRecordChanges')}</p>

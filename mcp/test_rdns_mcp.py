@@ -224,7 +224,12 @@ class McpProtocolTests(unittest.TestCase):
 
     def test_import_preview_is_side_effect_free_and_apply_requires_the_reviewed_guards(self):
         document = {"format": "secure-dns-manager.zone-export", "version": 1, "zone": {}, "records": []}
-        preview = {"plan_hash": "sha256:abc", "creates": 0, "base_etag": '"zone-4-revision-9"'}
+        preview = {
+            "plan_hash": "sha256:abc",
+            "preview_id": "prev_0123456789abcdef0123456789abcdef",
+            "creates": 0,
+            "base_etag": '"zone-4-revision-9"',
+        }
         with patch.object(rdns_mcp, "api", return_value=preview) as api:
             self.assertEqual(
                 rdns_mcp.call_tool("dns_validate_import", {"document": document, "mode": "replace"}),
@@ -233,27 +238,45 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(api.call_args.args, ("POST", "/api/v1/imports/validate?mode=replace", document))
 
         with patch.object(rdns_mcp, "api") as api:
+            with self.assertRaisesRegex(ValueError, "preview_id"):
+                rdns_mcp.call_tool("dns_start_import", {
+                    "document": document, "mode": "create", "plan_hash": "sha256:abc",
+                })
+            api.assert_not_called()
+
+        with patch.object(rdns_mcp, "api") as api:
             with self.assertRaisesRegex(ValueError, "if_match"):
                 rdns_mcp.call_tool("dns_start_import", {
                     "document": document, "mode": "replace", "plan_hash": "sha256:abc",
+                    "preview_id": "prev_0123456789abcdef0123456789abcdef",
                 })
             api.assert_not_called()
 
         with patch.object(rdns_mcp, "api", return_value={"changed": True}) as api:
             rdns_mcp.call_tool("dns_start_import", {
                 "document": document, "mode": "replace", "plan_hash": "sha256:abc",
+                "preview_id": "prev_0123456789abcdef0123456789abcdef",
                 "if_match": '"zone-4-revision-9"',
             })
             self.assertEqual(api.call_args.args, (
                 "POST", "/api/v1/imports?mode=replace", document,
-                {"X-Import-Plan": "sha256:abc", "If-Match": '"zone-4-revision-9"'},
+                {
+                    "X-Import-Plan": "sha256:abc",
+                    "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                    "If-Match": '"zone-4-revision-9"',
+                },
             ))
 
         with patch.object(rdns_mcp, "api", return_value={"changed": True}) as api:
             rdns_mcp.call_tool("dns_start_import", {
                 "document": document, "mode": "create", "plan_hash": "sha256:abc",
+                "preview_id": "prev_0123456789abcdef0123456789abcdef",
             })
-            self.assertEqual(api.call_args.args[-1], {"X-Import-Plan": "sha256:abc", "If-None-Match": "*"})
+            self.assertEqual(api.call_args.args[-1], {
+                "X-Import-Plan": "sha256:abc",
+                "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                "If-None-Match": "*",
+            })
 
     def test_capabilities_tool_uses_authenticated_api_endpoint(self):
         expected = {"schema_version": 1, "transports": {"doh": {"listener": {"state": "unsupported"}}}}
@@ -302,8 +325,23 @@ VALID_CALLS = {
         ("POST", "/api/v1/imports/validate?mode=create", IMPORT_DOCUMENT),
     ),
     "dns_start_import": (
-        {"document": IMPORT_DOCUMENT, "mode": "replace", "plan_hash": "sha256:abc", "if_match": ETAG},
-        ("POST", "/api/v1/imports?mode=replace", IMPORT_DOCUMENT, {"X-Import-Plan": "sha256:abc", "If-Match": ETAG}),
+        {
+            "document": IMPORT_DOCUMENT,
+            "mode": "replace",
+            "plan_hash": "sha256:abc",
+            "preview_id": "prev_0123456789abcdef0123456789abcdef",
+            "if_match": ETAG,
+        },
+        (
+            "POST",
+            "/api/v1/imports?mode=replace",
+            IMPORT_DOCUMENT,
+            {
+                "X-Import-Plan": "sha256:abc",
+                "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                "If-Match": ETAG,
+            },
+        ),
     ),
     "dns_create_zone": (
         {"name": "example.test.", "soa_mname": "ns1.example.test.", "soa_rname": "hostmaster.example.test.", "soa_ttl": 300},

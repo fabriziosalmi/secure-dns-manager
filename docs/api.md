@@ -241,6 +241,9 @@ Status is the HTTP status the code is returned with.
 | `precondition_required` | 428 | A required precondition header is absent. `params.header` is `If-Match`, `If-None-Match` or `X-Import-Plan`. |
 | `precondition_failed` | 412 | The `If-Match` ETag is stale or weak; read the zone again. |
 | `import_plan_stale` | 412 | `X-Import-Plan` no longer matches the plan the server computes; preview the import again. |
+| `import_preview_invalid` | 412 | `X-Import-Preview-Id` does not match an issued preview for this plan, zone, mode, and revision. |
+| `import_preview_expired` | 412 | `X-Import-Preview-Id` has expired; validate the document again. |
+| `import_preview_reused` | 412 | `X-Import-Preview-Id` has already been consumed; validate the document again. |
 | `listing_changed` | 412 | The zone changed while its records were listed page by page; start the listing again. |
 | `import_too_many_records` | 413 | An import document has more records than allowed. `params.max`. |
 | `import_preview_too_large` | 413 | An import preview exceeds its response limit. `params.max_bytes`. |

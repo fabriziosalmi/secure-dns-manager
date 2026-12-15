@@ -21,6 +21,7 @@ export interface ZoneExportDocument {
   records: Array<{
     name: string;
     rtype: string;
+    rtype_code?: number;
     rclass: string;
     ttl: number;
     rdata: string;

@@ -113,6 +113,8 @@ fn a_write_whose_response_is_lost_is_sent_exactly_once() {
             "replace",
             "--plan-hash",
             "sha256:reviewed",
+            "--preview-id",
+            "prev_reviewed1234567890abcdef12345678",
             "--if-match",
             ETAG,
         ],

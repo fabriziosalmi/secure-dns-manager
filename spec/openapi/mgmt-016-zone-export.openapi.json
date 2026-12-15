@@ -98,10 +98,11 @@
       "ZoneRecord": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "required": ["name", "rtype", "rtype_code", "rclass", "ttl", "rdata", "active"],
         "properties": {
           "name": { "type": "string", "minLength": 1, "maxLength": 254 },
           "rtype": { "type": "string", "minLength": 1, "maxLength": 9 },
+          "rtype_code": { "type": "integer", "minimum": 0, "maximum": 65535 },
           "rclass": { "type": "string", "const": "IN" },
           "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
           "rdata": { "type": "string" },

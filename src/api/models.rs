@@ -64,6 +64,7 @@ pub(super) struct ZoneExportSoa {
 pub(super) struct ZoneExportRecord {
     pub(super) name: String,
     pub(super) rtype: String,
+    pub(super) rtype_code: u16,
     pub(super) rclass: String,
     pub(super) ttl: i32,
     pub(super) rdata: String,

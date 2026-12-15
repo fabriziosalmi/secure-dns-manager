@@ -200,15 +200,23 @@ pub(super) async fn export_zone(
         },
         records: records
             .into_iter()
-            .map(|record| ZoneExportRecord {
-                rdata: present_stored_rdata(&record.rtype, record.rdata),
-                name: record.name,
-                rtype: record.rtype,
-                rclass: record.rclass,
-                ttl: record.ttl,
-                active: record.active,
+            .map(|record| {
+                let rtype_code = crate::auth::database::parse_rtype(&record.rtype)
+                    .map(u16::from)
+                    .map_err(|error| {
+                        ApiError::bad_request(ErrorCode::InvalidRecordType, error.to_string())
+                    })?;
+                Ok(ZoneExportRecord {
+                    rdata: present_stored_rdata(&record.rtype, record.rdata),
+                    name: record.name,
+                    rtype: record.rtype,
+                    rtype_code,
+                    rclass: record.rclass,
+                    ttl: record.ttl,
+                    active: record.active,
+                })
             })
-            .collect(),
+            .collect::<Result<Vec<_>, ApiError>>()?,
     };
     let bytes = serde_json::to_vec(&document).map_err(ApiError::internal)?;
     check_export_serialized_size(&bytes)?;
