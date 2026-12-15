@@ -162,16 +162,7 @@ pub(super) async fn export_zone(
     let zone_metadata_bytes = 512_i64.saturating_add(2_i64.saturating_mul(
         current.name.len() as i64 + current.soa_mname.len() as i64 + current.soa_rname.len() as i64,
     ));
-    if record_bytes.saturating_add(zone_metadata_bytes) > MAX_ZONE_EXPORT_BYTES as i64 {
-        return Err(ApiError::payload_too_large(
-            ErrorCode::ZoneExportTooLarge,
-            format!(
-                "zone export exceeds the {} byte response limit ({record_count} records)",
-                MAX_ZONE_EXPORT_BYTES
-            ),
-        )
-        .with_param("max_bytes", MAX_ZONE_EXPORT_BYTES));
-    }
+    check_export_estimated_size(record_count, record_bytes, zone_metadata_bytes)?;
 
     let exported_at = sqlx::query_scalar::<_, String>(
         "SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
@@ -219,16 +210,7 @@ pub(super) async fn export_zone(
             .collect(),
     };
     let bytes = serde_json::to_vec(&document).map_err(ApiError::internal)?;
-    if bytes.len() > MAX_ZONE_EXPORT_BYTES {
-        return Err(ApiError::payload_too_large(
-            ErrorCode::ZoneExportTooLarge,
-            format!(
-                "zone export exceeds the {} byte response limit",
-                MAX_ZONE_EXPORT_BYTES
-            ),
-        )
-        .with_param("max_bytes", MAX_ZONE_EXPORT_BYTES));
-    }
+    check_export_serialized_size(bytes.len())?;
     let mut response = super::etag::response(Body::from(bytes), current.id, current.revision);
     response.headers_mut().insert(
         CONTENT_TYPE,
@@ -567,9 +549,69 @@ pub(super) async fn delete_zone(
     Ok(super::etag::response(StatusCode::NO_CONTENT, id, revision))
 }
 
+fn check_export_estimated_size(
+    record_count: i64,
+    record_bytes: i64,
+    zone_metadata_bytes: i64,
+) -> Result<(), ApiError> {
+    if record_bytes.saturating_add(zone_metadata_bytes) > MAX_ZONE_EXPORT_BYTES as i64 {
+        return Err(ApiError::payload_too_large(
+            ErrorCode::ZoneExportTooLarge,
+            format!(
+                "zone export exceeds the {} byte response limit ({record_count} records)",
+                MAX_ZONE_EXPORT_BYTES
+            ),
+        )
+        .with_param("max_bytes", MAX_ZONE_EXPORT_BYTES));
+    }
+    Ok(())
+}
+
+fn check_export_serialized_size(bytes_len: usize) -> Result<(), ApiError> {
+    if bytes_len > MAX_ZONE_EXPORT_BYTES {
+        return Err(ApiError::payload_too_large(
+            ErrorCode::ZoneExportTooLarge,
+            format!(
+                "zone export exceeds the {} byte response limit",
+                MAX_ZONE_EXPORT_BYTES
+            ),
+        )
+        .with_param("max_bytes", MAX_ZONE_EXPORT_BYTES));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ZoneSort, list_zones_sql};
+    use super::{
+        MAX_ZONE_EXPORT_BYTES, ZoneSort, check_export_estimated_size, check_export_serialized_size,
+        list_zones_sql,
+    };
+
+    #[test]
+    fn zone_export_byte_limit_accepts_exact_cap_and_rejects_one_over() {
+        use super::ErrorCode;
+
+        check_export_estimated_size(10, MAX_ZONE_EXPORT_BYTES as i64 - 512, 512)
+            .expect("estimated export at exact MAX_ZONE_EXPORT_BYTES must pass");
+        let est_err = check_export_estimated_size(10, MAX_ZONE_EXPORT_BYTES as i64 - 511, 512)
+            .expect_err("estimated export at MAX_ZONE_EXPORT_BYTES + 1 must fail");
+        assert_eq!(est_err.code(), ErrorCode::ZoneExportTooLarge);
+        assert_eq!(
+            est_err.param("max_bytes"),
+            Some(&serde_json::json!(MAX_ZONE_EXPORT_BYTES))
+        );
+
+        check_export_serialized_size(MAX_ZONE_EXPORT_BYTES)
+            .expect("serialized export at exact MAX_ZONE_EXPORT_BYTES must pass");
+        let ser_err = check_export_serialized_size(MAX_ZONE_EXPORT_BYTES + 1)
+            .expect_err("serialized export at MAX_ZONE_EXPORT_BYTES + 1 must fail");
+        assert_eq!(ser_err.code(), ErrorCode::ZoneExportTooLarge);
+        assert_eq!(
+            ser_err.param("max_bytes"),
+            Some(&serde_json::json!(MAX_ZONE_EXPORT_BYTES))
+        );
+    }
 
     #[test]
     fn t7_zone_delete_confirmation_canonicalization() {

@@ -904,6 +904,78 @@ mod shutdown_tests {
             "aborted task must be joined"
         );
     }
+
+    #[tokio::test]
+    async fn shutdown_aborts_in_flight_reload_preserving_last_known_good_catalog() {
+        use crate::auth::catalog::ZoneCatalog;
+        use crate::auth::zone_parser::parse_zone_str;
+        use crate::protocol::name::DnsName;
+        use crate::protocol::rdata::RData;
+        use crate::protocol::record::RecordType;
+        use std::net::Ipv4Addr;
+
+        let origin = DnsName::from_str("example.test.").unwrap();
+        let good_zone = parse_zone_str(
+            "$ORIGIN example.test.\n@ 3600 IN SOA ns1.example.test. hostmaster.example.test. 1 3600 900 604800 300\n@ 3600 IN NS ns1.example.test.\nwww 300 IN A 192.0.2.10\n",
+            &origin,
+        )
+        .expect("parse good zone");
+        let catalog = Arc::new(ZoneCatalog::new());
+        catalog.insert(good_zone);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reload_dropped = dropped.clone();
+        let reload_catalog = catalog.clone();
+        let reload_origin = origin.clone();
+        let health = ComponentHealth::new();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut services = JoinSet::new();
+
+        // Simulate a catalog reload task stalled mid-fetch before atomic swap when SIGTERM arrives.
+        services.spawn(async move {
+            let _signal = DropSignal(reload_dropped);
+            let candidate = parse_zone_str(
+                "$ORIGIN example.test.\n@ 3600 IN SOA ns1.example.test. hostmaster.example.test. 2 3600 900 604800 300\n@ 3600 IN NS ns1.example.test.\nwww 300 IN A 192.0.2.20\n",
+                &reload_origin,
+            )
+            .expect("parse candidate zone");
+            std::future::pending::<()>().await;
+            reload_catalog.insert(candidate);
+            ServiceExit {
+                name: "catalog-reload".into(),
+                listener_id: None,
+                essential: false,
+                result: Ok(()),
+            }
+        });
+
+        supervise_services(
+            services,
+            &health,
+            &shutdown_tx,
+            Duration::from_millis(15),
+            std::future::ready(()),
+        )
+        .await
+        .expect("shutdown should abort stalled reload cleanly");
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight reload task must be dropped on shutdown"
+        );
+        let qname = DnsName::from_str("www.example.test.").unwrap();
+        let zone = catalog
+            .find_zone(&qname)
+            .expect("last-known-good zone must remain present after aborted reload");
+        let rrset = zone
+            .lookup(&qname, RecordType::A)
+            .expect("last-known-good A record must remain intact");
+        assert_eq!(rrset.records.len(), 1);
+        assert_eq!(
+            rrset.records[0].rdata,
+            RData::A(Ipv4Addr::new(192, 0, 2, 10))
+        );
+    }
 }
 
 /// Parse a canonical RFC 6052 prefix, defaulting a bare address to /96.
