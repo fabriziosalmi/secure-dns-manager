@@ -88,6 +88,21 @@ def interleaved_candidate_baseline_schedule(repetitions: int) -> list[str]:
     return schedule
 
 
+def _kernel_flavor(host: dict[str, object]) -> str:
+    raw = str(host.get("container_kernel") or host.get("release") or "").lower()
+    for suffix in ("-aws", "-azure", "-gcp", "-generic", "-cloud"):
+        if suffix in raw:
+            return suffix.lstrip("-")
+    return ""
+
+
+def _paired_unbound_control_key(profile_key: str) -> str | None:
+    parts = profile_key.split("/")
+    if len(parts) == 3 and parts[1] == "resolver":
+        return f"{parts[0]}/unbound/{parts[2]}"
+    return None
+
+
 def compare_manifests(
     baseline: dict[str, object],
     candidate: dict[str, object],
@@ -96,7 +111,7 @@ def compare_manifests(
     max_p99_regression_pct: float = 25.0,
     sigma_floor: float = 2.0,
 ) -> list[str]:
-    """PERF-005: variance-aware regression check between baseline and candidate manifests."""
+    """PERF-005: variance-aware and control-normalized regression check between manifests."""
     errors: list[str] = []
     for label, manifest in (("baseline", baseline), ("candidate", candidate)):
         if manifest.get("status") != "passed":
@@ -116,7 +131,16 @@ def compare_manifests(
         errors.append("no shared benchmark profiles found between baseline and candidate manifests")
         return errors
 
+    base_flavor = _kernel_flavor(base_host)
+    cand_flavor = _kernel_flavor(cand_host)
+    host_flavor_shifted = bool(base_flavor and cand_flavor and base_flavor != cand_flavor)
+
     for key in shared:
+        parts = key.split("/")
+        # The immutable pinned Unbound container serves as the same-host control;
+        # cloud runner shifts on Unbound alone are not rDNS code regressions.
+        if len(parts) == 3 and parts[1] == "unbound":
+            continue
         b = base_summary[key]
         c = cand_summary[key]
         base_qps = float(b.get("qps_median", 0.0))
@@ -134,12 +158,36 @@ def compare_manifests(
         base_p99 = b.get("latency_p99_median_seconds")
         cand_p99 = c.get("latency_p99_median_seconds")
         if isinstance(base_p99, (int, float)) and isinstance(cand_p99, (int, float)) and base_p99 > 0:
-            allowed_p99 = base_p99 * (1.0 + max_p99_regression_pct / 100.0)
-            if cand_p99 > allowed_p99 and (cand_p99 - base_p99) > 0.0002:
-                errors.append(
-                    f"{key}: p99 latency regression {base_p99 * 1000:.3f} ms -> "
-                    f"{cand_p99 * 1000:.3f} ms (ceiling {allowed_p99 * 1000:.3f} ms)"
-                )
+            ctrl_key = _paired_unbound_control_key(key)
+            ctrl_normalized = False
+            if ctrl_key and ctrl_key in base_summary and ctrl_key in cand_summary:
+                base_ctrl = base_summary[ctrl_key].get("latency_p99_median_seconds")
+                cand_ctrl = cand_summary[ctrl_key].get("latency_p99_median_seconds")
+                if (
+                    isinstance(base_ctrl, (int, float))
+                    and isinstance(cand_ctrl, (int, float))
+                    and base_ctrl > 0
+                    and cand_ctrl > 0
+                ):
+                    ctrl_scale = cand_ctrl / base_ctrl
+                    if host_flavor_shifted or ctrl_scale > (1.0 + max_p99_regression_pct / 100.0):
+                        ctrl_normalized = True
+                        base_ratio = base_p99 / base_ctrl
+                        cand_ratio = cand_p99 / cand_ctrl
+                        allowed_ratio = base_ratio * (1.0 + max_p99_regression_pct / 100.0)
+                        if cand_ratio > allowed_ratio and (cand_p99 - base_p99 * ctrl_scale) > 0.0002:
+                            errors.append(
+                                f"{key}: control-normalized p99 ratio vs unbound regressed "
+                                f"{base_ratio:.2f}x -> {cand_ratio:.2f}x (ceiling {allowed_ratio:.2f}x; "
+                                f"unbound shifted {base_ctrl * 1000:.3f} ms -> {cand_ctrl * 1000:.3f} ms)"
+                            )
+            if not ctrl_normalized:
+                allowed_p99 = base_p99 * (1.0 + max_p99_regression_pct / 100.0)
+                if cand_p99 > allowed_p99 and (cand_p99 - base_p99) > 0.0002:
+                    errors.append(
+                        f"{key}: p99 latency regression {base_p99 * 1000:.3f} ms -> "
+                        f"{cand_p99 * 1000:.3f} ms (ceiling {allowed_p99 * 1000:.3f} ms)"
+                    )
     return errors
 
 

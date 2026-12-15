@@ -441,6 +441,65 @@ class ReproducibleBenchmarkTests(unittest.TestCase):
         host_errors = compare_manifests(base, cand_wrong_host)
         self.assertTrue(any("runner mismatch" in e for e in host_errors), host_errors)
 
+        # Cross-cloud runner shift (e.g. AWS -> Azure): normalize against the
+        # interleaved immutable Unbound control, but still fail closed when rDNS
+        # regresses relative to Unbound.
+        aws_base = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64", "container_kernel": "7.0.0-1018-aws"},
+            "summary": {
+                "recursive-cache-miss-forwarded/resolver/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.000303,
+                },
+                "recursive-cache-miss-forwarded/unbound/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.000255,
+                },
+            },
+        }
+        azure_ok = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64", "container_kernel": "7.0.0-1020-azure"},
+            "summary": {
+                "recursive-cache-miss-forwarded/resolver/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.000927,
+                },
+                "recursive-cache-miss-forwarded/unbound/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.000831,
+                },
+            },
+        }
+        self.assertEqual(compare_manifests(aws_base, azure_ok), [])
+
+        azure_regressed = {
+            "status": "passed",
+            "host": {"system": "Linux", "machine": "x86_64", "container_kernel": "7.0.0-1020-azure"},
+            "summary": {
+                "recursive-cache-miss-forwarded/resolver/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.001800,
+                },
+                "recursive-cache-miss-forwarded/unbound/udp": {
+                    "qps_median": 3000.0,
+                    "qps_stdev": 1.0,
+                    "latency_p99_median_seconds": 0.000831,
+                },
+            },
+        }
+        rel_errors = compare_manifests(aws_base, azure_regressed)
+        self.assertTrue(
+            any("control-normalized p99 ratio vs unbound regressed" in e for e in rel_errors),
+            rel_errors,
+        )
+
 
 if __name__ == "__main__":
     import sys

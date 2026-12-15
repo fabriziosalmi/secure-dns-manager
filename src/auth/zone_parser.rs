@@ -1408,6 +1408,12 @@ fn parse_svcb_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Res
     let priority = tokens[0]
         .parse::<u16>()
         .map_err(|_| "SVCB/HTTPS priority must be an unsigned 16-bit integer".to_string())?;
+    if priority == 0 && tokens.len() > 2 {
+        return Err(
+            "SVCB/HTTPS AliasMode (priority 0) must not include SvcParams (RFC 9460 section 2.4.2)"
+                .into(),
+        );
+    }
     let target = resolve_name(tokens[1], origin).map_err(|error| error.to_string())?;
     let mut params = std::collections::BTreeMap::<u16, Vec<u8>>::new();
 

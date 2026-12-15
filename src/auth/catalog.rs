@@ -549,4 +549,78 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn concurrent_and_reordered_versioned_updates_never_regress_revision_under_burst() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        let origin = DnsName::from_str("burst.example.com").unwrap();
+        let catalog = ZoneCatalog::new();
+        let make_rev = |rev: i64| {
+            Zone::new(
+                origin.clone(),
+                SoaData {
+                    mname: DnsName::from_str("ns1.burst.example.com").unwrap(),
+                    rname: DnsName::from_str("admin.burst.example.com").unwrap(),
+                    serial: rev as u32,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                },
+                3600,
+            )
+        };
+
+        assert!(catalog.insert_versioned(make_rev(1), 100, 1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_catalog = catalog.clone();
+        let reader_origin = origin.clone();
+        let reader_stop = stop.clone();
+
+        let reader = thread::spawn(move || {
+            let mut max_seen = 0i64;
+            while !reader_stop.load(Ordering::Relaxed) {
+                if let Some(zone) = reader_catalog.find_zone(&reader_origin) {
+                    let rev = zone.source_revision.unwrap_or(0);
+                    assert!(
+                        rev >= max_seen,
+                        "served catalog regressed from revision {max_seen} to {rev}"
+                    );
+                    assert_eq!(zone.soa.serial, rev as u32);
+                    max_seen = rev;
+                }
+            }
+            max_seen
+        });
+
+        // Deliver duplicated, coalesced, and out-of-order snapshots across threads.
+        let schedule = [5, 3, 5, 12, 8, 2, 19, 12, 15, 20, 19, 7, 20];
+        let handles: Vec<_> = schedule
+            .iter()
+            .copied()
+            .map(|rev| {
+                let c = catalog.clone();
+                let z = make_rev(rev);
+                thread::spawn(move || {
+                    let _ = c.insert_versioned(z, 100, rev);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // Final delivery of stale snapshot must be rejected.
+        assert!(!catalog.insert_versioned(make_rev(19), 100, 19));
+        // Duplicate delivery of current revision is idempotent and keeps serial 20.
+        assert!(catalog.insert_versioned(make_rev(20), 100, 20));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = reader.join().unwrap();
+
+        let final_zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(final_zone.source_revision, Some(20));
+        assert_eq!(final_zone.soa.serial, 20);
+    }
 }

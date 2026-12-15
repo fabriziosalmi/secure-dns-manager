@@ -779,6 +779,12 @@ pub struct RpzConfig {
     #[serde(default = "default_true")]
     pub fail_closed: bool,
 
+    /// Explicit matching precedence across configured policy zones (`POL-002`).
+    /// Defaults to `exact_first`; set `first_zone` to let earlier zones win
+    /// even when they match via wildcard against a later zone's exact rule.
+    #[serde(default)]
+    pub precedence: crate::rpz::RpzPrecedence,
+
     /// RPZ zone files to load at startup.
     #[serde(default)]
     pub zones: Vec<RpzZoneConfig>,
@@ -788,6 +794,7 @@ impl Default for RpzConfig {
     fn default() -> Self {
         Self {
             fail_closed: true,
+            precedence: crate::rpz::RpzPrecedence::default(),
             zones: Vec::new(),
         }
     }
@@ -800,6 +807,10 @@ pub struct RpzZoneConfig {
     pub name: String,
     /// Path to the RPZ zone file.
     pub file: PathBuf,
+    /// Optional policy action override applied to every trigger loaded from
+    /// this zone (`nxdomain`, `nodata`, `passthru`, or `drop`, `POL-002`).
+    #[serde(default)]
+    pub action_override: Option<crate::rpz::RpzActionOverride>,
 }
 
 impl Config {
@@ -1287,6 +1298,48 @@ mod resolver_config_tests {
 
         let fail_open: super::RpzConfig = toml::from_str("fail_closed = false\n").unwrap();
         assert!(!fail_open.fail_closed);
+    }
+
+    #[test]
+    fn rpz_precedence_and_action_override_config_defaults_and_overrides() {
+        let defaults: super::RpzConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.precedence, crate::rpz::RpzPrecedence::ExactFirst);
+
+        let custom: super::RpzConfig = toml::from_str(
+            r#"
+            fail_closed = true
+            precedence = "first_zone"
+
+            [[zones]]
+            name = "allow.rpz"
+            file = "/etc/rdns/allow.rpz"
+            action_override = "passthru"
+
+            [[zones]]
+            name = "block.rpz"
+            file = "/etc/rdns/block.rpz"
+            action_override = "drop"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.precedence, crate::rpz::RpzPrecedence::FirstZone);
+        assert_eq!(custom.zones.len(), 2);
+        assert_eq!(
+            custom.zones[0].action_override,
+            Some(crate::rpz::RpzActionOverride::Passthru)
+        );
+        assert_eq!(
+            custom.zones[1].action_override,
+            Some(crate::rpz::RpzActionOverride::Drop)
+        );
+
+        assert!(toml::from_str::<super::RpzConfig>("precedence = \"bogus\"\n").is_err());
+        assert!(
+            toml::from_str::<super::RpzConfig>(
+                "[[zones]]\nname = \"a.rpz\"\nfile = \"/dev/null\"\naction_override = \"bogus\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

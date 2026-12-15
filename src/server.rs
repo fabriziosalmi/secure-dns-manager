@@ -369,13 +369,17 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Create RPZ engine, attach event sink for live block streaming, then load
     // policy zones from config. Fail closed by default (`[rpz].fail_closed = true`)
     // so a broken or missing policy file refuses startup instead of running unprotected.
-    let rpz_engine = RpzEngine::new();
+    let rpz_engine = RpzEngine::with_precedence(cfg.rpz.precedence);
     let block_events = crate::rpz::BlockEvents::new();
     rpz_engine.set_event_sink(block_events.clone());
     for zone_cfg in &cfg.rpz.zones {
         let zone_name = crate::protocol::name::DnsName::from_str(&zone_cfg.name)
             .map_err(|e| anyhow::anyhow!("rpz zone name {:?} is invalid: {e}", zone_cfg.name))?;
-        match rpz_engine.load_zone_file(&zone_cfg.file, &zone_name) {
+        match rpz_engine.load_zone_file_with_override(
+            &zone_cfg.file,
+            &zone_name,
+            zone_cfg.action_override.map(Into::into),
+        ) {
             Ok(count) => {
                 info!(zone = %zone_cfg.name, rules = count, "RPZ zone loaded");
                 component_health.record_rpz_reload_ok();

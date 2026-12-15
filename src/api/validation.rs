@@ -1562,4 +1562,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rr013_typed_rdata_rejects_malformed_truncated_trailing_and_out_of_range_inputs() {
+        let invalid_cases = [
+            ("A", "192.0.2.1 extra"),
+            ("A", "999.0.2.1"),
+            ("AAAA", "2001:db8::1 extra"),
+            ("AAAA", "2001:db8:::1"),
+            ("NS", "ns1.example.com. trailing"),
+            ("CNAME", "target.example.com. trailing"),
+            ("PTR", "host.example.com. trailing"),
+            ("MX", "10"),
+            ("MX", "70000 mail.example.com."),
+            ("MX", "10 mail.example.com. trailing"),
+            ("SRV", "10 5 443"),
+            ("SRV", "10 5 70000 svc.example.com."),
+            ("SRV", "10 5 443 svc.example.com. trailing"),
+            ("CAA", "0"),
+            ("CAA", "256 issue \"ca.example\""),
+            ("CAA", "1 issue \"ca.example\""),
+            ("TLSA", "3 1 1"),
+            ("TLSA", "3 1 1 deadbeef"),
+            ("SSHFP", "1 2"),
+            ("SSHFP", "1 2 deadbeef"),
+            ("LOC", "42 21 54 N"),
+            ("CSYNC", "1 999 A"),
+            ("DNSKEY", "257 3"),
+            ("DS", "12345 13 2 deadbeef"),
+            ("RRSIG", "A 13 2 300"),
+            ("SVCB", "1 . mandatory=alpn"),
+            ("HTTPS", "0 svc.example.com. alpn=h2"),
+            ("TXT", "unquoted multiple words"),
+        ];
+        for (rtype, rdata) in invalid_cases {
+            let err = validate_record(
+                CreateRecord {
+                    name: "www.example.com.".into(),
+                    rtype: rtype.into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: rdata.into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .expect_err(&format!(
+                "expected malformed {rtype} ({rdata:?}) to be rejected"
+            ));
+            assert_eq!(
+                err.field(),
+                Some("rdata"),
+                "malformed {rtype} ({rdata:?}) must identify the rdata field, got {err:?}"
+            );
+        }
+    }
 }

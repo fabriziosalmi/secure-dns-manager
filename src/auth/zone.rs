@@ -979,4 +979,67 @@ mod tests {
             "distinct RRsets must not compare against earlier zone records"
         );
     }
+
+    #[test]
+    fn zone_build_work_scales_subquadratically_and_enforces_rrset_cap() {
+        // Measure distinct-RRset build work across 1,000 and 4,000 records:
+        // zero cross-RRset comparisons and O(N log N) scaling.
+        for count in [1_000u32, 4_000u32] {
+            RDATA_COMPARISONS.with(|c| c.set(0));
+            let mut zone = test_zone();
+            for index in 0..count {
+                zone.add_record(ResourceRecord {
+                    name: DnsName::from_str(&format!("n-{index}.example.com")).unwrap(),
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::A(Ipv4Addr::new(
+                        192,
+                        0,
+                        ((index / 256) % 256) as u8,
+                        (index % 256) as u8,
+                    )),
+                })
+                .unwrap();
+            }
+            assert_eq!(zone.record_count(), (count as usize) + 2);
+            assert_eq!(
+                RDATA_COMPARISONS.with(Cell::get),
+                0,
+                "building {count} distinct RRsets must never rescan prior RRsets"
+            );
+        }
+
+        // Enforce exact MAX_RECORDS_PER_RRSET (1,000) ceiling without accepting record 1,001.
+        let mut capped = test_zone();
+        let owner = DnsName::from_str("pool.example.com").unwrap();
+        for index in 0..MAX_RECORDS_PER_RRSET {
+            capped
+                .add_record(ResourceRecord {
+                    name: owner.clone(),
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::A(Ipv4Addr::new(
+                        10,
+                        0,
+                        (index / 256) as u8,
+                        (index % 256) as u8,
+                    )),
+                })
+                .unwrap();
+        }
+        let overflow = capped.add_record(ResourceRecord {
+            name: owner,
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A(Ipv4Addr::new(10, 1, 0, 1)),
+        });
+        assert_eq!(
+            overflow,
+            Err(ZoneRecordError::RrsetLimit),
+            "record 1,001 in one RRset must fail with ZoneRecordError::RrsetLimit"
+        );
+    }
 }

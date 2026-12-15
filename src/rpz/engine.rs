@@ -1,5 +1,5 @@
 use super::events::{BlockEvent, BlockEvents};
-use super::policy::{PolicyAction, RpzTrigger, action_from_rdata};
+use super::policy::{PolicyAction, RpzPrecedence, RpzTrigger, action_from_rdata};
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -80,6 +80,7 @@ struct ZoneInfo {
     rules: u64,
     counter: ZoneCounter,
     source_path: Option<PathBuf>,
+    action_override: Option<PolicyAction>,
 }
 
 /// Rule payload stored alongside each match key.
@@ -89,6 +90,7 @@ struct RuleEntry {
     action: PolicyAction,
     counter: ZoneCounter,
     zone_name: Arc<str>,
+    zone_order: usize,
 }
 
 /// RPZ engine. Cheap to clone — internally `Arc`s.
@@ -103,6 +105,8 @@ pub struct RpzEngine {
     action_counters: Arc<ActionCounters>,
     /// Optional event sink for live block streaming.
     events: Arc<RwLock<Option<BlockEvents>>>,
+    /// Explicit rule-matching precedence (`POL-002`).
+    precedence: RpzPrecedence,
 }
 
 #[derive(Clone, Default)]
@@ -121,12 +125,17 @@ impl Default for RpzEngine {
 
 impl RpzEngine {
     pub fn new() -> Self {
+        Self::with_precedence(RpzPrecedence::default())
+    }
+
+    pub fn with_precedence(precedence: RpzPrecedence) -> Self {
         Self {
             inner: Arc::new(ArcSwap::from_pointee(RpzState::default())),
             write_lock: Arc::new(Mutex::new(())),
             zones: Arc::new(RwLock::new(HashMap::new())),
             action_counters: Arc::new(ActionCounters::default()),
             events: Arc::new(RwLock::new(None)),
+            precedence,
         }
     }
 
@@ -135,37 +144,60 @@ impl RpzEngine {
         *self.events.write() = Some(sink);
     }
 
-    /// Look up (or create) the persistent counter for a zone name.
-    fn zone_counter(&self, zone_name: &str) -> ZoneCounter {
+    /// Look up (or create) the persistent counter and registration order for a zone name.
+    fn zone_counter_and_order(&self, zone_name: &str) -> (ZoneCounter, usize) {
         let mut zones = self.zones.write();
-        let order = zones.len();
-        zones
+        let next_order = zones.len();
+        let info = zones
             .entry(zone_name.to_string())
             .or_insert_with(|| ZoneInfo {
                 name: zone_name.to_string(),
-                order,
+                order: next_order,
                 rules: 0,
                 counter: Arc::new(AtomicU64::new(0)),
                 source_path: None,
-            })
-            .counter
-            .clone()
+                action_override: None,
+            });
+        (info.counter.clone(), info.order)
     }
 
-    fn set_zone_meta(&self, zone_name: &str, rules: u64, source_path: Option<PathBuf>) {
+    fn set_zone_meta(
+        &self,
+        zone_name: &str,
+        rules: u64,
+        source_path: Option<PathBuf>,
+        action_override: Option<PolicyAction>,
+    ) {
         let mut zones = self.zones.write();
         if let Some(info) = zones.get_mut(zone_name) {
             info.rules = rules;
             if source_path.is_some() {
                 info.source_path = source_path;
             }
+            info.action_override = action_override;
         }
     }
 
     /// Load an RPZ zone file. Records the path so [`reload_all`] can rebuild.
+    #[cfg(test)]
     pub fn load_zone_file(&self, path: &Path, zone_name: &DnsName) -> anyhow::Result<usize> {
+        self.load_zone_file_with_override(path, zone_name, None)
+    }
+
+    /// Load an RPZ zone file with an optional per-zone action override (`POL-002`).
+    pub fn load_zone_file_with_override(
+        &self,
+        path: &Path,
+        zone_name: &DnsName,
+        action_override: Option<PolicyAction>,
+    ) -> anyhow::Result<usize> {
         let content = std::fs::read_to_string(path)?;
-        let count = self.load_zone_inner(&content, zone_name, Some(path.to_path_buf()))?;
+        let count = self.load_zone_inner(
+            &content,
+            zone_name,
+            Some(path.to_path_buf()),
+            action_override,
+        )?;
         tracing::info!(
             zone = %zone_name,
             rules = count,
@@ -178,7 +210,7 @@ impl RpzEngine {
     /// Load RPZ rules from a string (no source path tracked — used by tests).
     #[cfg(test)]
     pub fn load_zone_str(&self, content: &str, zone_name: &DnsName) -> anyhow::Result<usize> {
-        self.load_zone_inner(content, zone_name, None)
+        self.load_zone_inner(content, zone_name, None, None)
     }
 
     fn load_zone_inner(
@@ -186,19 +218,28 @@ impl RpzEngine {
         content: &str,
         zone_name: &DnsName,
         source_path: Option<PathBuf>,
+        action_override: Option<PolicyAction>,
     ) -> anyhow::Result<usize> {
         let zone_name_str = zone_name.to_dotted();
         let zone_arc: Arc<str> = Arc::from(zone_name_str.as_str());
         // Parse and validate before registering the zone or mutating live state.
         let placeholder_counter = Arc::new(AtomicU64::new(0));
-        let (mut new_exact, mut new_wildcards) =
-            parse_rpz(content, zone_name, &placeholder_counter, &zone_arc)?;
-        let counter = self.zone_counter(&zone_name_str);
+        let (mut new_exact, mut new_wildcards) = parse_rpz(
+            content,
+            zone_name,
+            &placeholder_counter,
+            &zone_arc,
+            0,
+            action_override.as_ref(),
+        )?;
+        let (counter, order) = self.zone_counter_and_order(&zone_name_str);
         for (_, entry) in &mut new_exact {
             entry.counter = counter.clone();
+            entry.zone_order = order;
         }
         for (_, entry) in &mut new_wildcards {
             entry.counter = counter.clone();
+            entry.zone_order = order;
         }
         let count = new_exact.len() + new_wildcards.len();
 
@@ -211,7 +252,7 @@ impl RpzEngine {
         next.wildcard_rules.extend(new_wildcards);
         self.inner.store(Arc::new(next));
 
-        self.set_zone_meta(&zone_name_str, count as u64, source_path);
+        self.set_zone_meta(&zone_name_str, count as u64, source_path, action_override);
         Ok(count)
     }
 
@@ -221,16 +262,22 @@ impl RpzEngine {
     /// read, the reload fails and the last good policy keeps serving.
     /// Returns total rule count after reload.
     pub fn reload_all(&self) -> anyhow::Result<usize> {
-        let pairs: Vec<(PathBuf, String, ZoneCounter)> = {
+        let pairs: Vec<(PathBuf, String, ZoneCounter, usize, Option<PolicyAction>)> = {
             let zones = self.zones.read();
             let mut ordered: Vec<&ZoneInfo> = zones.values().collect();
             ordered.sort_by_key(|z| z.order);
             ordered
                 .into_iter()
                 .filter_map(|z| {
-                    z.source_path
-                        .clone()
-                        .map(|p| (p, z.name.clone(), z.counter.clone()))
+                    z.source_path.clone().map(|p| {
+                        (
+                            p,
+                            z.name.clone(),
+                            z.counter.clone(),
+                            z.order,
+                            z.action_override.clone(),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -238,7 +285,7 @@ impl RpzEngine {
         let mut next = RpzState::default();
         let mut totals: Vec<(String, u64)> = Vec::with_capacity(pairs.len());
 
-        for (path, zone_name_str, counter) in pairs {
+        for (path, zone_name_str, counter, order, action_override) in pairs {
             let content = std::fs::read_to_string(&path).map_err(|e| {
                 anyhow::anyhow!(
                     "RPZ zone {zone_name_str}: cannot read {}: {e}; keeping the current policy",
@@ -248,7 +295,14 @@ impl RpzEngine {
             let zone_name = DnsName::from_str(zone_name_str.trim_end_matches('.'))
                 .map_err(|e| anyhow::anyhow!("RPZ zone name {zone_name_str} is invalid: {e}"))?;
             let zone_arc: Arc<str> = Arc::from(zone_name_str.as_str());
-            let (exact, wild) = parse_rpz(&content, &zone_name, &counter, &zone_arc)?;
+            let (exact, wild) = parse_rpz(
+                &content,
+                &zone_name,
+                &counter,
+                &zone_arc,
+                order,
+                action_override.as_ref(),
+            )?;
             let z_total = (exact.len() + wild.len()) as u64;
             for (k, v) in exact {
                 next.exact_rules.entry(k).or_insert(v);
@@ -283,21 +337,34 @@ impl RpzEngine {
     /// On match: bump zone counter, record event, return cloned action.
     pub fn check(&self, qname: &DnsName) -> Option<PolicyAction> {
         let state = self.inner.load();
+        let exact_match = state.exact_rules.get(qname);
+        let wildcard_match = state
+            .wildcard_rules
+            .iter()
+            .find(|(base, _)| qname.is_subdomain_of(base) && qname != base)
+            .map(|(_, entry)| entry);
 
-        if let Some(entry) = state.exact_rules.get(qname) {
+        let chosen = match self.precedence {
+            RpzPrecedence::ExactFirst => exact_match.or(wildcard_match),
+            RpzPrecedence::FirstZone => match (exact_match, wildcard_match) {
+                (Some(exact), Some(wild)) => {
+                    if wild.zone_order < exact.zone_order {
+                        Some(wild)
+                    } else {
+                        Some(exact)
+                    }
+                }
+                (Some(exact), None) => Some(exact),
+                (None, Some(wild)) => Some(wild),
+                (None, None) => None,
+            },
+        };
+
+        if let Some(entry) = chosen {
             entry.counter.fetch_add(1, Ordering::Relaxed);
             self.action_counters.record(&entry.action);
             self.notify(qname, &entry.action, &entry.zone_name);
             return Some(entry.action.clone());
-        }
-
-        for (base, entry) in &state.wildcard_rules {
-            if qname.is_subdomain_of(base) && qname != base {
-                entry.counter.fetch_add(1, Ordering::Relaxed);
-                self.action_counters.record(&entry.action);
-                self.notify(qname, &entry.action, &entry.zone_name);
-                return Some(entry.action.clone());
-            }
         }
 
         None
@@ -474,6 +541,8 @@ fn parse_rpz(
     zone_name: &DnsName,
     counter: &ZoneCounter,
     zone_arc: &Arc<str>,
+    zone_order: usize,
+    action_override: Option<&PolicyAction>,
 ) -> anyhow::Result<ParsedRules> {
     let zone_suffix = format!(".{}", zone_name.to_dotted().trim_end_matches('.'));
     let mut exact = Vec::new();
@@ -588,10 +657,13 @@ fn parse_rpz(
             _ => unreachable!("matched record types above"),
         };
 
+        let action = action_override.cloned().unwrap_or(action);
+
         let entry = RuleEntry {
             action,
             counter: counter.clone(),
             zone_name: zone_arc.clone(),
+            zone_order,
         };
 
         match trigger {
@@ -986,5 +1058,72 @@ safe.tracking.com CNAME rpz-passthru.
                 redirect: 1,
             }
         );
+    }
+
+    #[test]
+    fn rpz_precedence_first_zone_lets_earlier_wildcard_override_later_exact() {
+        let allow_zone = DnsName::from_str("allow.rpz").unwrap();
+        let block_zone = DnsName::from_str("block.rpz").unwrap();
+        let allow_rules = "*.corp.example CNAME rpz-passthru.\n";
+        let block_rules = "app.corp.example CNAME .\n";
+
+        // Default ExactFirst: exact rule in later zone beats wildcard in earlier zone.
+        let exact_first = RpzEngine::with_precedence(RpzPrecedence::ExactFirst);
+        exact_first.load_zone_str(allow_rules, &allow_zone).unwrap();
+        exact_first.load_zone_str(block_rules, &block_zone).unwrap();
+        assert_eq!(
+            exact_first.check(&DnsName::from_str("app.corp.example").unwrap()),
+            Some(PolicyAction::NxDomain)
+        );
+
+        // FirstZone: earlier zone's wildcard takes priority over later zone's exact rule.
+        let first_zone = RpzEngine::with_precedence(RpzPrecedence::FirstZone);
+        first_zone.load_zone_str(allow_rules, &allow_zone).unwrap();
+        first_zone.load_zone_str(block_rules, &block_zone).unwrap();
+        assert_eq!(
+            first_zone.check(&DnsName::from_str("app.corp.example").unwrap()),
+            Some(PolicyAction::Passthru)
+        );
+        // Unmatched name still returns None (negative test).
+        assert_eq!(
+            first_zone.check(&DnsName::from_str("unrelated.example").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn rpz_action_override_rewrites_zone_actions_and_persists_across_reload() {
+        let dir = tempdir();
+        let path = dir.join("override.rpz");
+        std::fs::write(&path, "ads.example CNAME .\n*.track.example CNAME *.\n").unwrap();
+
+        let engine = RpzEngine::new();
+        let zone = DnsName::from_str("override.rpz").unwrap();
+        engine
+            .load_zone_file_with_override(&path, &zone, Some(PolicyAction::Drop))
+            .unwrap();
+
+        assert_eq!(
+            engine.check(&DnsName::from_str("ads.example").unwrap()),
+            Some(PolicyAction::Drop)
+        );
+        assert_eq!(
+            engine.check(&DnsName::from_str("a.track.example").unwrap()),
+            Some(PolicyAction::Drop)
+        );
+
+        // Reload with new rule must preserve the per-zone action override.
+        std::fs::write(
+            &path,
+            "ads.example CNAME .\nnew.example CNAME rpz-passthru.\n",
+        )
+        .unwrap();
+        engine.reload_all().unwrap();
+        assert_eq!(
+            engine.check(&DnsName::from_str("new.example").unwrap()),
+            Some(PolicyAction::Drop),
+            "per-zone action_override must remain active after reload_all"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

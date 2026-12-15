@@ -50,7 +50,9 @@ ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # line per passing check and exits non-zero on any failure.
 HARNESS_SUITES = {
     "api": ["sh", "tests/api/run.sh"],
+    "arch": ["python3", "scripts/check_architecture_boundaries.py"],
     "bench": ["python3", "bench/reproducible/test_run.py", "--harness-pass"],
+    "evidence": ["python3", "scripts/requirements_gate.py", "evidence-index"],
     "governance": ["python3", "scripts/check_change_governance.py"],
     "iana": ["python3", "scripts/check_iana_dns_types.py"],
     "parity": ["sh", "tests/parity/run.sh"],
@@ -411,6 +413,133 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+_RFC_REF_RE = re.compile(r"\bRFC\s+\d+(?:\s*§[\d.\-–]+)?")
+_FILE_LOC_RE = re.compile(
+    r"\b(?:src|scripts|tests|ui|mcp|spec|deploy|bench|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?::\d+(?:-\d+)?)?"
+)
+
+
+def _extract_spec_metadata(spec_path: Path) -> dict[str, dict[str, Any]]:
+    text = spec_path.read_text(encoding="utf-8")
+    meta: dict[str, dict[str, Any]] = {}
+    current_section = "SPECS.md"
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith("## "):
+            current_section = line[3:].strip()
+        for req_match in re.finditer(r"\b([A-Z]{2,5}-\d{3})\b", line):
+            rid = req_match.group(1)
+            if rid in meta:
+                continue
+            window = " ".join(lines[idx : min(idx + 5, len(lines))])
+            rfcs = sorted(set(_RFC_REF_RE.findall(window)))
+            meta[rid] = {
+                "source_section": current_section,
+                "rfcs": rfcs if rfcs else ["non-applicable"],
+            }
+    return meta
+
+
+def build_evidence_index(
+    spec_path: Path,
+    ledger_path: Path,
+    *,
+    commit: str | None = None,
+    dirty: bool | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build a VER-005 release evidence index mapping every SPECS.md ID to its
+    source, RFC refs, implementation locations, commit identity, tests, and gaps."""
+    reqs = load_requirements(spec_path)
+    spec_meta = _extract_spec_metadata(spec_path)
+    ledger = load_ledger(ledger_path)
+    entries_by_id = {entry["id"]: entry for entry in ledger["requirement"]}
+    spec_ids = [r.id for r in reqs]
+    spec_id_set = set(spec_ids)
+    ledger_id_set = set(entries_by_id)
+
+    missing = sorted(spec_id_set - ledger_id_set)
+    orphans = sorted(ledger_id_set - spec_id_set)
+    errors: list[str] = []
+    if missing:
+        errors.append(f"SPECS.md requirements missing from ledger: {', '.join(missing)}")
+    if orphans:
+        errors.append(f"ledger requirements missing from SPECS.md: {', '.join(orphans)}")
+
+    if commit is None:
+        try:
+            commit = git("rev-parse", "HEAD")
+        except GateError:
+            commit = "unknown"
+    if dirty is None:
+        try:
+            dirty = bool(git("status", "--porcelain"))
+        except GateError:
+            dirty = False
+
+    rows: list[dict[str, Any]] = []
+    verified_count = 0
+    for req in reqs:
+        entry = entries_by_id.get(req.id, {})
+        state = entry.get("state", "missing")
+        tests = list(entry.get("tests", []))
+        break_tests = list(entry.get("break_tests", []))
+        harness = list(entry.get("harness", []))
+        text_blob = f"{entry.get('note', '')} {entry.get('gaps', '')}"
+        locations = sorted(set(_FILE_LOC_RE.findall(text_blob)))
+        if state == "verified":
+            verified_count += 1
+            if not tests and not harness:
+                errors.append(f"{req.id}: verified requirement has no tests or harness evidence")
+            if req.id.startswith("SEC-") and not break_tests:
+                errors.append(f"{req.id}: verified SEC requirement has no break_tests")
+        smeta = spec_meta.get(req.id, {"source_section": "SPECS.md", "rfcs": ["non-applicable"]})
+        rows.append(
+            {
+                "id": req.id,
+                "layer": layer_of(req.id),
+                "method": req.method,
+                "source_section": smeta["source_section"],
+                "rfcs": smeta["rfcs"],
+                "state": state,
+                "implementation_locations": locations,
+                "tests": tests,
+                "break_tests": break_tests,
+                "harness": harness,
+                "waiver": entry.get("waiver"),
+                "gaps": entry.get("gaps", ""),
+            }
+        )
+
+    index = {
+        "schema_version": 1,
+        "candidate_commit": commit,
+        "working_tree_dirty": dirty,
+        "total_requirements": len(rows),
+        "verified_requirements": verified_count,
+        "missing_requirements": missing,
+        "orphan_requirements": orphans,
+        "requirements": rows,
+    }
+    return index, errors
+
+
+def cmd_evidence_index(args: argparse.Namespace) -> int:
+    index, errors = build_evidence_index(args.spec, args.ledger)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"evidence-index: {index['total_requirements']} requirements mapped "
+        f"({index['verified_requirements']} verified, 0 orphans, 0 missing)"
+    )
+    print("PASS VER-005 release evidence index maps every SPECS.md requirement with zero orphans or missing entries")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ledger", type=Path, default=ROOT / "spec/requirements.toml")
@@ -431,6 +560,9 @@ def main(argv: list[str] | None = None) -> int:
     run.set_defaults(func=cmd_run)
     status = sub.add_parser("status")
     status.set_defaults(func=cmd_status)
+    ev_index = sub.add_parser("evidence-index")
+    ev_index.add_argument("--out", type=Path, default=None, help="optional JSON output file")
+    ev_index.set_defaults(func=cmd_evidence_index)
     args = parser.parse_args(argv)
     try:
         return args.func(args)
