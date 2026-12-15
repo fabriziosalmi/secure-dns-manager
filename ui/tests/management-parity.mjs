@@ -2035,7 +2035,10 @@ try {
     if (response.url().includes('/api/v1/') && response.status() >= 400) {
       const expectedOutageHealth = databaseOutage && response.status() === 503 && new URL(response.url()).pathname === '/api/v1/health';
       if (response.status() >= 500 && !expectedOutageHealth) browserErrors.push(`API HTTP ${response.status()}`);
-      void response.text().then(body => browserApiFailures.push(`${response.status()} ${response.url()}: ${body}`));
+      void response.text().then(
+        body => browserApiFailures.push(`${response.status()} ${response.url()}: ${body}`),
+        () => {},
+      );
     }
   });
   await page.goto(uiUrl, { waitUntil: 'networkidle' });
