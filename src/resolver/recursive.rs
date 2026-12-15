@@ -68,9 +68,18 @@ pub struct Resolver {
     inner: Arc<ResolverInner>,
 }
 
+const DEFAULT_FAILURE_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_FAILURE_CACHE_ENTRIES: usize = 4096;
+
 struct ResolverInner {
     cache: CacheStore,
     delegation_cache: super::iterator::DelegationCache,
+    /// RFC 2308 §7 bounded short-lived SERVFAIL/timeout failure cache.
+    failure_cache: parking_lot::Mutex<HashMap<CacheKey, Instant>>,
+    failure_cache_ttl: Duration,
+    /// Tracks `cache.flush_epoch()` so full cache flushes also clear
+    /// delegation, failure, and DNSSEC key caches.
+    last_flush_epoch: std::sync::atomic::AtomicU64,
     forwarders: Vec<SocketAddr>,
     root_hints: Vec<SocketAddr>,
     primed_root_hints: arc_swap::ArcSwapOption<PrimedRootHints>,
@@ -538,10 +547,15 @@ impl Resolver {
         qname_minimization: bool,
         stale_answer_ttl: u32,
     ) -> Self {
+        let delegation_cache = super::iterator::DelegationCache::with_max_ttl(cache.max_ttl());
+        let flush_epoch = cache.flush_epoch();
         Self {
             inner: Arc::new(ResolverInner {
                 cache,
-                delegation_cache: super::iterator::DelegationCache::default(),
+                delegation_cache,
+                failure_cache: parking_lot::Mutex::new(HashMap::new()),
+                failure_cache_ttl: DEFAULT_FAILURE_CACHE_TTL,
+                last_flush_epoch: std::sync::atomic::AtomicU64::new(flush_epoch),
                 forwarders,
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
@@ -605,10 +619,15 @@ impl Resolver {
             tracing::info!(count = forward_zones.len(), "Forward zones configured");
         }
 
+        let delegation_cache = super::iterator::DelegationCache::with_max_ttl(cache.max_ttl());
+        let flush_epoch = cache.flush_epoch();
         Self {
             inner: Arc::new(ResolverInner {
                 cache,
-                delegation_cache: super::iterator::DelegationCache::default(),
+                delegation_cache,
+                failure_cache: parking_lot::Mutex::new(HashMap::new()),
+                failure_cache_ttl: DEFAULT_FAILURE_CACHE_TTL,
+                last_flush_epoch: std::sync::atomic::AtomicU64::new(flush_epoch),
                 forwarders,
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
@@ -937,6 +956,98 @@ impl Resolver {
         }
     }
 
+    async fn current_trust_anchor_fingerprint(&self) -> u64 {
+        if let Some(store) = &self.inner.trust_anchor_store
+            && store.trust_point_deleted(&self.inner.trust_anchors).await
+        {
+            return 0;
+        }
+        let anchors = self.current_trust_anchors().await;
+        if anchors.is_empty() {
+            return 0;
+        }
+        let mut items: Vec<(u16, u8, String)> = anchors
+            .iter()
+            .map(|ta| {
+                (
+                    ta.key_tag,
+                    u8::from(ta.algorithm),
+                    ta.digest_hex.to_ascii_uppercase(),
+                )
+            })
+            .collect();
+        items.sort();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (tag, alg, digest) in items {
+            for byte in tag.to_be_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= u64::from(alg);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for byte in digest.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if hash == 0 { 1 } else { hash }
+    }
+
+    async fn sync_cache_flush_epoch(&self) {
+        let current = self.inner.cache.flush_epoch();
+        let previous = self
+            .inner
+            .last_flush_epoch
+            .swap(current, std::sync::atomic::Ordering::AcqRel);
+        if current != previous {
+            self.inner.delegation_cache.clear();
+            self.inner.failure_cache.lock().clear();
+            self.inner.dnssec_keys.write().await.clear();
+        }
+    }
+
+    fn lookup_failure_cache(&self, key: &CacheKey) -> bool {
+        if self.inner.failure_cache_ttl.is_zero() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.failure_cache.lock();
+        match guard.get(key) {
+            Some(expires_at) if *expires_at > now => true,
+            Some(_) => {
+                guard.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_failure_cache(&self, key: &CacheKey) {
+        if self.inner.failure_cache_ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.failure_cache.lock();
+        if !guard.contains_key(key) && guard.len() >= MAX_FAILURE_CACHE_ENTRIES {
+            guard.retain(|_, expires_at| *expires_at > now);
+            if guard.len() >= MAX_FAILURE_CACHE_ENTRIES
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, expires_at)| *expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key.clone(), now + self.inner.failure_cache_ttl);
+    }
+
+    fn clear_failure_cache_entry(&self, key: &CacheKey) {
+        self.inner.failure_cache.lock().remove(key);
+    }
+
     /// Find the closest enclosing forward zone for a query name: the QNAME
     /// must equal the zone or lie below it on a label boundary, so
     /// `notexample.com` never matches `example.com`. The zone with the most
@@ -1222,6 +1333,7 @@ impl Resolver {
         checking_disabled: bool,
         client_dnssec_ok: bool,
     ) -> Message {
+        self.sync_cache_flush_epoch().await;
         let request_dnssec = self.inner.dnssec_validator.is_enabled();
         let dnssec_passthrough = client_dnssec_ok && checking_disabled;
         let dns64_forbidden = client_dnssec_ok
@@ -1293,6 +1405,12 @@ impl Resolver {
         // An entry fetched without DO lacks the DNSSEC records a DO=1 client
         // expects (RFC 4035 section 3.2.1); it is a miss for that client.
         let usable_for_client = |entry: &CacheEntry| !client_dnssec_ok || entry.dnssec_ok;
+        let validation_required = request_dnssec && !checking_disabled && rclass == RecordClass::IN;
+        let current_anchor_fp = if validation_required {
+            self.current_trust_anchor_fingerprint().await
+        } else {
+            0
+        };
         let cached_entry = if dnssec_passthrough {
             None
         } else {
@@ -1308,27 +1426,40 @@ impl Resolver {
                     self.cached_nxdomain_cut(
                         name,
                         rclass,
-                        request_dnssec && !checking_disabled,
+                        validation_required,
+                        current_anchor_fp,
                         usable_for_client,
                     )
                 })
         };
-        let validation_required = request_dnssec && !checking_disabled && rclass == RecordClass::IN;
         if let Some(entry) = cached_entry {
             let mut response = self.build_cached_response(name, rtype, rclass, &entry);
             let status = if validation_required {
-                // The entry keeps the status established when it was
-                // validated (RFC 4035 section 4.7: a validating resolver
-                // caches validated data with its state), and its TTL is
-                // capped by its signatures (section 5.3.3). It is used
-                // within that TTL without validating it again, so a hit
-                // sends no upstream query and verifies no signature. An
-                // entry stored for a CD=1 client, or whose signature has
-                // expired since, has no usable state.
-                entry
-                    .validation_status
-                    .filter(|status| status.is_servable_after_validation())
-                    .filter(|_| unix_time().is_some_and(|now| !entry.signatures_expired_at(now)))
+                if current_anchor_fp == 0 {
+                    // The trust point was deleted (or no trust anchor is active),
+                    // so a previously Secure cached entry must no longer set AD.
+                    Some(ValidationStatus::Insecure)
+                } else {
+                    // The entry keeps the status established when it was
+                    // validated (RFC 4035 section 4.7: a validating resolver
+                    // caches validated data with its state), and its TTL is
+                    // capped by its signatures (section 5.3.3). It is used
+                    // within that TTL without validating it again, so a hit
+                    // sends no upstream query and verifies no signature. An
+                    // entry stored for a CD=1 client, whose signature has
+                    // expired since, or validated under a different trust anchor
+                    // set, has no usable state.
+                    entry
+                        .validation_status
+                        .filter(|status| status.is_servable_after_validation())
+                        .filter(|_| {
+                            entry.trust_anchor_fingerprint == 0
+                                || entry.trust_anchor_fingerprint == current_anchor_fp
+                        })
+                        .filter(|_| {
+                            unix_time().is_some_and(|now| !entry.signatures_expired_at(now))
+                        })
+                }
             } else {
                 Some(self.inner.dnssec_validator.validate(&response))
             };
@@ -1438,6 +1569,11 @@ impl Resolver {
             return self.build_stale_response(name, rtype, rclass, &stale);
         }
 
+        if !dnssec_passthrough && !checking_disabled && self.lookup_failure_cache(&key) {
+            tracing::debug!(name = %name, rtype = %rtype, "Returning cached SERVFAIL (RFC 2308 §7)");
+            return self.build_servfail(name, rtype, rclass);
+        }
+
         self.resolve_upstream_and_cache(name, rtype, rclass, checking_disabled, client_dnssec_ok)
             .await
     }
@@ -1454,6 +1590,7 @@ impl Resolver {
         name: &DnsName,
         rclass: RecordClass,
         validation_required: bool,
+        current_anchor_fp: u64,
         usable_for_client: impl Fn(&CacheEntry) -> bool,
     ) -> Option<Arc<CacheEntry>> {
         let labels = name.labels();
@@ -1476,9 +1613,12 @@ impl Resolver {
                 })
                 && usable_for_client(&entry)
                 && (!validation_required
+                    || current_anchor_fp == 0
                     || (entry
                         .validation_status
                         .is_some_and(ValidationStatus::is_servable_after_validation)
+                        && (entry.trust_anchor_fingerprint == 0
+                            || entry.trust_anchor_fingerprint == current_anchor_fp)
                         && unix_time().is_some_and(|now| !entry.signatures_expired_at(now))));
             if cuts {
                 return Some(entry);
@@ -1511,12 +1651,15 @@ impl Resolver {
         let key = CacheKey::new(name.clone(), rtype, rclass);
         let nxdomain_key = CacheKey::nxdomain(name.clone(), rclass);
         let validation_required = request_dnssec && !checking_disabled && rclass == RecordClass::IN;
-        // Resolve: check per-domain forward zones first, then global forwarders, then recursive
+        // Resolve: check per-domain forward zones first, then global forwarders, then recursive.
+        // Iterative root hints are defined for class IN only (RFC 1035 / RFC 6895):
+        // refuse non-IN recursive queries instead of sending IN queries to root servers.
         let result = if let Some(zone_servers) = self.match_forward_zone(name) {
             tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
-            super::forwarder::forward(
+            super::forwarder::forward_with_class(
                 name,
                 rtype,
+                rclass,
                 zone_servers,
                 self.inner.query_timeout,
                 upstream_dnssec_ok,
@@ -1524,6 +1667,11 @@ impl Resolver {
             )
             .await
         } else if self.inner.forwarders.is_empty() {
+            if rclass != RecordClass::IN {
+                let mut refused = self.build_servfail(name, rtype, rclass);
+                refused.header.rcode = Rcode::Refused;
+                return refused;
+            }
             self.resolve_recursive(
                 name,
                 rtype,
@@ -1533,7 +1681,7 @@ impl Resolver {
             )
             .await
         } else {
-            self.resolve_forwarded(name, rtype, checking_disabled, upstream_dnssec_ok)
+            self.resolve_forwarded(name, rtype, rclass, checking_disabled, upstream_dnssec_ok)
                 .await
         };
 
@@ -1626,9 +1774,16 @@ impl Resolver {
                             ValidationStatus::Indeterminate,
                             false,
                             upstream_dnssec_ok,
+                            0,
                         );
                     }
                     return response;
+                }
+                if !dnssec_passthrough
+                    && !checking_disabled
+                    && response.header.rcode == Rcode::ServFail
+                {
+                    self.record_failure_cache(&key);
                 }
                 response
             }
@@ -1774,13 +1929,20 @@ impl Resolver {
                 // Cache the response
                 // A validating DNS64 answer is synthesized from two separate
                 // authenticated inputs (the AAAA denial and the A answer).
+                self.clear_failure_cache_entry(&key);
                 if !dnssec_passthrough {
+                    let anchor_fp = if validation_required {
+                        self.current_trust_anchor_fingerprint().await
+                    } else {
+                        0
+                    };
                     self.cache_upstream_response(
                         &key,
                         &response,
                         status,
                         synthesized_dns64,
                         upstream_dnssec_ok,
+                        anchor_fp,
                     );
                 }
                 response
@@ -1864,10 +2026,14 @@ impl Resolver {
                             ValidationStatus::Indeterminate,
                             false,
                             upstream_dnssec_ok,
+                            0,
                         );
                     }
                     tracing::debug!(name = %name, "DNS64 recovered from AAAA lookup failure");
                     return response;
+                }
+                if !dnssec_passthrough && !checking_disabled {
+                    self.record_failure_cache(&key);
                 }
                 tracing::warn!(name = %name, rtype = %rtype, error = %e, "Resolution failed");
                 self.build_servfail(name, rtype, rclass)
@@ -2088,6 +2254,20 @@ impl Resolver {
             if !is_subdomain_or_equal(owner, &signer) {
                 return RrsetValidation::status(ValidationStatus::Bogus);
             }
+            // RFC 4035 §5.3.1: DS RRsets belong to the parent zone, never the
+            // child zone itself; SOA and DNSKEY exist only at a zone apex;
+            // NSEC3 owners must reside directly under the signing zone.
+            if rtype == RecordType::DS && owner == &signer {
+                return RrsetValidation::status(ValidationStatus::Bogus);
+            }
+            if matches!(rtype, RecordType::SOA | RecordType::DNSKEY) && owner != &signer {
+                return RrsetValidation::status(ValidationStatus::Bogus);
+            }
+            if rtype == RecordType::NSEC3
+                && crate::dnssec::denial::nsec3_owner_zone(&rrset[0]).as_ref() != Some(&signer)
+            {
+                return RrsetValidation::status(ValidationStatus::Bogus);
+            }
             let keys = match self.authenticated_zone_keys(&signer, now).await {
                 Ok(keys) => keys,
                 Err(error) => {
@@ -2123,6 +2303,18 @@ impl Resolver {
                 now,
             ) {
                 Ok(()) => {
+                    if !self
+                        .signer_contains_owner(response, &signer, owner, rtype)
+                        .await
+                    {
+                        tracing::debug!(
+                            owner = %owner,
+                            rtype = %rtype,
+                            signer = %signer,
+                            "DNSSEC signer does not authoritatively contain RRset owner"
+                        );
+                        return RrsetValidation::status(ValidationStatus::Bogus);
+                    }
                     let labels = match &signature.rdata {
                         RData::Raw { data, .. } => {
                             RrsigData::from_rdata(data).map_or(u8::MAX, |sig| sig.labels)
@@ -2149,6 +2341,54 @@ impl Resolver {
             }
         }
         RrsetValidation::status(fallback)
+    }
+
+    /// RFC 4035 §5.3.1: bind the RRSIG signer to the authoritative zone that
+    /// contains `owner`, rejecting ancestor signatures replayed across a known
+    /// delegated zone cut (REC-004 / A-12).
+    async fn signer_contains_owner(
+        &self,
+        response: &Message,
+        signer: &DnsName,
+        owner: &DnsName,
+        rtype: RecordType,
+    ) -> bool {
+        if owner == signer || rtype == RecordType::NSEC3 {
+            return true;
+        }
+        let owner_labels = owner.labels();
+        let signer_labels = signer.labels();
+        let check_up_to = if rtype == RecordType::DS {
+            owner_labels.len().saturating_sub(1)
+        } else {
+            owner_labels.len()
+        };
+        for suffix_len in (signer_labels.len() + 1)..=check_up_to {
+            let Ok(sub) = DnsName::from_labels(&owner_labels[owner_labels.len() - suffix_len..])
+            else {
+                return false;
+            };
+            if self.inner.delegation_cache.contains_zone(&sub)
+                || self.cached_zone_keys(&sub).await.is_some()
+            {
+                return false;
+            }
+            let cut_in_response = response
+                .answers
+                .iter()
+                .chain(&response.authority)
+                .any(|rr| {
+                    rr.name == sub
+                        && matches!(
+                            rr.rtype,
+                            RecordType::DS | RecordType::DNSKEY | RecordType::SOA | RecordType::NS
+                        )
+                });
+            if cut_in_response {
+                return false;
+            }
+        }
+        true
     }
 
     /// Validate a negative answer (NXDOMAIN or NODATA, possibly after a CNAME
@@ -2578,7 +2818,8 @@ impl Resolver {
             )
             .await
         } else if !self.inner.forwarders.is_empty() {
-            self.resolve_forwarded(name, rtype, true, true).await
+            self.resolve_forwarded(name, rtype, RecordClass::IN, true, true)
+                .await
         } else {
             let root_hints = self.effective_root_hints();
             super::iterator::iterate_with_tcp_pool(
@@ -2701,12 +2942,14 @@ impl Resolver {
         &self,
         name: &DnsName,
         rtype: RecordType,
+        rclass: RecordClass,
         checking_disabled: bool,
         dnssec_ok: bool,
     ) -> anyhow::Result<Message> {
         super::forwarder::forward_with_tcp_pool(
             name,
             rtype,
+            rclass,
             &self.inner.forwarders,
             self.inner.query_timeout,
             dnssec_ok,
@@ -2725,7 +2968,7 @@ impl Resolver {
         validation_status: ValidationStatus,
         dns64_synthesized: bool,
     ) {
-        self.cache_upstream_response(key, response, validation_status, dns64_synthesized, true);
+        self.cache_upstream_response(key, response, validation_status, dns64_synthesized, true, 0);
     }
 
     /// Cache a successful DNS response with bailiwick validation.
@@ -2738,6 +2981,7 @@ impl Resolver {
         validation_status: ValidationStatus,
         dns64_synthesized: bool,
         dnssec_ok: bool,
+        trust_anchor_fingerprint: u64,
     ) {
         // A zero entry or byte budget means no response can be retained. Skip
         // bailiwick walks, RRset clones, and cache invalidation in this mode;
@@ -2970,6 +3214,7 @@ impl Resolver {
         entry.dns64_synthesized = dns64_synthesized;
         entry.dnssec_ok = dnssec_ok;
         entry.signatures_expire_at = signatures_expire_at;
+        entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
 
         // RFC 2308 NXDOMAIN state is name-wide: a newer negative answer
         // must invalidate older positive RRsets at that owner. Conversely,
@@ -3009,6 +3254,7 @@ impl Resolver {
                 .then_some(validation_status);
             target_entry.dnssec_ok = dnssec_ok;
             target_entry.signatures_expire_at = signatures_expire_at;
+            target_entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
             let target_key = if response.header.rcode == Rcode::NxDomain {
                 CacheKey::nxdomain(target, key.rclass)
             } else {
@@ -5200,7 +5446,7 @@ mod tests {
         let server_requests = upstream_requests.clone();
         let server = tokio::spawn(async move {
             let mut packet = [0u8; 2048];
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
                 server_requests.fetch_add(1, Ordering::SeqCst);
                 let mut response = Message::decode(&packet[..len]).unwrap();
@@ -5302,6 +5548,11 @@ mod tests {
             .await;
         assert_eq!(repeated_error.header.rcode, Rcode::ServFail);
         assert!(repeated_error.answers.is_empty());
+        assert_eq!(
+            upstream_requests.load(Ordering::SeqCst),
+            2,
+            "RFC 2308 §7 failure cache suppresses immediate SERVFAIL retries"
+        );
         server.await.unwrap();
     }
 
@@ -13736,6 +13987,7 @@ mod tests {
             dns64_synthesized: false,
             dnssec_ok: false,
             signatures_expire_at: None,
+            trust_anchor_fingerprint: 0,
             original_ttl: 300,
             inserted_at: std::time::Instant::now(),
             wire: std::sync::OnceLock::new(),
@@ -13793,6 +14045,7 @@ mod tests {
             dns64_synthesized: false,
             dnssec_ok: false,
             signatures_expire_at: None,
+            trust_anchor_fingerprint: 0,
             original_ttl: 300,
             inserted_at: std::time::Instant::now(),
             wire: std::sync::OnceLock::new(),
@@ -14762,6 +15015,471 @@ mod tests {
                 assert!(has_address(&stale, "192.0.2.80"), "{attempt}");
                 assert!(!stale.header.ad, "{attempt}: stale data carries no AD");
             }
+        }
+
+        /// REC-004 / A-12, RFC 4035 §5.3.1: an RRSIG signed by an ancestor zone
+        /// must not validate RRsets across a known delegated zone cut, a child
+        /// zone must not self-sign its own DS, and an ancestor must not sign a
+        /// delegated child's SOA.
+        #[tokio::test]
+        async fn ancestor_signer_cannot_forge_rrset_across_delegated_zone_cut() {
+            let hierarchy = Hierarchy::new();
+            let child_zone = zone("child.example", 201);
+            // Delegate child.example under example (signed DS + DNSKEY).
+            let child_ds = vec![test_ds_record(&child_zone.name, &child_zone.key)];
+            hierarchy.answer(
+                "child.example",
+                RecordType::DS,
+                hierarchy.signed(&child_ds, &hierarchy.example),
+            );
+            hierarchy.answer(
+                "child.example",
+                RecordType::DNSKEY,
+                hierarchy.signed(
+                    &[test_dnskey_record(&child_zone.name, &child_zone.key)],
+                    &child_zone,
+                ),
+            );
+            // Forged A for www.child.example signed with example.'s key instead
+            // of child.example.'s key.
+            let forged_a = vec![a("www.child.example", "192.0.2.250", 60)];
+            hierarchy.answer(
+                "www.child.example",
+                RecordType::A,
+                hierarchy.signed(&forged_a, &hierarchy.example),
+            );
+            // Forged SOA for child.example signed with example.'s key.
+            let forged_soa = vec![soa("child.example")];
+            hierarchy.answer(
+                "child.example",
+                RecordType::SOA,
+                hierarchy.signed(&forged_soa, &hierarchy.example),
+            );
+
+            let (server, task) = hierarchy.serve().await;
+            let cache = CacheStore::new(100, 0, 3600, 300);
+            let resolver = hierarchy.resolver(server, cache);
+
+            // Populate child.example's authenticated zone keys so the cut is known.
+            let child_keys = resolver
+                .authenticated_zone_keys(&name("child.example"), hierarchy.now)
+                .await
+                .expect("child.example DS/DNSKEY chain authenticates");
+            assert!(!child_keys.is_empty());
+
+            // 1. Ancestor-signed A across the child.example zone cut is Bogus.
+            let forged = resolver
+                .resolve(
+                    &name("www.child.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_eq!(
+                forged.header.rcode,
+                Rcode::ServFail,
+                "ancestor signature across delegated zone cut must fail closed"
+            );
+            assert!(!forged.header.ad);
+            let cd = resolver
+                .resolve(
+                    &name("www.child.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    true,
+                )
+                .await;
+            assert_eq!(cd.header.rcode, Rcode::NoError);
+            assert!(has_address(&cd, "192.0.2.250"));
+
+            // 2. Ancestor-signed SOA for child.example is Bogus (owner != signer).
+            let soa = resolver
+                .resolve(
+                    &name("child.example"),
+                    RecordType::SOA,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_eq!(
+                soa.header.rcode,
+                Rcode::ServFail,
+                "SOA signed by parent zone must be rejected"
+            );
+
+            // 3. Direct self-signed DS (owner == signer) is Bogus.
+            let self_signed_ds_rrset = vec![test_ds_record(&child_zone.name, &child_zone.key)];
+            let self_signed_ds_msg = Message {
+                header: Header {
+                    id: 7,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: true,
+                    ra: true,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qd_count: 1,
+                    an_count: 2,
+                    ns_count: 0,
+                    ar_count: 0,
+                },
+                questions: vec![Question {
+                    name: name("child.example"),
+                    qtype: RecordType::DS,
+                    qclass: RecordClass::IN,
+                }],
+                answers: hierarchy.signed(&self_signed_ds_rrset, &child_zone),
+                authority: Vec::new(),
+                additional: Vec::new(),
+                edns: None,
+            };
+            assert_eq!(
+                resolver
+                    .validate_response(&name("child.example"), RecordType::DS, &self_signed_ds_msg)
+                    .await,
+                ValidationStatus::Bogus,
+                "child zone must not validate its own DS RRset"
+            );
+
+            task.abort();
+        }
+
+        /// REC-004: removing or changing the active trust anchors immediately
+        /// invalidates cached Secure state without waiting for TTL expiry.
+        #[tokio::test]
+        async fn cached_secure_entry_loses_ad_when_trust_anchor_changes_or_is_removed() {
+            let hierarchy = Hierarchy::new();
+            let (server, task) = hierarchy.serve().await;
+            let cache = CacheStore::new(100, 0, 3600, 300);
+            let mut resolver = Resolver::new(
+                cache.clone(),
+                vec![server],
+                16,
+                DnssecValidator::new(true),
+                false,
+                30,
+            );
+            Arc::get_mut(&mut resolver.inner).unwrap().trust_anchors =
+                vec![test_root_anchor(&hierarchy.root.key)];
+
+            let secure = resolver
+                .resolve(&name("www.example"), RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(secure.header.rcode, Rcode::NoError);
+            assert!(secure.header.ad, "initial lookup validates as Secure");
+
+            // Case 1: trust anchor removed (empty trust anchors) on the same cache.
+            let mut removed_anchor_resolver = Resolver::new(
+                cache.clone(),
+                vec![server],
+                16,
+                DnssecValidator::new(true),
+                false,
+                30,
+            );
+            Arc::get_mut(&mut removed_anchor_resolver.inner)
+                .unwrap()
+                .trust_anchors = Vec::new();
+            let after_removal = removed_anchor_resolver
+                .resolve(&name("www.example"), RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(after_removal.header.rcode, Rcode::NoError);
+            assert!(
+                !after_removal.header.ad,
+                "removing the trust anchor must clear AD on cached Secure entries immediately"
+            );
+
+            // Case 2: trust anchor rotated to a different key invalidates the
+            // cached validation state, forcing revalidation (which fails with
+            // the mismatched anchor).
+            let (other_key, _) = test_dnskey_pair(209, 257);
+            let mut rotated_resolver = Resolver::new(
+                cache,
+                vec![server],
+                16,
+                DnssecValidator::new(true),
+                false,
+                30,
+            );
+            Arc::get_mut(&mut rotated_resolver.inner)
+                .unwrap()
+                .trust_anchors = vec![test_root_anchor(&other_key)];
+            let after_rotation = rotated_resolver
+                .resolve(&name("www.example"), RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(
+                after_rotation.header.rcode,
+                Rcode::ServFail,
+                "rotating to a non-matching trust anchor must not reuse old Secure cache state"
+            );
+            assert!(!after_rotation.header.ad);
+
+            task.abort();
+        }
+
+        /// REC-004, RFC 4035 §2.2/§5.5: an explicit QTYPE=RRSIG response carries
+        /// no covered RRset to authenticate and must never set AD=1.
+        #[tokio::test]
+        async fn explicit_rrsig_query_never_sets_ad_bit() {
+            let hierarchy = Hierarchy::new();
+            let www = vec![a("www.example", "192.0.2.80", 60)];
+            let sig = test_sign_rrset(
+                &www,
+                &hierarchy.example.name,
+                &hierarchy.example.key,
+                &hierarchy.example.pair,
+                hierarchy.now,
+            );
+            hierarchy.answer("www.example", RecordType::RRSIG, vec![sig]);
+            let (server, task) = hierarchy.serve().await;
+            let cache = CacheStore::new(100, 0, 3600, 300);
+            let resolver = hierarchy.resolver(server, cache);
+
+            let response = resolver
+                .resolve_with_dnssec_ok(
+                    &name("www.example"),
+                    RecordType::RRSIG,
+                    RecordClass::IN,
+                    false,
+                    true,
+                )
+                .await;
+            assert_eq!(response.header.rcode, Rcode::NoError);
+            assert!(
+                !response.header.ad,
+                "RRSIG-only response to explicit RRSIG query must never set AD"
+            );
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|rr| rr.rtype == RecordType::RRSIG)
+            );
+            task.abort();
+        }
+
+        /// REC-003 / A-21, RFC 2308 §7: repeated queries after SERVFAIL are
+        /// answered from the bounded failure cache without hammering upstream,
+        /// and recover once the failure TTL expires or the cache is flushed.
+        #[tokio::test]
+        async fn rfc2308_failure_cache_suppresses_repeated_servfail_and_recovers_after_ttl() {
+            use std::sync::atomic::Ordering;
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let server_calls = Arc::clone(&calls);
+            let server_fail = Arc::clone(&fail_mode);
+            let task = tokio::spawn(async move {
+                let mut packet = [0u8; 2048];
+                loop {
+                    let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+                    server_calls.fetch_add(1, Ordering::SeqCst);
+                    let req = Message::decode(&packet[..len]).unwrap();
+                    let q = req.questions[0].clone();
+                    let failing = server_fail.load(Ordering::SeqCst);
+                    let answers = if failing {
+                        Vec::new()
+                    } else {
+                        vec![a(&q.name.to_dotted(), "192.0.2.210", 60)]
+                    };
+                    let reply = Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: Opcode::Query,
+                            aa: false,
+                            tc: false,
+                            rd: req.header.rd,
+                            ra: true,
+                            ad: false,
+                            cd: req.header.cd,
+                            rcode: if failing {
+                                Rcode::ServFail
+                            } else {
+                                Rcode::NoError
+                            },
+                            qd_count: 1,
+                            an_count: answers.len() as u16,
+                            ns_count: 0,
+                            ar_count: 0,
+                        },
+                        questions: vec![q],
+                        answers,
+                        authority: Vec::new(),
+                        additional: Vec::new(),
+                        edns: None,
+                    };
+                    upstream.send_to(&reply.encode(), peer).await.unwrap();
+                }
+            });
+
+            let cache = CacheStore::new(64, 0, 3600, 300);
+            let mut resolver = Resolver::new(
+                cache.clone(),
+                vec![upstream_addr],
+                5,
+                DnssecValidator::new(false),
+                false,
+                30,
+            );
+            Arc::get_mut(&mut resolver.inner).unwrap().failure_cache_ttl =
+                Duration::from_millis(80);
+            let target = name("flaky.example");
+
+            let first = resolver
+                .resolve(&target, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(first.header.rcode, Rcode::ServFail);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let cached_fail = resolver
+                .resolve(&target, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(cached_fail.header.rcode, Rcode::ServFail);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "failure cache must suppress immediate upstream retry"
+            );
+
+            // Cache flush clears the failure cache immediately.
+            fail_mode.store(false, Ordering::SeqCst);
+            cache.flush();
+            let recovered_via_flush = resolver
+                .resolve(&target, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(recovered_via_flush.header.rcode, Rcode::NoError);
+            assert!(has_address(&recovered_via_flush, "192.0.2.210"));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            // Now verify TTL-based expiry recovery on a second name.
+            let target2 = name("flaky2.example");
+            fail_mode.store(true, Ordering::SeqCst);
+            let fail2 = resolver
+                .resolve(&target2, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(fail2.header.rcode, Rcode::ServFail);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            fail_mode.store(false, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let recovered_via_ttl = resolver
+                .resolve(&target2, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(recovered_via_ttl.header.rcode, Rcode::NoError);
+            assert!(has_address(&recovered_via_ttl, "192.0.2.210"));
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+            task.abort();
+        }
+
+        /// REC-007, RFC 8767 §§4-6: after serving stale during an upstream
+        /// outage, recovery refreshes the cache with fresh data and TTL.
+        #[tokio::test]
+        async fn rfc8767_stale_recovers_when_upstream_returns_fresh_data() {
+            use std::sync::atomic::Ordering;
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let server_healthy = Arc::clone(&healthy);
+            let task = tokio::spawn(async move {
+                let mut packet = [0u8; 2048];
+                loop {
+                    let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+                    let req = Message::decode(&packet[..len]).unwrap();
+                    let q = req.questions[0].clone();
+                    let is_healthy = server_healthy.load(Ordering::SeqCst);
+                    let answers = if is_healthy {
+                        vec![a(&q.name.to_dotted(), "192.0.2.222", 120)]
+                    } else {
+                        Vec::new()
+                    };
+                    let reply = Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: Opcode::Query,
+                            aa: false,
+                            tc: false,
+                            rd: req.header.rd,
+                            ra: true,
+                            ad: false,
+                            cd: req.header.cd,
+                            rcode: if is_healthy {
+                                Rcode::NoError
+                            } else {
+                                Rcode::ServFail
+                            },
+                            qd_count: 1,
+                            an_count: answers.len() as u16,
+                            ns_count: 0,
+                            ar_count: 0,
+                        },
+                        questions: vec![q],
+                        answers,
+                        authority: Vec::new(),
+                        additional: Vec::new(),
+                        edns: None,
+                    };
+                    upstream.send_to(&reply.encode(), peer).await.unwrap();
+                }
+            });
+
+            let cache = CacheStore::new(64, 0, 3600, 300);
+            cache.set_stale_window(300);
+            let target = name("recover.example");
+            let mut expired_entry = CacheEntry::new(
+                vec![a("recover.example", "192.0.2.111", 60)],
+                Vec::new(),
+                Vec::new(),
+                60,
+                false,
+                Rcode::NoError,
+            );
+            expired_entry.inserted_at = std::time::Instant::now() - Duration::from_secs(75);
+            cache.insert_preserving_ttl(
+                CacheKey::new(target.clone(), RecordType::A, RecordClass::IN),
+                expired_entry,
+            );
+
+            let resolver = Resolver::new(
+                cache,
+                vec![upstream_addr],
+                5,
+                DnssecValidator::new(false),
+                false,
+                30,
+            );
+
+            // Outage: serves stale IP 192.0.2.111 with clamped TTL 30.
+            let during_outage = resolver
+                .resolve(&target, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(during_outage.header.rcode, Rcode::NoError);
+            assert!(has_address(&during_outage, "192.0.2.111"));
+            assert_eq!(during_outage.answers[0].ttl, 30);
+
+            // Upstream recovers and the recheck window passes: fresh data replaces stale.
+            healthy.store(true, Ordering::SeqCst);
+            resolver
+                .inner
+                .stale_refresh_rechecks
+                .lock()
+                .unwrap()
+                .clear();
+            let recovered = resolver
+                .resolve(&target, RecordType::A, RecordClass::IN, false)
+                .await;
+            assert_eq!(recovered.header.rcode, Rcode::NoError);
+            assert!(has_address(&recovered, "192.0.2.222"));
+            assert!(recovered.answers[0].ttl > 30);
+
+            task.abort();
         }
     }
 

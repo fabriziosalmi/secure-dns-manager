@@ -20,6 +20,7 @@ pub struct CacheStats {
     pub insertions: u64,
     pub rejected_admissions: u64,
     pub evictions: u64,
+    pub flushes: u64,
 }
 
 /// High-performance sharded DNS cache using parking_lot RwLock.
@@ -48,6 +49,7 @@ struct FastCacheInner {
     insertions: AtomicU64,
     rejected_admissions: AtomicU64,
     evictions: AtomicU64,
+    flushes: AtomicU64,
 }
 
 impl FastCacheStore {
@@ -96,8 +98,21 @@ impl FastCacheStore {
                 insertions: AtomicU64::new(0),
                 rejected_admissions: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
+                flushes: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Configured positive maximum TTL ceiling in seconds.
+    #[inline]
+    pub fn max_ttl(&self) -> u32 {
+        self.inner.max_ttl
+    }
+
+    /// Monotonic counter incremented on every full cache flush.
+    #[inline]
+    pub fn flush_epoch(&self) -> u64 {
+        self.inner.flushes.load(Ordering::Relaxed)
     }
 
     /// Whether this cache can retain any entry under its configured limits.
@@ -463,6 +478,7 @@ impl FastCacheStore {
         self.inner
             .estimated_bytes
             .fetch_sub(bytes, Ordering::Relaxed);
+        self.inner.flushes.fetch_add(1, Ordering::Relaxed);
         self.inner
             .evictions
             .fetch_add(total as u64, Ordering::Relaxed);
@@ -517,6 +533,7 @@ impl FastCacheStore {
             insertions: self.inner.insertions.load(Ordering::Relaxed),
             rejected_admissions: self.inner.rejected_admissions.load(Ordering::Relaxed),
             evictions: self.inner.evictions.load(Ordering::Relaxed),
+            flushes: self.inner.flushes.load(Ordering::Relaxed),
         }
     }
 
@@ -952,5 +969,36 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(store.stats().entries, capacity);
+    }
+
+    /// REC-003: capacity-driven evictions and full cache flushes must be
+    /// observable via CacheStats and release retained memory accounting.
+    #[test]
+    fn evictions_and_flushes_are_observable_under_capacity_and_flush() {
+        let store = FastCacheStore::new(64, 0, 86400, 300);
+        for index in 0..16 {
+            let name = format!("obs-{index}.example.");
+            store.insert(
+                make_key(&name),
+                make_entry(&name, Ipv4Addr::new(192, 0, 2, index as u8), 300),
+            );
+        }
+        let before_flush = store.stats();
+        assert_eq!(before_flush.entries, 16);
+        assert!(before_flush.estimated_bytes > 0);
+        assert_eq!(before_flush.flushes, 0);
+        assert_eq!(store.flush_epoch(), 0);
+
+        store.flush();
+        let after_flush = store.stats();
+        assert_eq!(after_flush.entries, 0);
+        assert_eq!(after_flush.estimated_bytes, 0);
+        assert_eq!(after_flush.flushes, 1);
+        assert_eq!(store.flush_epoch(), 1);
+        assert!(
+            after_flush.evictions >= 16,
+            "flush must account evicted entries, got {}",
+            after_flush.evictions
+        );
     }
 }
