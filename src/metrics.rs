@@ -403,6 +403,18 @@ pub(crate) fn build_metrics(
                 );
             }
         }
+        let actions = rpz.action_stats();
+        let _ = write!(
+            out,
+            "\n# HELP rdns_rpz_action_hits_total Total RPZ policy matches by bounded action\n\
+             # TYPE rdns_rpz_action_hits_total counter\n\
+             rdns_rpz_action_hits_total{{action=\"nxdomain\"}} {}\n\
+             rdns_rpz_action_hits_total{{action=\"nodata\"}} {}\n\
+             rdns_rpz_action_hits_total{{action=\"passthru\"}} {}\n\
+             rdns_rpz_action_hits_total{{action=\"drop\"}} {}\n\
+             rdns_rpz_action_hits_total{{action=\"redirect\"}} {}\n",
+            actions.nxdomain, actions.nodata, actions.passthru, actions.drop, actions.redirect,
+        );
     }
 
     let _ = writeln!(
@@ -535,6 +547,7 @@ mod tests {
             "RPZ metrics must never leak queried names"
         );
         assert!(metrics.contains("rdns_rpz_zone_hits_total{zone=\"policy.rpz.\"} 1"));
+        assert!(metrics.contains("rdns_rpz_action_hits_total{action=\"nxdomain\"} 1"));
 
         let allowed_labels: HashSet<&str> = [
             "transport",
@@ -547,6 +560,7 @@ mod tests {
             "component",
             "result",
             "zone",
+            "action",
             "version",
         ]
         .into_iter()

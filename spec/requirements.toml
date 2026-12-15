@@ -435,15 +435,18 @@ Precedence is deterministic and fixed (first configured zone wins; exact beats w
 
 [[requirement]]
 id = "POL-003"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "rpz::engine::tests::test_counters_persist_across_clear",
   "rpz::engine::tests::test_per_zone_hit_counters",
+  "rpz::engine::tests::test_per_action_hit_counters",
+  "rpz::events::tests::top_blocked_redacted_hides_subdomains_and_aggregates",
+  "control::handler::tests::test_stats_json_includes_per_action_and_top_blocked_redacts_subdomains",
   "metrics::tests::prometheus_output_never_emits_high_cardinality_client_or_qname_labels",
 ]
-note = "Code: src/rpz/engine.rs; src/metrics.rs (rdns_rpz_zone_rules, rdns_rpz_zone_hits_total); src/control/handler.rs."
+note = "Code: src/rpz/engine.rs (ActionStats, action_stats); src/rpz/events.rs (top_blocked_redacted); src/metrics.rs (rdns_rpz_zone_rules, rdns_rpz_zone_hits_total, rdns_rpz_action_hits_total); src/control/handler.rs."
 gaps = '''
-Per-zone rule counts and match totals keyed by configured zone name are exposed in both control-socket stats-json and Prometheus (`rdns_rpz_zone_rules`, `rdns_rpz_zone_hits_total`), with a regression asserting zero QNAME labels in Prometheus output. Per-action RPZ totals remain unimplemented; control-socket top-blocked still returns raw queried names.'''
+Verified as written: per-zone rule counts and match totals plus bounded per-action totals (`nxdomain`, `nodata`, `passthru`, `drop`, `redirect`) are exposed in both control-socket `stats-json` and Prometheus (`rdns_rpz_zone_rules`, `rdns_rpz_zone_hits_total`, `rdns_rpz_action_hits_total`) with zero QNAME labels, and control-socket `top-blocked` redacts 3+ label QNAMEs to their two-label registrable suffix (`*.example.com.`).'''
 
 [[requirement]]
 id = "WIRE-001"

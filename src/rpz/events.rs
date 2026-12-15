@@ -100,12 +100,47 @@ impl BlockEvents {
     }
 
     /// Top-N blocked qnames by hit count, descending.
+    #[cfg(test)]
     pub fn top_blocked(&self, n: usize) -> Vec<(String, u64)> {
         let top = self.inner.top.lock();
         let mut v: Vec<(String, u64)> = top.iter().map(|(k, c)| (k.clone(), *c)).collect();
         v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         v.truncate(n);
         v
+    }
+
+    /// Top-N blocked qnames with subdomain labels redacted to the two-label
+    /// registrable suffix (`*.example.com.`) and aggregated (`POL-003`).
+    pub fn top_blocked_redacted(&self, n: usize) -> Vec<(String, u64)> {
+        let top = self.inner.top.lock();
+        let mut aggregated: HashMap<String, u64> = HashMap::new();
+        for (qname, count) in top.iter() {
+            *aggregated.entry(redact_qname_str(qname)).or_insert(0) += *count;
+        }
+        let mut v: Vec<(String, u64)> = aggregated.into_iter().collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+}
+
+/// Redact subdomain labels of a dotted QNAME to its two-label registrable suffix
+/// (e.g. `secret.user.ads.example.` -> `*.ads.example.`), matching `OPS-002`/`POL-003`.
+pub(crate) fn redact_qname_str(qname: &str) -> String {
+    let trimmed = qname.trim().trim_end_matches('.');
+    let labels: Vec<&str> = trimmed.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 {
+        return "<redacted>".to_string();
+    }
+    let suffix = format!(
+        "{}.{}",
+        labels[labels.len() - 2].to_ascii_lowercase(),
+        labels[labels.len() - 1].to_ascii_lowercase()
+    );
+    if labels.len() > 2 {
+        format!("*.{suffix}.")
+    } else {
+        format!("{suffix}.")
     }
 }
 
@@ -160,5 +195,23 @@ mod tests {
         events.record(ev("x.test", "z"));
         let got = rx.recv().await.unwrap();
         assert_eq!(got.qname, "x.test");
+    }
+
+    #[test]
+    fn top_blocked_redacted_hides_subdomains_and_aggregates() {
+        let events = BlockEvents::new();
+        events.record(ev("secret-token.user1.ads.example.", "z"));
+        events.record(ev("other-id.user2.ads.example.", "z"));
+        events.record(ev("tracker.example.", "z"));
+        events.record(ev("localhost.", "z"));
+
+        let top = events.top_blocked_redacted(10);
+        assert_eq!(top[0], ("*.ads.example.".to_string(), 2));
+        assert!(top.contains(&("tracker.example.".to_string(), 1)));
+        assert!(top.contains(&("<redacted>".to_string(), 1)));
+        for (name, _) in &top {
+            assert!(!name.contains("secret-token"));
+            assert!(!name.contains("other-id"));
+        }
     }
 }
