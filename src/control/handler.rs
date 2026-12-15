@@ -284,6 +284,11 @@ impl ControlServer {
                 rules: rpz_rules,
                 zones: rpz_zone_count,
                 hits: rpz_total_hits,
+                per_action: self
+                    .rpz
+                    .as_ref()
+                    .map(|r| r.action_stats())
+                    .unwrap_or_default(),
                 per_zone: rpz_zones
                     .into_iter()
                     .map(|z| ZoneSnapshot {
@@ -300,7 +305,7 @@ impl ControlServer {
         let n = n.clamp(1, 1000);
         let items = match &self.events {
             Some(e) => e
-                .top_blocked(n)
+                .top_blocked_redacted(n)
                 .into_iter()
                 .map(|(qname, hits)| TopItem { qname, hits })
                 .collect(),
@@ -538,6 +543,7 @@ struct RpzSnapshot {
     rules: u64,
     zones: u64,
     hits: u64,
+    per_action: crate::rpz::engine::ActionStats,
     per_zone: Vec<ZoneSnapshot>,
 }
 
@@ -690,6 +696,46 @@ mod tests {
         let out = server.handle_command("top-blocked 10");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_stats_json_includes_per_action_and_top_blocked_redacts_subdomains() {
+        use crate::protocol::name::DnsName;
+
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let rpz = Arc::new(RpzEngine::new());
+        let events = BlockEvents::new();
+        rpz.set_event_sink(events.clone());
+        let zone = DnsName::from_str("policy.rpz").unwrap();
+        rpz.load_zone_str("*.ads.example CNAME .\nredir.example A 192.0.2.99\n", &zone)
+            .unwrap();
+
+        assert!(
+            rpz.check(&DnsName::from_str("secret-cookie.user.ads.example").unwrap())
+                .is_some()
+        );
+        assert!(
+            rpz.check(&DnsName::from_str("redir.example").unwrap())
+                .is_some()
+        );
+
+        let server = ControlServer::new(cache).with_rpz(rpz).with_events(events);
+
+        let stats_raw = server.handle_command("stats-json");
+        let stats: serde_json::Value = serde_json::from_str(&stats_raw).unwrap();
+        assert_eq!(stats["rpz"]["per_action"]["nxdomain"], 1);
+        assert_eq!(stats["rpz"]["per_action"]["redirect"], 1);
+        assert_eq!(stats["rpz"]["per_action"]["drop"], 0);
+
+        let top_raw = server.handle_command("top-blocked 10");
+        assert!(
+            !top_raw.contains("secret-cookie"),
+            "top-blocked must redact raw subdomain labels: {top_raw}"
+        );
+        assert!(
+            top_raw.contains("*.ads.example."),
+            "top-blocked should aggregate under redacted suffix: {top_raw}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

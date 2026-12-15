@@ -1,0 +1,4550 @@
+{
+  "artifacts": {
+    "config/recursive.toml": {
+      "sha256": "150d31e06acd6da5441356e314c7c0f11ae0667e2357fe027fcc891aa3e1fb18",
+      "size_bytes": 619
+    },
+    "config/unbound.conf": {
+      "sha256": "941358d4d82ea1ba00350c9c391f5e39d863d864d920d31f0a34842e66771361",
+      "size_bytes": 477
+    },
+    "queries/miss-rdns-0.txt": {
+      "sha256": "d035b47c6934188b54177469ca901a5dd00d8ccd216100fa029f5a51df536714",
+      "size_bytes": 4920000
+    },
+    "queries/miss-rdns-1.txt": {
+      "sha256": "db30e659d4d99879ea9a546ba740184de5068f8481cf336e20fe0b76c33081d4",
+      "size_bytes": 4920000
+    },
+    "queries/miss-rdns-2.txt": {
+      "sha256": "3f8d4c72106114f28259dadab062cf7129d97750db44e49121d3a23c8c10a54a",
+      "size_bytes": 4920000
+    },
+    "queries/miss-unbound-0.txt": {
+      "sha256": "00a6e18aa5a989ee9c3aaaafc3795d33a0e31f354d8444d016cd01acb459b9bf",
+      "size_bytes": 5280000
+    },
+    "queries/miss-unbound-1.txt": {
+      "sha256": "e244cddd366bd62afaf90f3393b4dd6a0a4e5451b9480566b55ab60a16949784",
+      "size_bytes": 5280000
+    },
+    "queries/miss-unbound-2.txt": {
+      "sha256": "debba85b830c560461f840a04517830d3886cde404653fac5fdacfc548546e3f",
+      "size_bytes": 5280000
+    },
+    "queries/probe.txt": {
+      "sha256": "91bd5a9565781006aa6701171e745bd127dbfe29c4fb951e05f1eca42d36e8be",
+      "size_bytes": 27
+    },
+    "queries/validation.txt": {
+      "sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3",
+      "size_bytes": 15872
+    },
+    "raw/authoritative-tcp-authority-tcp-rep1.txt": {
+      "sha256": "28b5532624039df726b55a3f259b1e814ea64bd7b2155bd00d1ff81dcf2a56df",
+      "size_bytes": 6088
+    },
+    "raw/authoritative-tcp-authority-tcp-rep2.txt": {
+      "sha256": "919f0f367f8c2bbab1b9f09f5936eb510b5b31b4dde6559f201270223cfb3145",
+      "size_bytes": 6300
+    },
+    "raw/authoritative-tcp-authority-tcp-rep3.txt": {
+      "sha256": "bce5bc0c9a3a3963d106782a37e199d5e290ca8593195985ec8b819d856341e7",
+      "size_bytes": 6304
+    },
+    "raw/authoritative-udp-authority-udp-rep1.txt": {
+      "sha256": "d4739c16f4838cb73976b65960c06cc00d32f379c1041e32472d1b9ae174bcdd",
+      "size_bytes": 5164
+    },
+    "raw/authoritative-udp-authority-udp-rep2.txt": {
+      "sha256": "7935cf8c8c0c9f3f76810e9c99b4fee0383fc2c923fb9cde8c9393c96e87fa17",
+      "size_bytes": 4773
+    },
+    "raw/authoritative-udp-authority-udp-rep3.txt": {
+      "sha256": "174e77279ac52b1bad279d33e91b5b84ee6035dfc5938af3680a9711b767241e",
+      "size_bytes": 4932
+    },
+    "raw/initial-warmup-resolver.txt": {
+      "sha256": "2ba675bc72180976ba65a9120a91f1843a4316cd69388fe4287fbd2ebac43c2e",
+      "size_bytes": 698
+    },
+    "raw/initial-warmup-unbound.txt": {
+      "sha256": "40a287f971d7be75ab380a72dfaee11b23cc4c399e2143e24e73f660a5429046",
+      "size_bytes": 697
+    },
+    "raw/recursive-cache-hit-resolver-udp-rep1.txt": {
+      "sha256": "29971f0d8b6e4ff369a30601c29258b979b0ef00ab84c34bb8a15cfe5de0b766",
+      "size_bytes": 4851
+    },
+    "raw/recursive-cache-hit-resolver-udp-rep2.txt": {
+      "sha256": "f8c6176b7fef18f6db32ca372863d27dc598e56336204d654ccdbcf2cd5bc6b1",
+      "size_bytes": 5923
+    },
+    "raw/recursive-cache-hit-resolver-udp-rep3.txt": {
+      "sha256": "27ee2ba6364fe7d02b729bd0b154be3d384d6b4dd19c3c45260022705f8785b2",
+      "size_bytes": 4855
+    },
+    "raw/recursive-cache-hit-unbound-udp-rep1.txt": {
+      "sha256": "47a80f5b83333f0d47a837d09bef3c18137338c6756c37883f8d5d279881b187",
+      "size_bytes": 4685
+    },
+    "raw/recursive-cache-hit-unbound-udp-rep2.txt": {
+      "sha256": "e3b8f0cc95daf597f69cb550ea8ae30694ce29508d7063fcab8e3f3cad0f6a30",
+      "size_bytes": 4869
+    },
+    "raw/recursive-cache-hit-unbound-udp-rep3.txt": {
+      "sha256": "6b6226cb3e2a3424036439fd6cb168f0e09426431d571d854754cb734626ca58",
+      "size_bytes": 4763
+    },
+    "raw/recursive-cache-miss-forwarded-resolver-udp-rep1.txt": {
+      "sha256": "f8f69f58d2bb8a72a7268ae87d0cb35dd2f9b0ccac62d29eeb135ccf3b59b138",
+      "size_bytes": 4789
+    },
+    "raw/recursive-cache-miss-forwarded-resolver-udp-rep2.txt": {
+      "sha256": "f5fcaf2d8d5f1ea8308525f697a10171fde7830b408261476a8351ba06bc55de",
+      "size_bytes": 4652
+    },
+    "raw/recursive-cache-miss-forwarded-resolver-udp-rep3.txt": {
+      "sha256": "27880d13aa3aed9b3ed8c7bfac6218e15413f9f2361ffca538eb9635e16af8c9",
+      "size_bytes": 4782
+    },
+    "raw/recursive-cache-miss-forwarded-unbound-udp-rep1.txt": {
+      "sha256": "f0f8d2d53c926b508053c78f76e1ff968fb18cff586f938f74e755ed78448d28",
+      "size_bytes": 5075
+    },
+    "raw/recursive-cache-miss-forwarded-unbound-udp-rep2.txt": {
+      "sha256": "4a538de42f999462171bef7ff273c491c249e9b61c74b2dd4ca453b911f1f663",
+      "size_bytes": 5093
+    },
+    "raw/recursive-cache-miss-forwarded-unbound-udp-rep3.txt": {
+      "sha256": "458ad76edd1db4bfa2cd53a76f0420b1cca3bf5a6aacaedc3c43198b459da66d",
+      "size_bytes": 4988
+    },
+    "raw/validation-authority-tcp.txt": {
+      "sha256": "e813243851a04a31cd8d358d1270d04e0c08a298d7e0bb7ecae1ea577af08388",
+      "size_bytes": 132
+    },
+    "raw/validation-authority-udp.txt": {
+      "sha256": "7257bee44f66ca6f77d44fc60dc64b78507b39d705d1b1c40a055ac744e10f66",
+      "size_bytes": 132
+    },
+    "raw/validation-resolver-tcp.txt": {
+      "sha256": "f088260dfc740a55ab48db6f03e594c46836861fd43f03781cde0f004dbd68c7",
+      "size_bytes": 131
+    },
+    "raw/validation-resolver-udp.txt": {
+      "sha256": "26460ab880f29b947e809a6d5a7fa04e055d27fa42c08d043cbe97e7ab2e83b5",
+      "size_bytes": 131
+    },
+    "raw/validation-unbound-tcp.txt": {
+      "sha256": "e8319d89b509f4e87d68df911389bf6d8e3f2e287e1e058a20019bd1f84f8b0c",
+      "size_bytes": 130
+    },
+    "raw/validation-unbound-udp.txt": {
+      "sha256": "ab629ab0bbbcd4b2459f44cd6c6dde8b94f4bb186b1d9982fd2baaf68605cdc2",
+      "size_bytes": 130
+    },
+    "raw/warmup-recursive-cache-hit-resolver-rep1.txt": {
+      "sha256": "93aeef227aacc90b6cae4a49afcebe38774791cdb0cdde836217b98455486f6a",
+      "size_bytes": 698
+    },
+    "raw/warmup-recursive-cache-hit-resolver-rep2.txt": {
+      "sha256": "92d6e976592ea8ee1572bcc2a6ff89e85e9f34fe753bd1b92ec2ceaa642c3c94",
+      "size_bytes": 698
+    },
+    "raw/warmup-recursive-cache-hit-resolver-rep3.txt": {
+      "sha256": "bcfdb6576d850896c7a13c400d77a3206d9bb721cff2a8a75002c6918ac66530",
+      "size_bytes": 698
+    },
+    "raw/warmup-recursive-cache-hit-unbound-rep1.txt": {
+      "sha256": "f8b1e3b6a94b4af8f425a736d0ac29a99113257b9d9715f99ba1a5f648046628",
+      "size_bytes": 697
+    },
+    "raw/warmup-recursive-cache-hit-unbound-rep2.txt": {
+      "sha256": "5bb4ea6bcd08559138edb0cdce5a0144679b16c15540d0f99f453f50fa340567",
+      "size_bytes": 697
+    },
+    "raw/warmup-recursive-cache-hit-unbound-rep3.txt": {
+      "sha256": "bb4de3c29903b69ed3cb134e16d7ee74b8fe664af7021cc56d95b1a807749ecf",
+      "size_bytes": 697
+    },
+    "rdns-tested": {
+      "sha256": "0cb5cf7861d7f073262c029201ffe0283b61c954b93aa9e65d184e404d4333fa",
+      "size_bytes": 11526496
+    },
+    "resources/docker-stats.tsv": {
+      "sha256": "af2d6be1da4242ce064c6cdb91a893a2de6ef3fc39feebaac21c57dc14b9c7f6",
+      "size_bytes": 7473
+    },
+    "summary.json": {
+      "sha256": "997e72930ff4fa0d8bf9abca6f311000ab2056f50e9603e2817537d4572ec2a4",
+      "size_bytes": 7226
+    }
+  },
+  "captured_at_utc": "2026-12-15T12:13:51.056183+00:00",
+  "container_images": {
+    "rdns": {
+      "image_id": "sha256:a81cd5d7e13317042db895a1a579819412e5043375222c4e3aca9a4f4e638817",
+      "reference": "rdns-benchmark-server:6cd9eb43bf0b"
+    },
+    "rust_builder": {
+      "cargo_features": [],
+      "compile_command": "cargo build --release --locked",
+      "image_id": "sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7",
+      "reference": "rust:1.98-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7",
+      "rustflags": "unset"
+    },
+    "tools": {
+      "image_id": "sha256:f092b0ce08a190352692de619ae843bc805f89ffba6bc1289f77aa866b4b3fd5",
+      "reference": "rdns-benchmark-tools:2.14.0-5_unbound-1.26.2"
+    }
+  },
+  "failures": [],
+  "harness_sha256": {
+    "Dockerfile.tools": "a3e72931276c9df37b6a49cbf755829e9ea25c587ca28916862199d090428680",
+    "authoritative.toml": "888e1628015f78a403f27866127a07bcd826558a58be305d35ae6644c33cb755",
+    "bench.example.com.zone": "991a6d40dd67f6d7dd27db63baf28ab637a24d22cbe96459ecae263184ebb2d6",
+    "compose.yml": "abf78a619cfe898a0d37c6988a8a6663bb4cb42e1c7ecf523d7eec56a787f43e",
+    "recursive.toml": "4e510e9811e92b0c4a6b61aba7f3b32de00cdec6d9544d4fef87dd9f6651970b",
+    "run.py": "1b12758ac169a59015851ec502ef9ff3c3f52cb9b918bb1903b172830be06545",
+    "test_run.py": "8df031575f5a80ab3cdec966f8fab81869a7e859d7c3203ceb2c0e38073e8e74",
+    "unbound.conf": "26c61eb2ac2945138fbe0d4d317d9466af007f5a294324accfc898d58f2858b1",
+    "validate.py": "0a8a9267a895130f817036cf5beeae635e2b28ae2123f8a2b0abfa49ef55bdd0"
+  },
+  "host": {
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "container_kernel": "7.0.0-1018-aws",
+    "cpu_model": "x86_64",
+    "docker_server": "28.0.4 linux/x86_64",
+    "logical_cpus": 4,
+    "machine": "x86_64",
+    "memory_bytes": "unknown",
+    "release": "7.0.0-1018-aws",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "system": "Linux"
+  },
+  "performance_gate": {
+    "lossless_sample_count": 0,
+    "sample_count": 0,
+    "status": "not_run"
+  },
+  "samples": [
+    {
+      "average_latency_seconds": 0.0005,
+      "cache_entries": 513,
+      "cache_estimated_bytes": 1062912,
+      "cache_evictions": 0,
+      "cache_insertions": 513,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 11132928,
+      "cgroup_memory_current_bytes": 12886016,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 16797696,
+      "completed_qps": 65289.466972711045,
+      "latency_percentiles_seconds": null,
+      "profile": "initial-cache-warmup",
+      "qps": 65289.466973,
+      "queries_completed": 512,
+      "queries_lost": 0,
+      "queries_sent": 512,
+      "raw_output": "raw/initial-warmup-resolver.txt",
+      "response_codes": {
+        "NOERROR": 512
+      },
+      "rssanon_kib": 10616,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 0.007842,
+      "stage": "warmup",
+      "target": "resolver",
+      "transport": "udp",
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_total": 0,
+      "vmhwm_kib": 19260,
+      "vmrss_kib": 19260
+    },
+    {
+      "average_latency_seconds": 0.000327,
+      "completed_qps": 61538.461538461546,
+      "latency_percentiles_seconds": null,
+      "profile": "initial-cache-warmup",
+      "qps": 61538.461538,
+      "queries_completed": 512,
+      "queries_lost": 0,
+      "queries_sent": 512,
+      "raw_output": "raw/initial-warmup-unbound.txt",
+      "response_codes": {
+        "NOERROR": 512
+      },
+      "run_time_seconds": 0.00832,
+      "stage": "warmup",
+      "target": "unbound",
+      "transport": "udp"
+    },
+    {
+      "average_latency_seconds": 4.5e-05,
+      "cgroup_memory_anon_bytes": 7946240,
+      "cgroup_memory_current_bytes": 9805824,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13303808,
+      "completed_qps": 2999.99370001323,
+      "latency_percentiles_seconds": {
+        "p50": 4.3e-05,
+        "p95": 6.5e-05,
+        "p99": 8.7e-05
+      },
+      "profile": "authoritative-udp",
+      "qps": 2999.9937,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-udp-authority-udp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7500,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000021,
+      "target": "authority",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 38719,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 38719,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 8717,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 8717,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 1539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 1539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16144,
+      "vmrss_kib": 16144,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 3.8e-05,
+      "cgroup_memory_anon_bytes": 7950336,
+      "cgroup_memory_current_bytes": 9678848,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13303808,
+      "completed_qps": 2999.9955000067503,
+      "latency_percentiles_seconds": {
+        "p50": 3.8e-05,
+        "p95": 5.6e-05,
+        "p99": 7.5e-05
+      },
+      "profile": "authoritative-tcp",
+      "qps": 2999.9955,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-tcp-authority-tcp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7500,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000015,
+      "target": "authority",
+      "transport": "tcp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 38721,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 38721,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 38719,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 38719,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 2,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 2,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16144,
+      "vmrss_kib": 16144,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 3.8e-05,
+      "cache_entries": 513,
+      "cache_estimated_bytes": 1062912,
+      "cache_evictions": 0,
+      "cache_insertions": 513,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 11141120,
+      "cgroup_memory_current_bytes": 12894208,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 16797696,
+      "completed_qps": 2999.99580000588,
+      "latency_percentiles_seconds": {
+        "p50": 3.8e-05,
+        "p95": 5.8e-05,
+        "p99": 7.3e-05
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9958,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-resolver-udp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 10616,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000014,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 69237,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 69237,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 39235,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 39235,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 32050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 32050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 2050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 2050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 19260,
+      "vmrss_kib": 19260,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 0.000135,
+      "cache_entries": 30513,
+      "cache_estimated_bytes": 65022912,
+      "cache_evictions": 0,
+      "cache_insertions": 30513,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 79204352,
+      "cgroup_memory_current_bytes": 81088512,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 84721664,
+      "completed_qps": 2999.9772001732786,
+      "latency_percentiles_seconds": {
+        "p50": 0.000131,
+        "p95": 0.000195,
+        "p99": 0.000303
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9772,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-resolver-udp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 77092,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000076,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 99239,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 99239,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 69237,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 69237,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 92050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 92050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 32050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 32050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 61539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 61539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 31539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 31539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 85736,
+      "vmrss_kib": 85736,
+      "workload_sha256": "d035b47c6934188b54177469ca901a5dd00d8ccd216100fa029f5a51df536714"
+    },
+    {
+      "average_latency_seconds": 3.5e-05,
+      "completed_qps": 2999.99490000867,
+      "latency_percentiles_seconds": {
+        "p50": 3.6e-05,
+        "p95": 5.1e-05,
+        "p99": 6.1e-05
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9949,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-unbound-udp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000017,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 129755,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 129755,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 99753,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 99753,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 32050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 32050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 2050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 2050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 61539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 61539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 61539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 61539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 9.7e-05,
+      "completed_qps": 2999.99310001587,
+      "latency_percentiles_seconds": {
+        "p50": 8.9e-05,
+        "p95": 0.000143,
+        "p99": 0.000243
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9931,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-unbound-udp-rep1.txt",
+      "repetition": "1",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000023,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 159757,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 159757,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 129755,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 129755,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 92050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 92050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 32050,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 32050,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 91539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 91539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 61539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 61539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "00a6e18aa5a989ee9c3aaaafc3795d33a0e31f354d8444d016cd01acb459b9bf"
+    },
+    {
+      "average_latency_seconds": 4.4e-05,
+      "cgroup_memory_anon_bytes": 7946240,
+      "cgroup_memory_current_bytes": 9580544,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13512704,
+      "completed_qps": 2999.9946000097198,
+      "latency_percentiles_seconds": {
+        "p50": 4.4e-05,
+        "p95": 6.7e-05,
+        "p99": 8.3e-05
+      },
+      "profile": "authoritative-udp",
+      "qps": 2999.9946,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-udp-authority-udp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7508,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000018,
+      "target": "authority",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 189759,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 189759,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 159757,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 159757,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 121539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 121539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 91539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 91539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16152,
+      "vmrss_kib": 16152,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 4.5e-05,
+      "cgroup_memory_anon_bytes": 7958528,
+      "cgroup_memory_current_bytes": 9760768,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13512704,
+      "completed_qps": 2999.9955000067503,
+      "latency_percentiles_seconds": {
+        "p50": 4.3e-05,
+        "p95": 6.9e-05,
+        "p99": 7.7e-05
+      },
+      "profile": "authoritative-tcp",
+      "qps": 2999.9955,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-tcp-authority-tcp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7512,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000015,
+      "target": "authority",
+      "transport": "tcp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 189761,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 189761,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 189759,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 189759,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 2,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 2,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 121539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 121539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 121539,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 121539,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16156,
+      "vmrss_kib": 16156,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 3.1e-05,
+      "completed_qps": 2999.99490000867,
+      "latency_percentiles_seconds": {
+        "p50": 2.6e-05,
+        "p95": 4.9e-05,
+        "p99": 6.5e-05
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9949,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-unbound-udp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000017,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 220277,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 220277,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 190275,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 190275,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 123074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 123074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 93074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 93074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 122051,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 122051,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 122051,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 122051,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 9.7e-05,
+      "completed_qps": 2999.99310001587,
+      "latency_percentiles_seconds": {
+        "p50": 8.9e-05,
+        "p95": 0.000143,
+        "p99": 0.000255
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9931,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-unbound-udp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000023,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 250279,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 250279,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 220277,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 220277,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 183074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 183074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 123074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 123074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 152051,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 152051,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 122051,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 122051,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "e244cddd366bd62afaf90f3393b4dd6a0a4e5451b9480566b55ab60a16949784"
+    },
+    {
+      "average_latency_seconds": 5e-05,
+      "cache_entries": 512,
+      "cache_estimated_bytes": 1060864,
+      "cache_evictions": 30001,
+      "cache_insertions": 31025,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 82096128,
+      "cgroup_memory_current_bytes": 83984384,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 87654400,
+      "completed_qps": 2999.9955000067503,
+      "latency_percentiles_seconds": {
+        "p50": 3.9e-05,
+        "p95": 5.8e-05,
+        "p99": 0.000207
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9955,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-resolver-udp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 79908,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000015,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 280795,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 280795,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 250793,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 250793,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 123074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 123074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 93074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 93074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 152563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 152563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 152563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 152563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 88552,
+      "vmrss_kib": 88552,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 0.000124,
+      "cache_entries": 30512,
+      "cache_estimated_bytes": 65020864,
+      "cache_evictions": 30001,
+      "cache_insertions": 61025,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 82448384,
+      "cgroup_memory_current_bytes": 84578304,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 88223744,
+      "completed_qps": 2999.99370001323,
+      "latency_percentiles_seconds": {
+        "p50": 0.000117,
+        "p95": 0.000187,
+        "p99": 0.000271
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9937,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-resolver-udp-rep2.txt",
+      "repetition": "2",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 80256,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000021,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 310797,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 310797,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 280795,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 280795,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 183074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 183074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 123074,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 123074,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 182563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 182563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 152563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 152563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 88900,
+      "vmrss_kib": 88900,
+      "workload_sha256": "db30e659d4d99879ea9a546ba740184de5068f8481cf336e20fe0b76c33081d4"
+    },
+    {
+      "average_latency_seconds": 5.6e-05,
+      "cgroup_memory_anon_bytes": 7991296,
+      "cgroup_memory_current_bytes": 9707520,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13512704,
+      "completed_qps": 2999.99490000867,
+      "latency_percentiles_seconds": {
+        "p50": 5.2e-05,
+        "p95": 8.3e-05,
+        "p99": 9.9e-05
+      },
+      "profile": "authoritative-udp",
+      "qps": 2999.9949,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-udp-authority-udp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7548,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000017,
+      "target": "authority",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 340799,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 340799,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 310797,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 310797,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 182563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 182563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16192,
+      "vmrss_kib": 16192,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 4.9e-05,
+      "cgroup_memory_anon_bytes": 7999488,
+      "cgroup_memory_current_bytes": 9736192,
+      "cgroup_memory_file_bytes": 32768,
+      "cgroup_memory_peak_bytes": 13512704,
+      "completed_qps": 2999.9442010378607,
+      "latency_percentiles_seconds": {
+        "p50": 5e-05,
+        "p95": 7.5e-05,
+        "p99": 8.5e-05
+      },
+      "profile": "authoritative-tcp",
+      "qps": 2999.944201,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/authoritative-tcp-authority-tcp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 7548,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000186,
+      "target": "authority",
+      "transport": "tcp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 340801,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 340801,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 340799,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 340799,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 2,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 2,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 16192,
+      "vmrss_kib": 16192,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 3.4e-05,
+      "cache_entries": 30512,
+      "cache_estimated_bytes": 65020864,
+      "cache_evictions": 30001,
+      "cache_insertions": 61025,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 82448384,
+      "cgroup_memory_current_bytes": 84254720,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 88223744,
+      "completed_qps": 2999.99430001083,
+      "latency_percentiles_seconds": {
+        "p50": 3e-05,
+        "p95": 5.6e-05,
+        "p99": 7.5e-05
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9943,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-resolver-udp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 80256,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000019,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 371317,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 371317,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 341315,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 341315,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 213586,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 213586,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 183586,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 183586,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 88900,
+      "vmrss_kib": 88900,
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 0.000156,
+      "cache_entries": 60000,
+      "cache_estimated_bytes": 127920000,
+      "cache_evictions": 30513,
+      "cache_insertions": 91025,
+      "cache_max_entries": 1000000,
+      "cache_max_estimated_bytes": 268435456,
+      "cache_rejected_admissions": 0,
+      "cgroup_memory_anon_bytes": 140787712,
+      "cgroup_memory_current_bytes": 142635008,
+      "cgroup_memory_file_bytes": 36864,
+      "cgroup_memory_peak_bytes": 146522112,
+      "completed_qps": 2999.99520000768,
+      "latency_percentiles_seconds": {
+        "p50": 0.000151,
+        "p95": 0.000207,
+        "p99": 0.000375
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9952,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-resolver-udp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "rssanon_kib": 137224,
+      "rssfile_kib": 8644,
+      "run_time_seconds": 10.000016,
+      "target": "resolver",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 401319,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 401319,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 371317,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 371317,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 273586,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 273586,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 213586,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 213586,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 242563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 242563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 212563,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 212563,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_inflight_limit": 4096,
+      "udp_inflight_rejections_delta": 0,
+      "udp_inflight_rejections_total": 0,
+      "udp_resolution_timeouts_delta": 0,
+      "udp_resolution_timeouts_total": 0,
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:26252": {
+              "drops": 0,
+              "local_port": 48503,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28218": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:28219": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:26252",
+                "local_port": 48503,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28218",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:28219",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27262": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:27263": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29450": {
+              "drops": 0,
+              "local_port": 58068,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27262",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27263",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29450",
+                "local_port": 58068,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "vmhwm_kib": 145868,
+      "vmrss_kib": 145868,
+      "workload_sha256": "3f8d4c72106114f28259dadab062cf7129d97750db44e49121d3a23c8c10a54a"
+    },
+    {
+      "average_latency_seconds": 3.6e-05,
+      "completed_qps": 2999.9859000662696,
+      "latency_percentiles_seconds": {
+        "p50": 3.7e-05,
+        "p95": 5.2e-05,
+        "p99": 6.3e-05
+      },
+      "profile": "recursive-cache-hit",
+      "qps": 2999.9859,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-hit-unbound-udp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000047,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 431835,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 431835,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 401833,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 401833,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 214098,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 214098,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 184098,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 184098,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 243075,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 243075,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 243075,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 243075,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 0,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 0,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "7836e31ad90281a3f37164a608a6a9ae5c2c9719524a6b2ad2cc33e0dcd471f3"
+    },
+    {
+      "average_latency_seconds": 0.000115,
+      "completed_qps": 2999.9955000067503,
+      "latency_percentiles_seconds": {
+        "p50": 0.000107,
+        "p95": 0.000167,
+        "p99": 0.000351
+      },
+      "profile": "recursive-cache-miss-forwarded",
+      "qps": 2999.9955,
+      "queries_completed": 30000,
+      "queries_lost": 0,
+      "queries_sent": 30000,
+      "raw_output": "raw/recursive-cache-miss-forwarded-unbound-udp-rep3.txt",
+      "repetition": "3",
+      "response_codes": {
+        "NOERROR": 30000
+      },
+      "run_time_seconds": 10.000015,
+      "target": "unbound",
+      "transport": "udp",
+      "udp_counters": {
+        "loadgen": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 461837,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 461837,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 431835,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 431835,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30002,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30002,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "target": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 274098,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 274098,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 214098,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 214098,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 60000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 60000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        },
+        "upstream": {
+          "after": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 273075,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 273075,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "before": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 243075,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 243075,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          },
+          "delta": {
+            "IgnoredMulti": 0,
+            "InCsumErrors": 0,
+            "InDatagrams": 30000,
+            "InErrors": 0,
+            "MemErrors": 0,
+            "NoPorts": 0,
+            "OutDatagrams": 30000,
+            "RcvbufErrors": 0,
+            "SndbufErrors": 0
+          }
+        }
+      },
+      "udp_socket_counters": {
+        "target": {
+          "after": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "before": {
+            "udp:27217": {
+              "drops": 0,
+              "local_port": 53,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            },
+            "udp:29393": {
+              "drops": 0,
+              "local_port": 38817,
+              "rx_queue_bytes": 0,
+              "tx_queue_bytes": 0
+            }
+          },
+          "delta": {
+            "matched_sockets": [
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:27217",
+                "local_port": 53,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              },
+              {
+                "drops_delta": 0,
+                "family_inode": "udp:29393",
+                "local_port": 38817,
+                "rx_queue_bytes_after": 0,
+                "rx_queue_bytes_before": 0
+              }
+            ],
+            "new_socket_count": 0,
+            "vanished_socket_count": 0
+          }
+        }
+      },
+      "workload_sha256": "debba85b830c560461f840a04517830d3886cde404653fac5fdacfc548546e3f"
+    }
+  ],
+  "schema_version": 2,
+  "settings": {
+    "clients": 32,
+    "dnsperf_queue_depth_per_client": 10000,
+    "dnsperf_timeout_seconds": 5,
+    "duration_seconds": 10,
+    "loadgen_cpu_limit": "2 CPUs",
+    "maximum_unique_miss_qnames_per_sample": 120000,
+    "network": "Docker internal network; no external DNS route",
+    "network_subnet": "198.18.97.0/24",
+    "prediction": null,
+    "profile_set": "all",
+    "qps_cap": 3000,
+    "repetitions": 3,
+    "saturation_qps_caps": [],
+    "server_cpu_limit": "2 CPUs",
+    "server_memory_limit": "1 GiB",
+    "threads": 2,
+    "udp_inflight_limit_schedule": [
+      4096,
+      4096,
+      4096
+    ],
+    "udp_inflight_limits_matrix": [],
+    "udp_workers_override": null,
+    "warmup": "512 deterministic A queries before each cache-hit sample"
+  },
+  "source": {
+    "cargo_lock_sha256": "2d59556d2ac77def6b055b94784b1e95510821d7971109933359aaa5937ee7d8",
+    "git_commit": "6cd9eb43bf0bce9db6f6dac52b2fbec0201080c3",
+    "git_dirty": false
+  },
+  "source_artifact_sha256": {
+    "Cargo.toml": "d9f9fbd97a48eb84822aba49c5acdb707662b0e0a1435213d1dfe6daef00fb7f",
+    "Dockerfile": "921c50064df54aed75e40be5767e070d4f9ff836a504d46b78e591e2393af1d9",
+    "bench/reproducible/Dockerfile.tools": "a3e72931276c9df37b6a49cbf755829e9ea25c587ca28916862199d090428680",
+    "bench/reproducible/compose.yml": "abf78a619cfe898a0d37c6988a8a6663bb4cb42e1c7ecf523d7eec56a787f43e"
+  },
+  "status": "passed",
+  "summary": {
+    "authoritative-tcp/authority/tcp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        3.8e-05,
+        4.5e-05,
+        4.9e-05
+      ],
+      "completed_qps_median": 2999.9955000067503,
+      "completed_qps_samples": [
+        2999.9955000067503,
+        2999.9955000067503,
+        2999.9442010378607
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 3.8e-05,
+          "p95": 5.6e-05,
+          "p99": 7.5e-05
+        },
+        {
+          "p50": 4.3e-05,
+          "p95": 6.9e-05,
+          "p99": 7.7e-05
+        },
+        {
+          "p50": 5e-05,
+          "p95": 7.5e-05,
+          "p99": 8.5e-05
+        }
+      ],
+      "latency_p99_max_seconds": 8.5e-05,
+      "latency_p99_median_seconds": 7.7e-05,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9955,
+      "qps_median": 2999.9955,
+      "qps_min": 2999.944201,
+      "qps_samples": [
+        2999.9955,
+        2999.9955,
+        2999.944201
+      ],
+      "qps_stdev": 0.029617491459273594,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    },
+    "authoritative-udp/authority/udp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        4.5e-05,
+        4.4e-05,
+        5.6e-05
+      ],
+      "completed_qps_median": 2999.9946000097198,
+      "completed_qps_samples": [
+        2999.99370001323,
+        2999.9946000097198,
+        2999.99490000867
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 4.3e-05,
+          "p95": 6.5e-05,
+          "p99": 8.7e-05
+        },
+        {
+          "p50": 4.4e-05,
+          "p95": 6.7e-05,
+          "p99": 8.3e-05
+        },
+        {
+          "p50": 5.2e-05,
+          "p95": 8.3e-05,
+          "p99": 9.9e-05
+        }
+      ],
+      "latency_p99_max_seconds": 9.9e-05,
+      "latency_p99_median_seconds": 8.7e-05,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9949,
+      "qps_median": 2999.9946,
+      "qps_min": 2999.9937,
+      "qps_samples": [
+        2999.9937,
+        2999.9946,
+        2999.9949
+      ],
+      "qps_stdev": 0.0006244997999015311,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    },
+    "recursive-cache-hit/resolver/udp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        3.8e-05,
+        5e-05,
+        3.4e-05
+      ],
+      "completed_qps_median": 2999.9955000067503,
+      "completed_qps_samples": [
+        2999.99580000588,
+        2999.9955000067503,
+        2999.99430001083
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 3.8e-05,
+          "p95": 5.8e-05,
+          "p99": 7.3e-05
+        },
+        {
+          "p50": 3.9e-05,
+          "p95": 5.8e-05,
+          "p99": 0.000207
+        },
+        {
+          "p50": 3e-05,
+          "p95": 5.6e-05,
+          "p99": 7.5e-05
+        }
+      ],
+      "latency_p99_max_seconds": 0.000207,
+      "latency_p99_median_seconds": 7.5e-05,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9958,
+      "qps_median": 2999.9955,
+      "qps_min": 2999.9943,
+      "qps_samples": [
+        2999.9958,
+        2999.9955,
+        2999.9943
+      ],
+      "qps_stdev": 0.0007937253934638924,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    },
+    "recursive-cache-hit/unbound/udp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        3.5e-05,
+        3.1e-05,
+        3.6e-05
+      ],
+      "completed_qps_median": 2999.99490000867,
+      "completed_qps_samples": [
+        2999.99490000867,
+        2999.99490000867,
+        2999.9859000662696
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 3.6e-05,
+          "p95": 5.1e-05,
+          "p99": 6.1e-05
+        },
+        {
+          "p50": 2.6e-05,
+          "p95": 4.9e-05,
+          "p99": 6.5e-05
+        },
+        {
+          "p50": 3.7e-05,
+          "p95": 5.2e-05,
+          "p99": 6.3e-05
+        }
+      ],
+      "latency_p99_max_seconds": 6.5e-05,
+      "latency_p99_median_seconds": 6.3e-05,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9949,
+      "qps_median": 2999.9949,
+      "qps_min": 2999.9859,
+      "qps_samples": [
+        2999.9949,
+        2999.9949,
+        2999.9859
+      ],
+      "qps_stdev": 0.005196152422715033,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    },
+    "recursive-cache-miss-forwarded/resolver/udp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        0.000135,
+        0.000124,
+        0.000156
+      ],
+      "completed_qps_median": 2999.99370001323,
+      "completed_qps_samples": [
+        2999.9772001732786,
+        2999.99370001323,
+        2999.99520000768
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 0.000131,
+          "p95": 0.000195,
+          "p99": 0.000303
+        },
+        {
+          "p50": 0.000117,
+          "p95": 0.000187,
+          "p99": 0.000271
+        },
+        {
+          "p50": 0.000151,
+          "p95": 0.000207,
+          "p99": 0.000375
+        }
+      ],
+      "latency_p99_max_seconds": 0.000375,
+      "latency_p99_median_seconds": 0.000303,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9952,
+      "qps_median": 2999.9937,
+      "qps_min": 2999.9772,
+      "qps_samples": [
+        2999.9772,
+        2999.9937,
+        2999.9952
+      ],
+      "qps_stdev": 0.00998749217777318,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    },
+    "recursive-cache-miss-forwarded/unbound/udp": {
+      "all_queries_successful": true,
+      "all_samples_measurement_valid": true,
+      "average_latency_seconds_samples": [
+        9.7e-05,
+        9.7e-05,
+        0.000115
+      ],
+      "completed_qps_median": 2999.99310001587,
+      "completed_qps_samples": [
+        2999.99310001587,
+        2999.99310001587,
+        2999.9955000067503
+      ],
+      "latency_histogram_percentiles_samples": [
+        {
+          "p50": 8.9e-05,
+          "p95": 0.000143,
+          "p99": 0.000243
+        },
+        {
+          "p50": 8.9e-05,
+          "p95": 0.000143,
+          "p99": 0.000255
+        },
+        {
+          "p50": 0.000107,
+          "p95": 0.000167,
+          "p99": 0.000351
+        }
+      ],
+      "latency_p99_max_seconds": 0.000351,
+      "latency_p99_median_seconds": 0.000255,
+      "lossless_sample_count": 3,
+      "offered_qps_cap": null,
+      "qps_max": 2999.9955,
+      "qps_median": 2999.9931,
+      "qps_min": 2999.9931,
+      "qps_samples": [
+        2999.9931,
+        2999.9931,
+        2999.9955
+      ],
+      "qps_stdev": 0.001385640645969826,
+      "repetitions": 3,
+      "sample_outcomes": [
+        "lossless",
+        "lossless",
+        "lossless"
+      ],
+      "stage": "fixed-load",
+      "udp_max_inflight": null
+    }
+  },
+  "tested_binary": {
+    "path": "rdns-tested",
+    "sha256": "0cb5cf7861d7f073262c029201ffe0283b61c954b93aa9e65d184e404d4333fa"
+  },
+  "tools": {
+    "dnsperf_package": "2.14.0-5",
+    "unbound": "Version 1.26.2"
+  },
+  "validation": {
+    "dnsperf_requires_zero_loss_and_all_NOERROR_for_fixed_load": true,
+    "fixed_load_requires_zero_loss_and_all_NOERROR": true,
+    "fixture": "192.0.2.80 wildcard A in bench.example.com served by local rDNS authoritative instance",
+    "sampled_before_measurement": true,
+    "saturation_records_loss_and_response_codes_as_measured_outcomes": true,
+    "targets": [
+      "rDNS authoritative",
+      "rDNS forwarder",
+      "Unbound forwarder"
+    ],
+    "transports": [
+      "udp",
+      "tcp"
+    ],
+    "udp_drop_counters_include_target_and_loadgen": true,
+    "udp_namespace_counters_captured_before_and_after_each_measured_sample": true,
+    "udp_per_socket_drop_counter_identity": "Linux /proc/net/udp and /proc/net/udp6 inode; deltas only for sockets present in both snapshots",
+    "udp_per_socket_drop_snapshots_captured_before_and_after_each_measured_sample": true
+  }
+}

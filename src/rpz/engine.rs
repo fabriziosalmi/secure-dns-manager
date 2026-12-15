@@ -26,6 +26,50 @@ pub struct ZoneStat {
     pub hits: u64,
 }
 
+/// Snapshot of cumulative RPZ matches broken down by bounded policy action (`POL-003`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ActionStats {
+    pub nxdomain: u64,
+    pub nodata: u64,
+    pub passthru: u64,
+    pub drop: u64,
+    pub redirect: u64,
+}
+
+#[derive(Default)]
+struct ActionCounters {
+    nxdomain: AtomicU64,
+    nodata: AtomicU64,
+    passthru: AtomicU64,
+    drop: AtomicU64,
+    redirect: AtomicU64,
+}
+
+impl ActionCounters {
+    fn record(&self, action: &PolicyAction) {
+        let counter = match action {
+            PolicyAction::NxDomain => &self.nxdomain,
+            PolicyAction::NoData => &self.nodata,
+            PolicyAction::Passthru => &self.passthru,
+            PolicyAction::Drop => &self.drop,
+            PolicyAction::RedirectA(_)
+            | PolicyAction::RedirectAAAA(_)
+            | PolicyAction::RedirectCname(_) => &self.redirect,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ActionStats {
+        ActionStats {
+            nxdomain: self.nxdomain.load(Ordering::Relaxed),
+            nodata: self.nodata.load(Ordering::Relaxed),
+            passthru: self.passthru.load(Ordering::Relaxed),
+            drop: self.drop.load(Ordering::Relaxed),
+            redirect: self.redirect.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Persistent record of a loaded zone — survives `clear()` and reloads,
 /// keyed by zone name. Holds the source path so [`reload_all`] can rebuild.
 #[derive(Clone)]
@@ -55,6 +99,8 @@ pub struct RpzEngine {
     write_lock: Arc<Mutex<()>>,
     /// Persistent zone registry. Counters in here outlive the rule state.
     zones: Arc<RwLock<HashMap<String, ZoneInfo>>>,
+    /// Persistent per-action match counters (`POL-003`).
+    action_counters: Arc<ActionCounters>,
     /// Optional event sink for live block streaming.
     events: Arc<RwLock<Option<BlockEvents>>>,
 }
@@ -79,6 +125,7 @@ impl RpzEngine {
             inner: Arc::new(ArcSwap::from_pointee(RpzState::default())),
             write_lock: Arc::new(Mutex::new(())),
             zones: Arc::new(RwLock::new(HashMap::new())),
+            action_counters: Arc::new(ActionCounters::default()),
             events: Arc::new(RwLock::new(None)),
         }
     }
@@ -239,6 +286,7 @@ impl RpzEngine {
 
         if let Some(entry) = state.exact_rules.get(qname) {
             entry.counter.fetch_add(1, Ordering::Relaxed);
+            self.action_counters.record(&entry.action);
             self.notify(qname, &entry.action, &entry.zone_name);
             return Some(entry.action.clone());
         }
@@ -246,6 +294,7 @@ impl RpzEngine {
         for (base, entry) in &state.wildcard_rules {
             if qname.is_subdomain_of(base) && qname != base {
                 entry.counter.fetch_add(1, Ordering::Relaxed);
+                self.action_counters.record(&entry.action);
                 self.notify(qname, &entry.action, &entry.zone_name);
                 return Some(entry.action.clone());
             }
@@ -340,6 +389,10 @@ impl RpzEngine {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    pub fn action_stats(&self) -> ActionStats {
+        self.action_counters.snapshot()
     }
 
     pub fn total_hits(&self) -> u64 {
@@ -879,5 +932,59 @@ safe.tracking.com CNAME rpz-passthru.
             "partial rules from a malformed reload must never be published"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_per_action_hit_counters() {
+        let engine = RpzEngine::new();
+        let zone = DnsName::from_str("actions.rpz").unwrap();
+        engine
+            .load_zone_str(
+                "nx.example CNAME .\n\
+                 nd.example CNAME *.\n\
+                 pt.example CNAME rpz-passthru.\n\
+                 dr.example CNAME rpz-drop.\n\
+                 rd.example A 192.0.2.55\n",
+                &zone,
+            )
+            .unwrap();
+
+        assert_eq!(
+            engine.check(&DnsName::from_str("nx.example").unwrap()),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check(&DnsName::from_str("nx.example").unwrap()),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check(&DnsName::from_str("nd.example").unwrap()),
+            Some(PolicyAction::NoData)
+        );
+        assert_eq!(
+            engine.check(&DnsName::from_str("pt.example").unwrap()),
+            Some(PolicyAction::Passthru)
+        );
+        assert_eq!(
+            engine.check(&DnsName::from_str("dr.example").unwrap()),
+            Some(PolicyAction::Drop)
+        );
+        assert!(
+            engine
+                .check(&DnsName::from_str("rd.example").unwrap())
+                .is_some()
+        );
+
+        let stats = engine.action_stats();
+        assert_eq!(
+            stats,
+            ActionStats {
+                nxdomain: 2,
+                nodata: 1,
+                passthru: 1,
+                drop: 1,
+                redirect: 1,
+            }
+        );
     }
 }
