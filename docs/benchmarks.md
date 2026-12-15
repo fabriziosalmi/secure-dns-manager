@@ -1,15 +1,34 @@
 # Benchmarks
 
+## Official Dedicated Linux Baseline (v1.18.0 / `6cd9eb4`, 18/18 Lossless)
+
+Measured via `.github/workflows/benchmark.yml` (run `#49536193880`, `--reject-developer-host`, `--profile-set all`, `--duration 10`, `--repetitions 3`, 32 clients, 2 sender threads, 3,000 QPS offered cap) on an isolated Docker RFC 2544 network (`2 vCPU`, `1 GiB RAM` per container) running on GitHub-hosted Linux `ubuntu-24.04` (`x86_64`, kernel `7.0.0-1018-aws`):
+
+- **Source provenance:** clean commit `6cd9eb43bf0bce9db6f6dac52b2fbec0201080c3` (`git_dirty: false`)
+- **Binary SHA-256:** `0cb5cf7861d7f073262c029201ffe0283b61c954b93aa9e65d184e404d4333fa`
+- **`Cargo.lock` SHA-256:** `2d59556d2ac77def6b055b94784b1e95510821d7971109933359aaa5937ee7d8`
+- **Status:** `passed` (**18/18 lossless samples**, 0 failures, 100% `NOERROR`)
+- **Memory peaks (`VmHWM` / cgroup):** `authority` `16,192 KiB` (`15.8 MiB`, cgroup `12.9 MiB`); `resolver` peak `145,868 KiB` (`142.4 MiB`, cgroup `139.7 MiB`).
+
+| Profile / Target | Completed QPS (median) | `qps_stdev` | p50 (ms) | p95 (ms) | p99 (ms) | Lossless |
+|---|---:|---:|---:|---:|---:|:---:|
+| `authoritative-udp` (`rdns`) | 2,999.99 | 0.0006 | 0.044 | 0.067 | 0.087 | 3 / 3 |
+| `authoritative-tcp` (`rdns`) | 3,000.00 | 0.0296 | 0.043 | 0.069 | 0.077 | 3 / 3 |
+| `recursive-cache-hit` (`rdns`) | 3,000.00 | 0.0008 | 0.038 | 0.058 | 0.075 | 3 / 3 |
+| `recursive-cache-hit` (`Unbound`) | 2,999.99 | 0.0052 | 0.036 | 0.051 | 0.063 | 3 / 3 |
+| `recursive-miss-fwd` (`rdns`) | 2,999.99 | 0.0100 | 0.131 | 0.195 | 0.303 | 3 / 3 |
+| `recursive-miss-fwd` (`Unbound`) | 2,999.99 | 0.0014 | 0.089 | 0.143 | 0.255 | 3 / 3 |
+
 ## DNS/TCP Low-Latency Framing (`TCP_NODELAY` + Single-Write Coalescing)
 
 Measured with `bench/reproducible/run.py` on an isolated Docker network (`authoritative-tcp`, 3,000 QPS offered cap, 3 x 10s repetitions, 32 clients, 2 threads):
 
-| Metric (`authoritative-tcp`) | Before (`1e79c2e`) | After (`f2730fd`) | Delta |
+| Metric (`authoritative-tcp`) | Before (`1e79c2e`, laptop) | After (`f2730fd`, laptop) | Dedicated Linux (`6cd9eb4`) |
 |---|---|---|---|
-| p50 latency | 10.751 ms (3/3 reps) | 0.211 ms median (0.147 / 0.211 / 0.223 ms) | -98.0% (51x faster) |
-| Average latency | 10.725 ms median | 0.740 ms median (0.272 / 0.740 / 0.760 ms) | 14.5x-39x faster |
-| p95 latency | 12.031 ms (3/3 reps) | 2.367 ms median (0.975 / 2.367 / 2.751 ms) | 5x-12x faster |
-| Completed QPS median | 2988.07 QPS | 2999.88 QPS (`qps_stdev = 0.040`) | +11.8 QPS (0% loss) |
+| p50 latency | 10.751 ms | 0.211 ms (-98.0%, 51x) | **0.043 ms** (250x faster) |
+| p95 latency | 12.031 ms | 2.367 ms | **0.069 ms** |
+| p99 latency | 12.799 ms | 2.367 ms (rep2) | **0.077 ms** |
+| Completed QPS median | 2,988.07 QPS | 2,999.88 QPS (`qps_stdev = 0.040`) | **3,000.00 QPS** (`qps_stdev = 0.030`, 0% loss) |
 
 Root cause: `src/listener/tcp.rs` and `src/listener/tls.rs` previously left `TCP_NODELAY` disabled and issued two separate writes per RFC 7766 DNS message (2-byte length prefix, then payload), triggering Nagle + Delayed ACK stalls (~10 ms/query). Coalescing prefix and payload into one write and enabling `TCP_NODELAY` eliminated the stall.
 
