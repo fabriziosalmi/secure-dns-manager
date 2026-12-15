@@ -46,12 +46,44 @@ pub(super) fn validate_key(raw: &str) -> Result<&str, ApiError> {
     Ok(raw)
 }
 
-pub(super) fn request_fingerprint(method: &Method, path_and_query: &str, body: &[u8]) -> String {
+/// Precondition and single-use review headers bound into the idempotency
+/// request fingerprint (F-02), so reusing an Idempotency-Key with different or
+/// missing revision/preview guards returns 409 idempotency_key_conflict instead
+/// of replaying a stale 2xx response.
+const FINGERPRINT_HEADERS: [&str; 4] = [
+    "if-match",
+    "if-none-match",
+    "x-import-plan",
+    "x-import-preview-id",
+];
+
+pub(super) fn request_fingerprint(
+    method: &Method,
+    path_and_query: &str,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(method.as_str().as_bytes());
     hasher.update(b"\n");
     hasher.update(path_and_query.as_bytes());
     hasher.update(b"\n");
+    for name in FINGERPRINT_HEADERS {
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        match headers.get(name) {
+            Some(value) => {
+                let bytes = value.as_bytes();
+                hasher.update(b"1:");
+                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+            }
+            None => {
+                hasher.update(b"0:");
+            }
+        }
+        hasher.update(b"\n");
+    }
     hasher.update(body);
     hex_lower(&hasher.finalize())
 }
@@ -142,7 +174,7 @@ pub(super) async fn enforce(
             }
         };
 
-    let fingerprint = request_fingerprint(&method, &path_and_query, &body_bytes);
+    let fingerprint = request_fingerprint(&method, &path_and_query, &parts.headers, &body_bytes);
 
     let existing = sqlx::query_as::<_, StoredIdempotencyRow>(
         "SELECT request_sha256, status_code, response_etag, response_body \
@@ -261,12 +293,59 @@ mod tests {
         assert!(validate_key(&"k".repeat(129)).is_err());
         assert!(validate_key(&"k".repeat(128)).is_ok());
 
-        let fp1 = request_fingerprint(&Method::POST, "/api/v1/zones", br#"{"name":"a.test."}"#);
-        let fp2 = request_fingerprint(&Method::POST, "/api/v1/zones", br#"{"name":"a.test."}"#);
-        let fp3 = request_fingerprint(&Method::POST, "/api/v1/zones", br#"{"name":"b.test."}"#);
+        let empty = axum::http::HeaderMap::new();
+        let fp1 = request_fingerprint(
+            &Method::POST,
+            "/api/v1/zones",
+            &empty,
+            br#"{"name":"a.test."}"#,
+        );
+        let fp2 = request_fingerprint(
+            &Method::POST,
+            "/api/v1/zones",
+            &empty,
+            br#"{"name":"a.test."}"#,
+        );
+        let fp3 = request_fingerprint(
+            &Method::POST,
+            "/api/v1/zones",
+            &empty,
+            br#"{"name":"b.test."}"#,
+        );
         assert_eq!(fp1.len(), 64);
         assert_eq!(fp1, fp2);
         assert_ne!(fp1, fp3);
+
+        // F-02 break-test: changing or omitting any precondition/preview header must change the fingerprint.
+        for (hdr, val_a, val_b) in [
+            ("if-match", "\"zone-1-revision-1\"", "\"zone-1-revision-2\""),
+            ("if-none-match", "*", "\"other\""),
+            ("x-import-plan", "sha256:aaa", "sha256:bbb"),
+            (
+                "x-import-preview-id",
+                "prev_00000000000000000000000000000001",
+                "prev_00000000000000000000000000000002",
+            ),
+        ] {
+            let mut ha = axum::http::HeaderMap::new();
+            ha.insert(
+                axum::http::header::HeaderName::from_static(hdr),
+                HeaderValue::from_static(val_a),
+            );
+            let mut hb = axum::http::HeaderMap::new();
+            hb.insert(
+                axum::http::header::HeaderName::from_static(hdr),
+                HeaderValue::from_static(val_b),
+            );
+            let fp_none = request_fingerprint(&Method::POST, "/api/v1/imports", &empty, b"{}");
+            let fp_a = request_fingerprint(&Method::POST, "/api/v1/imports", &ha, b"{}");
+            let fp_b = request_fingerprint(&Method::POST, "/api/v1/imports", &hb, b"{}");
+            assert_ne!(
+                fp_none, fp_a,
+                "header {hdr} presence must affect fingerprint"
+            );
+            assert_ne!(fp_a, fp_b, "header {hdr} value must affect fingerprint");
+        }
     }
 
     #[test]

@@ -563,22 +563,51 @@ async fn send_with_safe_retries(
     }
 }
 
+/// Escapes C0, DEL, C1 control characters, and Unicode bidi overrides so
+/// untrusted server/DNS strings cannot inject ANSI/OSC escape sequences or
+/// forge rows in `--format human` terminal output (F-03).
+fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        let is_bidi = matches!(
+            code,
+            0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        );
+        if ch.is_control() || is_bidi {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x1b' => out.push_str("\\x1b"),
+                _ => {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "\\u{{{code:04x}}}");
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn scalar_cell(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => "-".to_string(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
+        Some(Value::String(s)) => sanitize_terminal_text(s),
+        Some(other) => sanitize_terminal_text(&other.to_string()),
     }
 }
 
 fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
-                widths[i] = widths[i].max(cell.len());
+                widths[i] = widths[i].max(cell.chars().count());
             }
         }
     }
@@ -667,12 +696,15 @@ fn format_human_value(value: &Value) -> String {
         } else {
             let mut buf = String::new();
             for item in items {
-                buf.push_str(&format!("{item}\n"));
+                buf.push_str(&format!("{}\n", sanitize_terminal_text(&item.to_string())));
             }
             buf
         };
         if let Some(Value::String(cursor)) = value.get("next_cursor") {
-            out.push_str(&format!("next_cursor: {cursor}\n"));
+            out.push_str(&format!(
+                "next_cursor: {}\n",
+                sanitize_terminal_text(cursor)
+            ));
         }
         return out;
     }
@@ -680,18 +712,23 @@ fn format_human_value(value: &Value) -> String {
     if let Some(map) = value.as_object() {
         let mut out = String::new();
         for (k, v) in map {
+            let safe_k = sanitize_terminal_text(k);
             match v {
                 Value::Object(inner) => {
-                    out.push_str(&format!("{k}:\n"));
+                    out.push_str(&format!("{safe_k}:\n"));
                     for (ik, iv) in inner {
-                        out.push_str(&format!("  {ik}: {}\n", scalar_cell(Some(iv))));
+                        out.push_str(&format!(
+                            "  {}: {}\n",
+                            sanitize_terminal_text(ik),
+                            scalar_cell(Some(iv))
+                        ));
                     }
                 }
                 Value::Array(arr) => {
-                    out.push_str(&format!("{k}: ({} items)\n", arr.len()));
+                    out.push_str(&format!("{safe_k}: ({} items)\n", arr.len()));
                 }
                 _ => {
-                    out.push_str(&format!("{k}: {}\n", scalar_cell(Some(v))));
+                    out.push_str(&format!("{safe_k}: {}\n", scalar_cell(Some(v))));
                 }
             }
         }
@@ -1179,7 +1216,7 @@ fn api_error_text(body: &[u8], header_request_id: Option<&str>) -> String {
     if !details.is_empty() {
         message = format!("{message} ({})", details.join(", "));
     }
-    message
+    sanitize_terminal_text(&message)
 }
 
 /// Reads one page; any non-2xx status is an error carrying its HTTP status.
@@ -1922,6 +1959,42 @@ mod audit_cli_tests {
 
         let health_human = format_human_value(&serde_json::json!({ "status": "ok" }));
         assert_eq!(health_human, "status: ok\n");
+
+        // F-03 break-test: ANSI/OSC escape sequences, C1 CSI, CR/LF, and Unicode bidi
+        // controls in DNS record strings must be escaped in --format human output.
+        let hostile = format_human_value(&serde_json::json!({
+            "items": [{
+                "id": 7,
+                "name": "caa.example.test.",
+                "rtype": "CAA",
+                "ttl": 300,
+                "active": true,
+                "rdata": "0 issue \"ca\x1b[2K\x1b[1A\r\nfake\u{009b}31m\u{202e}spoof\""
+            }],
+            "next_cursor": "cur\x1b]52;c;YQ==\x07"
+        }));
+        assert!(!hostile.contains('\x1b'), "ESC must never reach stdout raw");
+        assert!(!hostile.contains('\r'), "CR must never reach stdout raw");
+        assert!(!hostile.contains('\x07'), "BEL must never reach stdout raw");
+        assert!(
+            !hostile.contains('\u{009b}'),
+            "C1 CSI must never reach stdout raw"
+        );
+        assert!(
+            !hostile.contains('\u{202e}'),
+            "Unicode RLO must never reach stdout raw"
+        );
+        assert!(hostile.contains("\\x1b[2K"));
+        assert!(hostile.contains("\\u{009b}"));
+        assert!(hostile.contains("\\u{202e}"));
+
+        let hostile_err = super::api_error_text(
+            br#"{"error":"bad \u001b[31mrecord\u001b[0m","code":"invalid_input","request_id":"req-\u0007"}"#,
+            None,
+        );
+        assert!(!hostile_err.contains('\x1b'));
+        assert!(!hostile_err.contains('\x07'));
+        assert!(hostile_err.contains("\\x1b[31m"));
     }
 
     #[tokio::test]

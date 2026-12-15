@@ -224,9 +224,11 @@ class McpProtocolTests(unittest.TestCase):
 
     def test_import_preview_is_side_effect_free_and_apply_requires_the_reviewed_guards(self):
         document = {"format": "secure-dns-manager.zone-export", "version": 1, "zone": {}, "records": []}
+        valid_plan = "sha256:" + ("a" * 64)
+        valid_preview_id = "prev_0123456789abcdef0123456789abcdef"
         preview = {
-            "plan_hash": "sha256:abc",
-            "preview_id": "prev_0123456789abcdef0123456789abcdef",
+            "plan_hash": valid_plan,
+            "preview_id": valid_preview_id,
             "creates": 0,
             "base_etag": '"zone-4-revision-9"',
         }
@@ -240,41 +242,49 @@ class McpProtocolTests(unittest.TestCase):
         with patch.object(rdns_mcp, "api") as api:
             with self.assertRaisesRegex(ValueError, "preview_id"):
                 rdns_mcp.call_tool("dns_start_import", {
-                    "document": document, "mode": "create", "plan_hash": "sha256:abc",
+                    "document": document, "mode": "create", "plan_hash": valid_plan,
                 })
+            # F-05 break-tests: malformed/control-byte preview_id, plan_hash, and if_match never reach api().
+            for bad in [
+                {"document": document, "mode": "create", "plan_hash": valid_plan, "preview_id": "prev_bad\x00value"},
+                {"document": document, "mode": "create", "plan_hash": "sha256:short", "preview_id": valid_preview_id},
+                {"document": document, "mode": "replace", "plan_hash": valid_plan, "preview_id": valid_preview_id, "if_match": "etag\x00bad"},
+            ]:
+                with self.assertRaises(ValueError):
+                    rdns_mcp.call_tool("dns_start_import", bad)
             api.assert_not_called()
 
         with patch.object(rdns_mcp, "api") as api:
             with self.assertRaisesRegex(ValueError, "if_match"):
                 rdns_mcp.call_tool("dns_start_import", {
-                    "document": document, "mode": "replace", "plan_hash": "sha256:abc",
-                    "preview_id": "prev_0123456789abcdef0123456789abcdef",
+                    "document": document, "mode": "replace", "plan_hash": valid_plan,
+                    "preview_id": valid_preview_id,
                 })
             api.assert_not_called()
 
         with patch.object(rdns_mcp, "api", return_value={"changed": True}) as api:
             rdns_mcp.call_tool("dns_start_import", {
-                "document": document, "mode": "replace", "plan_hash": "sha256:abc",
-                "preview_id": "prev_0123456789abcdef0123456789abcdef",
+                "document": document, "mode": "replace", "plan_hash": valid_plan,
+                "preview_id": valid_preview_id,
                 "if_match": '"zone-4-revision-9"',
             })
             self.assertEqual(api.call_args.args, (
                 "POST", "/api/v1/imports?mode=replace", document,
                 {
-                    "X-Import-Plan": "sha256:abc",
-                    "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                    "X-Import-Plan": valid_plan,
+                    "X-Import-Preview-Id": valid_preview_id,
                     "If-Match": '"zone-4-revision-9"',
                 },
             ))
 
         with patch.object(rdns_mcp, "api", return_value={"changed": True}) as api:
             rdns_mcp.call_tool("dns_start_import", {
-                "document": document, "mode": "create", "plan_hash": "sha256:abc",
-                "preview_id": "prev_0123456789abcdef0123456789abcdef",
+                "document": document, "mode": "create", "plan_hash": valid_plan,
+                "preview_id": valid_preview_id,
             })
             self.assertEqual(api.call_args.args[-1], {
-                "X-Import-Plan": "sha256:abc",
-                "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                "X-Import-Plan": valid_plan,
+                "X-Import-Preview-Id": valid_preview_id,
                 "If-None-Match": "*",
             })
 
@@ -328,7 +338,7 @@ VALID_CALLS = {
         {
             "document": IMPORT_DOCUMENT,
             "mode": "replace",
-            "plan_hash": "sha256:abc",
+            "plan_hash": "sha256:" + ("a" * 64),
             "preview_id": "prev_0123456789abcdef0123456789abcdef",
             "if_match": ETAG,
         },
@@ -337,7 +347,7 @@ VALID_CALLS = {
             "/api/v1/imports?mode=replace",
             IMPORT_DOCUMENT,
             {
-                "X-Import-Plan": "sha256:abc",
+                "X-Import-Plan": "sha256:" + ("a" * 64),
                 "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
                 "If-Match": ETAG,
             },
