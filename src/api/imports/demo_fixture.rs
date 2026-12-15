@@ -212,6 +212,7 @@ fn demo_fixture_records_are_valid_and_canonical_for_the_api() {
             .map(|record| ImportRecord {
                 name: record.name.clone(),
                 rtype: record.rtype.clone(),
+                rtype_code: None,
                 rclass: record.rclass.clone(),
                 ttl: record.ttl,
                 rdata: record.rdata.clone(),

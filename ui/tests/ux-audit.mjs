@@ -192,7 +192,7 @@ try {
   const importPreview = {
     mode: 'create', zone: 'example.test.', base_etag: null, source_serial: 1, effective_serial: 1, creates: 150, updates: 0, deletes: 0,
     record_changes: previewRecords.map(record => ({ action: 'create', before: null, after: record })),
-    soa_changes: [], conflicts: [], warnings: [], plan_hash: 'sha256:ux-audit',
+    soa_changes: [], conflicts: [], warnings: [], canonicalization_notices: [], plan_hash: 'sha256:ux-audit', preview_id: 'prev_uxaudit0123456789abcdef01234567', preview_expires_at: '2026-12-15T23:59:00.000000Z',
   };
   // Zones and a zone of 150 records with write controls (the demo has none), for the table layout checks.
   const mockZone = (name, id, active) => ({ id, name, soa_mname: `ns1.${longLabel}.example.net.`, soa_rname: `hostmaster.${name}`, soa_serial: 2026110612, soa_refresh: 3600, soa_retry: 900, soa_expire: 604800, soa_minimum: 300, soa_ttl: 3600, active, revision: 1, etag: `"zone-${id}-revision-1"` });

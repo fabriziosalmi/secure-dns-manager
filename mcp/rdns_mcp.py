@@ -98,8 +98,8 @@ TOOLS = [
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
-    {"name": "dns_validate_import", "description": "Validate a canonical JSON zone export without side effects and return its complete diff, conflicts, warnings, base ETag, and reviewed plan hash. Modes: create or replace.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}}, ["document", "mode"])},
-    {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan hash; replace also requires the preview base ETag. Create uses If-None-Match semantics.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "if_match": STRING}, ["document", "mode", "plan_hash"])},
+    {"name": "dns_validate_import", "description": "Validate a canonical JSON zone export without side effects and return its complete diff, conflicts, warnings, canonicalization notices, base ETag, reviewed plan hash, and single-use preview_id. Modes: create or replace.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}}, ["document", "mode"])},
+    {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan_hash and single-use preview_id from dns_validate_import; replace also requires the preview base ETag. Create uses If-None-Match semantics.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "preview_id": STRING, "if_match": STRING}, ["document", "mode", "plan_hash", "preview_id"])},
     {"name": "dns_create_zone", "description": "Create an authoritative zone. SOA fields use DNS dotted names.", "inputSchema": schema({"name": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER}, ["name", "soa_mname", "soa_rname"])},
     {"name": "dns_update_zone", "description": "Update SOA settings or activate/deactivate a zone. Requires the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "if_match": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER, "active": BOOLEAN}, ["name", "if_match"])},
     {"name": "dns_delete_zone", "description": "Delete a zone and all its records. Requires exact-name confirmation (verified by the server) and the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "confirm_name": STRING, "if_match": STRING}, ["name", "confirm_name", "if_match"])},
@@ -316,7 +316,13 @@ def call_tool(name: str, args: dict):
         mode = args["mode"]
         if not args["plan_hash"].startswith("sha256:"):
             raise ValueError("plan_hash from dns_validate_import is required")
-        headers = {"X-Import-Plan": args["plan_hash"]}
+        preview_id = args.get("preview_id", "").strip()
+        if not preview_id:
+            raise ValueError("preview_id from dns_validate_import is required")
+        headers = {
+            "X-Import-Plan": args["plan_hash"],
+            "X-Import-Preview-Id": preview_id,
+        }
         if mode == "create":
             headers["If-None-Match"] = "*"
         else:

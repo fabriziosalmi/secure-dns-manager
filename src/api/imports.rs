@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MAX_IMPORT_RECORDS: usize = 10_000;
 const MAX_IMPORT_PLAN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CANONICALIZATION_NOTICES: usize = 200;
+const IMPORT_PREVIEW_TTL_SECONDS: i64 = 900;
 const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -30,6 +32,15 @@ const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
 pub(super) enum ImportMode {
     Create,
     Replace,
+}
+
+impl ImportMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Replace => "replace",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,10 +79,21 @@ struct ImportSoa {
 struct ImportRecord {
     name: String,
     rtype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rtype_code: Option<u16>,
     rclass: String,
     ttl: i32,
     rdata: String,
     active: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalizationNotice {
+    scope: &'static str,
+    owner: String,
+    field: &'static str,
+    before: String,
+    after: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,17 +137,25 @@ struct ImportPlanCore {
     warnings: Vec<String>,
     /// One stable code per warning, in the same order.
     warning_codes: Vec<&'static str>,
+    /// Explicit report of any formatting/casing normalization applied during
+    /// import preparation (IO-006). DNS data loss is never allowed.
+    canonicalization_notices: Vec<CanonicalizationNotice>,
 }
 
 /// The preview warning for a replaced zone whose document serial differs
 /// from the serial the server will apply.
 const SOURCE_SERIAL_INFORMATIONAL: &str = "source_serial_informational";
+/// The preview warning emitted when one or more input fields were
+/// re-canonicalized (formatting/casing/trailing-dot normalization; IO-006).
+const CANONICALIZATION_APPLIED: &str = "canonicalization_applied";
 
 #[derive(Debug, Serialize)]
 pub(super) struct ImportPreview {
     #[serde(flatten)]
     core: ImportPlanCore,
     plan_hash: String,
+    preview_id: Option<String>,
+    preview_expires_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,12 +183,123 @@ struct RecordKey {
 struct PreparedDocument {
     zone: ImportZone,
     records: Vec<ImportRecord>,
+    canonicalization_notices: Vec<CanonicalizationNotice>,
+    canonicalization_total: usize,
 }
 
 #[derive(Clone)]
 struct Snapshot {
     zone: Option<ZoneDto>,
     records: Vec<RecordDto>,
+}
+
+fn generate_preview_id() -> Result<String, ApiError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| {
+        ApiError::internal("failed to generate secure random import preview identifier")
+    })?;
+    let mut out = String::with_capacity(5 + 32);
+    out.push_str("prev_");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+async fn issue_preview_token(
+    pool: &sqlx::PgPool,
+    preview: &ImportPreview,
+) -> Result<(String, String), ApiError> {
+    let preview_id = generate_preview_id()?;
+    // Opportunistically prune long-expired rows without blocking preview issuance.
+    let _ = sqlx::query("DELETE FROM import_previews WHERE expires_at < now() - interval '1 hour'")
+        .execute(pool)
+        .await;
+    let expires_at = sqlx::query_scalar::<_, String>(
+        r#"INSERT INTO import_previews (preview_id, plan_hash, zone_name, mode, base_etag, expires_at)
+           VALUES ($1, $2, $3, $4, $5, now() + ($6::bigint * interval '1 second'))
+           RETURNING to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+    )
+    .bind(&preview_id)
+    .bind(&preview.plan_hash)
+    .bind(&preview.core.zone)
+    .bind(preview.core.mode.as_str())
+    .bind(preview.core.base_etag.as_deref())
+    .bind(IMPORT_PREVIEW_TTL_SECONDS)
+    .fetch_one(pool)
+    .await
+    .map_err(ApiError::internal)?;
+    Ok((preview_id, expires_at))
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredImportPreview {
+    plan_hash: String,
+    zone_name: String,
+    mode: String,
+    base_etag: Option<String>,
+    expired: bool,
+    consumed: bool,
+}
+
+async fn consume_preview_token(
+    tx: &mut Transaction<'_, Postgres>,
+    preview_id: &str,
+    preview: &ImportPreview,
+) -> Result<(), ApiError> {
+    let row = sqlx::query_as::<_, StoredImportPreview>(
+        r#"SELECT plan_hash, zone_name, mode, base_etag,
+                  (expires_at <= now()) AS expired,
+                  (consumed_at IS NOT NULL) AS consumed
+           FROM import_previews
+           WHERE preview_id = $1
+           FOR UPDATE"#,
+    )
+    .bind(preview_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?
+    .ok_or_else(|| {
+        ApiError::precondition_failed(
+            ErrorCode::ImportPreviewInvalid,
+            "X-Import-Preview-Id does not match an issued preview; validate the document again",
+        )
+        .with_param("header", "X-Import-Preview-Id")
+    })?;
+
+    if row.consumed {
+        return Err(ApiError::precondition_failed(
+            ErrorCode::ImportPreviewReused,
+            "X-Import-Preview-Id has already been consumed; validate the document again",
+        )
+        .with_param("header", "X-Import-Preview-Id"));
+    }
+    if row.expired {
+        return Err(ApiError::precondition_failed(
+            ErrorCode::ImportPreviewExpired,
+            "X-Import-Preview-Id has expired; validate the document again",
+        )
+        .with_param("header", "X-Import-Preview-Id"));
+    }
+    if row.plan_hash != preview.plan_hash
+        || row.zone_name != preview.core.zone
+        || row.mode != preview.core.mode.as_str()
+        || row.base_etag != preview.core.base_etag
+    {
+        return Err(ApiError::precondition_failed(
+            ErrorCode::ImportPreviewInvalid,
+            "X-Import-Preview-Id is bound to a different plan, zone, mode, or revision",
+        )
+        .with_param("header", "X-Import-Preview-Id"));
+    }
+
+    sqlx::query("UPDATE import_previews SET consumed_at = now() WHERE preview_id = $1")
+        .bind(preview_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(())
 }
 
 pub(super) async fn validate_import(
@@ -174,7 +315,12 @@ pub(super) async fn validate_import(
         .map_err(ApiError::internal)?;
     let snapshot = load_snapshot(&mut tx, &prepared.zone.name, false).await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    let preview = make_preview(query.mode, &prepared, &snapshot)?;
+    let mut preview = make_preview(query.mode, &prepared, &snapshot)?;
+    if preview.core.conflicts.is_empty() {
+        let (preview_id, expires_at) = issue_preview_token(&state.pool, &preview).await?;
+        preview.preview_id = Some(preview_id);
+        preview.preview_expires_at = Some(expires_at);
+    }
     check_plan_size(&preview)?;
     Ok(Json(preview))
 }
@@ -213,6 +359,18 @@ pub(super) async fn apply_import(
         )
         .with_param("header", "X-Import-Plan"));
     }
+    let supplied_preview_id = headers
+        .get("x-import-preview-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ApiError::precondition_required(
+                "X-Import-Preview-Id",
+                "X-Import-Preview-Id from the reviewed preview is required",
+            )
+        })?;
+    consume_preview_token(&mut tx, supplied_preview_id, &preview).await?;
 
     let (zone, changed) = match query.mode {
         ImportMode::Create => {
@@ -228,7 +386,9 @@ pub(super) async fn apply_import(
             if preview.core.creates + preview.core.updates + preview.core.deletes == 0
                 && preview.core.soa_changes.is_empty()
             {
-                tx.rollback().await.map_err(ApiError::internal)?;
+                // Commit so the single-use preview_id is consumed while leaving
+                // the zone row and revision untouched.
+                tx.commit().await.map_err(ApiError::internal)?;
                 let result = ImportResult {
                     schema_version: 1,
                     mode: query.mode,
@@ -366,12 +526,43 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
         .with_param("max", MAX_IMPORT_RECORDS));
     }
     let mut zone = document.zone;
+    let mut canonicalization_notices = Vec::new();
+    let raw_zone_name = zone.name.clone();
     zone.name =
         canonical_dns_name(&zone.name, true).map_err(|error| error.with_field("zone.name"))?;
+    if raw_zone_name != zone.name {
+        canonicalization_notices.push(CanonicalizationNotice {
+            scope: "zone",
+            owner: zone.name.clone(),
+            field: "name",
+            before: raw_zone_name,
+            after: zone.name.clone(),
+        });
+    }
+    let raw_mname = zone.soa.mname.clone();
     zone.soa.mname = canonical_dns_name(&zone.soa.mname, false)
         .map_err(|error| error.with_field("zone.soa.mname"))?;
+    if raw_mname != zone.soa.mname {
+        canonicalization_notices.push(CanonicalizationNotice {
+            scope: "zone",
+            owner: zone.name.clone(),
+            field: "soa.mname",
+            before: raw_mname,
+            after: zone.soa.mname.clone(),
+        });
+    }
+    let raw_rname = zone.soa.rname.clone();
     zone.soa.rname = canonical_dns_name(&zone.soa.rname, false)
         .map_err(|error| error.with_field("zone.soa.rname"))?;
+    if raw_rname != zone.soa.rname {
+        canonicalization_notices.push(CanonicalizationNotice {
+            scope: "zone",
+            owner: zone.name.clone(),
+            field: "soa.rname",
+            before: raw_rname,
+            after: zone.soa.rname.clone(),
+        });
+    }
     validate_soa(
         &zone.soa.serial,
         &zone.soa.refresh,
@@ -384,6 +575,11 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
     let mut records = Vec::with_capacity(document.records.len());
     let mut identities = BTreeSet::new();
     for (index, record) in document.records.into_iter().enumerate() {
+        let raw_name = record.name.clone();
+        let raw_rtype = record.rtype.clone();
+        let raw_rclass = record.rclass.clone();
+        let raw_rdata = record.rdata.clone();
+        let supplied_rtype_code = record.rtype_code;
         // An export document carries stored rows; read their TXT text the way
         // the server serves it, so exports made before canonical TXT restore
         // the same character-strings.
@@ -400,9 +596,69 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
             &zone.name,
         )
         .map_err(|error| error.in_import_record(index))?;
+        let expected_rtype_code = crate::auth::database::parse_rtype(&input.rtype)
+            .map(u16::from)
+            .map_err(|error| {
+                ApiError::bad_request_field(
+                    ErrorCode::InvalidRecordType,
+                    "rtype",
+                    error.to_string(),
+                )
+                .in_import_record(index)
+            })?;
+        if let Some(supplied) = supplied_rtype_code
+            && supplied != expected_rtype_code
+        {
+            return Err(ApiError::bad_request_field(
+                ErrorCode::InvalidRecordType,
+                "rtype_code",
+                format!(
+                    "numeric rtype_code {supplied} does not match rtype {} ({expected_rtype_code})",
+                    input.rtype
+                ),
+            )
+            .in_import_record(index));
+        }
+        if raw_name != input.name {
+            canonicalization_notices.push(CanonicalizationNotice {
+                scope: "record",
+                owner: input.name.clone(),
+                field: "name",
+                before: raw_name,
+                after: input.name.clone(),
+            });
+        }
+        if raw_rtype != input.rtype {
+            canonicalization_notices.push(CanonicalizationNotice {
+                scope: "record",
+                owner: input.name.clone(),
+                field: "rtype",
+                before: raw_rtype,
+                after: input.rtype.clone(),
+            });
+        }
+        if raw_rclass != input.rclass {
+            canonicalization_notices.push(CanonicalizationNotice {
+                scope: "record",
+                owner: input.name.clone(),
+                field: "rclass",
+                before: raw_rclass,
+                after: input.rclass.clone(),
+            });
+        }
+        if raw_rdata != input.rdata {
+            canonicalization_notices.push(CanonicalizationNotice {
+                scope: "record",
+                owner: input.name.clone(),
+                field: "rdata",
+                before: raw_rdata,
+                after: input.rdata.clone(),
+            });
+        }
         let record = ImportRecord {
             name: input.name,
             rtype: input.rtype,
+            rtype_code: Some(expected_rtype_code),
             rclass: input.rclass,
             ttl: input.ttl,
             rdata: input.rdata,
@@ -428,8 +684,16 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
             record.active,
         )
     });
+    canonicalization_notices.sort();
+    let canonicalization_total = canonicalization_notices.len();
+    canonicalization_notices.truncate(MAX_CANONICALIZATION_NOTICES);
     validate_complete_zone(&zone, &records)?;
-    Ok(PreparedDocument { zone, records })
+    Ok(PreparedDocument {
+        zone,
+        records,
+        canonicalization_notices,
+        canonicalization_total,
+    })
 }
 
 fn validate_complete_zone(zone: &ImportZone, records: &[ImportRecord]) -> Result<(), ApiError> {
@@ -673,6 +937,22 @@ fn make_preview(
         ));
         warning_codes.push(SOURCE_SERIAL_INFORMATIONAL);
     }
+    if prepared.canonicalization_total > 0 {
+        let shown = prepared.canonicalization_notices.len();
+        let detail = if prepared.canonicalization_total > shown {
+            format!(
+                "{} input fields were normalized to canonical DNS presentation ({shown} shown in canonicalization_notices); no DNS data was dropped",
+                prepared.canonicalization_total
+            )
+        } else {
+            format!(
+                "{} input fields were normalized to canonical DNS presentation (see canonicalization_notices); no DNS data was dropped",
+                prepared.canonicalization_total
+            )
+        };
+        warnings.push(detail);
+        warning_codes.push(CANONICALIZATION_APPLIED);
+    }
     let core = ImportPlanCore {
         schema_version: 1,
         mode,
@@ -689,6 +969,7 @@ fn make_preview(
         conflict_codes,
         warnings,
         warning_codes,
+        canonicalization_notices: prepared.canonicalization_notices.clone(),
     };
     let canonical = serde_json::to_vec(&(&core, &prepared.zone, &prepared.records))
         .map_err(ApiError::internal)?;
@@ -700,7 +981,12 @@ fn make_preview(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     );
-    Ok(ImportPreview { core, plan_hash })
+    Ok(ImportPreview {
+        core,
+        plan_hash,
+        preview_id: None,
+        preview_expires_at: None,
+    })
 }
 
 fn add_field_change<T: Serialize + PartialEq>(
@@ -848,9 +1134,13 @@ fn record_key(record: &ImportRecord) -> Result<RecordKey, ApiError> {
 }
 
 fn import_record_from_dto(record: &RecordDto) -> Result<ImportRecord, ApiError> {
+    let rtype_code = crate::auth::database::parse_rtype(&record.rtype)
+        .map(u16::from)
+        .ok();
     Ok(ImportRecord {
         name: record.name.clone(),
         rtype: record.rtype.clone(),
+        rtype_code,
         rclass: record.rclass.clone(),
         ttl: record.ttl,
         rdata: present_stored_rdata(&record.rtype, record.rdata.clone()),
@@ -1061,6 +1351,8 @@ mod tests {
                 },
             },
             records,
+            canonicalization_notices: Vec::new(),
+            canonicalization_total: 0,
         }
     }
 
@@ -1068,6 +1360,7 @@ mod tests {
         ImportRecord {
             name: "www.example.test.".into(),
             rtype: "A".into(),
+            rtype_code: Some(1),
             rclass: "IN".into(),
             ttl,
             rdata: rdata.into(),
@@ -1320,6 +1613,7 @@ mod tests {
                 records.push(ImportRecord {
                     name: "example.test.".into(),
                     rtype: "NS".into(),
+                    rtype_code: Some(2),
                     rclass: "IN".into(),
                     ttl: 3600,
                     rdata: "ns1.example.test.".into(),
@@ -1330,6 +1624,7 @@ mod tests {
                 records.push(ImportRecord {
                     name: format!("h{i}.example.test."),
                     rtype: "A".into(),
+                    rtype_code: Some(1),
                     rclass: "IN".into(),
                     ttl: 300,
                     rdata: "192.0.2.1".into(),
@@ -1392,8 +1687,11 @@ mod tests {
                     conflict_codes: Vec::new(),
                     warnings: vec!["x".repeat(warning_len)],
                     warning_codes: Vec::new(),
+                    canonicalization_notices: Vec::new(),
                 },
                 plan_hash: "0".repeat(64),
+                preview_id: None,
+                preview_expires_at: None,
             }
         };
 
@@ -1485,6 +1783,7 @@ mod tests {
         bad_record.records.push(ImportRecord {
             name: "www.example.test.".into(),
             rtype: "A".into(),
+            rtype_code: None,
             rclass: "IN".into(),
             ttl: 300,
             rdata: "not-an-ip".into(),
@@ -1505,6 +1804,7 @@ mod tests {
                 ImportRecord {
                     name: "example.test.".into(),
                     rtype: "NS".into(),
+                    rtype_code: Some(2),
                     rclass: "IN".into(),
                     ttl: 300,
                     rdata: "ns1.example.test.".into(),
@@ -1513,6 +1813,7 @@ mod tests {
                 ImportRecord {
                     name: "a.example.test.".into(),
                     rtype: "A".into(),
+                    rtype_code: Some(1),
                     rclass: "IN".into(),
                     ttl: 300,
                     rdata: "192.0.2.1".into(),
@@ -1521,6 +1822,7 @@ mod tests {
                 ImportRecord {
                     name: "b.example.test.".into(),
                     rtype: "AAAA".into(),
+                    rtype_code: Some(28),
                     rclass: "IN".into(),
                     ttl: 300,
                     rdata: "2001:db8::1".into(),
@@ -1567,5 +1869,241 @@ mod tests {
         assert_eq!(first_bytes, second_bytes);
         assert_eq!(first_bytes, reordered_bytes);
         assert_eq!(first.plan_hash, reordered.plan_hash);
+    }
+
+    #[test]
+    fn io004_numeric_rtype_code_mismatch_is_rejected_and_multi_type_wire_round_trip_is_lossless() {
+        let make_rec =
+            |name: &str, rtype: &str, rtype_code: Option<u16>, rdata: &str, active: bool| {
+                ImportRecord {
+                    name: name.into(),
+                    rtype: rtype.into(),
+                    rtype_code,
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: rdata.into(),
+                    active,
+                }
+            };
+
+        // Break-test: mismatched numeric rtype_code must be rejected with invalid_record_type.
+        let bad = ImportDocument {
+            format: IMPORT_FORMAT.into(),
+            version: 1,
+            exported_at: "2026-12-15T00:00:00.000000Z".into(),
+            zone: ImportZone {
+                name: "example.test.".into(),
+                active: false,
+                soa: ImportSoa {
+                    mname: "ns1.example.test.".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 10,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records: vec![make_rec(
+                "www.example.test.",
+                "A",
+                Some(28),
+                "192.0.2.1",
+                true,
+            )],
+        };
+        let Err(err) = prepare_document(bad) else {
+            panic!("mismatched rtype_code must be rejected");
+        };
+        assert_eq!(err.code(), ErrorCode::InvalidRecordType);
+        assert_eq!(
+            err.param("record_field"),
+            Some(&serde_json::json!("rtype_code"))
+        );
+
+        // Lossless multi-type round-trip comparing canonical wire bytes.
+        let multi = vec![
+            make_rec("example.test.", "NS", Some(2), "ns1.example.test.", true),
+            make_rec("a.example.test.", "A", Some(1), "192.0.2.10", true),
+            make_rec("a.example.test.", "A", Some(1), "192.0.2.10", false),
+            make_rec("aaaa.example.test.", "AAAA", Some(28), "2001:db8::1", true),
+            make_rec(
+                "mx.example.test.",
+                "MX",
+                Some(15),
+                "10 mail.example.test.",
+                true,
+            ),
+            make_rec(
+                "txt.example.test.",
+                "TXT",
+                Some(16),
+                "\"hello\" \"world\"",
+                true,
+            ),
+            make_rec(
+                "caa.example.test.",
+                "CAA",
+                Some(257),
+                "0 issue \"letsencrypt.org\"",
+                true,
+            ),
+            make_rec(
+                "https.example.test.",
+                "HTTPS",
+                Some(65),
+                "1 . alpn=\"h2,h3\" port=8443 ipv4hint=192.0.2.1",
+                true,
+            ),
+            make_rec(
+                "opaque.example.test.",
+                "TYPE65280",
+                Some(65280),
+                "\\# 4 deadbeef",
+                true,
+            ),
+        ];
+        let prepared = prepare_document(ImportDocument {
+            format: IMPORT_FORMAT.into(),
+            version: 1,
+            exported_at: "2026-12-15T00:00:00.000000Z".into(),
+            zone: ImportZone {
+                name: "example.test.".into(),
+                active: true,
+                soa: ImportSoa {
+                    mname: "ns1.example.test.".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 10,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records: multi.clone(),
+        })
+        .expect("multi-type document must validate cleanly");
+
+        assert_eq!(prepared.records.len(), multi.len());
+        for original in &multi {
+            let wire_before = canonical_rdata_wire(&original.rtype, &original.rdata).unwrap();
+            let found = prepared
+                .records
+                .iter()
+                .find(|r| {
+                    r.name == original.name
+                        && r.rtype == original.rtype
+                        && r.active == original.active
+                })
+                .expect("record preserved across prepare");
+            assert_eq!(found.rtype_code, original.rtype_code);
+            let wire_after = canonical_rdata_wire(&found.rtype, &found.rdata).unwrap();
+            assert_eq!(wire_before, wire_after, "wire RDATA must be byte-identical");
+        }
+    }
+
+    #[test]
+    fn io006_preview_reports_canonicalization_notices_only_when_input_is_rewritten() {
+        let canonical = prepare_document(ImportDocument {
+            format: IMPORT_FORMAT.into(),
+            version: 1,
+            exported_at: "2026-12-15T00:00:00.000000Z".into(),
+            zone: ImportZone {
+                name: "example.test.".into(),
+                active: false,
+                soa: ImportSoa {
+                    mname: "ns1.example.test.".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records: vec![ImportRecord {
+                name: "www.example.test.".into(),
+                rtype: "AAAA".into(),
+                rtype_code: Some(28),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: "2001:db8::1".into(),
+                active: true,
+            }],
+        })
+        .unwrap();
+        let empty = Snapshot {
+            zone: None,
+            records: Vec::new(),
+        };
+        let clean_preview = make_preview(ImportMode::Create, &canonical, &empty).unwrap();
+        assert!(clean_preview.core.canonicalization_notices.is_empty());
+        assert!(
+            !clean_preview
+                .core
+                .warning_codes
+                .contains(&CANONICALIZATION_APPLIED)
+        );
+
+        let non_canonical = prepare_document(ImportDocument {
+            format: IMPORT_FORMAT.into(),
+            version: 1,
+            exported_at: "2026-12-15T00:00:00.000000Z".into(),
+            zone: ImportZone {
+                name: "EXAMPLE.TEST".into(),
+                active: false,
+                soa: ImportSoa {
+                    mname: "NS1.EXAMPLE.TEST".into(),
+                    rname: "hostmaster.example.test.".into(),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+            },
+            records: vec![ImportRecord {
+                name: "WWW.EXAMPLE.TEST".into(),
+                rtype: "txt".into(),
+                rtype_code: None,
+                rclass: "in".into(),
+                ttl: 300,
+                rdata: "v=spf1".into(),
+                active: true,
+            }],
+        })
+        .unwrap();
+        let rewritten_preview = make_preview(ImportMode::Create, &non_canonical, &empty).unwrap();
+        assert!(
+            rewritten_preview
+                .core
+                .warning_codes
+                .contains(&CANONICALIZATION_APPLIED)
+        );
+        assert!(
+            rewritten_preview
+                .core
+                .canonicalization_notices
+                .iter()
+                .any(|n| n.scope == "zone" && n.field == "name" && n.after == "example.test.")
+        );
+        assert!(
+            rewritten_preview
+                .core
+                .canonicalization_notices
+                .iter()
+                .any(|n| n.scope == "record" && n.field == "rtype" && n.after == "TXT")
+        );
+        assert!(
+            rewritten_preview
+                .core
+                .canonicalization_notices
+                .iter()
+                .any(|n| n.scope == "record" && n.field == "rdata" && n.after == "\"v=spf1\"")
+        );
     }
 }

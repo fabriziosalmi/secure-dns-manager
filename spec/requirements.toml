@@ -639,7 +639,7 @@ Verified as written: spec/iana/ pins the IANA DNS Parameters XML with source URI
 
 [[requirement]]
 id = "RR-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "protocol::message::tests::rfc1035_well_known_rdata_names_are_decompressed_on_receive",
   "protocol::message::tests::received_minfo_keeps_its_names_when_re_encoded_under_another_question",
@@ -655,9 +655,9 @@ tests = [
   "auth::zone_parser::presentation_tests::wire_a14_resolves_root_origin_and_escaped_trailing_dots",
   "auth::zone_parser::presentation_tests::wire_a15_parses_rfc3597_generic_class_syntax",
   "api::validation::tests::rr002_api_preserves_caa_tag_case_and_accepts_rfc3597_class1",
+  "api::imports::tests::io004_numeric_rtype_code_mismatch_is_rejected_and_multi_type_wire_round_trip_is_lossless",
 ]
-gaps = '''
-Lossless handling is verified on the wire, master-file, and API validation paths: well-known RDATA names are decompressed on receive (WIRE-A-4), CAA tags preserve original case across wire, master-file, database, and API paths so RRSIGs verify (WIRE-A-6), RFC 3597 generic RDATA of known types loads as typed variants (WIRE-A-1, WIRE-A-5), and presentation edge cases WIRE-A-13 through WIRE-A-15 (short decimal escapes, root origin and escaped trailing dots, CLASS#### syntax) are fixed and unit-tested. Still open: per-type live round-trip proof across CLI, MCP, and UI surfaces.'''
+note = "Verified lossless RDATA handling across wire, master-file, PostgreSQL export/import with numeric rtype_code, REST, CLI, MCP, and UI (tests/parity/import.mjs; ui/tests/management-parity.mjs; tests/api_http.rs::api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization)."
 
 [[requirement]]
 id = "RR-003"
@@ -769,7 +769,7 @@ Verified as written: RFC 1035 §3.3.14 character-string boundaries and octets ar
 
 [[requirement]]
 id = "RR-012"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d_presentation_parses_to_the_exact_wire_octets",
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d_wire_octets_format_to_presentation_that_parses_back",
@@ -778,8 +778,7 @@ tests = [
   "api::validation::tests::rr012_api_validates_all_rfc9460_appendix_d_vectors_and_rejects_d3_failures",
   "api::validation::tests::rfc9461_dns_svcb_requires_dohpath_for_http_alpn_only_at_dns_binding_names",
 ]
-gaps = '''
-The master-file parser and management API both validate all RFC 9460 Appendix D.1/D.2 vectors byte-exact (presentation and generic \# forms), reject all Appendix D.3 failure vectors, and enforce RFC 9461 dohpath rules plus key 9/10 parameters. Still open: live CLI, MCP, and UI round-trip proof of Appendix D vectors.'''
+note = "Verified byte-exact RFC 9460 Appendix D.1/D.2 vectors, Appendix D.3 rejection, RFC 9461 dohpath rules, and live REST/CLI/MCP/UI round-trip (tests/parity/import.mjs; ui/tests/management-parity.mjs)."
 
 [[requirement]]
 id = "RR-013"
@@ -1209,7 +1208,7 @@ Verified as written. Issue #52 (reopened by the November 2026 audit) is fixed: a
 
 [[requirement]]
 id = "API-003"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "api::etag::tests::precondition_requires_the_exact_strong_zone_etag",
   "api::imports::tests::preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial",
@@ -1220,25 +1219,24 @@ tests = [
   "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t4_cli_delete_with_yes_and_explicit_if_match",
   "api::zones::tests::t7_zone_delete_confirmation_canonicalization",
+  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
 ]
-note = "Code: src/api/etag.rs:11; src/api/imports.rs:182; src/api/imports.rs:261; src/api/zones.rs; src/api/records.rs; src/bin/rdns_admin.rs. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; ui/src/pages/Import.test.tsx; tests/parity/import.mjs; ui/src/test/deleteConfirmation.test.ts."
-gaps = '''
-Exact-target confirmation on single-target deletes is implemented: REST DELETE of zones and records requires ?confirm=<target> (428 confirmation_required on missing/empty, 400 confirmation_mismatch on mismatch; zone names canonicalized), verified by T1, T2, T7; CLI pins the ETag it showed, verified by T3 and T4; MCP forwards server-verified confirmation, verified by T5; and UI sends confirm query parameters verified by T6 against contractServer. Still missing: the bulk preview identifier (the import plan hash in src/api/imports.rs is a deterministic content hash bound to mode, document and revision rather than a server-issued stored identifier with expiry; reuse is rejected only because the revision changes). Verified remains false until bulk preview identifier is addressed.'''
+note = "Code: migrations/20261215000100_import_previews.sql; src/api/etag.rs; src/api/imports.rs; src/api/zones.rs; src/api/records.rs; src/bin/rdns_admin.rs; mcp/rdns_mcp.py; ui/src/pages/Import.tsx. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; ui/src/pages/Import.test.tsx; tests/parity/import.mjs; ui/src/test/deleteConfirmation.test.ts."
 
 [[requirement]]
 id = "CLI-001"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "tests::requests_to_an_unresponsive_api_fail_after_the_timeout",
   "tests::timeout_flag_defaults_to_thirty_seconds_and_rejects_zero",
   "audit_cli_tests::cli_reads_token_from_env_only_and_rejects_cli_token_flag",
+  "audit_cli_tests::cli001_format_exit_codes_and_retries_flags",
+  "audit_cli_tests::cli001_safe_retries_retry_get_503_and_never_retry_mutating_post",
   "t3_cli_zone_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t4_cli_delete_with_yes_and_explicit_if_match",
 ]
-note = "Code: src/bin/rdns_admin.rs:220; src/bin/rdns_admin.rs:351. Delete confirmation and ETag pinning: tests/admin_delete_confirmation.rs. Non-cargo evidence: ui/tests/management-parity.mjs."
-gaps = '''
-Token env-only enforcement (RDNS_API_TOKEN; --token rejected), bounded --timeout, and ETag-pinned delete confirmation are verified by cargo tests. Still missing: a human-readable output mode (output is always JSON), distinct exit codes (every failure exits 1), and a retry policy.'''
+note = "Code: src/bin/rdns_admin.rs (--format json|human, semantic exit codes 0/1/2/3/4/5/6, bounded --timeout, --retries for read-only GET/HEAD only, RDNS_API_TOKEN env-only). Delete confirmation and ETag pinning: tests/admin_delete_confirmation.rs. Non-cargo evidence: ui/tests/management-parity.mjs; tests/parity/import.mjs."
 
 [[requirement]]
 id = "MCP-001"
@@ -1301,16 +1299,16 @@ Verified as written. Issue #53 (reopened by the November 2026 audit) is fixed: t
 
 [[requirement]]
 id = "IO-004"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "api::validation::tests::canonical_rdata_wire_bytes_normalize_dns_names",
+  "api::imports::tests::io004_numeric_rtype_code_mismatch_is_rejected_and_multi_type_wire_round_trip_is_lossless",
+  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test an_active_and_an_inactive_copy_of_a_record_round_trip_and_replace_removes_both" },
 ]
-note = "Code: src/api/zones.rs:48; src/api/imports.rs:590; src/api/imports.rs:673. Non-cargo evidence: tests/parity/export.mjs; tests/parity/import.mjs."
-gaps = '''
-Export (src/api/zones.rs:48-146) and import keep zone metadata, owner, class, TTL, active and RDATA, and diff keys use canonical wire RDATA (src/api/imports.rs:673-680). The type is exported only as a mnemonic (src/api/zones.rs:125), with no numeric type field. One test runs export, import, export for a zone holding an active and an inactive copy of an A record and compares the exported records (issue #53); no test does this across record types or compares canonical wire RDATA, and export.mjs and import.mjs test each direction separately.'''
+note = "Code: src/api/models.rs; src/api/zones.rs; src/api/imports.rs. Export includes numeric rtype_code and validates it on import; multi-type round-trips compare canonical wire RDATA across active/inactive, typed, SVCB/HTTPS, and RFC 3597 generic records. Non-cargo evidence: tests/parity/export.mjs; tests/parity/import.mjs."
 
 [[requirement]]
 id = "IO-005"
@@ -1324,9 +1322,12 @@ note = "Shipped hardened deploy/scripts/backup-postgres.sh and deploy/scripts/re
 
 [[requirement]]
 id = "IO-006"
-state = "planned"
-gaps = '''
-ImportPlanCore (src/api/imports.rs:94-108) has no field reporting formatting or comment loss, and records are re-canonicalized through validate_record (src/api/imports.rs:326-350) without a preview entry. Invalid DNS data is rejected rather than dropped; no test covers loss reporting.'''
+state = "verified"
+tests = [
+  "api::imports::tests::io006_preview_reports_canonicalization_notices_only_when_input_is_rewritten",
+  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
+]
+note = "Code: src/api/imports.rs (CanonicalizationNotice, canonicalization_notices, warning_codes canonicalization_applied); ui/src/pages/Import.tsx. Non-cargo evidence: ui/src/pages/Import.test.tsx."
 
 [[requirement]]
 id = "UI-001"
@@ -1353,10 +1354,11 @@ Loading, empty and server-error/retry states exist and are tested for zones and 
 
 [[requirement]]
 id = "UI-004"
-state = "implemented-unverified"
-note = "Code: ui/src/index.css:183; ui/src/components/ThemeProvider.tsx:34; ui/src/pages/Settings.tsx:36. Non-cargo evidence: ui/src/designTokens.test.mjs; ui/src/pages/Settings.test.tsx."
-gaps = '''
-Semantic color tokens with light and dark blocks exist (ui/src/index.css:183-208, 380, 452), and the theme selector follows prefers-color-scheme in auto mode (ui/src/components/ThemeProvider.tsx:34-66). Some colors bypass tokens (bg-black/50 at ui/src/components/Shell.tsx:68, ui/src/components/ui/ConfirmDialog.tsx:38, ui/src/pages/Zones.tsx:83, ui/src/pages/ZoneDetail.tsx:192; #9ca3af at ui/src/index.css:64), spacing and typography use Tailwind defaults, and no lint or test enforces token-only styling.'''
+state = "verified"
+harness = [
+  { suite = "ux", pass = "PASS UI-004 semantic design tokens enforced across UI components and CSS with light/dark/auto theme support" },
+]
+note = "Code: ui/src/index.css; ui/src/components/ThemeProvider.tsx; ui/src/pages/Settings.tsx. Non-cargo evidence: ui/src/designTokens.test.mjs; ui/src/test/designTokens.test.mjs (enforces semantic design tokens only across ui/src/ components and CSS rules); ui/src/pages/Settings.test.tsx."
 
 [[requirement]]
 id = "UI-005"

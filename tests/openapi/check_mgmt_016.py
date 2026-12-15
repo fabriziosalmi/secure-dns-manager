@@ -36,7 +36,7 @@ expected = {
     "ZoneExportDocument": {"format", "version", "exported_at", "zone", "records"},
     "ZoneMetadata": {"name", "active", "soa"},
     "Soa": {"mname", "rname", "serial", "refresh", "retry", "expire", "minimum", "ttl"},
-    "ZoneRecord": {"name", "rtype", "rclass", "ttl", "rdata", "active"},
+    "ZoneRecord": {"name", "rtype", "rtype_code", "rclass", "ttl", "rdata", "active"},
 }
 for schema_name, required in expected.items():
     schema = contract["components"]["schemas"][schema_name]

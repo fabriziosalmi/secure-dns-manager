@@ -64,11 +64,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.path,
             self.headers.get("Authorization"),
             self.headers.get("X-Import-Plan"),
+            self.headers.get("X-Import-Preview-Id"),
             self.headers.get("If-Match") or self.headers.get("If-None-Match"),
             document,
         ))
         if self.path == "/api/v1/imports/validate?mode=replace":
-            payload = {"schema_version": 1, "mode": "replace", "zone": "integration.example.", "base_etag": '"zone-3-revision-8"', "plan_hash": "sha256:reviewed", "creates": 0, "updates": 0, "deletes": 0, "record_changes": [], "soa_changes": [], "conflicts": [], "warnings": []}
+            payload = {"schema_version": 1, "mode": "replace", "zone": "integration.example.", "base_etag": '"zone-3-revision-8"', "plan_hash": "sha256:reviewed", "preview_id": "prev_reviewed1234567890abcdef12345678", "preview_expires_at": "2026-12-15T23:59:00.000000Z", "creates": 0, "updates": 0, "deletes": 0, "record_changes": [], "soa_changes": [], "conflicts": [], "warnings": [], "canonicalization_notices": []}
         elif self.path == "/api/v1/imports?mode=replace":
             payload = {"schema_version": 1, "mode": "replace", "changed": True, "creates": 0, "updates": 0, "deletes": 0}
         else:
@@ -193,6 +194,7 @@ class McpHttpIntegrationTests(unittest.TestCase):
         applied = self.request("tools/call", {
             "name": "dns_start_import", "arguments": {
                 "document": document, "mode": "replace", "plan_hash": "sha256:reviewed",
+                "preview_id": "prev_reviewed1234567890abcdef12345678",
                 "if_match": '"zone-3-revision-8"',
             },
         })
@@ -210,8 +212,8 @@ class McpHttpIntegrationTests(unittest.TestCase):
             ],
         )
         self.assertEqual(ApiHandler.post_requests, [
-            ("/api/v1/imports/validate?mode=replace", f"Bearer {TEST_TOKEN}", None, None, document),
-            ("/api/v1/imports?mode=replace", f"Bearer {TEST_TOKEN}", "sha256:reviewed", '"zone-3-revision-8"', document),
+            ("/api/v1/imports/validate?mode=replace", f"Bearer {TEST_TOKEN}", None, None, None, document),
+            ("/api/v1/imports?mode=replace", f"Bearer {TEST_TOKEN}", "sha256:reviewed", "prev_reviewed1234567890abcdef12345678", '"zone-3-revision-8"', document),
         ])
 
         denied_delete = self.request(

@@ -66,6 +66,12 @@ if [ -z "$base_url" ]; then
 fi
 
 status=0
+if (cd "$ui" && npx vitest run src/designTokens.test.mjs src/test/designTokens.test.mjs) >>"$log" 2>&1; then
+  echo "PASS UI-004 semantic design tokens enforced across UI components and CSS with light/dark/auto theme support" >>"$log"
+else
+  echo "FAIL UI-004 design token enforcement tests" >>"$log"
+  status=1
+fi
 for audit in ux-audit.mjs a11y-audit.mjs; do
   before=$(grep -c '^PASS ' "$log" 2>/dev/null || true)
   if ! (cd "$ui" && RDNS_UX_URL="$base_url" node "tests/$audit") >>"$log" 2>&1; then

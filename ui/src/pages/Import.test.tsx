@@ -17,7 +17,9 @@ const preview = {
   mode: 'create', zone: 'example.test.', base_etag: null, source_serial: 10, effective_serial: 10,
   creates: 1, updates: 0, deletes: 0,
   record_changes: [{ action: 'create', before: null, after: snapshot.records[0] }],
-  soa_changes: [], conflicts: [], warnings: [], plan_hash: 'sha256:reviewed-plan',
+  soa_changes: [], conflicts: [], warnings: [], canonicalization_notices: [],
+  plan_hash: 'sha256:reviewed-plan', preview_id: 'prev_0123456789abcdef0123456789abcdef',
+  preview_expires_at: '2026-12-15T23:59:00.000000Z',
 };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -135,6 +137,7 @@ describe('zone import review and apply', () => {
     expect(calls[1].url).toBe('/api/v1/imports?mode=create');
     const headers = new Headers(calls[1].init?.headers);
     expect(headers.get('X-Import-Plan')).toBe('sha256:reviewed-plan');
+    expect(headers.get('X-Import-Preview-Id')).toBe('prev_0123456789abcdef0123456789abcdef');
     expect(headers.get('If-None-Match')).toBe('*');
   });
 
@@ -170,6 +173,23 @@ describe('zone import review and apply', () => {
     await act(async () => { await waitFor(container!, () => container!.textContent?.includes('Zone destination') ?? false); });
     const headers = new Headers(calls[1].init?.headers);
     expect(headers.get('X-Import-Plan')).toBe('sha256:reviewed-plan');
+    expect(headers.get('X-Import-Preview-Id')).toBe('prev_0123456789abcdef0123456789abcdef');
     expect(headers.get('If-Match')).toBe('"zone-7-3"');
+  });
+
+  it('shows canonicalization notices in the preview before applying (IO-006)', async () => {
+    const rewritten = {
+      ...preview,
+      warnings: ['1 input fields were normalized to canonical DNS presentation'],
+      warning_codes: ['canonicalization_applied'],
+      canonicalization_notices: [
+        { scope: 'record', owner: 'www.example.test.', field: 'rdata', before: 'v=spf1', after: '"v=spf1"' },
+      ],
+    };
+    const fetchMock = vi.fn(async () => json(rewritten));
+    await renderImport(fetchMock);
+    await act(async () => container?.querySelector<HTMLButtonElement>('button')?.click());
+    await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('[data-canonicalization-notices]'))); });
+    expect(container!.querySelector('[data-canonicalization-notices]')?.textContent).toContain('v=spf1 → "v=spf1"');
   });
 });

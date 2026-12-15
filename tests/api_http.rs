@@ -900,6 +900,10 @@ async fn a_replace_import_advances_serial_and_revision_exactly_once_for_many_rec
             &[
                 ("If-Match", preview.body["base_etag"].as_str().unwrap()),
                 ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
             ],
         )
         .await;
@@ -935,6 +939,10 @@ async fn a_replace_import_advances_serial_and_revision_exactly_once_for_many_rec
             &[
                 ("If-Match", preview.body["base_etag"].as_str().unwrap()),
                 ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
             ],
         )
         .await;
@@ -964,6 +972,7 @@ async fn failed_or_stale_imports_change_neither_serial_revision_nor_records() {
     document["records"] = Value::Array(records);
     let preview = api.preview("replace", &document).await;
     let plan = preview.body["plan_hash"].as_str().unwrap().to_string();
+    let preview_id = preview.body["preview_id"].as_str().unwrap().to_string();
     let base = preview.body["base_etag"].as_str().unwrap().to_string();
     let baseline = api.state(&zone).await;
     let apply = |headers: Vec<(&'static str, String)>| {
@@ -1030,6 +1039,7 @@ async fn failed_or_stale_imports_change_neither_serial_revision_nor_records() {
     let failed = apply(vec![
         ("If-Match", base.clone()),
         ("X-Import-Plan", plan.clone()),
+        ("X-Import-Preview-Id", preview_id.clone()),
     ])
     .await;
     for statement in [
@@ -1065,6 +1075,7 @@ async fn failed_or_stale_imports_change_neither_serial_revision_nor_records() {
     let stale = apply(vec![
         ("If-Match", base.clone()),
         ("X-Import-Plan", plan.clone()),
+        ("X-Import-Preview-Id", preview_id.clone()),
     ])
     .await;
     assert_eq!(
@@ -1131,12 +1142,13 @@ async fn create_and_replace_are_separate_explicit_modes() {
     fresh["zone"]["soa"]["rname"] = json!(format!("hostmaster.{new_zone}"));
     let preview = api.preview("create", &fresh).await;
     let plan = preview.body["plan_hash"].as_str().unwrap();
+    let preview_id = preview.body["preview_id"].as_str().unwrap();
     let missing_guard = api
         .send(
             Method::POST,
             "/api/v1/imports?mode=create",
             Some(&fresh),
-            &[("X-Import-Plan", plan)],
+            &[("X-Import-Plan", plan), ("X-Import-Preview-Id", preview_id)],
         )
         .await;
     assert_eq!(
@@ -1153,6 +1165,7 @@ async fn create_and_replace_are_separate_explicit_modes() {
             &[
                 ("If-Match", "\"zone-0-revision-0\""),
                 ("X-Import-Plan", plan),
+                ("X-Import-Preview-Id", preview_id),
             ],
         )
         .await;
@@ -1167,7 +1180,11 @@ async fn create_and_replace_are_separate_explicit_modes() {
             Method::POST,
             "/api/v1/imports?mode=create",
             Some(&fresh),
-            &[("If-None-Match", "*"), ("X-Import-Plan", plan)],
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", plan),
+                ("X-Import-Preview-Id", preview_id),
+            ],
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
@@ -1184,6 +1201,10 @@ impl Api {
                 &[
                     ("If-Match", preview.body["base_etag"].as_str().unwrap()),
                     ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                    (
+                        "X-Import-Preview-Id",
+                        preview.body["preview_id"].as_str().unwrap(),
+                    ),
                 ],
             )
             .await;
@@ -1439,6 +1460,10 @@ async fn replaying_a_successful_write_never_applies_it_twice() {
         &[
             ("If-Match", preview.body["base_etag"].as_str().unwrap()),
             ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+            (
+                "X-Import-Preview-Id",
+                preview.body["preview_id"].as_str().unwrap(),
+            ),
         ],
     )
     .await;
@@ -1469,6 +1494,10 @@ async fn replaying_a_successful_write_never_applies_it_twice() {
         &[
             ("If-None-Match", "*"),
             ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+            (
+                "X-Import-Preview-Id",
+                preview.body["preview_id"].as_str().unwrap(),
+            ),
         ],
     )
     .await;
@@ -1510,6 +1539,10 @@ impl Api {
                 &[
                     ("If-Match", preview.body["base_etag"].as_str().unwrap()),
                     ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                    (
+                        "X-Import-Preview-Id",
+                        preview.body["preview_id"].as_str().unwrap(),
+                    ),
                 ],
             )
             .await;
@@ -6705,6 +6738,10 @@ async fn auth005_multi_record_replace_is_atomic_on_live_dns_wire_under_concurren
             &[
                 ("If-Match", preview.body["base_etag"].as_str().unwrap()),
                 ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
             ],
         )
         .await;
@@ -7307,4 +7344,211 @@ async fn io001_invalid_import_documents_fail_with_4xx_and_mutate_nothing() {
         )
         .await;
     assert_eq!(get.status, StatusCode::NOT_FOUND, "{}", get.text);
+}
+
+/// API-003 + IO-004 + IO-006: live PostgreSQL verification of server-issued
+/// single-use import preview identifiers (missing -> 428, unknown -> 412,
+/// expired -> 412, reused even after a semantic no-op -> 412), numeric
+/// rtype_code preservation in multi-type export/import round-trips, and
+/// canonicalization notices in import previews.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("api003"));
+    let doc = json!({
+        "format": "secure-dns-manager.zone-export",
+        "version": 1,
+        "exported_at": "2026-12-15T12:00:00.000000Z",
+        "zone": {
+            "name": zone.to_uppercase().trim_end_matches('.'),
+            "active": false,
+            "soa": {
+                "mname": format!("ns1.{zone}"),
+                "rname": format!("hostmaster.{zone}"),
+                "serial": 100,
+                "refresh": 3600,
+                "retry": 900,
+                "expire": 604800,
+                "minimum": 300,
+                "ttl": 3600
+            }
+        },
+        "records": [
+            { "name": zone, "rtype": "NS", "rtype_code": 2, "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true },
+            { "name": format!("www.{zone}"), "rtype": "A", "rtype_code": 1, "rclass": "IN", "ttl": 300, "rdata": "192.0.2.10", "active": true },
+            { "name": format!("www.{zone}"), "rtype": "A", "rtype_code": 1, "rclass": "IN", "ttl": 300, "rdata": "192.0.2.10", "active": false },
+            { "name": format!("v6.{zone}"), "rtype": "AAAA", "rtype_code": 28, "rclass": "IN", "ttl": 300, "rdata": "2001:db8::1", "active": true },
+            { "name": format!("txt.{zone}"), "rtype": "txt", "rclass": "in", "ttl": 300, "rdata": "v=spf1", "active": true },
+            { "name": format!("caa.{zone}"), "rtype": "CAA", "rtype_code": 257, "rclass": "IN", "ttl": 300, "rdata": "0 issue \"letsencrypt.org\"", "active": true },
+            { "name": format!("https.{zone}"), "rtype": "HTTPS", "rtype_code": 65, "rclass": "IN", "ttl": 300, "rdata": "1 . alpn=\"h2,h3\" port=8443 ipv4hint=192.0.2.1", "active": true },
+            { "name": format!("opaque.{zone}"), "rtype": "TYPE65280", "rtype_code": 65280, "rclass": "IN", "ttl": 300, "rdata": "\\# 4 deadbeef", "active": true }
+        ]
+    });
+
+    let preview = api.preview("create", &doc).await;
+    let plan_hash = preview.body["plan_hash"].as_str().unwrap().to_string();
+    let preview_id = preview.body["preview_id"].as_str().unwrap().to_string();
+    assert!(preview_id.starts_with("prev_"));
+    assert!(preview.body["preview_expires_at"].as_str().is_some());
+    assert!(
+        preview.body["canonicalization_notices"]
+            .as_array()
+            .is_some_and(|notices| !notices.is_empty()),
+        "expected canonicalization_notices: {}",
+        preview.text
+    );
+
+    // Break-test 1: missing X-Import-Preview-Id -> 428 precondition_required.
+    let missing_id = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&doc),
+            &[("If-None-Match", "*"), ("X-Import-Plan", &plan_hash)],
+        )
+        .await;
+    assert_eq!(
+        missing_id.status,
+        StatusCode::PRECONDITION_REQUIRED,
+        "{}",
+        missing_id.text
+    );
+    assert_eq!(missing_id.body["code"], "precondition_required");
+
+    // Break-test 2: unknown X-Import-Preview-Id -> 412 import_preview_invalid.
+    let bogus_id = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&doc),
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", &plan_hash),
+                (
+                    "X-Import-Preview-Id",
+                    "prev_00000000000000000000000000000000",
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(
+        bogus_id.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        bogus_id.text
+    );
+    assert_eq!(bogus_id.body["code"], "import_preview_invalid");
+
+    // Break-test 3: expired X-Import-Preview-Id -> 412 import_preview_expired.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query(
+        "UPDATE import_previews SET expires_at = now() - interval '5 seconds' WHERE preview_id = $1",
+    )
+    .bind(&preview_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expired = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&doc),
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", &plan_hash),
+                ("X-Import-Preview-Id", &preview_id),
+            ],
+        )
+        .await;
+    assert_eq!(
+        expired.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        expired.text
+    );
+    assert_eq!(expired.body["code"], "import_preview_expired");
+
+    // Fresh preview succeeds and creates the zone with exact source serial 100.
+    let fresh_preview = api.preview("create", &doc).await;
+    let fresh_id = fresh_preview.body["preview_id"].as_str().unwrap();
+    let created = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&doc),
+            &[
+                ("If-None-Match", "*"),
+                (
+                    "X-Import-Plan",
+                    fresh_preview.body["plan_hash"].as_str().unwrap(),
+                ),
+                ("X-Import-Preview-Id", fresh_id),
+            ],
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["effective_serial"], 100);
+
+    // IO-004: exported records carry numeric rtype_code and re-import as a semantic no-op.
+    let exported = api.export(&zone).await;
+    let exp_records = exported["records"].as_array().unwrap();
+    assert_eq!(exp_records.len(), 8);
+    assert!(
+        exp_records
+            .iter()
+            .any(|r| r["rtype"] == "HTTPS" && r["rtype_code"] == 65)
+    );
+    assert!(
+        exp_records
+            .iter()
+            .any(|r| r["rtype"] == "TYPE65280" && r["rtype_code"] == 65280)
+    );
+
+    let noop_preview = api.preview("replace", &exported).await;
+    assert!(
+        noop_preview.body["canonicalization_notices"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "already-canonical export must emit zero canonicalization notices"
+    );
+    let noop_id = noop_preview.body["preview_id"].as_str().unwrap();
+    let noop_plan = noop_preview.body["plan_hash"].as_str().unwrap();
+    let noop_etag = noop_preview.body["base_etag"].as_str().unwrap();
+    let noop = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&exported),
+            &[
+                ("If-Match", noop_etag),
+                ("X-Import-Plan", noop_plan),
+                ("X-Import-Preview-Id", noop_id),
+            ],
+        )
+        .await;
+    assert_eq!(noop.status, StatusCode::OK, "{}", noop.text);
+    assert_eq!(noop.body["changed"], false);
+
+    // Break-test 4: reusing the consumed preview_id even after a no-op (same ETag!) -> 412 import_preview_reused.
+    let reused = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&exported),
+            &[
+                ("If-Match", noop_etag),
+                ("X-Import-Plan", noop_plan),
+                ("X-Import-Preview-Id", noop_id),
+            ],
+        )
+        .await;
+    assert_eq!(
+        reused.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        reused.text
+    );
+    assert_eq!(reused.body["code"], "import_preview_reused");
 }

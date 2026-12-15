@@ -255,7 +255,7 @@ function importPreview() {
   return {
     mode: 'create', zone: 'imported.example.test.', base_etag: null, source_serial: 7, effective_serial: 8, creates: 110, updates: 7, deletes: 3,
     record_changes: changes, soa_changes: [{ field: 'soa_refresh', current: 7200, imported: 3600, effective: 3600 }],
-    conflicts: ['The record host-0.imported.example.test. A appears twice in the document.'], warnings: ['The document serial is lower than the current one; the serial advances to 8.'], plan_hash: 'sha256:a11y-audit',
+    conflicts: ['The record host-0.imported.example.test. A appears twice in the document.'], warnings: ['The document serial is lower than the current one; the serial advances to 8.'], canonicalization_notices: [], plan_hash: 'sha256:a11y-audit', preview_id: null, preview_expires_at: null,
   };
 }
 

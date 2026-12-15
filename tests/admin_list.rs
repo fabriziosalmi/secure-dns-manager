@@ -145,13 +145,14 @@ fn a_failed_request_prints_the_code_field_and_request_id_and_exits_one() {
     )
     .unwrap();
     let document = document.to_str().unwrap();
-    let cases: [(Vec<&str>, (u16, &'static str), &str); 4] = [
+    let cases = [
         (
             vec!["zones", "get", "missing.test"],
             (
                 404,
                 r#"{"error":"zone not found","code":"zone_not_found","request_id":"req-get-1"}"#,
             ),
+            5,
             "API returned HTTP 404 Not Found: zone not found (code: zone_not_found, request_id: req-get-1)",
         ),
         (
@@ -160,6 +161,7 @@ fn a_failed_request_prints_the_code_field_and_request_id_and_exits_one() {
                 400,
                 r#"{"error":"q must be printable ASCII","code":"invalid_search","field":"q","request_id":"req-list-2"}"#,
             ),
+            1,
             "API returned HTTP 400 Bad Request: q must be printable ASCII (code: invalid_search, field: q, request_id: req-list-2)",
         ),
         (
@@ -178,6 +180,7 @@ fn a_failed_request_prints_the_code_field_and_request_id_and_exits_one() {
                 404,
                 r#"{"error":"zone not found","code":"zone_not_found","request_id":"req-write-3"}"#,
             ),
+            5,
             "could not read current zone revision: API returned HTTP 404 Not Found: zone not found (code: zone_not_found, request_id: req-write-3)",
         ),
         (
@@ -190,19 +193,26 @@ fn a_failed_request_prints_the_code_field_and_request_id_and_exits_one() {
                 "create",
                 "--plan-hash",
                 "sha256:00",
+                "--preview-id",
+                "prev_00000000000000000000000000000000",
             ],
             (
                 409,
                 r#"{"error":"zone already exists; choose replace and review its preview","code":"zone_exists","request_id":"req-import-4"}"#,
             ),
+            4,
             "API returned HTTP 409 Conflict: zone already exists; choose replace and review its preview (code: zone_exists, request_id: req-import-4)",
         ),
     ];
-    for (args, reply, expected) in cases {
+    for (args, reply, expected_code, expected) in cases {
         let (url, _) = stub(vec![reply]);
         let output = admin(&url, &args);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{args:?}: {stderr}"
+        );
         assert!(output.stdout.is_empty(), "{args:?}");
         assert_eq!(stderr.trim(), format!("rdns-admin: {expected}"), "{args:?}");
     }

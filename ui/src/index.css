@@ -201,7 +201,7 @@
 @layer base {
   input::placeholder,
   textarea::placeholder {
-    color: #9ca3af;
+    color: var(--color-ink-subtle);
   }
 }
 
@@ -384,7 +384,7 @@
   ::before,
   ::backdrop,
   ::file-selector-button {
-    border-color: var(--color-gray-200, currentcolor);
+    border-color: var(--color-line, currentcolor);
   }
 }
 
