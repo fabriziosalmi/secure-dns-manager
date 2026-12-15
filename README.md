@@ -1,129 +1,255 @@
-# Secure DNS Manager
+<div align="center">
+  <img src="docs/public/logo.svg" alt="Secure DNS Manager logo" width="56" height="56" />
+  <h1>Secure DNS Manager</h1>
+  <p><strong>Enterprise authoritative and recursive DNS platform in Rust (built on rDNS)</strong></p>
+  <p>PostgreSQL control plane, four-surface management parity (REST, CLI, MCP, React UI), SHA-256 hash-chained audit logging, and SLSA-attested releases.</p>
 
-[![Latest release](https://img.shields.io/github/v/release/fabriziosalmi/secure-dns-manager?label=release)](https://github.com/fabriziosalmi/secure-dns-manager/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange?logo=rust)](https://www.rust-lang.org/)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20FreeBSD%20%7C%20macOS-informational)](#operations-and-deployment)
+  <p>
+    <a href="https://github.com/fabriziosalmi/secure-dns-manager/releases"><img src="https://img.shields.io/github/v/release/fabriziosalmi/secure-dns-manager?style=flat-square&color=2563eb&label=release" alt="Latest release" /></a>
+    <a href="https://github.com/fabriziosalmi/secure-dns-manager/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/fabriziosalmi/secure-dns-manager/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
+    <a href="https://fabriziosalmi.github.io/secure-dns-manager/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-2563eb?style=flat-square" alt="Documentation" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20edition-0f172a?style=flat-square&logo=rust" alt="Rust 2024 edition" /></a>
+    <a href="spec/requirements.toml"><img src="https://img.shields.io/badge/specs%20verified-106%2F141-2563eb?style=flat-square" alt="Verified specs" /></a>
+  </p>
 
-**Secure DNS Manager is an enterprise-focused authoritative and recursive DNS platform written in Rust with a shared PostgreSQL control plane.** It builds on the `rDNS` Rust DNS engine (`rdns`, `rdns-control`, and `rdns-admin` binaries) and extends it into a hardened, operationally complete platform with multi-surface management, role-based access control, tamper-evident audit logging, idempotent writes, authenticated operational diagnostics, and automated supply-chain release pipelines.
+  <p>
+    <a href="https://fabriziosalmi.github.io/secure-dns-manager/">Documentation Portal</a> &middot;
+    <a href="#quick-start">Quick Start</a> &middot;
+    <a href="#architecture">Architecture</a> &middot;
+    <a href="#management-interfaces">Management API</a> &middot;
+    <a href="#measured-performance">Benchmarks</a> &middot;
+    <a href="SECURITY.md">Security Policy</a>
+  </p>
+</div>
 
-The management REST API is the single control plane shared by the React web UI, the `rdns-admin` CLI, and the stdio MCP server. PostgreSQL credentials remain isolated on the server; clients authenticate with scoped bearer tokens (`admin` or `readonly`) against one consistent, server-validated contract.
+---
 
-See [`SPECS.md`](SPECS.md) for the full requirement specification and [`spec/requirements.toml`](spec/requirements.toml) for the machine-checked verification ledger. Current protocol coverage and caveats remain in [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
+## Table of Contents
 
-- Documentation site: [fabriziosalmi.github.io/secure-dns-manager](https://fabriziosalmi.github.io/secure-dns-manager/)
-- Source and releases: [github.com/fabriziosalmi/secure-dns-manager](https://github.com/fabriziosalmi/secure-dns-manager)
-- Security policy and coordinated disclosure: [`SECURITY.md`](SECURITY.md)
-- License: [MIT](LICENSE)
+1. [At a Glance](#at-a-glance)
+2. [Architecture](#architecture)
+3. [What Secure DNS Manager Adds on Top of rDNS](#what-secure-dns-manager-adds-on-top-of-rdns)
+4. [Capabilities and Explicit Scope (v1.x)](#capabilities-and-explicit-scope-v1x)
+5. [Measured Performance](#measured-performance)
+6. [Quick Start](#quick-start)
+7. [Management Interfaces (REST, CLI, MCP, Web UI)](#management-interfaces)
+8. [Configuration Modes](#configuration-modes)
+9. [Operations, Backup, and Deployment](#operations-backup-and-deployment)
+10. [Documentation Map](#documentation-map)
+11. [Lineage and License](#lineage-and-license)
 
-## What Secure DNS Manager adds on top of rDNS
+---
 
-Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (UDP/TCP/DoT listeners, authoritative zone serving, iterative/forwarding recursion, RPZ, and cache store) and adds the enterprise control, security, and distribution layer around it:
+## At a Glance
 
-- **Hardened multi-surface control plane:** constant-time `>=32`-byte multi-token Bearer authentication with `admin` and `readonly` RBAC, `If-Match` / `If-None-Match` optimistic concurrency, `Idempotency-Key` safe write retries with 24-hour retention, strict unknown-field rejection, and redacted server-side error logging across REST API, `rdns-admin` CLI, React web UI, and stdio MCP server.
-- **Tamper-evident audit trail:** transactional PostgreSQL `audit_events` protected by an append-only database trigger and a serialized SHA-256 hash chain, verifiable via `GET /api/v1/audit/verify`, `rdns-admin audit verify`, and MCP `dns_verify_audit_chain`.
-- **Authenticated production operations:** admin-only recursive cache flush (`POST /api/v1/cache/flush`) and bounded local-engine DNS query diagnostics (`POST /api/v1/diagnostics/query`) across REST, CLI, MCP, and UI, plus capability introspection (`GET /api/v1/capabilities`) exposing active resolution mode (`iterative` vs `forwarder`).
-- **Network and resolver hardening:** authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming with automatic fallback to compiled-in hints; IPv6 `/64`-aggregated per-source TCP/DoT stream caps (`tcp_max_connections_per_ip`) inside a shared 768-connection process budget; symlink-safe `O_NOFOLLOW` PID file creation; and post-privilege-drop background task startup.
-- **Enterprise release and deployment packaging:** SHA-pinned GitHub Actions CI, benchmark, docs, and release workflows producing Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images (`ghcr.io/fabriziosalmi/secure-dns-manager`), `SHA256SUMS`, CycloneDX SBOMs, and SLSA build provenance attestations, alongside a hardened Kubernetes Helm chart (`deploy/helm/rdns/`) and verified systemd/Compose hardening profiles.
-- **Evidence-driven verification and governance:** automated requirement ledger gate (`scripts/requirements_gate.py`), structured waiver and PR governance gates (`scripts/check_change_governance.py`), four-surface parity harness (`tests/parity/run.sh`), and a VitePress documentation portal published via GitHub Pages.
+| Dimension | Implementation |
+| --- | --- |
+| **DNS Data Plane** | Asynchronous Rust (`rDNS` core): UDP, TCP, DNS-over-TLS (`rustls`), RFC 1035 zone files or PostgreSQL snapshots, 256-shard serve-stale cache, RFC 8109 root priming, RFC 9156 QNAME minimization, DNS64, fail-closed RPZ |
+| **Control Plane** | Single versioned OpenAPI 3.1 REST API (`/api/v1`) shared by React Web UI, `rdns-admin` CLI, and stdio MCP server; PostgreSQL credentials stay isolated on the server |
+| **Security & Audit** | Constant-time `>=32`-byte multi-token RBAC (`admin` / `readonly`), strong `ETag` concurrency, admin-only `Idempotency-Key` retries (24h), append-only SHA-256 hash-chained PostgreSQL audit trail, sharded RRL, IPv6 `/64` TCP/DoT stream caps |
+| **Measured Baseline** | `0.043 ms` auth-TCP p50 (`0.077 ms` p99), `15.8 MiB` authority peak `VmHWM`, `18/18` lossless samples at `3,000 QPS` offered cap on dedicated Linux `ubuntu-24.04` |
+| **Distribution** | SHA-pinned release pipeline: Linux `x86_64`/`aarch64` tarballs, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance, hardened Helm chart (`deploy/helm/rdns/`) |
+| **Verification Ledger** | `106 / 141` verified (`118 / 141` with CI evidence) in [`spec/requirements.toml`](spec/requirements.toml), 10-domain boundary enforcement in CI, four-surface live parity suite (`tests/parity/run.sh`) |
 
-## Core capabilities
+---
 
-- **Recursive DNS:** iterative resolution from root hints (with RFC 8109 startup priming) or forwarding to configured upstream resolvers. DNSSEC validation is implemented for a defined subset of positive, negative, wildcard, and CNAME-linked answers; interoperability and adversarial coverage remain incomplete, so this is not a complete validating-resolver claim.
-- **Authoritative DNS:** serve zones from RFC 1035 zone files or PostgreSQL snapshots with `LISTEN/NOTIFY` reloads and five-second revision reconciliation (the five-second interval is configured; its end-to-end propagation bound still requires a disposable-database integration measurement).
-- **Combined mode and transport security:** operate as both recursive resolver and authoritative server in one process, with optional DNS-over-TLS, Response Policy Zone (RPZ) filtering, per-source rate limiting, sharded UDP RRL with `TC=1` slip, and per-source TCP/DoT stream caps.
-- **Operations and sandboxing:** Prometheus metrics (`/metrics`), Unix control socket (`rdns-control`), privilege dropping, and platform-specific sandboxing (FreeBSD applies Capsicum capability mode; Linux applies `PR_SET_NO_NEW_PRIVS` and non-dumpable, with no seccomp and no Landlock; macOS and other platforms implement no sandboxing).
-- **Portable implementation:** asynchronous Rust service with Linux, FreeBSD, and macOS support.
+## Architecture
 
-## Historical performance evidence
+The DNS query path answers strictly from memory with zero database calls. All management clients talk exclusively to the authenticated REST API; PostgreSQL is the source of truth in database mode, and committed zone changes propagate to the in-memory catalog through `LISTEN/NOTIFY` with 5-second revision reconciliation as a recovery path.
 
-[`BENCHMARKS.md`](BENCHMARKS.md) records a historical cached-query comparison for rDNS v1.17.17 and Unbound 1.19. It is not a measurement of the current source tree or a general performance guarantee. Reproducible current-build measurements run through [`bench/reproducible/run.py`](bench/reproducible/run.py) and the dedicated Linux workflow [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml), which record Git revision, binary digest, pinned container environment, and interleaved raw samples.
+### System Overview
 
-## Quick start
+```mermaid
+flowchart TB
+    subgraph clients["DNS Clients"]
+        dns_q["UDP / TCP / DoT (853)"]
+    end
 
-### Build from source
+    subgraph dataplane["rDNS Memory-Safe Data Plane (Zero DB Calls on Query Path)"]
+        listeners["Listeners (TCP_NODELAY + Single-Write Framing)"]
+        defense["RRL + IPv6 /64 Stream Caps + RPZ Policy (Fail-Closed)"]
+        catalog["In-Memory Authoritative Zone Catalog"]
+        resolver["Recursive Resolver + 256-Shard Cache + Root Priming"]
+        listeners --> defense
+        defense --> catalog
+        defense --> resolver
+    end
 
-Install a Rust toolchain that supports the edition and dependencies declared in [`Cargo.toml`](Cargo.toml), then build the server and management binaries:
+    subgraph surfaces["Four Management Surfaces (Single API Contract)"]
+        ui["React Web UI (WCAG 2.2 AA)"]
+        cli["rdns-admin CLI (JSON)"]
+        mcp["stdio MCP Server (2025-03-26)"]
+        ext["Automation / CI"]
+    end
+
+    subgraph controlplane["Authenticated Control Plane"]
+        api["REST API /api/v1 (RBAC, ETag, Idempotency-Key, OpenAPI 3.1)"]
+        pg[("PostgreSQL (Zones, Records, Append-Only SHA-256 Audit Chain)")]
+        api --> pg
+    end
+
+    dns_q --> listeners
+    ui --> api
+    cli --> api
+    mcp --> api
+    ext --> api
+    pg -. "LISTEN/NOTIFY + 5s revision reconciliation" .-> catalog
+```
+
+### Safe Write, Audit, and Hot-Reload Flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client (UI / CLI / MCP)
+    participant A as REST API (/api/v1)
+    participant DB as PostgreSQL
+    participant M as In-Memory Zone Catalog
+
+    C->>A: Mutating request (Bearer admin + If-Match ETag + Idempotency-Key)
+    A->>A: Constant-time RBAC check + strict schema & DNS validation
+    A->>DB: Single transaction: update zone/record + advance SOA serial + append SHA-256 audit row
+    DB-->>A: Commit OK + new strong ETag
+    DB-->>M: NOTIFY zone revision change
+    M->>DB: Load new snapshot (fallback: 5s revision reconciliation)
+    M-->>M: Atomic in-memory catalog swap
+    A-->>C: 200 / 201 JSON + ETag + X-Request-Id
+```
+
+> **Enforced module isolation (`ARCH-005`):** [`scripts/check_architecture_boundaries.py`](scripts/check_architecture_boundaries.py) enforces strict dependency boundaries in CI across 10 domains (`protocol`, `dnssec`, `cache`, `rpz`, `resolver`, `listener`, `auth_core`, `cli`, `mcp`, `ui`), guaranteeing that query listeners never depend on SQL drivers and management clients never connect directly to PostgreSQL.
+
+---
+
+## What Secure DNS Manager Adds on Top of rDNS
+
+Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`rdns`, `rdns-control`, and `rdns-admin` binaries) and builds an enterprise control, security, and release platform around it:
+
+- **Hardened multi-surface control plane:** constant-time `>=32`-byte multi-token Bearer authentication (`admin` and `readonly` roles), live `GET /api/v1/openapi.json`, explicit 9-feature status reporting in `GET /api/v1/capabilities`, strong `If-Match`/`If-None-Match` concurrency, `Idempotency-Key` safe retries (24-hour retention), and strict unknown-field rejection across REST, CLI, React UI, and MCP (with MCP 2025-03-26 annotations and typed `structuredContent`).
+- **Tamper-evident audit trail:** transactional PostgreSQL `audit_events` protected by an append-only database trigger and a serialized SHA-256 hash chain, verifiable live via `GET /api/v1/audit/verify`, `rdns-admin audit verify`, and MCP `dns_verify_audit_chain`.
+- **Authenticated production operations:** admin-only recursive cache flush (`POST /api/v1/cache/flush`) and bounded local-engine DNS diagnostics (`POST /api/v1/diagnostics/query`) across all four surfaces, plus hardened PostgreSQL backup and restore scripts (`deploy/scripts/`).
+- **Network and policy hardening:** authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming with compiled-in hint fallback; RPZ fail-closed startup with configurable `precedence` (`exact_first` / `first_zone`) and per-zone `action_override`; IPv6 `/64`-aggregated TCP/DoT stream caps inside a shared 768-connection budget; symlink-safe `O_NOFOLLOW` PID files; and post-privilege-drop background task startup.
+- **Attested enterprise supply chain:** SHA-pinned GitHub Actions publishing Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance attestations, and a hardened Kubernetes Helm chart (`deploy/helm/rdns/`).
+- **Evidence-driven governance:** machine-checked requirement ledger (`scripts/requirements_gate.py`), PR and waiver governance (`scripts/check_change_governance.py`), cross-surface anti-drift parity checks, and reproducible Linux benchmarks.
+
+---
+
+## Capabilities and Explicit Scope (v1.x)
+
+Every capability is documented alongside its measured limits. Unsupported features return explicit protocol or API status codes and are surfaced transparently by `GET /api/v1/capabilities`.
+
+| Area | Verified in v1.20.0 | Current Caveats / Explicitly Out of Scope (v1.x) |
+| --- | --- | --- |
+| **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload, 43 UI-managed RR types + RFC 3597 generic path, DNAME substitution | No AXFR/IXFR secondary transfers, DNS NOTIFY, or RFC 2136 DNS UPDATE (return `NOTIMP`). Five-second revision reconciliation cadence is configured, not an end-to-end SLA bound. |
+| **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or upstream forwarders, RFC 9156 QNAME minimization, 256-shard serve-stale cache, DNS64 | DNSSEC validation covers a defined subset of positive, negative, wildcard, and CNAME-linked answers; broader interop and adversarial coverage remain incomplete (not a complete validating-resolver claim). |
+| **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS (`rustls`, port 853) | DNS-over-HTTPS (RFC 8484) and DNS-over-QUIC (RFC 9250) are not implemented (`unsupported` in `/api/v1/capabilities`). |
+| **DNSSEC Authoritative** | Storage and serving of pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` records | Online zone signing and automated KSK/ZSK key rollover are not implemented. |
+| **Policy & Sandboxing** | Fail-closed RPZ (exact + wildcard, precedence, per-zone overrides), sharded UDP RRL with `TC=1` slip, IPv6 `/64` stream caps, FreeBSD Capsicum, Linux `PR_SET_NO_NEW_PRIVS` + non-dumpable | Linux does not apply seccomp or Landlock; macOS implements no OS sandbox. |
+
+See [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md), [`docs/RECORD_TYPE_SUPPORT.md`](docs/RECORD_TYPE_SUPPORT.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) for exact boundaries.
+
+---
+
+## Measured Performance
+
+Official dedicated Linux baseline measured via [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) (`ubuntu-24.04`, `2 vCPU`, `1 GiB RAM` per container, isolated RFC 2544 Docker network, 3 x 10s repetitions, 32 clients, 2 sender threads, 3,000 QPS offered cap, clean commit `6cd9eb4`, **18/18 lossless**, 0% loss, 100% `NOERROR`):
+
+| Profile / Target | Median QPS | p50 (ms) | p95 (ms) | p99 (ms) | Lossless |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| `authoritative-udp` (`rdns`) | 2,999.99 | 0.044 | 0.067 | 0.087 | 3 / 3 |
+| `authoritative-tcp` (`rdns`) | 3,000.00 | 0.043 | 0.069 | 0.077 | 3 / 3 |
+| `recursive-cache-hit` (`rdns`) | 3,000.00 | 0.038 | 0.058 | 0.075 | 3 / 3 |
+| `recursive-cache-hit` (`Unbound`) | 2,999.99 | 0.036 | 0.051 | 0.063 | 3 / 3 |
+| `recursive-miss-fwd` (`rdns`) | 2,999.99 | 0.131 | 0.195 | 0.303 | 3 / 3 |
+| `recursive-miss-fwd` (`Unbound`) | 2,999.99 | 0.089 | 0.143 | 0.255 | 3 / 3 |
+
+- **Peak memory (`VmHWM` / cgroup):** `authority` `15.8 MiB` (`12.9 MiB` cgroup); `resolver` `142.4 MiB` (`139.7 MiB` cgroup).
+- **Methodology & provenance:** The offered cap is a fixed-load gate, not an extrapolated saturation ceiling. Full methodology, saturation curves, and reproducible harness instructions live in [`docs/benchmarks.md`](docs/benchmarks.md) and [`bench/reproducible/run.py`](bench/reproducible/run.py). ([`BENCHMARKS.md`](BENCHMARKS.md) retains the historical `rDNS v1.17.17` record only.)
+
+---
+
+## Quick Start
+
+### 1. Docker Compose (PostgreSQL + rDNS + React UI)
+
+Create `.env` with two separate random 32-byte secrets (never commit `.env`):
 
 ```sh
 git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
-cargo build --release --locked
+
+cp .env.example .env
+openssl rand -hex 32  # set as POSTGRES_PASSWORD
+openssl rand -hex 32  # set as RDNS_API_TOKEN
+
+docker compose up --build -d
+dig @127.0.0.1 example.com
 ```
 
-This builds `rdns`, `rdns-control`, and `rdns-admin`. The PostgreSQL backend is enabled by default. To install the binaries into Cargo's bin directory:
+Open [http://127.0.0.1:8081](http://127.0.0.1:8081) and sign in with `RDNS_API_TOKEN`. The UI also includes a read-only offline demo mode; language and theme preferences stay browser-local. See [`ui/README.md`](ui/README.md) for frontend development.
+
+> **Security note on Docker NAT & recursion ACL:** The sample Compose file binds DNS to `127.0.0.1:53` and the UI to `127.0.0.1:8081` (the management API port is not published). Because Docker NATs host traffic through the Compose gateway IP allowed in [`deploy/rdns.toml`](deploy/rdns.toml), publishing port 53 on external interfaces without narrowing the ACL or switching to `server.mode = "authoritative"` would create an open resolver. Without Docker, built-in recursion defaults to loopback only. Place the UI behind a trusted HTTPS reverse proxy for remote access.
+
+### 2. Kubernetes (Hardened Helm Chart)
 
 ```sh
-cargo install --path . --locked
+kubectl create secret generic rdns-secrets \
+  --from-literal=RDNS_DATABASE_URL='postgres://...' \
+  --from-literal=RDNS_API_TOKEN="$(openssl rand -hex 32)"
+
+helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
+  --set existingSecret=rdns-secrets
 ```
 
-### Run a local resolver
-
-Start from the example configuration and review its listener and security settings before binding to network interfaces:
+Or pull signed multi-arch OCI images directly from GHCR:
 
 ```sh
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:1.20.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:1.20.0
+```
+
+### 3. Build from Source (Rust)
+
+```sh
+cargo build --release --locked   # builds rdns, rdns-control, rdns-admin (PostgreSQL enabled by default)
 cp rdns.toml.example rdns.toml
 ./target/release/rdns --config rdns.toml --check-config
 ./target/release/rdns --config rdns.toml
 ```
 
-The example configuration documents resolver, authoritative, TLS, RPZ, logging, and control-socket options. An empty `forwarders` list selects iterative recursive resolution from root hints; set explicit upstream addresses to use forwarding mode. DNSSEC validation is partial and broader interoperability is unverified; do not rely on `rdns` as a complete validating resolver.
+To install into Cargo's bin directory: `cargo install --path . --locked`.
 
-For authoritative service from zone files, set `server.mode = "authoritative"` or `"both"`, configure `authoritative.source = "zone-files"`, and set the zone directory. The complete configuration reference is [`rdns.toml.example`](rdns.toml.example).
+---
 
-## PostgreSQL management stack
+## Management Interfaces
 
-The Compose stack runs PostgreSQL, `rdns`, and the React web UI. The sample binds the UI to `127.0.0.1:8081`; it does not publish the management API port. DNS is published on `127.0.0.1:53` only. Behind Docker's NAT every client reaches `rdns` from the Compose network's private gateway address, which the sample recursion ACL in [`deploy/rdns.toml`](deploy/rdns.toml) must allow for host queries to work; the ACL therefore cannot distinguish other clients from the host, and publishing port 53 on other interfaces would create an open resolver for every network that reaches the machine. To serve other hosts, publish a specific address in a Compose override and either narrow the ACL to addresses `rdns` actually sees or run `server.mode = "authoritative"`. Without Docker, the built-in recursion default is loopback only.
+All four surfaces share the same server-validated `/api/v1` contract. Run [`tests/parity/run.sh`](tests/parity/run.sh) to verify authenticated REST, CLI, MCP, and browser UI parity end to end against a disposable PostgreSQL fixture.
 
-Create a local `.env` file and set two separate random values of at least 32 bytes:
-
-```sh
-cp .env.example .env
-openssl rand -hex 32  # use one value for POSTGRES_PASSWORD
-openssl rand -hex 32  # use a different value for RDNS_API_TOKEN
-```
-
-Uncomment and set both values in `.env`, then start the stack:
-
-```sh
-docker compose up --build -d
-```
-
-Open [http://127.0.0.1:8081](http://127.0.0.1:8081) and enter the API token on the sign-in screen. For remote access, place the UI behind a trusted HTTPS reverse proxy. Keep `.env` out of version control and use a secret manager for managed deployments.
-
-The UI also offers a read-only demo that uses sample data and does not call the API. UI language and theme preferences are browser-local; they do not change server settings. See [`ui/README.md`](ui/README.md) for local UI development.
-
-## Management interfaces
-
-The REST API is the canonical management contract. Zone, record, cache, diagnostic, and audit operations in the UI, CLI, and MCP server use the same API endpoints and server-side validation. See the current operation matrix in [`docs/operations.md`](docs/operations.md).
-
-To verify authenticated REST, CLI, MCP, and browser UI operations against one disposable PostgreSQL fixture, run [`tests/parity/run.sh`](tests/parity/run.sh). It creates and removes its own temporary Compose resources.
+### REST API (`/api/v1`)
 
 | Operation | Endpoint |
 | --- | --- |
 | Readiness health check | `GET /api/v1/health` |
-| Server capabilities and resolution mode | `GET /api/v1/capabilities` |
+| Capabilities, resolution mode, feature states | `GET /api/v1/capabilities` |
+| Live OpenAPI 3.1 contract | `GET /api/v1/openapi.json` |
 | Runtime metrics and cache stats | `GET /api/v1/runtime/stats` |
-| List or create zones | `GET` / `POST /api/v1/zones` |
-| Read, update, or delete a zone | `GET` / `PATCH` / `DELETE /api/v1/zones/{zone}` |
-| List or create records | `GET` / `POST /api/v1/zones/{zone}/records` |
-| Update or delete a record | `PUT` / `DELETE /api/v1/zones/{zone}/records/{id}` |
-| Export a zone snapshot | `GET /api/v1/zones/{zone}/export` (`rdns-admin zones export`, MCP `dns_export_zone`) |
-| Preview and apply a JSON zone import | `POST /api/v1/imports/validate` / `POST /api/v1/imports` (`rdns-admin zones import`, MCP `dns_validate_import` / `dns_start_import`) |
-| Flush recursive cache (all or single name) | `POST /api/v1/cache/flush` (`rdns-admin cache flush`, MCP `dns_flush_cache`) |
-| Run local-engine DNS diagnostics | `POST /api/v1/diagnostics/query` (`rdns-admin diagnostics query`, MCP `dns_query_diagnostics`) |
-| List or verify tamper-evident audit chain | `GET /api/v1/audit` / `GET /api/v1/audit/verify` (`rdns-admin audit`, MCP `dns_list_audit_events` / `dns_verify_audit_chain`) |
+| Zones CRUD | `GET` / `POST /api/v1/zones` &middot; `GET` / `PATCH` / `DELETE /api/v1/zones/{zone}` |
+| Records CRUD | `GET` / `POST /api/v1/zones/{zone}/records` &middot; `PUT` / `DELETE /api/v1/zones/{zone}/records/{id}` |
+| Zone snapshot export | `GET /api/v1/zones/{zone}/export` |
+| JSON import preview & apply | `POST /api/v1/imports/validate` &middot; `POST /api/v1/imports` |
+| Recursive cache flush (all or single name) | `POST /api/v1/cache/flush` |
+| Local-engine DNS query diagnostics | `POST /api/v1/diagnostics/query` |
+| Audit trail list & SHA-256 chain verification | `GET /api/v1/audit` &middot; `GET /api/v1/audit/verify` |
 
-All management routes, including readiness health, require `Authorization: Bearer <token>`. Tokens are read from the environment variables configured under `[api]` and must contain at least 32 bytes. The API defaults to `127.0.0.1:8080`; use a trusted TLS proxy for remote access. CORS is not enabled.
+**API security & resource limits:** All routes (including `/api/v1/health`) require `Authorization: Bearer <token>` (`>=32` bytes from `[api]` env vars). The listener defaults to `127.0.0.1:8080` with CORS disabled, `1 MiB` max request body, `64` max in-flight requests (`503` + `Retry-After: 1` when saturated), `256` max connections, 10s head/idle timeout, and 30s body timeout. Admin write routes accept an optional `Idempotency-Key` header (24-hour retention). See [`docs/api.md`](docs/api.md) and [`docs/operations.md`](docs/operations.md).
 
-Request bodies are limited to 1 MiB. The API admits at most 64 in-flight requests; excess requests receive `503 Service Unavailable` with `Retry-After: 1` and are not queued in the application request layer. The listener holds at most 256 connections and closes one whose request head does not arrive within 10 seconds (also the idle timeout between requests) or whose authenticated body does not arrive within 30 seconds; see [`docs/api.md`](docs/api.md). Admin write routes also accept an optional `Idempotency-Key` header for safe retries with 24-hour retention.
+<details>
+<summary><strong>CLI Examples (<code>rdns-admin</code>)</strong></summary>
 
-### CLI
-
-`rdns-admin` reads `RDNS_API_TOKEN` from its environment. It does not accept the token as a command-line argument. It sends the token only over HTTPS, or over plain HTTP to a loopback address (`127.0.0.0/8`, `::1`, or `localhost`); any other `http://` URL is refused before a request is made unless `RDNS_ALLOW_PLAIN_HTTP=1` is set for a trusted network, a plain-HTTP request never goes through an HTTP proxy from the environment, and a redirect is reported as a failure instead of being followed. The MCP adapter applies the same rules. For the Compose example, the UI's same-origin proxy exposes the API at port 8081:
+`rdns-admin` reads `RDNS_API_TOKEN` strictly from the environment (never as a CLI argument), sends tokens only over HTTPS or loopback HTTP (`127.0.0.0/8`, `::1`, `localhost`) unless `RDNS_ALLOW_PLAIN_HTTP=1` is set on a trusted network, bypasses HTTP proxies for plain-HTTP requests, and rejects redirects. Default request timeout is 30s (`--timeout`, range `1..3600`).
 
 ```sh
 export RDNS_API_TOKEN='the-local-token-from-your-secret-store'
+
 rdns-admin --url http://127.0.0.1:8081 health
 rdns-admin --url http://127.0.0.1:8081 capabilities
 rdns-admin --url http://127.0.0.1:8081 zones list
@@ -137,21 +263,23 @@ rdns-admin --url http://127.0.0.1:8081 records create example.com \
 rdns-admin --url http://127.0.0.1:8081 diagnostics query www.example.com --rtype A
 rdns-admin --url http://127.0.0.1:8081 cache flush --name www.example.com
 rdns-admin --url http://127.0.0.1:8081 audit verify
+
+# Canonical JSON v1 import (validate is read-only; apply pins plan hash + base ETag)
 rdns-admin --url http://127.0.0.1:8081 zones import validate zone.json --mode replace
-# Copy the exact plan hash and base ETag from the preview before applying:
 rdns-admin --url http://127.0.0.1:8081 zones import apply zone.json --mode replace \
   --plan-hash sha256:<reviewed-hash> --if-match '<preview-base-etag>'
-# Deletes prompt for confirmation and pin the ETag read before the prompt:
+
+# Deletes require exact-target confirmation and pin ETag (fails 412 on concurrent edit)
 rdns-admin --url http://127.0.0.1:8081 records delete example.com 42
-# For scripts or unattended use, pass --yes and optionally --if-match:
 rdns-admin --url http://127.0.0.1:8081 zones delete example.com --yes --if-match '"<etag>"'
 ```
 
-Import supports canonical Secure DNS Manager JSON v1 only. `validate` is read-only. `apply` requires the reviewed plan hash and either `If-None-Match` semantics for create or the exact preview ETag for replace. Deletions (`zones delete`, `records delete`) require exact-target confirmation: `rdns-admin` inspects the target and pins the ETag read before prompting (or accepts `--yes` and an optional `--if-match`), failing with 412 if the zone changed concurrently. BIND master files are not supported yet. Each API request fails after `--timeout` seconds (default 30, range 1 to 3600). `--help` on each command shows its options.
+</details>
 
-### MCP
+<details>
+<summary><strong>MCP Server Configuration (<code>mcp/rdns_mcp.py</code>)</strong></summary>
 
-The MCP server uses Python's standard library and communicates with the server through the REST API. Configure it in your MCP client, keeping the token in that client's local secret configuration:
+Zero third-party Python dependencies (standard library only). Enforces the same HTTPS/loopback token transport rules as `rdns-admin`, exposes MCP 2025-03-26 tool annotations and typed `structuredContent`, and requires exact confirmation + `if_match` ETag on destructive tools. See [`mcp/README.md`](mcp/README.md).
 
 ```json
 {
@@ -168,46 +296,16 @@ The MCP server uses Python's standard library and communicates with the server t
 }
 ```
 
-MCP provides zone and record CRUD, import/export, cache flush, query diagnostics, and audit log/chain verification tools. Delete tools require a matching confirmation value and `if_match` ETag. See [`mcp/README.md`](mcp/README.md) for setup and [`docs/api.md`](docs/api.md) for request fields, validation, and response codes.
+</details>
 
-## Configuration modes
+---
 
-### Resolver with upstream forwarders
+## Configuration Modes
 
-```toml
-[server]
-mode = "resolver"
+The full configuration reference lives in [`rdns.toml.example`](rdns.toml.example).
 
-[resolver]
-forwarders = ["1.1.1.1:53", "8.8.8.8:53"]
-```
-
-Omit forwarders to use iterative resolution from root hints.
-
-With DNSSEC validation enabled (the default), the forwarders must return DNSSEC records (RRSIG, DNSKEY, DS); otherwise every recursive answer fails validation with SERVFAIL. At startup `rdns` asks each forwarder (or, in iterative mode, two root servers) for the signed root DNSKEY RRset and logs an error and reports a health warning when the answer lacks it.
-
-DNSSEC validation is partial. RFC 5011 trust-anchor refresh is opt-in and requires a pre-created state directory writable by the service account and not writable by group or other:
-
-```toml
-[resolver]
-dnssec = true
-dnssec_trust_anchor_state_file = "/var/lib/rdns/root-anchors.json"
-```
-
-The server fails closed if the configured state directory is missing or has unsafe permissions. It holds an exclusive OS file lock on the adjacent `root-anchors.json.lock` file for the lifetime of the store and refuses a second process opening the same state path. Keep the state and lock file on a filesystem whose advisory-lock semantics are reliable; processes that ignore the lock can still modify the file. After validating the persisted state at startup, the server removes only matching private temporary files owned by its effective user and syncs the directory; unrelated files and symlinks are left untouched. See [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md) for current implementation limits and evidence.
-
-### Authoritative zones from files
-
-```toml
-[server]
-mode = "authoritative"
-
-[authoritative]
-source = "zone-files"
-directory = "/etc/rdns/zones"
-```
-
-### PostgreSQL-backed authoritative service and API
+<details>
+<summary><strong>PostgreSQL-backed Authoritative + Resolver + API (Recommended)</strong></summary>
 
 ```toml
 [server]
@@ -225,54 +323,75 @@ address = "127.0.0.1:8080"
 token_env = "RDNS_API_TOKEN"
 ```
 
-`RDNS_DATABASE_URL` contains the PostgreSQL connection string. Keep credentials in the environment or a secret manager, not in the TOML file. The management API requires PostgreSQL-backed authoritative mode. Record changes advance the zone's SOA serial and PostgreSQL notifications trigger zone reloads.
+Keep `RDNS_DATABASE_URL` and `RDNS_API_TOKEN` in the environment or a secret manager, never in `rdns.toml`.
 
-## Operations and deployment
+</details>
 
-### Control socket
+<details>
+<summary><strong>Recursive Resolver (Iterative or Forwarder) &amp; Opt-In RFC 5011</strong></summary>
 
-`rdns-control` communicates with the configured Unix socket. Examples:
+```toml
+[server]
+mode = "resolver"
 
-```sh
-rdns-control stats
-rdns-control flush-cache
-rdns-control flush-name example.com
+[resolver]
+# Omit or leave empty for iterative resolution from root hints (with RFC 8109 priming)
+forwarders = ["1.1.1.1:53", "8.8.8.8:53"]
+dnssec = true
+# Opt-in RFC 5011 trust-anchor refresh (pre-created dir, owner-writable only; fail-closed OS lock)
+# dnssec_trust_anchor_state_file = "/var/lib/rdns/root-anchors.json"
 ```
 
-### Metrics
+When `dnssec = true`, upstream forwarders must return DNSSEC records (`RRSIG`, `DNSKEY`, `DS`) or recursive answers fail with `SERVFAIL`. Startup probes each forwarder (or two root servers in iterative mode) for the signed root `DNSKEY` RRset.
 
-When enabled, Prometheus metrics are exposed at `/metrics` on the configured metrics address. Restrict access to that endpoint according to your monitoring network policy.
+</details>
 
-### Deploy
+<details>
+<summary><strong>Authoritative Zones from RFC 1035 Files</strong></summary>
 
-- **Kubernetes / Helm:** hardened chart in [`deploy/helm/rdns/`](deploy/helm/rdns/) with `runAsNonRoot`, `readOnlyRootFilesystem`, `RuntimeDefault` seccomp, `capabilities.drop: [ALL]`, `PodDisruptionBudget`, and default-deny API/metrics `NetworkPolicy`.
-- **Docker Compose:** see [PostgreSQL management stack](#postgresql-management-stack).
-- **OCI container images:** multi-arch `linux/amd64` and `linux/arm64` images published to GHCR on tagged releases (`ghcr.io/fabriziosalmi/secure-dns-manager`), or build locally with `docker build -t secure-dns-manager .`.
-- **Linux systemd:** hardened service unit in [`dist/rdns.service`](dist/rdns.service).
-- **FreeBSD rc.d:** service script in [`dist/rdns.rc`](dist/rdns.rc).
-- **macOS:** build from source with Cargo; review listener privileges and service supervision for your environment.
+```toml
+[server]
+mode = "authoritative"
 
-DNS listeners commonly use privileged ports. Configure capabilities, a service manager, or an appropriate deployment mechanism for your operating system; avoid running the service as root when privilege dropping or a narrower capability set is available.
-
-## Architecture
-
-```text
-DNS clients ── UDP / TCP / optional TLS ── rdns (Secure DNS Manager)
-                                           ├── RPZ policy
-                                           ├── authoritative zone catalog
-                                           └── recursive resolver and cache
-
-Web UI ─┐
-CLI ────┼── authenticated REST API (RBAC + audit chain + idempotency) ── PostgreSQL
-MCP ────┘
+[authoritative]
+source = "zone-files"
+directory = "/etc/rdns/zones"
 ```
 
-Zones are loaded into the in-memory catalog for DNS serving. PostgreSQL is the source of truth in database mode; committed changes are observed through PostgreSQL notifications, with revision-based reconciliation every five seconds as a recovery path. That interval is a configured polling cadence, not a verified end-to-end propagation guarantee. The REST API owns database writes, so the UI, CLI, and MCP server do not connect to PostgreSQL directly.
+</details>
 
-## Lineage and acknowledgments
+---
+
+## Operations, Backup, and Deployment
+
+- **Unix control socket:** `rdns-control stats`, `rdns-control flush-cache`, `rdns-control flush-name example.com`.
+- **Prometheus metrics:** bounded-cardinality `/metrics` endpoint (`GET`/`HEAD` only); restrict access via network policy.
+- **PostgreSQL backup & restore:** fail-closed scripts in [`deploy/scripts/backup-postgres.sh`](deploy/scripts/backup-postgres.sh) and [`deploy/scripts/restore-postgres.sh`](deploy/scripts/restore-postgres.sh) with checksums and post-restore audit verification; see [`docs/backup-restore.md`](docs/backup-restore.md).
+- **Platform packaging:**
+  - **Kubernetes / Helm:** [`deploy/helm/rdns/`](deploy/helm/rdns/) (`runAsNonRoot`, `readOnlyRootFilesystem`, `RuntimeDefault` seccomp, `capabilities.drop: [ALL]`, `PodDisruptionBudget`, default-deny API/metrics `NetworkPolicy`).
+  - **OCI images:** `ghcr.io/fabriziosalmi/secure-dns-manager/{rdns,ui}` (`linux/amd64`, `linux/arm64`) or `docker build -t secure-dns-manager .`.
+  - **Linux systemd:** [`dist/rdns.service`](dist/rdns.service) | **FreeBSD rc.d:** [`dist/rdns.rc`](dist/rdns.rc) | **macOS:** build from source with Cargo.
+- **Privileged ports:** Avoid running as root; use capability sets, a service manager, or privilege dropping (`server.user` / `server.group`).
+
+---
+
+## Documentation Map
+
+| Topic | Location |
+| --- | --- |
+| Public documentation portal | [fabriziosalmi.github.io/secure-dns-manager](https://fabriziosalmi.github.io/secure-dns-manager/) |
+| Installation & hardening | [`docs/install.md`](docs/install.md) &middot; [`docs/operations.md`](docs/operations.md) &middot; [`docs/backup-restore.md`](docs/backup-restore.md) |
+| Management API & MCP | [`docs/api.md`](docs/api.md) &middot; [`spec/openapi/api-v1.openapi.json`](spec/openapi/api-v1.openapi.json) &middot; [`mcp/README.md`](mcp/README.md) |
+| Features, comparison & use cases | [`docs/features.md`](docs/features.md) &middot; [`docs/compare.md`](docs/compare.md) &middot; [`docs/use-cases.md`](docs/use-cases.md) |
+| Specifications & verification ledger | [`SPECS.md`](SPECS.md) &middot; [`spec/requirements.toml`](spec/requirements.toml) &middot; [`docs/RELEASE_EVIDENCE.md`](docs/RELEASE_EVIDENCE.md) |
+| Protocol compliance & record types | [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md) &middot; [`docs/RECORD_TYPE_SUPPORT.md`](docs/RECORD_TYPE_SUPPORT.md) &middot; [`docs/DNSSEC_REQUIREMENT_RECONCILIATION.md`](docs/DNSSEC_REQUIREMENT_RECONCILIATION.md) |
+| Benchmarks & roadmap | [`docs/benchmarks.md`](docs/benchmarks.md) &middot; [`docs/ROADMAP.md`](docs/ROADMAP.md) |
+| Security disclosure policy | [`SECURITY.md`](SECURITY.md) |
+
+---
+
+## Lineage and License
 
 Secure DNS Manager originated from the MIT-licensed [rDNS](https://github.com/ZerosAndOnesLLC/rDNS) project and retains the `rdns`, `rdns-control`, and `rdns-admin` binary names for operational compatibility. It extends that Rust DNS engine with the enterprise security hardening, four-surface control plane, audit hash-chaining, idempotency, diagnostics, release attestation, Kubernetes packaging, and verification governance documented in this repository.
 
-## License
-
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).
