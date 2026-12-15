@@ -1304,4 +1304,112 @@ mod tests {
         let different = record("192.0.2.2", 300, true);
         assert_ne!(record_key(&first).unwrap(), record_key(&different).unwrap());
     }
+
+    #[test]
+    fn import_record_limit_accepts_exact_cap_and_rejects_one_over() {
+        let make_doc = |count: usize| -> ImportDocument {
+            let mut records = Vec::with_capacity(count);
+            if count > 0 {
+                records.push(ImportRecord {
+                    name: "example.test.".into(),
+                    rtype: "NS".into(),
+                    rclass: "IN".into(),
+                    ttl: 3600,
+                    rdata: "ns1.example.test.".into(),
+                    active: true,
+                });
+            }
+            for i in 1..count {
+                records.push(ImportRecord {
+                    name: format!("h{i}.example.test."),
+                    rtype: "A".into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: "192.0.2.1".into(),
+                    active: true,
+                });
+            }
+            ImportDocument {
+                format: IMPORT_FORMAT.into(),
+                version: 1,
+                exported_at: "2026-12-15T00:00:00.000000Z".into(),
+                zone: ImportZone {
+                    name: "example.test.".into(),
+                    active: true,
+                    soa: ImportSoa {
+                        mname: "ns1.example.test.".into(),
+                        rname: "hostmaster.example.test.".into(),
+                        serial: 42,
+                        refresh: 3600,
+                        retry: 900,
+                        expire: 604800,
+                        minimum: 300,
+                        ttl: 3600,
+                    },
+                },
+                records,
+            }
+        };
+
+        let at_limit = prepare_document(make_doc(MAX_IMPORT_RECORDS))
+            .expect("import with exact MAX_IMPORT_RECORDS must succeed");
+        assert_eq!(at_limit.records.len(), MAX_IMPORT_RECORDS);
+
+        let Err(over_limit) = prepare_document(make_doc(MAX_IMPORT_RECORDS + 1)) else {
+            panic!("import with MAX_IMPORT_RECORDS + 1 must be rejected");
+        };
+        assert_eq!(over_limit.code(), ErrorCode::ImportTooManyRecords);
+        assert_eq!(
+            over_limit.param("max"),
+            Some(&serde_json::json!(MAX_IMPORT_RECORDS))
+        );
+    }
+
+    #[test]
+    fn import_plan_byte_limit_accepts_exact_cap_and_rejects_one_over() {
+        let make_preview = |warning_len: usize| -> ImportPreview {
+            ImportPreview {
+                core: ImportPlanCore {
+                    schema_version: 1,
+                    mode: ImportMode::Create,
+                    zone: "example.test.".into(),
+                    base_etag: None,
+                    source_serial: 1,
+                    effective_serial: 1,
+                    creates: 0,
+                    updates: 0,
+                    deletes: 0,
+                    record_changes: Vec::new(),
+                    soa_changes: Vec::new(),
+                    conflicts: Vec::new(),
+                    conflict_codes: Vec::new(),
+                    warnings: vec!["x".repeat(warning_len)],
+                    warning_codes: Vec::new(),
+                },
+                plan_hash: "0".repeat(64),
+            }
+        };
+
+        let base_len = serde_json::to_vec(&make_preview(0)).unwrap().len();
+        let exact_warning_len = MAX_IMPORT_PLAN_BYTES - base_len;
+        let at_limit = make_preview(exact_warning_len);
+        assert_eq!(
+            serde_json::to_vec(&at_limit).unwrap().len(),
+            MAX_IMPORT_PLAN_BYTES
+        );
+        check_plan_size(&at_limit).expect("plan at exact MAX_IMPORT_PLAN_BYTES must pass");
+
+        let over_limit = make_preview(exact_warning_len + 1);
+        assert_eq!(
+            serde_json::to_vec(&over_limit).unwrap().len(),
+            MAX_IMPORT_PLAN_BYTES + 1
+        );
+        let err = check_plan_size(&over_limit)
+            .expect_err("plan at MAX_IMPORT_PLAN_BYTES + 1 must be rejected");
+        assert_eq!(err.code(), ErrorCode::ImportPreviewTooLarge);
+        assert_eq!(
+            err.param("max_bytes"),
+            Some(&serde_json::json!(MAX_IMPORT_PLAN_BYTES))
+        );
+    }
 }

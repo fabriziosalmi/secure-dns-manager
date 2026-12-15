@@ -43,7 +43,7 @@ STATES = (
     "rejected",
     "unassessed",
 )
-ENTRY_KEYS = {"id", "state", "tests", "harness", "note", "gaps", "waiver"}
+ENTRY_KEYS = {"id", "state", "tests", "break_tests", "harness", "note", "gaps", "waiver"}
 WAIVER_FIELDS = ("reason", "risk", "compensating_control", "approver", "expires_at", "release")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Harness suites the gate can run; each prints one `PASS <description>`
@@ -126,6 +126,14 @@ def check_ledger(
             continue
         if len(tests) != len(set(tests)):
             errors.append(f"{rid}: tests contains duplicates")
+        break_tests = entry.get("break_tests", [])
+        if not isinstance(break_tests, list) or not all(
+            isinstance(name, str) and name for name in break_tests
+        ):
+            errors.append(f"{rid}: break_tests must be a list of test names")
+            continue
+        if len(break_tests) != len(set(break_tests)):
+            errors.append(f"{rid}: break_tests contains duplicates")
         harness = entry.get("harness", [])
         if not isinstance(harness, list) or not all(
             isinstance(check, dict)
@@ -139,8 +147,12 @@ def check_ledger(
                 f"{rid}: harness must be a list of {{ suite = one of {', '.join(sorted(HARNESS_SUITES))}, pass = \"PASS ...\" }}"
             )
             harness = []
-        if state == "verified" and not tests and not harness:
+        if state == "verified" and not tests and not break_tests and not harness:
             errors.append(f"{rid}: a verified requirement must name at least one test or harness check")
+        if state == "verified" and rid.startswith("SEC-") and not break_tests:
+            errors.append(
+                f"{rid}: verified security requirement must name at least one negative test in break_tests (SEC-009/VER-004)"
+            )
         if state == "waived":
             waiver = entry.get("waiver")
             if not isinstance(waiver, dict):
@@ -167,6 +179,9 @@ def check_ledger(
             for name in tests:
                 if name not in test_names:
                     errors.append(f"{rid}: cargo test {name} does not exist")
+            for name in break_tests:
+                if name not in test_names:
+                    errors.append(f"{rid}: cargo break_test {name} does not exist")
         for key in ("note", "gaps"):
             if key in entry:
                 if not isinstance(entry[key], str) or not entry[key].strip():
@@ -258,7 +273,7 @@ def requirement_results(
     errors: list[str] = []
     harness = harness or {}
     for entry in entries:
-        tests = entry.get("tests", [])
+        tests = list(dict.fromkeys([*entry.get("tests", []), *entry.get("break_tests", [])]))
         checks = harness.get(entry["id"], {})
         if not tests and not checks:
             continue

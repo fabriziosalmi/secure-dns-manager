@@ -131,6 +131,55 @@ class LedgerCheckTests(unittest.TestCase):
         value["requirement"][0]["note"] = "Code: src/main.rs:1-10"
         self.assertEqual([], self.errors(value))
 
+    def test_rejects_verified_sec_requirement_without_break_tests(self):
+        spec = SPEC + "\n**SEC-009 [T]:** break tests\n"
+        ids = [r.id for r in parse_requirements(spec)]
+        value = complete()
+        value["requirement"].append(
+            {"id": "SEC-009", "state": "verified", "tests": ["a::tests::one"]}
+        )
+        errors = check_ledger(value, ids, TESTS)
+        self.assertTrue(
+            any("SEC-009: verified security requirement must name at least one negative test in break_tests" in e for e in errors),
+            errors,
+        )
+
+    def test_rejects_missing_or_duplicate_break_test_name(self):
+        spec = SPEC + "\n**SEC-009 [T]:** break tests\n"
+        ids = [r.id for r in parse_requirements(spec)]
+        value = complete()
+        value["requirement"].append(
+            {"id": "SEC-009", "state": "verified", "break_tests": ["a::tests::nonexistent"]}
+        )
+        errors = check_ledger(value, ids, TESTS)
+        self.assertIn("SEC-009: cargo break_test a::tests::nonexistent does not exist", errors)
+
+        dup = complete()
+        dup["requirement"].append(
+            {"id": "SEC-009", "state": "verified", "break_tests": ["a::tests::one", "a::tests::one"]}
+        )
+        self.assertIn("SEC-009: break_tests contains duplicates", check_ledger(dup, ids, TESTS))
+
+    def test_accepts_verified_sec_requirement_with_valid_break_tests(self):
+        spec = SPEC + "\n**SEC-009 [T]:** break tests\n"
+        ids = [r.id for r in parse_requirements(spec)]
+        value = complete()
+        value["requirement"].append(
+            {"id": "SEC-009", "state": "verified", "break_tests": ["a::tests::one"]}
+        )
+        self.assertEqual([], check_ledger(value, ids, TESTS))
+
+    def test_run_results_enforce_break_tests_pass_and_not_ignored(self):
+        entries = [
+            {"id": "SEC-009", "state": "verified", "break_tests": ["a::tests::one"]},
+        ]
+        _, errors = requirement_results(entries, {"a::tests::one": "FAILED"}, dirty=False)
+        self.assertIn("SEC-009: a::tests::one FAILED", errors)
+        _, errors = requirement_results(entries, {"a::tests::one": "ignored"}, dirty=False)
+        self.assertIn("SEC-009: verified but 1 test(s) did not run", errors)
+        _, errors = requirement_results(entries, {"a::tests::one": "ok"}, dirty=False)
+        self.assertEqual([], errors)
+
 
 class RunResultTests(unittest.TestCase):
     def test_a_failure_in_any_test_binary_fails_the_name(self):

@@ -6178,3 +6178,174 @@ async fn idempotency_key_replays_identical_write_and_rejects_payload_mismatch() 
     assert_eq!(conflict.status, StatusCode::CONFLICT, "{}", conflict.text);
     assert_eq!(conflict.body["code"], "idempotency_key_conflict");
 }
+
+/// SEC-008: Sending SIGTERM while a zone/record write is blocked mid-flight in
+/// PostgreSQL either drains and commits atomically (record + revision + audit)
+/// or rolls back cleanly with zero partial rows, leaving a restarted server and
+/// catalog completely consistent.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn sigterm_during_in_flight_write_leaves_postgres_and_catalog_consistent() {
+    let mut api = start().await;
+    let zone = format!("{}.example.", unique("sigterm-write"));
+
+    let created = api
+        .send(
+            Method::POST,
+            "/api/v1/zones",
+            Some(&json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let zone_etag = created.etag.clone().expect("zone creation ETag");
+
+    let first_rec = api
+        .send(
+            Method::POST,
+            &format!("/api/v1/zones/{zone}/records"),
+            Some(&json!({
+                "name": format!("www1.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.1",
+                "active": true,
+            })),
+            &[("If-Match", &zone_etag)],
+        )
+        .await;
+    assert_eq!(first_rec.status, StatusCode::CREATED, "{}", first_rec.text);
+    let rev2_etag = first_rec.etag.clone().expect("rev2 ETag");
+
+    // Lock the zone row in an external transaction so the next API write enters
+    // PostgreSQL and stalls mid-flight before commit.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let locked_zone_id: i64 = sqlx::query_scalar("SELECT id FROM zones WHERE name = $1 FOR UPDATE")
+        .bind(&zone)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+
+    let inflight_client = api.client.clone();
+    let inflight_url = format!("{}/api/v1/zones/{zone}/records", api.base);
+    let www2 = format!("www2.{zone}");
+    let inflight_payload = json!({
+        "name": www2,
+        "rtype": "A",
+        "rclass": "IN",
+        "ttl": 300,
+        "rdata": "192.0.2.2",
+        "active": true,
+    });
+    let inflight_task = tokio::spawn(async move {
+        inflight_client
+            .post(inflight_url)
+            .bearer_auth(TOKEN)
+            .header("If-Match", rev2_etag)
+            .json(&inflight_payload)
+            .send()
+            .await
+    });
+
+    // Give the request time to enter the DB lock, then send SIGTERM.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let pid = api.child.id();
+    let term_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM to rdns");
+    assert!(term_status.success(), "kill -TERM failed");
+
+    // Hold lock briefly while graceful shutdown begins, then release so the
+    // server can finish draining or roll back cleanly.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    blocker.rollback().await.unwrap();
+
+    let _ = tokio::time::timeout(Duration::from_secs(12), inflight_task).await;
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let exit_status = loop {
+        if let Some(status) = api.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rdns did not exit cleanly after SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        exit_status.success(),
+        "rdns exited non-zero on SIGTERM: {exit_status:?}"
+    );
+
+    // Verify atomic PostgreSQL consistency: www1 intact, and www2 + revision +
+    // audit event are either all committed or all absent.
+    let www1_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE zone_id = $1 AND name = $2")
+            .bind(locked_zone_id)
+            .bind(format!("www1.{zone}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        www1_count, 1,
+        "previously committed www1 record must remain"
+    );
+
+    let www2_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE zone_id = $1 AND name = $2")
+            .bind(locked_zone_id)
+            .bind(&www2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM zones WHERE id = $1")
+        .bind(locked_zone_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let www2_audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE zone_name = $1 AND resource_name = $2 AND outcome = 'committed'",
+    )
+    .bind(&zone)
+    .bind(&www2)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(
+        www2_count == 0 || www2_count == 1,
+        "unexpected www2 row count {www2_count}"
+    );
+    assert_eq!(
+        www2_audit_count, www2_count,
+        "audit event and record row must commit or roll back atomically"
+    );
+    assert_eq!(
+        revision,
+        2 + www2_count,
+        "zone revision must match committed record state"
+    );
+
+    // Restart a fresh rdns server against the same DB and verify clean read.
+    let restarted = start().await;
+    let listed = restarted
+        .send(
+            Method::GET,
+            &format!("/api/v1/zones/{zone}/records"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    let items = listed.body["items"].as_array().expect("records array");
+    assert_eq!(items.len(), (1 + www2_count) as usize);
+}
