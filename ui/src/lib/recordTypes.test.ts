@@ -31,6 +31,17 @@ describe('management record input contract', () => {
     expect(isSupportedRecordType('TYPE65535')).toBe(false);
     expect(isSupportedRecordType('HINFO')).toBe(true);
     expect(isSupportedRecordType('TYPE')).toBe(false);
+    // RR-004 / RR-006 / RR-007: SOA/TYPE6, SPF mnemonic, and query/meta mnemonics are excluded.
+    expect(RECORD_TYPES).not.toContain('SOA');
+    expect(RECORD_TYPES).not.toContain('SPF');
+    expect(isSupportedRecordType('SOA')).toBe(false);
+    expect(isSupportedRecordType('TYPE6')).toBe(false);
+    expect(isSupportedRecordType('SPF')).toBe(false);
+    expect(isSupportedRecordType('OPT')).toBe(false);
+    expect(isSupportedRecordType('ANY')).toBe(false);
+    expect(isSupportedRecordType('AXFR')).toBe(false);
+    expect(isSupportedRecordType('IXFR')).toBe(false);
+    expect(isSupportedRecordType('TYPE99')).toBe(true);
   });
 
   it('provides a type-specific example and translated help key for every RDATA format', () => {

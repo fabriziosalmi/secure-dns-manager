@@ -52,6 +52,7 @@ HARNESS_SUITES = {
     "api": ["sh", "tests/api/run.sh"],
     "bench": ["python3", "bench/reproducible/test_run.py", "--harness-pass"],
     "governance": ["python3", "scripts/check_change_governance.py"],
+    "iana": ["python3", "scripts/check_iana_dns_types.py"],
     "parity": ["sh", "tests/parity/run.sh"],
     # The built UI in a browser against a mocked API: layout, keyboard,
     # focus and the axe-core WCAG 2.2 AA audit (UI-006). Needs Node and

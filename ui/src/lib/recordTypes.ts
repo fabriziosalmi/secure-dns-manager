@@ -613,9 +613,9 @@ export function isSupportedRecordType(value: string): boolean {
   const match = /^TYPE(\d{1,5})$/.exec(normalized);
   if (!match) return false;
   const typeCode = Number(match[1]);
-  // Match the server's RFC 6895 zone-data admission policy. These ranges
-  // exclude QTYPE/meta, reserved, and sentinel codes before the API request.
-  return typeCode !== 41 && (
+  // Match the server's RFC 6895 zone-data admission policy and AUTH-003/RR-007
+  // (SOA / TYPE6 is managed via zone settings, never as an ordinary record).
+  return typeCode !== 6 && typeCode !== 41 && (
     (typeCode >= 1 && typeCode <= 127)
     || (typeCode >= 256 && typeCode <= 61_439)
     || (typeCode >= 65_280 && typeCode <= 65_534)

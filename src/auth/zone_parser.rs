@@ -484,11 +484,15 @@ fn parse_rr_tokens<'a>(
         ttl = t;
         idx += 1;
     }
-    let class_was_explicit = idx < tokens.len() && is_class(tokens[idx]);
-    if class_was_explicit {
-        rclass = parse_class(tokens[idx]);
+    let class_was_explicit = if idx < tokens.len()
+        && let Some(parsed_class) = parse_class_opt(tokens[idx])
+    {
+        rclass = parsed_class;
         idx += 1;
-    }
+        true
+    } else {
+        false
+    };
     // TTL may follow an explicit class ("IN 300 TYPE"), but must not
     // consume the first numeric field of RDATA when the class was omitted.
     if idx < tokens.len()
@@ -913,7 +917,8 @@ pub(crate) fn parse_rdata(
             }
             let flags: u8 = tokens[0].parse().map_err(|e| format!("{}", e))?;
             crate::protocol::rdata::validate_caa_flags(flags)?;
-            let tag = crate::protocol::rdata::normalize_caa_tag(tokens[1])?;
+            crate::protocol::rdata::validate_caa_tag(tokens[1])?;
+            let tag = tokens[1].to_string();
             // The CAA value is the rest of the RDATA, not a 255-octet
             // character-string, but it uses the same quoting and escapes.
             let mut parsed_value =
@@ -2152,9 +2157,16 @@ fn decode_uri_target(presentation: &str) -> Result<Vec<u8>, String> {
         if bytes[index] != b'\\' {
             target.push(bytes[index]);
             index += 1;
-        } else if index + 3 < bytes.len() - 1
-            && bytes[index + 1..index + 4].iter().all(u8::is_ascii_digit)
-        {
+        } else if index + 1 >= bytes.len() - 1 {
+            return Err("URI target has a trailing escape".into());
+        } else if bytes[index + 1].is_ascii_digit() {
+            if index + 3 >= bytes.len() - 1
+                || !bytes[index + 1..index + 4].iter().all(u8::is_ascii_digit)
+            {
+                return Err(
+                    "URI target decimal escape requires exactly three digits (\\DDD)".into(),
+                );
+            }
             let value = std::str::from_utf8(&bytes[index + 1..index + 4])
                 .expect("decimal escape is ASCII")
                 .parse::<u16>()
@@ -2164,11 +2176,9 @@ fn decode_uri_target(presentation: &str) -> Result<Vec<u8>, String> {
             }
             target.push(value as u8);
             index += 4;
-        } else if index + 1 < bytes.len() - 1 {
+        } else {
             target.push(bytes[index + 1]);
             index += 2;
-        } else {
-            return Err("URI target has a trailing escape".into());
         }
     }
     if target.is_empty() || target.len() > u16::MAX as usize - 4 {
@@ -2254,7 +2264,12 @@ fn take_naptr_char_string<'a>(input: &'a str, field: &str) -> Result<(Vec<u8>, &
                 return Err(format!("NAPTR {field} has a trailing escape"));
             }
             let bytes = escaped.as_bytes();
-            if bytes.len() >= 3 && bytes[..3].iter().all(u8::is_ascii_digit) {
+            if bytes[0].is_ascii_digit() {
+                if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+                    return Err(format!(
+                        "NAPTR {field} decimal escape requires exactly three digits (\\DDD)"
+                    ));
+                }
                 let octet = std::str::from_utf8(&bytes[..3])
                     .expect("decimal escape is ASCII")
                     .parse::<u16>()
@@ -2281,19 +2296,41 @@ fn take_naptr_char_string<'a>(input: &'a str, field: &str) -> Result<(Vec<u8>, &
     Err(format!("NAPTR {field} has an unterminated quoted string"))
 }
 
-/// Resolve a name relative to the origin. Names ending with "." are absolute.
+/// Return true when `name` ends with an unescaped `.` (RFC 1035 §5.1).
+/// An odd number of backslashes before the trailing dot escapes the dot so it
+/// stays part of the final relative label (`foo\.` is relative; `foo\\.` is
+/// absolute).
+fn has_unescaped_trailing_dot(name: &str) -> bool {
+    if !name.ends_with('.') {
+        return false;
+    }
+    let backslashes = name[..name.len() - 1]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    backslashes.is_multiple_of(2)
+}
+
+/// Resolve a name relative to the origin. Names ending with an unescaped "."
+/// are absolute (RFC 1035 §5.1).
 fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
     if name == "@" {
         return Ok(origin.clone());
     }
-    if name.ends_with('.') {
+    if has_unescaped_trailing_dot(name) {
         DnsName::from_str(name).map_err(|e| ParseError::Syntax {
             line: 0,
             message: format!("invalid name '{}': {}", name, e),
         })
     } else {
-        // Relative name — append origin
-        let full = format!("{}.{}", name, origin.to_dotted());
+        // Relative name: append origin without doubling the trailing dot when
+        // the origin itself is the root zone `.` (WIRE-A-14).
+        let full = if origin.is_root() {
+            format!("{name}.")
+        } else {
+            format!("{name}.{}", origin.to_presentation())
+        };
         DnsName::from_str(&full).map_err(|e| ParseError::Syntax {
             line: 0,
             message: format!("invalid name '{}': {}", full, e),
@@ -2301,23 +2338,28 @@ fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
     }
 }
 
-fn is_class(s: &str) -> bool {
-    matches!(s.to_uppercase().as_str(), "IN" | "CH" | "HS" | "ANY")
-}
-
-fn parse_class(s: &str) -> RecordClass {
-    match s.to_uppercase().as_str() {
-        "IN" => RecordClass::IN,
-        "CH" => RecordClass::CH,
-        "HS" => RecordClass::HS,
-        "ANY" => RecordClass::ANY,
-        _ => RecordClass::IN,
+fn parse_class_opt(s: &str) -> Option<RecordClass> {
+    let upper = s.to_ascii_uppercase();
+    match upper.as_str() {
+        "IN" => Some(RecordClass::IN),
+        "CH" => Some(RecordClass::CH),
+        "HS" => Some(RecordClass::HS),
+        "ANY" => Some(RecordClass::ANY),
+        // RFC 3597 §5 generic class syntax: CLASS<u16>.
+        _ => upper
+            .strip_prefix("CLASS")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u16>().ok())
+            .map(RecordClass::from),
     }
 }
 
 fn parse_record_type(s: &str) -> Option<RecordType> {
     let upper = s.to_uppercase();
     if let Some(code) = upper.strip_prefix("TYPE") {
+        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         return code.parse::<u16>().ok().map(RecordType::from);
     }
     match upper.as_str() {
@@ -2627,7 +2669,18 @@ mod tests {
                 &DnsName::from_str("example.com.").unwrap(),
             );
             assert!(valid.is_ok(), "{rtype}: {:?}", valid.err());
-            assert!(parse_rdata(rtype, &["1", "svc.example.com"], &DnsName::root()).is_err());
+            // Under root origin `.`, relative TargetName resolves to `<name>.`
+            // (RFC 1035 §5.1 / WIRE-A-14); malformed empty labels are rejected.
+            let relative_under_root =
+                parse_rdata(rtype, &["1", "svc.example.com"], &DnsName::root())
+                    .expect("relative SVCB target under root origin must resolve");
+            match relative_under_root {
+                RData::SVCB(data) | RData::HTTPS(data) => {
+                    assert_eq!(data.target.to_dotted(), "svc.example.com.");
+                }
+                other => panic!("expected SVCB/HTTPS, got {other:?}"),
+            }
+            assert!(parse_rdata(rtype, &["1", "svc..example.com."], &DnsName::root()).is_err());
             assert!(parse_rdata(rtype, &["1", ".", "port=70000"], &DnsName::root()).is_err());
             assert!(
                 parse_rdata(
@@ -2908,7 +2961,7 @@ mod tests {
         let RData::CAA(valid) = parse("ISSUE12345678901234567890").unwrap() else {
             panic!("expected CAA RDATA");
         };
-        assert_eq!(valid.tag, "issue12345678901234567890");
+        assert_eq!(valid.tag, "ISSUE12345678901234567890");
         assert!(parse(&"a".repeat(255)).is_ok());
         assert!(parse(&"a".repeat(256)).is_err());
         assert!(parse("").is_err());
@@ -4441,11 +4494,14 @@ sel._domainkey IN TXT ( "v=DKIM1; k=rsa; "
 
 #[cfg(test)]
 mod presentation_tests {
-    use super::{parse_rdata, split_masterfile_tokens};
+    use super::{
+        parse_class_opt, parse_rdata, parse_record_type, parse_zone_str, resolve_name,
+        split_masterfile_tokens,
+    };
     use crate::protocol::name::DnsName;
     use crate::protocol::presentation::format_rdata;
-    use crate::protocol::rdata::RData;
-    use crate::protocol::record::RecordType;
+    use crate::protocol::rdata::{CaaData, RData};
+    use crate::protocol::record::{RecordClass, RecordType};
 
     fn hex(text: &str) -> Vec<u8> {
         let digits: String = text.split_whitespace().collect();
@@ -4664,5 +4720,231 @@ mod presentation_tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn wire_a13_rejects_short_decimal_escapes_in_uri_and_naptr() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        // Short decimal escapes (\1, \12, \1a) must be rejected per RFC 1035 §5.1.
+        for bad_uri in [
+            r#"10 1 "https://example.com/\1""#,
+            r#"10 1 "https://example.com/\12""#,
+            r#"10 1 "https://example.com/\1a""#,
+        ] {
+            let tokens = split_masterfile_tokens(bad_uri);
+            assert!(
+                parse_rdata(RecordType::Unknown(256), &tokens, &origin).is_err(),
+                "URI short decimal escape must fail: {bad_uri}"
+            );
+        }
+        for bad_naptr in [
+            r#"100 10 "u" "E2U+sip" "!^.*$!sip:\1!" ."#,
+            r#"100 10 "u" "E2U+sip" "!^.*$!sip:\12!" ."#,
+            r#"100 10 "u" "E2U+sip" "!^.*$!sip:\1a!" ."#,
+        ] {
+            assert!(
+                parse_rdata(RecordType::Unknown(35), &[bad_naptr], &origin).is_err(),
+                "NAPTR short decimal escape must fail: {bad_naptr}"
+            );
+        }
+        // Valid 3-digit decimal escape (\047 = '/') succeeds.
+        let ok_uri = split_masterfile_tokens(r#"10 1 "https://example.com\047ok""#);
+        assert!(parse_rdata(RecordType::Unknown(256), &ok_uri, &origin).is_ok());
+        let ok_naptr = r#"100 10 "u" "E2U+sip" "!^.*$!sip:\065!" ."#;
+        assert!(parse_rdata(RecordType::Unknown(35), &[ok_naptr], &origin).is_ok());
+    }
+
+    #[test]
+    fn wire_a14_resolves_root_origin_and_escaped_trailing_dots() {
+        let root = DnsName::root();
+        let com = resolve_name("com", &root).expect("relative name under root origin");
+        assert_eq!(com.to_dotted(), "com.");
+        assert_eq!(resolve_name("@", &root).unwrap(), root);
+
+        // Full root zone with $ORIGIN . and relative names.
+        let root_zone = parse_zone_str(
+            "$ORIGIN .\n\
+             $TTL 300\n\
+             @ IN SOA a.root-servers.net. nstld.verisign-grs.com. 1 1800 900 604800 86400\n\
+             @ IN NS a.root-servers.net.\n\
+             com IN NS a.gtld-servers.net.\n",
+            &root,
+        )
+        .expect("root zone with relative labels must parse cleanly");
+        assert!(
+            root_zone
+                .lookup(&DnsName::from_str("com.").unwrap(), RecordType::NS)
+                .is_some()
+        );
+
+        // Escaped trailing dot (`foo\.`) is relative; double-backslash dot (`foo\\.`) is absolute.
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let relative_escaped_dot =
+            resolve_name(r"foo\.", &origin).expect("escaped trailing dot is relative");
+        assert_eq!(relative_escaped_dot.wire_labels().len(), 3);
+        assert_eq!(relative_escaped_dot.wire_labels()[0], b"foo.");
+        assert_eq!(relative_escaped_dot.wire_labels()[1], b"example");
+        assert_eq!(relative_escaped_dot.wire_labels()[2], b"com");
+
+        let absolute_escaped_backslash =
+            resolve_name(r"foo\\.", &origin).expect("double backslash before dot is absolute");
+        assert_eq!(absolute_escaped_backslash.wire_labels().len(), 1);
+        assert_eq!(absolute_escaped_backslash.wire_labels()[0], b"foo\\");
+    }
+
+    #[test]
+    fn wire_a15_parses_rfc3597_generic_class_syntax() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$ORIGIN example.com.\n\
+             $TTL 300\n\
+             @ CLASS1 SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n\
+             @ class1 NS ns.example.com.\n\
+             www 600 CLASS1 A 192.0.2.10\n\
+             api CLASS1 600 A 192.0.2.11\n",
+            &origin,
+        )
+        .expect("CLASS1 (IN) must parse per RFC 3597 §5");
+        assert_eq!(
+            zone.lookup(
+                &DnsName::from_str("www.example.com.").unwrap(),
+                RecordType::A
+            )
+            .unwrap()
+            .records[0]
+                .rdata,
+            RData::A("192.0.2.10".parse().unwrap())
+        );
+        assert_eq!(
+            zone.lookup(
+                &DnsName::from_str("api.example.com.").unwrap(),
+                RecordType::A
+            )
+            .unwrap()
+            .records[0]
+                .rdata,
+            RData::A("192.0.2.11".parse().unwrap())
+        );
+        assert_eq!(parse_class_opt("CLASS1"), Some(RecordClass::IN));
+        assert_eq!(parse_class_opt("CLASS3"), Some(RecordClass::CH));
+        assert_eq!(parse_class_opt("CLASS4"), Some(RecordClass::HS));
+        assert_eq!(parse_class_opt("CLASS255"), Some(RecordClass::ANY));
+        assert_eq!(parse_class_opt("CLASS99"), Some(RecordClass::Unknown(99)));
+        assert_eq!(parse_class_opt("CLASS+1"), None);
+        assert_eq!(parse_class_opt("CLASS65536"), None);
+        assert_eq!(parse_class_opt("CLASS"), None);
+        assert_eq!(parse_record_type("TYPE+1"), None);
+    }
+
+    #[test]
+    fn rr003_every_typed_and_opaque_record_roundtrips_through_zone_export_and_import() {
+        let origin = DnsName::from_str("roundtrip.example.").unwrap();
+        let mut zone_text = String::from(
+            "$ORIGIN roundtrip.example.\n\
+             $TTL 300\n\
+             @ 300 IN SOA ns.roundtrip.example. hostmaster.roundtrip.example. 1 3600 900 604800 300\n\
+             @ 300 IN NS ns.roundtrip.example.\n\
+             ns 300 IN A 192.0.2.1\n",
+        );
+
+        let mut expected: Vec<(DnsName, RecordType, RData)> = Vec::new();
+        for (idx, (rtype, rdata)) in crate::protocol::rdata::typed_rdata_samples()
+            .into_iter()
+            .enumerate()
+        {
+            if matches!(rtype, RecordType::SOA | RecordType::CNAME) {
+                continue;
+            }
+            let owner_str = format!("t{idx}.roundtrip.example.");
+            let presentation = format_rdata(&rdata).unwrap();
+            zone_text.push_str(&format!("{owner_str} 300 IN {rtype} {presentation}\n"));
+            expected.push((DnsName::from_str(&owner_str).unwrap(), rtype, rdata));
+        }
+        // CNAME at its own exclusive owner.
+        let cname_rdata = RData::CNAME(DnsName::from_str("target.roundtrip.example.").unwrap());
+        zone_text.push_str("alias.roundtrip.example. 300 IN CNAME target.roundtrip.example.\n");
+        expected.push((
+            DnsName::from_str("alias.roundtrip.example.").unwrap(),
+            RecordType::CNAME,
+            cname_rdata,
+        ));
+        // CAA with uppercase tag (RR-002 case preservation).
+        let caa_rdata = RData::CAA(CaaData {
+            flags: 0,
+            tag: "ISSUE".into(),
+            value: b"ca.example".to_vec(),
+        });
+        zone_text.push_str("caa-upper.roundtrip.example. 300 IN CAA 0 ISSUE \"ca.example\"\n");
+        expected.push((
+            DnsName::from_str("caa-upper.roundtrip.example.").unwrap(),
+            RecordType::CAA,
+            caa_rdata,
+        ));
+        // Opaque RFC 3597 TYPE#### + \# RDATA.
+        for (code, bytes) in [
+            (65_280u16, vec![]),
+            (65_400u16, vec![0xde, 0xad, 0xbe, 0xef]),
+        ] {
+            let owner_str = format!("opaque-{code}.roundtrip.example.");
+            let hex_part: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let generic = if bytes.is_empty() {
+                "\\# 0".to_string()
+            } else {
+                format!("\\# {} {hex_part}", bytes.len())
+            };
+            zone_text.push_str(&format!("{owner_str} 300 IN TYPE{code} {generic}\n"));
+            expected.push((
+                DnsName::from_str(&owner_str).unwrap(),
+                RecordType::from(code),
+                RData::Raw {
+                    type_code: code,
+                    data: bytes,
+                },
+            ));
+        }
+
+        let imported = parse_zone_str(&zone_text, &origin)
+            .expect("exported master file with all typed + opaque records must import cleanly");
+        for (owner, rtype, expected_rdata) in expected {
+            let rrset = imported
+                .lookup(&owner, rtype)
+                .unwrap_or_else(|| panic!("missing imported record {owner} {rtype}"));
+            assert_eq!(
+                rrset.records[0].rdata, expected_rdata,
+                "mismatch for {owner} {rtype}"
+            );
+        }
+    }
+
+    #[test]
+    fn rr004_zone_parser_rejects_query_meta_and_reserved_rrtypes() {
+        let origin = DnsName::from_str("policy.example.").unwrap();
+        for forbidden in [
+            "bad 300 IN OPT \\# 0",
+            "bad 300 IN ANY \\# 0",
+            "bad 300 IN AXFR \\# 0",
+            "bad 300 IN IXFR \\# 0",
+            "bad 300 IN TYPE0 \\# 0",
+            "bad 300 IN TYPE41 \\# 0",
+            "bad 300 IN TYPE128 \\# 0",
+            "bad 300 IN TYPE249 \\# 0",
+            "bad 300 IN TYPE250 \\# 0",
+            "bad 300 IN TYPE251 \\# 0",
+            "bad 300 IN TYPE252 \\# 0",
+            "bad 300 IN TYPE255 \\# 0",
+            "bad 300 IN TYPE61440 \\# 0",
+            "bad 300 IN TYPE65535 \\# 0",
+        ] {
+            let zone_text = format!(
+                "$ORIGIN policy.example.\n\
+                 @ 300 IN SOA ns.policy.example. hostmaster.policy.example. 1 3600 900 604800 300\n\
+                 @ 300 IN NS ns.policy.example.\n\
+                 {forbidden}\n"
+            );
+            assert!(
+                parse_zone_str(&zone_text, &origin).is_err(),
+                "zone parser must reject query/meta/reserved RRTYPE: {forbidden}"
+            );
+        }
     }
 }

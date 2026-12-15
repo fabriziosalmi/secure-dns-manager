@@ -79,17 +79,10 @@ pub struct CaaData {
     pub value: Vec<u8>,
 }
 
-/// Validate and canonicalize the CAA property tag under RFC 8659. Used for
-/// data an operator writes (zone files, the management API).
-pub fn normalize_caa_tag(tag: &str) -> Result<String, String> {
-    validate_caa_tag(tag)?;
-    Ok(tag.to_ascii_lowercase())
-}
-
 /// Validate the CAA property tag under RFC 8659 §4.1 without changing it.
 /// Tag matching is case-insensitive, but the octets are RDATA: a received
-/// tag is kept as sent so the RRset stays byte-identical in transit and its
-/// RRSIG still verifies (RFC 4034 §6.2 does not lowercase CAA).
+/// or authored tag is kept as written so the RRset stays byte-identical and
+/// its RRSIG still verifies (RFC 4034 §6.2 does not lowercase CAA).
 pub fn validate_caa_tag(tag: &str) -> Result<(), String> {
     if !tag.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return Err("CAA tag may contain only ASCII letters and digits".into());
