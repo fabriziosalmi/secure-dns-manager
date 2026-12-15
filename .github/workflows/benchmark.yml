@@ -26,6 +26,11 @@ on:
         required: true
         default: "2"
         type: string
+      compare_baseline:
+        description: "Compare against committed Ubuntu 24.04 baseline manifest"
+        required: false
+        default: true
+        type: boolean
   schedule:
     - cron: "0 3 * * 0"
 
@@ -69,6 +74,16 @@ jobs:
             --repetitions "$REPETITIONS" \
             --reject-developer-host \
             --run-dir bench/results/ci-run
+      - name: Compare against committed Ubuntu 24.04 baseline (PERF-005)
+        env:
+          COMPARE_BASELINE: ${{ inputs.compare_baseline == false && 'false' || 'true' }}
+        run: |
+          if [ "$COMPARE_BASELINE" = "true" ]; then
+            python3 bench/reproducible/run.py \
+              --compare-manifests \
+              bench/reproducible/baselines/ubuntu-24.04-v1.18.0.json \
+              bench/results/ci-run/manifest.json
+          fi
       - name: Upload benchmark manifest and raw outputs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
