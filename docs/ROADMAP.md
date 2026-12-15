@@ -31,16 +31,16 @@ Ledger state when this page was last edited:
 
 | Layer | Total | verified | implemented-unverified | planned | proposed | waived | rejected | unassessed | With evidence |
 |---|---|---|---|---|---|---|---|---|---|
-| Architecture | 8 | 0 | 8 | 0 | 0 | 0 | 0 | 0 | 3 |
-| L1 Wire and records | 18 | 9 | 9 | 0 | 0 | 0 | 0 | 0 | 14 |
+| Architecture | 8 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 5 |
+| L1 Wire and records | 18 | 10 | 8 | 0 | 0 | 0 | 0 | 0 | 14 |
 | L2 Authoritative | 11 | 6 | 5 | 0 | 0 | 0 | 0 | 0 | 8 |
-| L3 Resolver and policy | 13 | 10 | 3 | 0 | 0 | 0 | 0 | 0 | 12 |
-| L4 Management surfaces | 54 | 15 | 34 | 5 | 0 | 0 | 0 | 0 | 23 |
+| L3 Resolver and policy | 13 | 11 | 2 | 0 | 0 | 0 | 0 | 0 | 12 |
+| L4 Management surfaces | 54 | 42 | 7 | 5 | 0 | 0 | 0 | 0 | 46 |
 | Security | 14 | 13 | 0 | 1 | 0 | 0 | 0 | 0 | 13 |
 | Operations | 6 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 |
 | Performance | 6 | 6 | 0 | 0 | 0 | 0 | 0 | 0 | 6 |
-| Release and process | 11 | 7 | 3 | 1 | 0 | 0 | 0 | 0 | 7 |
-| **All** | **141** | **72** | **62** | **7** | **0** | **0** | **0** | **0** | **92** |
+| Release and process | 11 | 8 | 2 | 1 | 0 | 0 | 0 | 0 | 8 |
+| **All** | **141** | **106** | **28** | **7** | **0** | **0** | **0** | **0** | **118** |
 
 Rerun `status` for the current numbers; this table is not updated by hand.
 
