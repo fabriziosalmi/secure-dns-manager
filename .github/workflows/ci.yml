@@ -189,6 +189,30 @@ jobs:
       - name: Four-surface parity suite (REST, CLI, MCP, UI, PostgreSQL, DNS wire)
         run: sh tests/parity/run.sh
 
+  dnssec-conformance:
+    name: dnssec-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build rDNS image once for authoritative DNSSEC conformance
+        run: docker build -t rdns-dnssec-conformance:ci .
+      - name: Independent BIND/Unbound/Knot DNSSEC conformance (NSEC + NSEC3 non-Opt-Out, wildcard, ENT, ENT wildcard)
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
+          RDNS_DNSSEC_ALGORITHMS: "8 13 15"
+          RDNS_UNBOUND_ALGORITHMS: "8 13 15"
+          RDNS_UNBOUND_UPSTREAM: rdns
+        run: bash tests/conformance/dnssec-authoritative-interop.sh
+      - name: Independent BIND/Unbound/Knot DNSSEC conformance (NSEC3 Opt-Out NXDOMAIN, wildcard, ENT, DS absence)
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
+          RDNS_DNSSEC_ALGORITHMS: "8 13 15"
+          RDNS_UNBOUND_ALGORITHMS: "8 13 15"
+          RDNS_UNBOUND_UPSTREAM: rdns-nsec3
+          RDNS_INCLUDE_ED448_NSEC3: "1"
+        run: bash tests/conformance/dnssec-authoritative-interop.sh
+
   supply-chain:
     name: supply-chain
     runs-on: ubuntu-24.04

@@ -297,7 +297,8 @@ pub(super) async fn create_record(
     let row = sqlx::query_as::<_, RecordDto>("INSERT INTO records (zone_id,name,rtype,rclass,ttl,rdata,active) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id,zone_id,name,rtype,rclass,ttl,rdata,active")
         .bind(zone_id).bind(input.name).bind(input.rtype).bind(input.rclass).bind(input.ttl).bind(input.rdata).bind(input.active)
         .fetch_one(&mut *tx).await.map_err(map_write_error(ErrorCode::RecordExists, "record already exists"))?;
-    let next_revision = bump_serial(&mut tx, zone_id, zone_serial, revision).await?;
+    let (next_revision, next_zone_serial) =
+        bump_serial(&mut tx, zone_id, zone_serial, revision).await?;
     audit::record(
         &mut tx,
         &ctx,
@@ -318,10 +319,11 @@ pub(super) async fn create_record(
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(super::etag::response(
+    Ok(super::etag::response_with_serial(
         (StatusCode::CREATED, Json(row)),
         zone_id,
         next_revision,
+        next_zone_serial,
     ))
 }
 
@@ -378,7 +380,12 @@ pub(super) async fn update_record(
             == canonical_rdata_wire(&merged.rtype, &merged.rdata)?;
     if unchanged {
         tx.rollback().await.map_err(ApiError::internal)?;
-        return Ok(super::etag::response(Json(current), zone_id, revision));
+        return Ok(super::etag::response_with_serial(
+            Json(current),
+            zone_id,
+            revision,
+            zone_serial,
+        ));
     }
     if merged.name != current.name
         || merged.rtype != current.rtype
@@ -452,7 +459,8 @@ pub(super) async fn update_record(
     let row = sqlx::query_as::<_, RecordDto>("UPDATE records SET name=$3,rtype=$4,rclass=$5,ttl=$6,rdata=$7,active=$8,updated_at=NOW() WHERE zone_id=$1 AND id=$2 RETURNING id,zone_id,name,rtype,rclass,ttl,rdata,active")
         .bind(current.zone_id).bind(record_id).bind(merged.name).bind(merged.rtype).bind(merged.rclass).bind(merged.ttl).bind(merged.rdata).bind(merged.active)
         .fetch_one(&mut *tx).await.map_err(map_write_error(ErrorCode::RecordExists, "record already exists"))?;
-    let next_revision = bump_serial(&mut tx, current.zone_id, zone_serial, revision).await?;
+    let (next_revision, next_zone_serial) =
+        bump_serial(&mut tx, current.zone_id, zone_serial, revision).await?;
     audit::record(
         &mut tx,
         &ctx,
@@ -474,7 +482,12 @@ pub(super) async fn update_record(
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(super::etag::response(Json(row), zone_id, next_revision))
+    Ok(super::etag::response_with_serial(
+        Json(row),
+        zone_id,
+        next_revision,
+        next_zone_serial,
+    ))
 }
 
 pub(super) async fn delete_record(
@@ -540,7 +553,8 @@ pub(super) async fn delete_record(
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
-    let next_revision = bump_serial(&mut tx, current.zone_id, zone_serial, revision).await?;
+    let (next_revision, next_zone_serial) =
+        bump_serial(&mut tx, current.zone_id, zone_serial, revision).await?;
     audit::record(
         &mut tx,
         &ctx,
@@ -559,10 +573,11 @@ pub(super) async fn delete_record(
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(super::etag::response(
+    Ok(super::etag::response_with_serial(
         StatusCode::NO_CONTENT,
         zone_id,
         next_revision,
+        next_zone_serial,
     ))
 }
 
@@ -1146,7 +1161,7 @@ async fn bump_serial(
     zone_id: i64,
     current_serial: i64,
     current_revision: i64,
-) -> Result<i64, ApiError> {
+) -> Result<(i64, i64), ApiError> {
     let serial = next_serial(current_serial).map_err(|_| {
         ApiError::internal("stored SOA serial is outside the unsigned 32-bit range")
     })?;
@@ -1169,7 +1184,7 @@ async fn bump_serial(
             "zone disappeared during record transaction",
         ));
     }
-    Ok(revision)
+    Ok((revision, serial))
 }
 
 pub(super) async fn enforce_zone_record_limit(

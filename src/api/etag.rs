@@ -1,8 +1,10 @@
-use axum::http::header::{ETAG, IF_MATCH};
+use axum::http::header::{ETAG, HeaderName, IF_MATCH};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 
 use super::error::ApiError;
+
+pub(super) const ZONE_SERIAL_HEADER: HeaderName = HeaderName::from_static("x-zone-serial");
 
 pub(super) fn value(zone_id: i64, revision: i64) -> String {
     format!("\"zone-{zone_id}-revision-{revision}\"")
@@ -29,6 +31,23 @@ pub(super) fn response<T: IntoResponse>(body: T, zone_id: i64, revision: i64) ->
     let header = HeaderValue::from_str(&value(zone_id, revision))
         .expect("generated zone ETag is a valid HTTP header value");
     response.headers_mut().insert(ETAG, header);
+    response
+}
+
+/// AUTH-004: attach both the strong zone `ETag` and the committed SOA serial
+/// (`X-Zone-Serial`) to every zone/record/import write response.
+pub(super) fn response_with_serial<T: IntoResponse>(
+    body: T,
+    zone_id: i64,
+    revision: i64,
+    serial: i64,
+) -> Response {
+    let mut response = response(body, zone_id, revision);
+    let serial_header = HeaderValue::from_str(&serial.to_string())
+        .expect("committed SOA serial is an ASCII integer header value");
+    response
+        .headers_mut()
+        .insert(ZONE_SERIAL_HEADER, serial_header);
     response
 }
 

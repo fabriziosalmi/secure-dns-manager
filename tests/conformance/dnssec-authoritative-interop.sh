@@ -65,6 +65,11 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
   fi
 done
 IMAGE="rdns-dnssec-conformance:$$"
+OWN_IMAGE=1
+if [[ -n "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  IMAGE="$RDNS_PREBUILT_IMAGE"
+  OWN_IMAGE=0
+fi
 NETWORK="rdns-dnssec-conformance-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-conformance.XXXXXX")"
 WORK_DIR="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WORK_DIR")"
@@ -82,7 +87,9 @@ cleanup() {
     docker rm -f "$name" >/dev/null 2>&1 || true
   done
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  if (( OWN_IMAGE == 1 )); then
+    docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  fi
   if (( exit_code != 0 )) && [[ -n "${RDNS_DNSSEC_ARTIFACT_DIR:-}" ]]; then
     if [[ -e "$RDNS_DNSSEC_ARTIFACT_DIR" ]]; then
       echo "Refusing to overwrite DNSSEC artifact directory: $RDNS_DNSSEC_ARTIFACT_DIR" >&2
@@ -111,17 +118,28 @@ bind_image=$BIND_IMAGE
 unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST
 EOF
 
+UNBOUND_REF="madnuttah/unbound@${UNBOUND_IMAGE_DIGEST}"
+if ! docker image inspect "$UNBOUND_IMAGE" >/dev/null 2>&1; then
+  docker pull "$UNBOUND_REF" >/dev/null
+  docker tag "$UNBOUND_REF" "$UNBOUND_IMAGE"
+fi
 UNBOUND_REPO_DIGESTS="$(docker image inspect --format '{{json .RepoDigests}}' "$UNBOUND_IMAGE")"
 if [[ "$UNBOUND_REPO_DIGESTS" != *"$UNBOUND_IMAGE_DIGEST"* ]]; then
   echo "Cached Unbound image digest does not match the pinned test image" >&2
   echo "expected=$UNBOUND_IMAGE_DIGEST actual=$UNBOUND_REPO_DIGESTS" >&2
   exit 1
 fi
+if ! docker image inspect "$KNOT_IMAGE" >/dev/null 2>&1; then
+  docker pull "$KNOT_IMAGE" >/dev/null
+fi
 KNOT_REPO_DIGESTS="$(docker image inspect --format '{{json .RepoDigests}}' "$KNOT_IMAGE")"
 if [[ "$KNOT_REPO_DIGESTS" != *"${KNOT_IMAGE##*@}"* ]]; then
   echo "Cached Knot Resolver image digest does not match the pinned test image" >&2
   echo "expected=${KNOT_IMAGE##*@} actual=$KNOT_REPO_DIGESTS" >&2
   exit 1
+fi
+if ! docker image inspect "$BIND_IMAGE" >/dev/null 2>&1; then
+  docker pull --platform linux/amd64 "$BIND_IMAGE" >/dev/null
 fi
 
 mkdir -p "$WORK_DIR/zones/nsec" "$WORK_DIR/zones_nsec3" "$WORK_DIR/child"
@@ -136,6 +154,9 @@ parent = [
     "@ IN NS ns.test.", "ns IN A 192.0.2.53", "www IN A 192.0.2.80",
     "mail IN MX 10 mail.test.", "mail IN A 192.0.2.25",
     "_alias IN CNAME www.test.", '_txt IN TXT "independent BIND DNSSEC fixture"',
+    "*.wild IN A 192.0.2.200",
+    "deep.ent IN A 192.0.2.201",
+    "sub.*.wcard IN A 192.0.2.202",
 ]
 child = [
     "$ORIGIN child.test.", "$TTL 300",
@@ -325,7 +346,9 @@ options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 
 zone "child.test" { type master; file "/work/child/db.child"; };
 CONFIG
 
-docker build -t "$IMAGE" "$ROOT_DIR"
+if (( OWN_IMAGE == 1 )); then
+  docker build -t "$IMAGE" "$ROOT_DIR"
+fi
 docker network create --internal --subnet 198.18.0.0/24 "$NETWORK" >/dev/null
 docker run -d --rm --name "${NAMES[0]}" --network "$NETWORK" \
   -v "$WORK_DIR/zones/nsec:/etc/rdns/zones:ro" -v "$WORK_DIR/rdns.toml:/run/rdns.toml:ro" \
@@ -491,19 +514,29 @@ validate() {
 for pair in 0 1; do
   local_rdns="${NAMES[$pair]}"
   reference="${NAMES[$((pair + 2))]}"
+  is_optout_pair=0
+  if (( pair == 1 && NSEC3_OPTOUT == 1 )); then
+    is_optout_pair=1
+  fi
   validate "$local_rdns" www.test A udp
   validate "$local_rdns" mail.test MX tcp
   validate "$local_rdns" _alias.test CNAME udp
   validate "$local_rdns" _txt.test TXT tcp
-  if [[ "$IS_NSEC3" != 1 ]]; then
-    validate "$local_rdns" missing.test A udp
-  fi
+  validate "$local_rdns" ent.test A tcp
   validate "$local_rdns" www.test AAAA tcp
-  # The reference authority must validate the same negative controls too.
-  if [[ "$IS_NSEC3" != 1 ]]; then
+  validate "$reference" ent.test A tcp 53
+  validate "$reference" www.test AAAA tcp 53
+  if (( is_optout_pair == 0 )); then
+    # NSEC and NSEC3 non-Opt-Out authenticate wildcard expansion, wildcard
+    # NODATA, ENT wildcard NODATA (RFC 4592 §4.9), and NXDOMAIN as fully validated.
+    validate "$local_rdns" hit.wild.test A udp
+    validate "$local_rdns" hit.wild.test AAAA tcp
+    validate "$local_rdns" hit.wcard.test A tcp
+    validate "$local_rdns" missing.test A udp
+    validate "$reference" hit.wild.test A udp 53
+    validate "$reference" hit.wcard.test A tcp 53
     validate "$reference" missing.test A udp 53
   fi
-  validate "$reference" www.test AAAA tcp 53
 done
 
 # Pin each algorithm independently so a passing mixed-algorithm zone cannot
@@ -542,16 +575,43 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
     -v "$WORK_DIR:/work:ro" --entrypoint unbound "$UNBOUND_IMAGE" \
     -d -c /work/unbound-active.conf >/dev/null
 
-  query_names=(www.test missing.test child.test)
-  if [[ "$IS_NSEC3" == 1 ]]; then
-    query_names=(www.test child.test)
-  fi
+  query_names=(www.test hit.wild.test ent.test hit.wcard.test missing.test child.test)
   for query_name in "${query_names[@]}"; do
     expected_proof=""
+    expect_ad=1
     if [[ "$query_name" == www.test ]]; then
       query_type=A
       expected_status=NOERROR
       expected_rrsig="RRSIG[[:space:]]+A[[:space:]]+$algorithm([[:space:]]|$)"
+    elif [[ "$query_name" == hit.wild.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      expected_rrsig="RRSIG[[:space:]]+A[[:space:]]+$algorithm([[:space:]]|$)"
+      expected_proof='^hit\.wild\.test\..*[[:space:]]A[[:space:]]192\.0\.2\.200([[:space:]]|$)'
+      # RFC 5155 §9.2: under NSEC3 Opt-Out, a wildcard answer whose closer-match
+      # denial is covered by an Opt-Out NSEC3 span validates as Insecure (AD=0).
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
+    elif [[ "$query_name" == ent.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      if [[ "$IS_NSEC3" == 1 ]]; then
+        expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+      else
+        expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
+      fi
+    elif [[ "$query_name" == hit.wcard.test ]]; then
+      query_type=A
+      expected_status=NOERROR
+      if [[ "$IS_NSEC3" == 1 ]]; then
+        expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+      else
+        expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
+      fi
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
     elif [[ "$query_name" == child.test ]]; then
       query_type=DS
       expected_status=NOERROR
@@ -562,11 +622,18 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
         expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
         expected_proof='child\.test\..*[[:space:]]NSEC[[:space:]]'
       fi
+      if (( NSEC3_OPTOUT == 1 )); then
+        expect_ad=0
+      fi
     else
       query_type=A
       expected_status=NXDOMAIN
       if [[ "$IS_NSEC3" == 1 ]]; then
         expected_rrsig="RRSIG[[:space:]]+NSEC3[[:space:]]+$algorithm([[:space:]]|$)"
+        if (( NSEC3_OPTOUT == 1 )); then
+          expected_proof="[[:space:]]NSEC3[[:space:]]+1[[:space:]]+1[[:space:]]"
+          expect_ad=0
+        fi
       else
         expected_rrsig="RRSIG[[:space:]]+NSEC[[:space:]]+$algorithm([[:space:]]|$)"
       fi
@@ -580,7 +647,7 @@ for algorithm in "${UNBOUND_ALGORITHMS[@]}"; do
       if grep -Eq "status: $expected_status" <<< "$output" \
         && grep -Eq "$expected_rrsig" <<< "$output" \
         && { [[ -z "$expected_proof" ]] || grep -Eq "$expected_proof" <<< "$output"; }; then
-        if [[ "$query_name" == child.test && "$UNBOUND_UPSTREAM" == rdns-nsec3 ]]; then
+        if (( expect_ad == 0 )); then
           if ! grep -Eq 'flags:.*[[:space:]]ad([[:space:];]|$)' <<< "$output"; then
             ready=1
             break

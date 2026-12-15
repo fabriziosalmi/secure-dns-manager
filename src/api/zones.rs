@@ -122,10 +122,11 @@ pub(super) async fn get_zone(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found(ErrorCode::ZoneNotFound, "zone not found"))?;
     row.load_state = state.db_sync_health.zone_status(&row.name);
-    Ok(super::etag::response(
+    Ok(super::etag::response_with_serial(
         Json(row.clone()),
         row.id,
         row.revision,
+        row.soa_serial,
     ))
 }
 
@@ -293,10 +294,12 @@ pub(super) async fn create_zone(
     tx.commit().await.map_err(ApiError::internal)?;
     let id = result.id;
     let revision = result.revision;
-    Ok(super::etag::response(
+    let serial = result.soa_serial;
+    Ok(super::etag::response_with_serial(
         (StatusCode::CREATED, Json(result)),
         id,
         revision,
+        serial,
     ))
 }
 
@@ -429,10 +432,11 @@ pub(super) async fn update_zone(
     let changed = soa_fields_changed || active_changed || soa_serial != current.soa_serial;
     if !changed {
         tx.rollback().await.map_err(ApiError::internal)?;
-        return Ok(super::etag::response(
+        return Ok(super::etag::response_with_serial(
             Json(current.clone()),
             current.id,
             current.revision,
+            current.soa_serial,
         ));
     }
     let revision = current.revision.checked_add(1).ok_or_else(|| {
@@ -480,10 +484,11 @@ pub(super) async fn update_zone(
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(super::etag::response(
+    Ok(super::etag::response_with_serial(
         Json(row.clone()),
         row.id,
         row.revision,
+        row.soa_serial,
     ))
 }
 

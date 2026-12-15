@@ -240,10 +240,11 @@ pub(super) async fn apply_import(
                     source_serial: prepared.zone.soa.serial,
                     effective_serial: current.soa_serial,
                 };
-                return Ok(super::etag::response(
+                return Ok(super::etag::response_with_serial(
                     Json(result),
                     current.id,
                     current.revision,
+                    current.soa_serial,
                 ));
             }
             let serial = next_serial(current.soa_serial)?;
@@ -297,7 +298,12 @@ pub(super) async fn apply_import(
     } else {
         StatusCode::OK
     };
-    let mut response = super::etag::response((status, Json(result)), zone.id, zone.revision);
+    let mut response = super::etag::response_with_serial(
+        (status, Json(result)),
+        zone.id,
+        zone.revision,
+        zone.soa_serial,
+    );
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
