@@ -1,6 +1,6 @@
 use super::error::{ApiError, ErrorCode};
 use super::models::CreateRecord;
-use crate::auth::database::{parse_rclass, parse_rdata_str, parse_rtype};
+use crate::auth::database::{canonical_rtype_name, parse_rclass, parse_rdata_str, parse_rtype};
 use crate::auth::zone::ZoneRecordError;
 use crate::protocol::character_string::{
     format_character_strings, parse_management_strings, parse_stored_strings,
@@ -71,7 +71,7 @@ pub(super) fn validate_record(
             "record type is not supported by the PostgreSQL backend",
         ));
     }
-    input.rtype = input.rtype.to_ascii_uppercase();
+    input.rtype = canonical_rtype_name(rtype);
     let rclass = parse_rclass(&input.rclass).map_err(|e| {
         ApiError::bad_request_field(ErrorCode::InvalidRecordClass, "rclass", e.to_string())
     })?;
@@ -1527,5 +1527,39 @@ mod tests {
             canonical_rdata_wire("AAAA", "2001:0db8:0000:0000:0000:0000:0000:0001").unwrap(),
             canonical_rdata_wire("AAAA", "2001:db8::1").unwrap()
         );
+    }
+
+    #[test]
+    fn validate_record_canonicalizes_rfc3597_type_aliases_to_mnemonics() {
+        let cases = [
+            ("TYPE5", "target.example.com.", "CNAME"),
+            ("type1", "192.0.2.1", "A"),
+            ("type39", "other.example.com.", "DNAME"),
+            ("type33", "10 5 443 svc.example.com.", "SRV"),
+            (
+                "type46",
+                "A 15 2 300 20261201000000 20261001000000 12345 example.com. AQID",
+                "RRSIG",
+            ),
+            ("type65280", "\\# 2 0102", "TYPE65280"),
+        ];
+        for (input_rtype, rdata, expected) in cases {
+            let validated = validate_record(
+                CreateRecord {
+                    name: "www.example.com.".into(),
+                    rtype: input_rtype.into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: rdata.into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|err| panic!("expected {input_rtype} to validate: {err:?}"));
+            assert_eq!(
+                validated.rtype, expected,
+                "RFC 3597 alias {input_rtype} must canonicalize to {expected}"
+            );
+        }
     }
 }

@@ -7128,4 +7128,28 @@ async fn rr008_cname_coexistence_refusal_rolls_back_serial_revision_and_records(
         )
         .await;
     assert_eq!(nsec.status, StatusCode::CREATED, "{}", nsec.text);
+    let etag = nsec.etag.unwrap();
+
+    // RFC 3597 alias TYPE5 must canonicalize to CNAME and still be refused at apex.
+    let type5_apex = api
+        .call(
+            Method::POST,
+            &records_path,
+            Some(json!({
+                "name": zone,
+                "rtype": "TYPE5",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("target.{zone}"),
+                "active": true,
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_error(
+        &type5_apex,
+        StatusCode::CONFLICT,
+        "cname_conflict",
+        Some("name"),
+    );
 }

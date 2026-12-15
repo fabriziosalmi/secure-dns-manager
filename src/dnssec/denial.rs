@@ -49,6 +49,16 @@ struct Nsec3 {
     types: Vec<u16>,
 }
 
+/// RFC 4035 §2.3: a parent-side NSEC at a delegation cut carries NS in its
+/// type bitmap and omits SOA.
+pub fn nsec_is_parent_delegation(record: &ResourceRecord) -> bool {
+    record.rtype == RecordType::NSEC
+        && parse_nsec(record).is_some_and(|nsec| {
+            nsec.types.contains(&u16::from(RecordType::NS))
+                && !nsec.types.contains(&u16::from(RecordType::SOA))
+        })
+}
+
 /// Dispatch a denial proof to the authenticated denial mechanism in the
 /// response. A response mixing NSEC and NSEC3 is inconsistent for one zone.
 pub fn prove_denial(
