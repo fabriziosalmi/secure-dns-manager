@@ -7153,3 +7153,60 @@ async fn rr008_cname_coexistence_refusal_rolls_back_serial_revision_and_records(
         Some("name"),
     );
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
+    let api = start().await;
+
+    // Unauthenticated requests to /api/v1/openapi.json must be rejected with 401.
+    let unauth = api
+        .client
+        .get(format!("{}/api/v1/openapi.json", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated request returns canonical OpenAPI 3.1 JSON including itself.
+    let spec = api
+        .call(Method::GET, "/api/v1/openapi.json", None, None)
+        .await;
+    assert_eq!(spec.status, StatusCode::OK, "{}", spec.text);
+    assert_eq!(spec.body["openapi"], "3.1.0");
+    assert!(spec.body["paths"]["/api/v1/openapi.json"]["get"].is_object());
+    assert!(spec.body["paths"]["/api/v1/capabilities"]["get"].is_object());
+
+    // Capabilities reports explicit feature-level states (MGMT-026).
+    let caps = api
+        .call(Method::GET, "/api/v1/capabilities", None, None)
+        .await;
+    assert_eq!(caps.status, StatusCode::OK, "{}", caps.text);
+    let features = caps.body["features"]
+        .as_object()
+        .expect("capabilities.features must be an object");
+    for key in [
+        "dnssec",
+        "rpz",
+        "dns64",
+        "import_export",
+        "cache_flush",
+        "diagnostics",
+        "audit_hash_chain",
+        "async_jobs",
+        "runtime_settings_api",
+    ] {
+        let state = features
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("missing capabilities.features.{key}"));
+        assert!(
+            matches!(state, "enabled" | "disabled" | "partial" | "unsupported"),
+            "unexpected feature state for {key}: {state}"
+        );
+    }
+    assert_eq!(features["import_export"], "enabled");
+    assert_eq!(features["audit_hash_chain"], "enabled");
+    assert_eq!(features["async_jobs"], "unsupported");
+    assert_eq!(features["runtime_settings_api"], "unsupported");
+}

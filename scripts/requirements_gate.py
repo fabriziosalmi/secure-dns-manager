@@ -55,6 +55,7 @@ HARNESS_SUITES = {
     "evidence": ["python3", "scripts/requirements_gate.py", "evidence-index"],
     "governance": ["python3", "scripts/check_change_governance.py"],
     "iana": ["python3", "scripts/check_iana_dns_types.py"],
+    "openapi": ["python3", "tests/openapi/check_surface_parity.py"],
     "parity": ["sh", "tests/parity/run.sh"],
     # The built UI in a browser against a mocked API: layout, keyboard,
     # focus and the axe-core WCAG 2.2 AA audit (UI-006). Needs Node and

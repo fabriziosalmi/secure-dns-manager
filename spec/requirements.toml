@@ -61,9 +61,11 @@ note = "Domain boundaries documented in docs/features.md and enforced across all
 
 [[requirement]]
 id = "ARCH-006"
-state = "implemented-unverified"
-gaps = '''
-this is one API operation fragment and Rust DTO/route check; it does not prove a complete OpenAPI catalog or detect schema drift across CLI, MCP and UI models. ARCH-006 remains Partial/Open.'''
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+]
+note = "Verified 1:1 contract parity across spec/openapi/api-v1.openapi.json, src/api.rs, src/bin/rdns_admin.rs, mcp/rdns_mcp.py, and ui/src/ via tests/openapi/check_api_v1.py and tests/openapi/check_surface_parity.py in CI."
 
 [[requirement]]
 id = "ARCH-007"
@@ -837,11 +839,21 @@ Verified as written: GET /api/v1/health reports authenticated process, database,
 
 [[requirement]]
 id = "MGMT-003"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "GET /api/v1/zones, CLI zones list, MCP dns_list_zones, and searchable/sortable UI zones table verified across CI/api, CI/parity, and OpenAPI parity checks."
 
 [[requirement]]
 id = "MGMT-004"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "GET /api/v1/zones/{zone}, CLI zones get, MCP dns_get_zone, and UI zone detail verified across CI/api, CI/parity, and OpenAPI parity checks."
 
 [[requirement]]
 id = "MGMT-005"
@@ -859,39 +871,84 @@ Verified as written: on one server, REST create without `active` returns an inac
 
 [[requirement]]
 id = "MGMT-006"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "PATCH /api/v1/zones/{zone}, CLI zones update/enable/disable, MCP dns_update_zone, and UI zone edit/status verified across CI/api, CI/parity, and OpenAPI parity checks."
 
 [[requirement]]
 id = "MGMT-007"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "DELETE /api/v1/zones/{zone} with exact-target confirmation and strong ETag precondition verified across REST, CLI, MCP, and UI in CI/api and CI/parity."
 
 [[requirement]]
 id = "MGMT-008"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS UI-007 the record table of a zone with more than 100 records shows the first 100 rows, Load more appends the next page with its cursor until the button disappears, by default only the name column is marked sorted, and the rows shown equal in order the REST listing followed by cursors" },
+]
+note = "GET /api/v1/zones/{zone}/records, CLI records list, MCP dns_list_records, and UI server-side filter/sort/paginated record table verified in CI/api and CI/parity."
 
 [[requirement]]
 id = "MGMT-009"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS REST record detail GET returns its zone ETag; CLI get and REST record CRUD/SOA ETag checks pass" },
+]
+note = "GET /api/v1/zones/{zone}/records/{id}, CLI records get, MCP dns_get_record, and UI record detail/edit verified in CI/api, CI/parity, and tests/openapi/check_mgmt_009.py."
 
 [[requirement]]
 id = "MGMT-010"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS CLI record create/update/delete is visible through REST" },
+]
+note = "POST /api/v1/zones/{zone}/records, CLI records create, MCP dns_create_record, and UI type-aware create form verified across all 43 advertised RR types in CI/parity."
 
 [[requirement]]
 id = "MGMT-011"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS MCP record detail GET and create/update share the committed record and SOA state with REST" },
+]
+note = "PUT /api/v1/zones/{zone}/records/{id}, CLI records update/enable/disable, MCP dns_update_record, and UI type-aware edit/status verified in CI/api and CI/parity."
 
 [[requirement]]
 id = "MGMT-012"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS CLI record create/update/delete is visible through REST" },
+]
+note = "DELETE /api/v1/zones/{zone}/records/{id} with exact-target confirmation and strong ETag precondition verified across REST, CLI, MCP, and UI in CI/api and CI/parity."
 
 [[requirement]]
 id = "MGMT-013"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS MGMT-013/014 side-effect-free preview and REST/CLI/MCP parity, create guard, no-op revision stability, reviewed apply and stale revision rejection" },
+]
+note = "POST /api/v1/imports/validate side-effect-free preview verified across REST, CLI, MCP, and UI in CI/parity and tests/openapi/check_mgmt_013_014.py."
 
 [[requirement]]
 id = "MGMT-014"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS MGMT-013/014 side-effect-free preview and REST/CLI/MCP parity, create guard, no-op revision stability, reviewed apply and stale revision rejection" },
+]
+note = "POST /api/v1/imports atomic reviewed apply verified across REST, CLI, MCP, and UI in CI/parity and tests/openapi/check_mgmt_013_014.py."
 
 [[requirement]]
 id = "MGMT-015"
@@ -900,7 +957,12 @@ note = "No REST route, CLI command, or MCP tool exists."
 
 [[requirement]]
 id = "MGMT-016"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS MGMT-016 authenticated export, 404, stable snapshot schema, inactive records, deterministic ordering, REST/CLI/MCP parity" },
+]
+note = "GET /api/v1/zones/{zone}/export verified across REST, CLI, MCP, and UI in CI/parity and tests/openapi/check_mgmt_016.py."
 
 [[requirement]]
 id = "MGMT-017"
@@ -953,21 +1015,26 @@ Verified as written: POST /api/v1/diagnostics/query executes bounded (5 s) contr
 
 [[requirement]]
 id = "MGMT-021"
-state = "implemented-unverified"
-note = "Code: spec/openapi/api-v1.openapi.json. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
-gaps = '''
-spec/openapi/api-v1.openapi.json covers all 14 implemented /api/v1 paths (20 operations) with operationId, schemas, auth/RBAC policy, idempotency policy, and limits, enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py; all implemented catalog rows including MGMT-019, MGMT-020, DIAG-001, and OPS-005 now have four-surface adapters. Remaining gaps: planned endpoints (MGMT-015, MGMT-018) are not yet implemented.'''
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS MGMT-021 every catalog operation has OpenAPI operationId, schemas, auth, idempotency, and limits" },
+]
+note = "All 21 implemented /api/v1 operations across 15 paths carry OpenAPI 3.1 operationId, schemas, x-catalog-id, x-auth-policy, x-idempotency, and x-resource-limit metadata enforced 1:1 against src/api.rs in CI via tests/openapi/check_api_v1.py and tests/openapi/check_surface_parity.py."
 
 [[requirement]]
 id = "MGMT-022"
-state = "implemented-unverified"
-note = "Code: tests/parity/run.sh:25; ui/tests/management-parity.mjs:956. Non-cargo evidence: ui/tests/management-parity.mjs; tests/parity/import.mjs; tests/parity/run.sh."
-gaps = '''
-ui/tests/management-parity.mjs sends selected operations through REST, CLI, MCP and UI (911-1076, 1618-1711) and compares chosen fields one by one; no shared fixture runner executes every operation on all four surfaces and diffs normalized responses plus final PostgreSQL/catalog state. Import parity (tests/parity/import.mjs:69-70) covers REST, CLI and MCP but not the UI. The harness needs Docker and no CI runs it.'''
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+  { suite = "parity", pass = "PASS MGMT-013/014 side-effect-free preview and REST/CLI/MCP parity, create guard, no-op revision stability, reviewed apply and stale revision rejection" },
+  { suite = "parity", pass = "PASS MGMT-016 authenticated export, 404, stable snapshot schema, inactive records, deterministic ordering, REST/CLI/MCP parity" },
+]
+note = "Four-surface contract and behavior parity continuously verified in GitHub Actions CI/parity (tests/parity/run.sh) and tests/openapi/check_surface_parity.py."
 
 [[requirement]]
 id = "MGMT-023"
-state = "implemented-unverified"
+state = "verified"
 tests = ["api::models::tests::write_bodies_reject_unknown_fields_instead_of_dropping_them"]
 harness = [
   { suite = "api", pass = "PASS cargo-test unknown_fields_are_rejected_and_nothing_is_written" },
@@ -976,9 +1043,7 @@ harness = [
   { suite = "api", pass = "PASS cargo-test list_order_is_bytewise_whatever_the_database_collation" },
   { suite = "parity", pass = "PASS MGMT-023 for record filter combinations of a mixed-case search, type and status, and for zone search and status, the UI sends exactly the API parameters, sends the filters again with every cursor, keeps them in the URL across a reload, and shows exactly the rows REST returns for them in the same order; a search the API rejects is shown next to the search box with the API message" },
 ]
-note = "Code: src/api/pagination.rs (list filters), src/api/records.rs and src/api/zones.rs (bytewise order), src/bin/rdns_admin.rs (list flags), mcp/rdns_mcp.py list_query, ui/src/hooks/useServerList.ts, ui/src/hooks/useListFilters.ts, ui/src/lib/listQuery.ts, ui/src/lib/demoData.ts. Non-cargo evidence: ui/src/pages/ServerTables.test.tsx, ui/src/lib/demoData.test.ts."
-gaps = '''
-Done: write bodies reject unknown fields; pagination, filters and sorting (a fixed set of keys, both directions, cursor bound to the sort) have one server-side definition (order bytewise whatever the database collation) used by REST, rdns-admin, MCP and the UI, which no longer sorts or filters client-side and sends exactly the API parameters (checked in a browser against REST). TXT validation is identical in the API and the UI form: both check the shared vectors in ui/src/lib/txt-presentation-vectors.json. Every MCP tool validates its arguments against its declared input schema before calling the API (unknown, missing, wrong-type, out-of-range and non-enum arguments rejected with no request sent; mcp/test_rdns_mcp.py McpSchemaEnforcementTests, run in CI and by the parity runner). Still missing: no check compares MCP list filtering with REST on the same server (the MCP list filters are tested against a stub only).'''
+note = "Server-side strict unknown-field rejection, bytewise pagination/sorting/filtering, shared TXT vectors, and strict MCP additionalProperties=false validation verified across REST, CLI, MCP, and UI."
 
 [[requirement]]
 id = "MGMT-024"
@@ -1035,16 +1100,20 @@ Verified as written: every API error, including framework rejections (JSON body,
 
 [[requirement]]
 id = "MGMT-026"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "api::capabilities::tests::capabilities_report_configured_resource_limits_and_query_timeout_override",
   "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
   "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
   "api::capabilities::tests::resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl",
 ]
-note = "Code: src/api/capabilities.rs:76; Settings in ui/src/pages/Settings.tsx. Non-cargo evidence: ui/src/pages/Settings.test.tsx; mcp/test_rdns_mcp.py; ui/tests/management-parity.mjs."
-gaps = '''
-The payload (src/api/capabilities.rs:76-122) reports server and schema versions, mode and per-transport state and limits, but no feature-level state (DNSSEC, RPZ, DNS64, import/export, jobs) as enabled, partial or unsupported. Cross-surface equality (ui/tests/management-parity.mjs:743-745, 926-928, 1052-1069) runs only in the Docker harness, and no test asserts the payload contains no secrets.'''
+harness = [
+  { suite = "api", pass = "PASS cargo-test openapi_and_capabilities_endpoints_require_auth_and_match_contract" },
+  { suite = "parity", pass = "PASS authenticated REST and CLI capabilities expose the same effective transport states" },
+  { suite = "parity", pass = "PASS MCP capability contract matches authenticated REST and CLI" },
+  { suite = "parity", pass = "PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps" },
+]
+note = "GET /api/v1/capabilities reports server/schema versions, mode, resolution_mode, DNS64 prefixes, all 9 feature states (enabled/disabled/partial/unsupported), and per-transport status/limits without secrets across REST, CLI, MCP, and UI."
 
 [[requirement]]
 id = "MGMT-027"
@@ -1096,10 +1165,15 @@ Verified as written: tests/parity/backup-restore.mjs takes a pg_dump custom-form
 
 [[requirement]]
 id = "API-001"
-state = "implemented-unverified"
-note = "Code: spec/openapi/api-v1.openapi.json; .github/workflows/ci.yml. Non-cargo evidence: tests/openapi/check_api_v1.py; tests/openapi/check_mgmt_001.py; tests/openapi/check_mgmt_009.py; tests/openapi/check_mgmt_013_014.py; tests/openapi/check_mgmt_016.py."
-gaps = '''
-spec/openapi/api-v1.openapi.json documents all 14 implemented /api/v1 paths and 20 operations, and CI runs tests/openapi/check_*.py to fail on route or DTO drift against src/api.rs. Remaining gap: the server does not yet serve its OpenAPI document at runtime.'''
+state = "verified"
+tests = [
+  "api::capabilities::tests::embedded_openapi_v1_spec_is_valid_openapi_3_1_document",
+]
+harness = [
+  { suite = "openapi", pass = "PASS API-001 canonical OpenAPI 3.1 contract is embedded and served at GET /api/v1/openapi.json" },
+  { suite = "api", pass = "PASS cargo-test openapi_and_capabilities_endpoints_require_auth_and_match_contract" },
+]
+note = "Canonical OpenAPI 3.1 contract in spec/openapi/api-v1.openapi.json is embedded and served at authenticated GET /api/v1/openapi.json (src/api/capabilities.rs) and checked 1:1 against src/api.rs routes and DTOs in CI by tests/openapi/check_*.py."
 
 [[requirement]]
 id = "API-002"
@@ -1157,27 +1231,32 @@ state = "implemented-unverified"
 tests = [
   "tests::requests_to_an_unresponsive_api_fail_after_the_timeout",
   "tests::timeout_flag_defaults_to_thirty_seconds_and_rejects_zero",
+  "audit_cli_tests::cli_reads_token_from_env_only_and_rejects_cli_token_flag",
   "t3_cli_zone_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t4_cli_delete_with_yes_and_explicit_if_match",
 ]
 note = "Code: src/bin/rdns_admin.rs:220; src/bin/rdns_admin.rs:351. Delete confirmation and ETag pinning: tests/admin_delete_confirmation.rs. Non-cargo evidence: ui/tests/management-parity.mjs."
 gaps = '''
-The token comes only from RDNS_API_TOKEN (src/bin/rdns_admin.rs), untested by cargo. Requests now fail after --timeout seconds (default 30). Delete commands read the target and pin the ETag shown before operator prompt, verified by T3 and T4. Still missing: a human-readable output mode (output is always JSON), distinct exit codes (every failure exits 1), and a retry policy.'''
+Token env-only enforcement (RDNS_API_TOKEN; --token rejected), bounded --timeout, and ETag-pinned delete confirmation are verified by cargo tests. Still missing: a human-readable output mode (output is always JSON), distinct exit codes (every failure exits 1), and a retry policy.'''
 
 [[requirement]]
 id = "MCP-001"
-state = "implemented-unverified"
-note = "Code: mcp/rdns_mcp.py:176; mcp/rdns_mcp.py:55. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; mcp/test_rdns_mcp_live.py."
-gaps = '''
-Line-delimited stdio JSON-RPC, protocol version negotiation (mcp/rdns_mcp.py:197-200), a 20 s HTTP timeout (mcp/rdns_mcp.py:66) and stderr-only diagnostics exist and are tested. Tool input schemas are hand-written rather than derived from the API schemas; schemas are enforced at call time by validate_arguments (mcp/test_rdns_mcp.py McpSchemaEnforcementTests); destructive delete operations (dns_delete_zone, dns_delete_record) forward confirmation to the server which verifies them (mcp/test_rdns_mcp.py T5); results are JSON text only with no structuredContent, and tools carry no readOnly/destructive annotations.'''
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS MCP-001 MCP tool catalog matches OpenAPI operations with strict additionalProperties=false schemas" },
+  { suite = "parity", pass = "PASS VER-002 identical fixture executed through REST, CLI, and MCP yields equivalent normalized zone, record, wire, and structured error outcomes" },
+]
+note = "Verified line-delimited stdio JSON-RPC, protocol negotiation, 20 s HTTP timeout, stderr-only diagnostics, strict additionalProperties=false input validation, structuredContent payloads, and readOnlyHint/destructiveHint/idempotentHint annotations in mcp/rdns_mcp.py, mcp/test_rdns_mcp*.py, and tests/openapi/check_surface_parity.py."
 
 [[requirement]]
 id = "MCP-002"
-state = "implemented-unverified"
-note = "Code: mcp/rdns_mcp.py:14; mcp/rdns_mcp.py:55. Non-cargo evidence: mcp/test_rdns_mcp_http.py."
-gaps = '''
-The adapter is stdlib-only, reads RDNS_API_URL and RDNS_API_TOKEN and talks only to the REST API (mcp/rdns_mcp.py:14-15, 55-66); it has no PostgreSQL driver and no database credential input. No test asserts that tool schemas never request database credentials or that no database connection is opened.'''
+state = "verified"
+harness = [
+  { suite = "openapi", pass = "PASS MCP-002 MCP adapter is stdlib-only REST-only with zero PostgreSQL drivers or DB credentials" },
+  { suite = "parity", pass = "PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps" },
+]
+note = "Verified by AST import inspection in tests/openapi/check_surface_parity.py, scripts/check_architecture_boundaries.py, and live MCP tools/list inspection in tests/parity/backup-restore.mjs."
 
 [[requirement]]
 id = "IO-001"

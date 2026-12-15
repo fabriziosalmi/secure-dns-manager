@@ -16,6 +16,31 @@
     }
   ],
   "paths": {
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "summary": "Get the canonical OpenAPI 3.1 management API contract",
+        "description": "Serves the canonical versioned OpenAPI 3.1 JSON document embedded directly from spec/openapi/api-v1.openapi.json.",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "API-001",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
+        "x-resource-limit": "At most 64 management requests may be in flight per process; excess requests fail fast with 503 and Retry-After: 1.",
+        "responses": {
+          "200": {
+            "description": "Canonical OpenAPI 3.1 JSON specification returned.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
     "/api/v1/capabilities": {
       "get": {
         "operationId": "getCapabilities",
@@ -873,6 +898,32 @@
               }
             }
           },
+          "features": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dnssec",
+              "rpz",
+              "dns64",
+              "import_export",
+              "cache_flush",
+              "diagnostics",
+              "audit_hash_chain",
+              "async_jobs",
+              "runtime_settings_api"
+            ],
+            "properties": {
+              "dnssec": { "$ref": "#/components/schemas/FeatureState" },
+              "rpz": { "$ref": "#/components/schemas/FeatureState" },
+              "dns64": { "$ref": "#/components/schemas/FeatureState" },
+              "import_export": { "$ref": "#/components/schemas/FeatureState" },
+              "cache_flush": { "$ref": "#/components/schemas/FeatureState" },
+              "diagnostics": { "$ref": "#/components/schemas/FeatureState" },
+              "audit_hash_chain": { "$ref": "#/components/schemas/FeatureState" },
+              "async_jobs": { "$ref": "#/components/schemas/FeatureState" },
+              "runtime_settings_api": { "$ref": "#/components/schemas/FeatureState" }
+            }
+          },
           "transports": {
             "type": "object",
             "required": ["udp", "tcp", "dot", "doh", "doq"],
@@ -885,6 +936,10 @@
             }
           }
         }
+      },
+      "FeatureState": {
+        "type": "string",
+        "enum": ["enabled", "disabled", "partial", "unsupported"]
       },
       "Transport": {
         "type": "object",

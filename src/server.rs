@@ -46,6 +46,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .as_ref()
             .map(|tls| tls.addresses.as_slice()),
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
+        cfg.resolver.dnssec,
+        !cfg.rpz.zones.is_empty(),
         cfg.resolver.dns64,
         cfg.limits.udp_max_inflight,
         cfg.limits.tcp_max_connections_per_ip,

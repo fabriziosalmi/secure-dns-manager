@@ -48,6 +48,10 @@
               }
             }
           },
+          "features": {
+            "type": "object",
+            "additionalProperties": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] }
+          },
           "transports": {
             "type": "object", "required": ["udp", "tcp", "dot", "doh", "doq"],
             "properties": {

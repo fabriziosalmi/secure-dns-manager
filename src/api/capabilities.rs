@@ -1,11 +1,23 @@
 use axum::Json;
 use axum::extract::State;
+use axum::http::header;
 use serde_json::Value;
 
 use super::ApiState;
 
+/// Canonical OpenAPI 3.1 contract embedded directly from `spec/openapi/api-v1.openapi.json`
+/// so the live `GET /api/v1/openapi.json` endpoint cannot drift from the CI-checked spec (`API-001`).
+pub(super) const OPENAPI_V1_JSON: &str = include_str!("../../spec/openapi/api-v1.openapi.json");
+
 pub(super) async fn get(State(state): State<ApiState>) -> Json<Value> {
     Json((*state.capabilities).clone())
+}
+
+pub(super) async fn openapi() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        OPENAPI_V1_JSON,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16,6 +28,8 @@ pub(crate) fn payload(
     tcp_addresses: &[std::net::SocketAddr],
     dot_addresses: Option<&[std::net::SocketAddr]>,
     resolver_enabled: bool,
+    dnssec_enabled: bool,
+    rpz_enabled: bool,
     dns64_enabled: bool,
     udp_inflight_limit: usize,
     tcp_per_source_limit: usize,
@@ -87,6 +101,17 @@ pub(crate) fn payload(
             "enabled": resolver_enabled && dns64_enabled,
             "supported_prefix_lengths": [32, 40, 48, 56, 64, 96],
         },
+        "features": {
+            "dnssec": if resolver_enabled && dnssec_enabled { "partial" } else { "disabled" },
+            "rpz": if rpz_enabled { "enabled" } else { "disabled" },
+            "dns64": if resolver_enabled && dns64_enabled { "enabled" } else { "disabled" },
+            "import_export": "enabled",
+            "cache_flush": if resolver_enabled { "enabled" } else { "disabled" },
+            "diagnostics": "enabled",
+            "audit_hash_chain": "enabled",
+            "async_jobs": "unsupported",
+            "runtime_settings_api": "unsupported",
+        },
         "transports": {
             "udp": {
                 "listener": udp_listener,
@@ -151,6 +176,8 @@ mod tests {
             Some(&dot),
             true,
             true,
+            true,
+            true,
             4096,
             64,
             0,
@@ -161,6 +188,15 @@ mod tests {
         assert_eq!(value["mode"], "both");
         assert_eq!(value["resolution_mode"], "iterative");
         assert_eq!(value["dns64"]["enabled"], true);
+        assert_eq!(value["features"]["dnssec"], "partial");
+        assert_eq!(value["features"]["rpz"], "enabled");
+        assert_eq!(value["features"]["dns64"], "enabled");
+        assert_eq!(value["features"]["import_export"], "enabled");
+        assert_eq!(value["features"]["cache_flush"], "enabled");
+        assert_eq!(value["features"]["diagnostics"], "enabled");
+        assert_eq!(value["features"]["audit_hash_chain"], "enabled");
+        assert_eq!(value["features"]["async_jobs"], "unsupported");
+        assert_eq!(value["features"]["runtime_settings_api"], "unsupported");
         assert_eq!(
             value["dns64"]["supported_prefix_lengths"],
             serde_json::json!([32, 40, 48, 56, 64, 96])
@@ -213,12 +249,18 @@ mod tests {
             None,
             false,
             true,
+            false,
+            true,
             1024,
             64,
             0,
         );
         assert_eq!(value["resolution_mode"], "none");
         assert_eq!(value["dns64"]["enabled"], false);
+        assert_eq!(value["features"]["dnssec"], "disabled");
+        assert_eq!(value["features"]["rpz"], "disabled");
+        assert_eq!(value["features"]["dns64"], "disabled");
+        assert_eq!(value["features"]["cache_flush"], "disabled");
         assert_eq!(
             value["dns64"]["supported_prefix_lengths"],
             serde_json::json!([32, 40, 48, 56, 64, 96])
@@ -241,6 +283,8 @@ mod tests {
             &[],
             &[],
             None,
+            false,
+            false,
             false,
             false,
             1024,
@@ -266,6 +310,8 @@ mod tests {
             &[],
             None,
             true,
+            true,
+            false,
             false,
             2048,
             32,
@@ -291,5 +337,14 @@ mod tests {
             value["transports"]["dot"]["limits"]["query_timeout_ms"],
             12_500
         );
+    }
+
+    #[test]
+    fn embedded_openapi_v1_spec_is_valid_openapi_3_1_document() {
+        let doc: serde_json::Value =
+            serde_json::from_str(super::OPENAPI_V1_JSON).expect("embedded OpenAPI must be JSON");
+        assert_eq!(doc["openapi"], "3.1.0");
+        assert!(doc["paths"]["/api/v1/openapi.json"]["get"].is_object());
+        assert!(doc["paths"]["/api/v1/capabilities"]["get"].is_object());
     }
 }
