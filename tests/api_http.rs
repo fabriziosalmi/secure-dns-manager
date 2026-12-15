@@ -3503,7 +3503,8 @@ async fn rdns_admin_prints_the_server_code_and_request_id() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    // CLI-001 semantic exit code: HTTP 404 Not Found exits 5.
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
     assert!(
         stderr.starts_with("rdns-admin: API returned HTTP 404 Not Found: zone not found (code: zone_not_found, request_id: "),
         "{stderr}"
