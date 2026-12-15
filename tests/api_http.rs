@@ -6845,12 +6845,7 @@ async fn auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation
             Some(&etag),
         )
         .await;
-    assert_error(
-        &deact_ns2,
-        StatusCode::CONFLICT,
-        "zone_requires_apex_ns",
-        None,
-    );
+    assert_error(&deact_ns2, StatusCode::CONFLICT, "last_apex_ns", None);
     let del_ns2 = api
         .call(
             Method::DELETE,
@@ -6859,12 +6854,7 @@ async fn auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation
             Some(&etag),
         )
         .await;
-    assert_error(
-        &del_ns2,
-        StatusCode::CONFLICT,
-        "zone_requires_apex_ns",
-        None,
-    );
+    assert_error(&del_ns2, StatusCode::CONFLICT, "last_apex_ns", None);
 
     // 5. Replacing ns2 in place with ns3 while staying active succeeds.
     let replace_ns2 = api

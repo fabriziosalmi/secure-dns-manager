@@ -101,7 +101,11 @@ cleanup() {
       echo "dnssec_failure_artifacts=$RDNS_DNSSEC_ARTIFACT_DIR" >&2
     fi
   fi
-  rm -rf "$WORK_DIR"
+  rm -rf "$WORK_DIR" 2>/dev/null || {
+    docker run --platform linux/amd64 --rm -v "$WORK_DIR:/work" --entrypoint /bin/sh "$BIND_IMAGE" \
+      -c 'rm -rf /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  }
   exit "$exit_code"
 }
 trap cleanup EXIT
@@ -348,7 +352,8 @@ options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 
 zone "child.test" { type master; file "/work/child/db.child"; };
 CONFIG
 
-chmod -R a+rX "$WORK_DIR"
+chmod 0755 "$WORK_DIR" "$WORK_DIR/zones" "$WORK_DIR/zones/nsec" "$WORK_DIR/zones_nsec3" "$WORK_DIR/child"
+chmod 0644 "$WORK_DIR"/rdns.toml "$WORK_DIR"/named-*.conf "$WORK_DIR"/unbound-*.conf "$WORK_DIR"/anchor*.conf
 if (( OWN_IMAGE == 1 )); then
   docker build -t "$IMAGE" "$ROOT_DIR"
 fi
