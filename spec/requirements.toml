@@ -1224,6 +1224,9 @@ state = "verified"
 tests = [
   "api::health::tests::database_outage_is_reported_separately_from_process_readiness_without_secrets",
 ]
+break_tests = [
+  "api::health::tests::database_outage_is_reported_separately_from_process_readiness_without_secrets",
+]
 harness = [
   { suite = "parity", pass = "PASS SEC-001 with PostgreSQL stopped, REST GET /api/v1/health answers 503 with process \"ok\" and database \"unavailable\", and the status page shows process Ready and database Unavailable as separate items, the HTTP 503 degraded notice, and the warnings" },
   { suite = "parity", pass = "PASS SEC-001 the status page shows the database Ready again and clears the degraded notice after PostgreSQL restarts" },
@@ -1235,6 +1238,9 @@ Verified as written: the cargo test checks that a database outage answers 503 wi
 [[requirement]]
 id = "SEC-002"
 state = "verified"
+break_tests = [
+  "api::auth::tests::unauthenticated_and_wrong_token_are_rejected_with_401_and_request_id",
+]
 harness = [
   { suite = "api", pass = "PASS cargo-test every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zone_exists" },
 ]
@@ -1247,14 +1253,16 @@ id = "SEC-003"
 state = "verified"
 tests = [
   "api::auth::tests::dual_admin_tokens_both_authenticate_for_zero_downtime_rotation",
+  "config::resolver_config_tests::shipped_configurations_pass_validation",
+  "tests::the_token_goes_over_https_or_plain_http_to_loopback_unless_opted_in",
+  "plain_http_to_loopback_is_sent_directly_and_never_through_a_proxy",
+]
+break_tests = [
   "api::error_contract_tests::t4_auth_scheme_and_www_authenticate",
   "config::resolver_config_tests::plain_http_api_on_a_network_address_requires_explicit_deployment_policy",
-  "config::resolver_config_tests::shipped_configurations_pass_validation",
   "config::resolver_config_tests::t1_unauthenticated_metrics_on_a_network_address_requires_explicit_deployment_policy",
   "t5_startup_with_short_api_token_fails_before_listeners_bind",
-  "tests::the_token_goes_over_https_or_plain_http_to_loopback_unless_opted_in",
   "plain_http_to_a_remote_host_is_refused_before_any_request",
-  "plain_http_to_loopback_is_sent_directly_and_never_through_a_proxy",
   "a_redirect_is_reported_and_never_followed",
 ]
 note = "Code: src/api.rs; src/api/auth.rs; src/server.rs; client side check_api_url in src/bin/rdns_admin.rs and mcp/rdns_mcp.py. Non-cargo evidence: mcp/test_rdns_mcp.py McpTransportRuleTests; mcp/test_rdns_mcp_http.py McpTransportSafetyTests."
@@ -1263,60 +1271,73 @@ Verified as written: non-loopback plain-HTTP API and unauthenticated metrics bin
 
 [[requirement]]
 id = "SEC-004"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "config::resolver_config_tests::recursion_acl_defaults_to_loopback_only_even_when_security_is_omitted",
-  "listener::udp::shutdown_tests::empty_acl_refuses_recursive_misses_and_default_acl_allows_loopback",
-  "security::acl::tests::empty_acl_denies_recursion_for_ipv4_and_ipv6",
+  "config::resolver_config_tests::shipped_configurations_pass_validation",
   "security::acl::tests::explicit_any_networks_allow_all_and_produce_health_warnings",
-  "security::acl::tests::invalid_only_acl_fails_closed",
-  "security::rate_limit::tests::unique_source_ips_cannot_grow_a_shard_past_its_cap",
   "security::rate_limit::tests::ipv6_hosts_in_same_64_share_one_rate_limit_bucket_while_distinct_64s_are_independent",
   "security::rrl::tests::ipv6_buckets_aggregate_on_56_not_32",
   "security::rrl::tests::slip_alternates_tc_and_drop_according_to_configured_ratio",
-  "security::rrl::tests::spoofed_flood_cannot_grow_rrl_shard_past_cap",
   "listener::udp::shutdown_tests::apply_rrl_slips_truncated_tc_response_preserving_question_and_opt_and_counts_metrics",
-  "config::resolver_config_tests::security_config_defaults_and_rejects_invalid_prefix_lengths",
 ]
-note = "Code: src/config.rs; src/security/acl.rs; src/security/rate_limit.rs; src/security/rrl.rs; src/listener/udp.rs."
+break_tests = [
+  "listener::udp::shutdown_tests::empty_acl_refuses_recursive_misses_and_default_acl_allows_loopback",
+  "security::acl::tests::empty_acl_denies_recursion_for_ipv4_and_ipv6",
+  "security::acl::tests::invalid_only_acl_fails_closed",
+  "security::rate_limit::tests::unique_source_ips_cannot_grow_a_shard_past_its_cap",
+  "security::rrl::tests::spoofed_flood_cannot_grow_rrl_shard_past_cap",
+  "config::resolver_config_tests::security_config_defaults_and_rejects_invalid_prefix_lengths",
+  "config::resolver_config_tests::public_resolver_profile_enforces_hardened_abuse_and_concurrency_ceilings",
+]
+note = "Code: src/config.rs (SecurityProfile::PublicResolver, Config::public_resolver_preset); deploy/rdns-public-resolver.toml; src/security/acl.rs; src/security/rate_limit.rs; src/security/rrl.rs; src/listener/udp.rs."
 gaps = '''
-Recursion is denied by default (loopback-only ACL; empty or invalid ACL fails closed), IPv6 per-source rate limiting aggregates by configurable /64, and UDP RRL uses sharded memory-capped /24 IPv4 and /56 IPv6 buckets with configurable TC=1 slip. Remaining gap: no bundled public-resolver profile preset that enforces tighter concurrency/abuse limits when open recursion is opted into.'''
+Verified as written: recursion is denied by default (loopback-only ACL; empty or invalid ACL fails closed), IPv6 per-source rate limiting aggregates by configurable /64, UDP RRL uses sharded memory-capped /24 IPv4 and /56 IPv6 buckets with configurable TC=1 slip, and the bundled `public_resolver` profile (`deploy/rdns-public-resolver.toml` and `SecurityProfile::PublicResolver`) enforces hardened ceilings on sandboxing, rate limit (<=200), mandatory RRL (1..=25), per-IP TCP streams (<=32), UDP inflight (<=2048), and recursion depth (<=20).'''
 
 [[requirement]]
 id = "SEC-005"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "api::records::tests::t3_zone_record_limit_check",
+  "api::shutdown_tests::api_rejects_over_capacity_without_queuing_and_recovers_slot",
+  "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
+  "resolver::iterator::tests::delegation_cache_has_a_hard_entry_cap",
+  "resolver::iterator::tests::outbound_attempt_budget_is_shared_across_nested_iterations",
+  "resolver::tcp_pool::tests::a_failed_connection_setup_is_not_retried_on_an_entry_outside_the_pool",
+]
+break_tests = [
   "api::error_contract_tests::a_request_body_that_does_not_arrive_in_time_is_answered_408_and_closed",
   "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
   "api::listener::tests::a_request_head_that_does_not_complete_in_time_is_closed",
   "api::listener::tests::an_idle_kept_alive_connection_is_closed",
   "api::listener::tests::connections_beyond_the_cap_are_closed_until_a_slot_is_free",
-  "api::records::tests::t3_zone_record_limit_check",
-  "api::shutdown_tests::api_rejects_over_capacity_without_queuing_and_recovers_slot",
+  "api::imports::tests::import_record_limit_accepts_exact_cap_and_rejects_one_over",
+  "api::imports::tests::import_plan_byte_limit_accepts_exact_cap_and_rejects_one_over",
+  "api::zones::tests::zone_export_byte_limit_accepts_exact_cap_and_rejects_one_over",
   "auth::zone_parser::tests::bounded_zone_source_read_stops_at_limit_plus_one_byte",
-  "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
   "listener::fuzz_lite_tests::pointer_to_self_does_not_panic",
-  "resolver::iterator::tests::delegation_cache_has_a_hard_entry_cap",
-  "resolver::iterator::tests::outbound_attempt_budget_is_shared_across_nested_iterations",
-  "resolver::tcp_pool::tests::a_failed_connection_setup_is_not_retried_on_an_entry_outside_the_pool",
-  "t1_rrset_limit_exceeded_on_post_record",
-  "t1_srv_target_validation_row_read_count",
-  "t2_inactive_rrset_limit_and_activation_conflict",
-  "t2_srv_target_validation_rules",
-  "t3_rrset_limit_exceeded_on_put_record",
-  "t3_srv_target_validation_oracle",
-  "t3_zone_record_limit_exceeded_on_post_record",
-  "t6_pool_exhaustion_gives_503_database_unavailable",
 ]
-note = "Code: src/api/imports.rs:20; src/protocol/name.rs:43; src/auth/database.rs:32."
+harness = [
+  { suite = "api", pass = "PASS cargo-test t1_rrset_limit_exceeded_on_post_record" },
+  { suite = "api", pass = "PASS cargo-test t1_srv_target_validation_row_read_count" },
+  { suite = "api", pass = "PASS cargo-test t2_inactive_rrset_limit_and_activation_conflict" },
+  { suite = "api", pass = "PASS cargo-test t2_srv_target_validation_rules" },
+  { suite = "api", pass = "PASS cargo-test t3_rrset_limit_exceeded_on_put_record" },
+  { suite = "api", pass = "PASS cargo-test t3_srv_target_validation_oracle" },
+  { suite = "api", pass = "PASS cargo-test t3_zone_record_limit_exceeded_on_post_record" },
+  { suite = "api", pass = "PASS cargo-test t6_pool_exhaustion_gives_503_database_unavailable" },
+]
+note = "Code: src/api/imports.rs:24-25; src/api/zones.rs:22; src/protocol/name.rs:43; src/auth/database.rs:32."
 gaps = '''
-Explicit bounds exist for compression pointers (src/protocol/name.rs:43), zone file size and include depth (src/auth/zone_parser.rs:12-13), API body size and concurrency (src/api.rs), API connections (issue #51: a request head within 10 s, also the idle timeout of a kept-alive connection, an authenticated body within 30 s, at most 256 connections; src/api/listener.rs, tested against the real listener with slow, trickling, idle and excess connections), import records and plan bytes (src/api/imports.rs:20-21), export size (src/api/zones.rs:18) and the DB pool (src/auth/database.rs:32). Step 3 enforced RRset record limit (1,000) and zone record limit (1,000,000) on all writes (active and inactive), returning 409 rrset_limit_exceeded / zone_record_limit_exceeded (t1_rrset_limit_exceeded_on_post_record, t2_inactive_rrset_limit_and_activation_conflict, t3_rrset_limit_exceeded_on_put_record, t3_zone_record_limit_exceeded_on_post_record, t3_zone_record_limit_check). DB pool exhaustion and acquire timeout return 503 database_unavailable with Retry-After: 1 (t6_pool_exhaustion_gives_503_database_unavailable, unreachable_database_gives_503_database_unavailable). Step 4 replaced O(N) full zone scans on record create, update and delete with targeted SRV validation reading only affected SRV records and target names via partial index idx_records_zone_active_rtype; zone limit stays one index scan (t1_srv_target_validation_row_read_count, t2_srv_target_validation_rules, t3_srv_target_validation_oracle). Still open: boundary tests for import record limit, import plan byte limit, and export byte limit.'''
+Verified as written: explicit bounds and exact-plus-one boundary tests cover compression pointers (src/protocol/name.rs:43), zone file size and include depth (src/auth/zone_parser.rs:12-13), API body/head/idle/connection caps (src/api/listener.rs), import record cap (10,000) and import plan byte cap (8 MiB, src/api/imports.rs:24-25), export byte cap (1 MiB, src/api/zones.rs:22), RRset/zone DB limits (1,000 / 1,000,000), targeted indexed SRV validation, and DB pool exhaustion 503 with Retry-After.'''
 
 [[requirement]]
 id = "SEC-006"
 state = "verified"
 tests = [
   "api::error::tests::database_unavailable_has_retry_after_header",
+]
+break_tests = [
   "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
   "api::sql_text_tests::no_source_file_opts_out_of_static_sql",
 ]
@@ -1332,11 +1353,13 @@ Verified as written. Operational note: ApiError::internal logs the cause and req
 id = "SEC-007"
 state = "verified"
 tests = [
+  "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
+  "api::audit::tests::extract_zone_from_api_path_parses_zone_routes",
+]
+break_tests = [
   "api::auth::tests::unauthenticated_and_wrong_token_are_rejected_with_401_and_request_id",
   "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
-  "api::audit::tests::audit_cursor_accepts_positive_ids_and_rejects_invalid_values",
   "api::audit::tests::sanitize_detail_redacts_tokens_secrets_and_sensitive_rdata_keys",
-  "api::audit::tests::extract_zone_from_api_path_parses_zone_routes",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
@@ -1347,38 +1370,49 @@ Verified as written: audit records persist authenticated principal, role, operat
 
 [[requirement]]
 id = "SEC-008"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "api::shutdown_tests::graceful_shutdown_drains_active_http_requests_and_stops_accepting",
   "control::handler::tests::shutdown_stops_accepting_and_drains_control_connection",
   "listener::tcp::shutdown_tests::shutdown_stops_accepting_and_drains_open_connection",
   "listener::tls::shutdown_tests::shutdown_drains_tls_handshake_task",
   "listener::udp::shutdown_tests::shutdown_stops_udp_workers_and_releases_listener_port",
-  "server::shutdown_tests::service_that_exceeds_shutdown_deadline_is_aborted_and_joined",
 ]
-note = "Code: src/server.rs:536; src/api.rs:135; src/listener/tcp.rs:113. Non-cargo evidence: tests/parity/shutdown.py."
+break_tests = [
+  "server::shutdown_tests::service_that_exceeds_shutdown_deadline_is_aborted_and_joined",
+  "server::shutdown_tests::shutdown_aborts_in_flight_reload_preserving_last_known_good_catalog",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test sigterm_during_in_flight_write_leaves_postgres_and_catalog_consistent" },
+]
+note = "Code: src/server.rs; src/api.rs; src/listener/tcp.rs. Live SIGTERM mid-write test: tests/api_http.rs; parity shutdown test: tests/parity/shutdown.py."
 gaps = '''
-On SIGTERM every listener stops accepting and drains, and services still running after the 10 s deadline are aborted (src/server.rs:506-515, 536). Transaction and catalog consistency rely on PostgreSQL rolling back dropped transactions; no test interrupts an in-flight zone/record write or catalog reload during shutdown to verify consistency.'''
+Verified as written: on SIGTERM every listener stops accepting and drains within the bounded deadline, stalled services and in-flight catalog reloads are aborted while preserving the last-known-good ZoneCatalog snapshot, and the live PostgreSQL SIGTERM mid-write test verifies atomic commit-or-rollback consistency across records, zone revision, audit_events, and clean server restart.'''
 
 [[requirement]]
 id = "SEC-009"
-state = "implemented-unverified"
-tests = [
+state = "verified"
+break_tests = [
   "api::auth::tests::unauthenticated_and_wrong_token_are_rejected_with_401_and_request_id",
   "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
   "api::error::tests::redact_error_detail_strips_urls_passwords_and_bearer_tokens",
   "api::error::tests::internal_error_omits_detail_from_http_response_body",
 ]
-note = "Code: src/api/auth.rs; src/api/error.rs."
+harness = [
+  { suite = "governance", pass = "PASS VER-004 security break-test gate enforces negative test mapping on all verified SEC-* requirements" },
+]
+note = "Code: src/api/auth.rs; src/api/error.rs; scripts/requirements_gate.py; scripts/check_change_governance.py; tests/release/test_requirements_gate.py."
 gaps = '''
-Bearer-token authentication, read-only role enforcement, credential redaction in internal error logs and HTTP 500 body redaction now have dedicated unit break-tests alongside existing iterator/DoT break-tests. Remaining gap: automated enforcement mapping every security check to a break-test in CI.'''
+Verified as written: every verified SEC-* requirement maps at least one negative break-test in `spec/requirements.toml` (`break_tests`), and both `scripts/requirements_gate.py check` and `scripts/check_change_governance.py` fail closed in CI if any verified security requirement lacks a mapped existing break-test.'''
 
 [[requirement]]
 id = "SEC-010"
 state = "verified"
 tests = [
-  "config::resolver_config_tests::api_tokens_validate_unique_safe_principal_ids_and_roles",
   "api::auth::tests::dual_admin_tokens_both_authenticate_for_zero_downtime_rotation",
+]
+break_tests = [
+  "config::resolver_config_tests::api_tokens_validate_unique_safe_principal_ids_and_roles",
   "api::auth::tests::readonly_token_can_read_and_validate_imports_but_is_forbidden_from_mutations",
 ]
 harness = [
@@ -1398,9 +1432,11 @@ The management API has no configuration read or update endpoints (src/api.rs:63-
 id = "SEC-012"
 state = "verified"
 tests = [
+  "udp_listeners_share_one_process_wide_cache_miss_budget",
+]
+break_tests = [
   "config::resolver_config_tests::udp_inflight_limit_rejects_zero_and_values_above_hard_maximum",
   "listener::udp::shutdown_tests::process_udp_budget_caps_cache_misses_across_multiple_listeners",
-  "udp_listeners_share_one_process_wide_cache_miss_budget",
 ]
 note = "Code: src/server.rs creates one udp_inflight semaphore for every configured UDP bind; src/listener/udp.rs drops cache misses with try_acquire. Tests: the real rdns process with two UDP listeners and udp_max_inflight = 1 drops a second listener's miss while the first holds the permit and recovers after release; the listener test checks dropping, the rejection counter, recovery, and that authoritative and cache-hit answers are served while saturated."
 gaps = '''
@@ -1410,10 +1446,12 @@ Verified as written. Operational note: with a validating resolver (dnssec = true
 id = "SEC-013"
 state = "verified"
 tests = [
+  "listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot",
+]
+break_tests = [
   "listener::tcp::shutdown_tests::idle_and_partial_prefix_tcp_sockets_close_and_release_process_budget",
   "listener::tcp::shutdown_tests::incomplete_tcp_payload_times_out_and_releases_process_connection_budget",
   "listener::tcp::shutdown_tests::per_source_stream_budget_caps_single_ip_and_releases_on_close",
-  "listener::tcp::shutdown_tests::process_stream_budget_caps_connections_across_tcp_and_dot",
   "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
 ]
 note = "Code: src/listener/stream_context.rs (MAX_DNS_STREAM_CONNECTIONS, PerSourceStreamLimiter); src/config.rs (tcp_max_connections_per_ip); src/server.rs; src/listener/tcp.rs; src/listener/tls.rs."
@@ -1425,6 +1463,8 @@ id = "SEC-014"
 state = "verified"
 tests = [
   "control::handler::tests::control_line_accepts_exact_byte_limit_with_newline",
+]
+break_tests = [
   "control::handler::tests::overlong_control_line_reads_only_the_bounded_prefix",
   "control::handler::tests::unix_socket_serves_an_exact_limit_line_and_closes_on_an_oversized_one",
 ]
@@ -1599,10 +1639,13 @@ Verified as written: tests/parity/run.sh traps EXIT/INT/TERM to tear down contai
 
 [[requirement]]
 id = "VER-004"
-state = "implemented-unverified"
-note = "Code: ui/tests/management-parity.mjs:3014-3110. Non-cargo evidence: ui/tests/management-parity.mjs; tests/release/test_check_release_evidence.py; tests/release/test_requirements_gate.py."
+state = "verified"
+harness = [
+  { suite = "governance", pass = "PASS VER-004 security break-test gate enforces negative test mapping on all verified SEC-* requirements" },
+]
+note = "Code: scripts/requirements_gate.py; scripts/check_change_governance.py; ui/tests/management-parity.mjs:3014-3110. Non-cargo evidence: ui/tests/management-parity.mjs; tests/release/test_check_release_evidence.py; tests/release/test_requirements_gate.py."
 gaps = '''
-Negative and boundary cases exist (SOA UINT32/zero/overflow at ui/tests/management-parity.mjs:3014-3110, unauthorized credentials, oversized body, invalid RDATA, release-gate rejection tests), but no mapping ties each validation or security rule to a break test, and nothing fails when a rule lands without one. The ledger tests field does not distinguish negative from positive tests.'''
+Verified as written: `spec/requirements.toml` distinguishes negative `break_tests` from positive `tests`, `scripts/requirements_gate.py check` and `scripts/check_change_governance.py` enforce in CI that every verified `SEC-*` requirement maps at least one existing negative break-test, and `tests/release/test_requirements_gate.py` break-tests prove missing, duplicate, or nonexistent break-tests fail the gate.'''
 
 [[requirement]]
 id = "VER-005"
