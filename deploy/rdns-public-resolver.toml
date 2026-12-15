@@ -1,0 +1,64 @@
+# Bundled hardened preset for public/open recursive resolver deployments (SEC-004).
+# Enforces tighter per-source rate limits, mandatory UDP RRL, stricter per-IP TCP/DoT
+# concurrency caps, bounded UDP miss concurrency, capped recursion depth, and OS sandboxing.
+
+[server]
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+
+[listeners]
+udp = ["0.0.0.0:53", "[::]:53"]
+tcp = ["0.0.0.0:53", "[::]:53"]
+
+[cache]
+max_entries = 1000000
+max_bytes = 268435456
+max_ttl = 86400
+negative_ttl = 300
+serve_stale = true
+stale_max_ttl = 86400
+stale_answer_ttl = 30
+
+[limits]
+udp_max_inflight = 2048
+tcp_max_connections_per_ip = 32
+
+[resolver]
+forwarders = []
+dnssec = true
+qname_minimization = true
+max_recursion_depth = 20
+
+[authoritative]
+source = "none"
+
+[control]
+socket = "/var/run/rdns/control.sock"
+
+[metrics]
+enabled = true
+address = "127.0.0.1:9153"
+
+[logging]
+level = "info"
+format = "json"
+query_log = false
+query_log_redact = true
+
+[security]
+profile = "public_resolver"
+sandbox = true
+rate_limit = 200
+rate_limit_ipv6_prefix_len = 64
+rrl_responses_per_second = 25
+rrl_slip = 2
+rrl_ipv4_prefix_len = 24
+rrl_ipv6_prefix_len = 56
+allow_recursion = ["0.0.0.0/0", "::/0"]
+
+[api]
+enabled = false
+address = "127.0.0.1:8080"
+token_env = "RDNS_API_TOKEN"

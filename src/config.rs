@@ -502,8 +502,31 @@ pub enum LogFormat {
     Text,
 }
 
+/// Security posture profile for `[security]` (`SEC-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityProfile {
+    /// Default private/internal deployment posture (loopback/private ACLs).
+    #[default]
+    Private,
+    /// Hardened preset for internet-facing / open recursive resolvers: enforces
+    /// OS sandboxing, mandatory UDP RRL, tighter per-source QPS/stream caps,
+    /// bounded UDP miss concurrency, and stricter recursion depth.
+    PublicResolver,
+}
+
+pub const PUBLIC_RESOLVER_MAX_RATE_LIMIT: u32 = 200;
+pub const PUBLIC_RESOLVER_MAX_RRL_RPS: u32 = 25;
+pub const PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP: usize = 32;
+pub const PUBLIC_RESOLVER_MAX_UDP_INFLIGHT: usize = 2048;
+pub const PUBLIC_RESOLVER_MAX_RECURSION_DEPTH: u8 = 20;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SecurityConfig {
+    /// Deployment security profile (`"private"` default, or `"public_resolver"`).
+    #[serde(default)]
+    pub profile: SecurityProfile,
+
     #[serde(default = "default_true")]
     pub sandbox: bool,
 
@@ -719,6 +742,7 @@ impl Default for LoggingConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
+            profile: SecurityProfile::Private,
             sandbox: true,
             rate_limit: default_rate_limit(),
             rate_limit_ipv6_prefix_len: default_rate_limit_ipv6_prefix_len(),
@@ -779,15 +803,99 @@ pub struct RpzZoneConfig {
 }
 
 impl Config {
+    /// Construct a validated hardened configuration preset for internet-facing
+    /// public recursive resolvers (`SEC-004`).
+    #[cfg(test)]
+    pub fn public_resolver_preset() -> Self {
+        Self {
+            server: ServerConfig {
+                mode: ServerMode::Resolver,
+                user: default_user(),
+                group: default_group(),
+                pidfile: default_pidfile(),
+            },
+            listeners: ListenersConfig::default(),
+            cache: CacheConfig::default(),
+            limits: LimitsConfig {
+                udp_max_inflight: PUBLIC_RESOLVER_MAX_UDP_INFLIGHT,
+                tcp_max_connections_per_ip: PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP,
+            },
+            resolver: ResolverConfig {
+                max_recursion_depth: PUBLIC_RESOLVER_MAX_RECURSION_DEPTH,
+                ..ResolverConfig::default()
+            },
+            authoritative: AuthoritativeConfig::default(),
+            control: ControlConfig::default(),
+            metrics: MetricsConfig::default(),
+            logging: LoggingConfig::default(),
+            security: SecurityConfig {
+                profile: SecurityProfile::PublicResolver,
+                sandbox: true,
+                rate_limit: PUBLIC_RESOLVER_MAX_RATE_LIMIT,
+                rrl_responses_per_second: PUBLIC_RESOLVER_MAX_RRL_RPS,
+                allow_recursion: vec!["0.0.0.0/0".into(), "::/0".into()],
+                ..SecurityConfig::default()
+            },
+            rpz: RpzConfig::default(),
+            edns: EdnsConfig::default(),
+            api: ApiConfig::default(),
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         self.cache.validate()?;
         self.limits.validate()?;
         self.security.validate()?;
+        self.validate_security_profile()?;
         self.authoritative.validate()?;
         self.rpz.validate()?;
         self.api.validate()?;
         self.logging.validate()?;
         self.metrics.validate()
+    }
+
+    fn validate_security_profile(&self) -> anyhow::Result<()> {
+        if self.security.profile != SecurityProfile::PublicResolver {
+            return Ok(());
+        }
+        if !self.security.sandbox {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires security.sandbox = true"
+            );
+        }
+        if !(1..=PUBLIC_RESOLVER_MAX_RATE_LIMIT).contains(&self.security.rate_limit) {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires security.rate_limit in 1..={PUBLIC_RESOLVER_MAX_RATE_LIMIT} (got {})",
+                self.security.rate_limit
+            );
+        }
+        if !(1..=PUBLIC_RESOLVER_MAX_RRL_RPS).contains(&self.security.rrl_responses_per_second) {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires security.rrl_responses_per_second in 1..={PUBLIC_RESOLVER_MAX_RRL_RPS} (got {})",
+                self.security.rrl_responses_per_second
+            );
+        }
+        if !(1..=PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP)
+            .contains(&self.limits.tcp_max_connections_per_ip)
+        {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires limits.tcp_max_connections_per_ip in 1..={PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP} (got {})",
+                self.limits.tcp_max_connections_per_ip
+            );
+        }
+        if !(1..=PUBLIC_RESOLVER_MAX_UDP_INFLIGHT).contains(&self.limits.udp_max_inflight) {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires limits.udp_max_inflight in 1..={PUBLIC_RESOLVER_MAX_UDP_INFLIGHT} (got {})",
+                self.limits.udp_max_inflight
+            );
+        }
+        if !(1..=PUBLIC_RESOLVER_MAX_RECURSION_DEPTH).contains(&self.resolver.max_recursion_depth) {
+            anyhow::bail!(
+                "security.profile = \"public_resolver\" requires resolver.max_recursion_depth in 1..={PUBLIC_RESOLVER_MAX_RECURSION_DEPTH} (got {})",
+                self.resolver.max_recursion_depth
+            );
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -1004,7 +1112,11 @@ mod resolver_config_tests {
 
     #[test]
     fn shipped_configurations_pass_validation() {
-        for path in ["deploy/rdns.toml", "rdns.toml.example"] {
+        for path in [
+            "deploy/rdns.toml",
+            "deploy/rdns-public-resolver.toml",
+            "rdns.toml.example",
+        ] {
             let text = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
             )
@@ -1016,10 +1128,56 @@ mod resolver_config_tests {
     }
 
     #[test]
+    fn public_resolver_profile_enforces_hardened_abuse_and_concurrency_ceilings() {
+        let valid = super::Config::public_resolver_preset();
+        assert_eq!(
+            valid.security.profile,
+            super::SecurityProfile::PublicResolver
+        );
+        assert!(valid.validate().is_ok());
+
+        let mut no_sandbox = valid.clone();
+        no_sandbox.security.sandbox = false;
+        assert!(no_sandbox.validate().is_err());
+
+        for bad_rate in [0, super::PUBLIC_RESOLVER_MAX_RATE_LIMIT + 1] {
+            let mut cfg = valid.clone();
+            cfg.security.rate_limit = bad_rate;
+            assert!(cfg.validate().is_err(), "accepted rate_limit={bad_rate}");
+        }
+
+        for bad_rrl in [0, super::PUBLIC_RESOLVER_MAX_RRL_RPS + 1] {
+            let mut cfg = valid.clone();
+            cfg.security.rrl_responses_per_second = bad_rrl;
+            assert!(cfg.validate().is_err(), "accepted rrl_rps={bad_rrl}");
+        }
+
+        for bad_tcp in [0, super::PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP + 1] {
+            let mut cfg = valid.clone();
+            cfg.limits.tcp_max_connections_per_ip = bad_tcp;
+            assert!(cfg.validate().is_err(), "accepted tcp_per_ip={bad_tcp}");
+        }
+
+        let mut high_inflight = valid.clone();
+        high_inflight.limits.udp_max_inflight = super::PUBLIC_RESOLVER_MAX_UDP_INFLIGHT + 1;
+        assert!(high_inflight.validate().is_err());
+
+        for bad_depth in [0, super::PUBLIC_RESOLVER_MAX_RECURSION_DEPTH + 1] {
+            let mut cfg = valid.clone();
+            cfg.resolver.max_recursion_depth = bad_depth;
+            assert!(cfg.validate().is_err(), "accepted depth={bad_depth}");
+        }
+    }
+
+    #[test]
     fn shipped_configurations_do_not_validate_through_docker_embedded_dns() {
         // Docker's embedded DNS answered without RRSIG records under OrbStack
         // (measured 2026-11-06), so validating through it fails every query.
-        for path in ["deploy/rdns.toml", "rdns.toml.example"] {
+        for path in [
+            "deploy/rdns.toml",
+            "deploy/rdns-public-resolver.toml",
+            "rdns.toml.example",
+        ] {
             let text = std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
             )
