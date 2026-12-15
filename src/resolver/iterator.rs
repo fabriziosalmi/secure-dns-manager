@@ -75,6 +75,7 @@ async fn exchange_server_query(
     timeout: Duration,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let socket = UdpSocket::bind(if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -106,9 +107,14 @@ async fn exchange_server_query(
     })
     .await??;
 
-    // RFC 7766: retry a truncated UDP response over DNS/TCP before using it.
+    // RFC 7766: retry a truncated UDP response over DNS/TCP before using it,
+    // staying strictly within the remaining per-attempt deadline.
     if response.header.tc {
-        let tcp = tcp_pool.query(server, query, timeout).await?;
+        let tcp_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tcp_timeout.is_zero() {
+            anyhow::bail!("upstream TCP retry timed out");
+        }
+        let tcp = tcp_pool.query(server, query, tcp_timeout).await?;
         if tcp.header.id != id {
             anyhow::bail!(
                 "TCP response ID mismatch: expected {}, got {}",
@@ -142,7 +148,10 @@ pub(super) async fn query_server_with_dnssec(
 
     if should_fallback_without_edns(&response) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if !remaining.is_zero() {
+        let budget_allows = SHARED_OUTBOUND_QUERY_BUDGET
+            .try_with(|budget| reserve_outbound_query_attempt(budget))
+            .unwrap_or(true);
+        if !remaining.is_zero() && budget_allows {
             tracing::debug!(
                 %server,
                 rcode = response.rcode_value(),
@@ -499,10 +508,13 @@ fn cached_entry_usable(entry: &CacheEntry, dnssec_ok: bool) -> bool {
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return false;
     };
+    let active_fp = active_trust_anchor_fingerprint();
+    let anchor_matches = active_fp == 0 || entry.trust_anchor_fingerprint == active_fp;
     matches!(
         entry.validation_status,
         Some(ValidationStatus::Secure | ValidationStatus::Insecure)
-    ) && !entry.signatures_expired_at(now.as_secs() as u32)
+    ) && anchor_matches
+        && !entry.signatures_expired_at(now.as_secs() as u32)
 }
 
 fn cached_negative_has_enclosing_soa(name: &DnsName, entry: &CacheEntry) -> bool {
@@ -759,6 +771,7 @@ fn cache_intermediate_response(
     entry.validation_status = validation_status;
     entry.dnssec_ok = dnssec_ok;
     entry.signatures_expire_at = signatures_expire_at.map(|(expiration, _)| expiration);
+    entry.trust_anchor_fingerprint = active_trust_anchor_fingerprint();
     let key = if negative_rcode == Rcode::NxDomain {
         CacheKey::nxdomain(name.clone(), RecordClass::IN)
     } else {
@@ -1580,6 +1593,31 @@ const MAX_OUTBOUND_QUERY_ATTEMPTS: usize = 100;
 tokio::task_local! {
     static SHARED_OUTBOUND_QUERY_BUDGET: Arc<AtomicUsize>;
     static SHARED_NS_LOOKUP_BUDGET: Arc<AtomicUsize>;
+    static ACTIVE_TRUST_ANCHOR_FINGERPRINT: u64;
+}
+
+pub(crate) async fn with_trust_anchor_fingerprint<F>(fingerprint: u64, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    ACTIVE_TRUST_ANCHOR_FINGERPRINT
+        .scope(fingerprint, future)
+        .await
+}
+
+fn active_trust_anchor_fingerprint() -> u64 {
+    ACTIVE_TRUST_ANCHOR_FINGERPRINT
+        .try_with(|fp| *fp)
+        .unwrap_or(0)
+}
+
+/// Distinguish local per-request budget or deadline exhaustion from an upstream
+/// server failure so local limits cannot poison the shared RFC 2308 §7 failure
+/// cache for other domains or clients.
+pub(crate) fn is_local_budget_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with("Maximum outbound DNS query attempts")
+        || message.starts_with("Resolution time budget")
 }
 
 /// Run `future` with one outbound-query budget and one glueless NS lookup

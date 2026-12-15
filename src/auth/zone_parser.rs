@@ -2312,11 +2312,22 @@ fn has_unescaped_trailing_dot(name: &str) -> bool {
     backslashes.is_multiple_of(2)
 }
 
+fn has_trailing_unescaped_backslash(name: &str) -> bool {
+    let backslashes = name.bytes().rev().take_while(|&b| b == b'\\').count();
+    !backslashes.is_multiple_of(2)
+}
+
 /// Resolve a name relative to the origin. Names ending with an unescaped "."
 /// are absolute (RFC 1035 §5.1).
 fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
     if name == "@" {
         return Ok(origin.clone());
+    }
+    if has_trailing_unescaped_backslash(name) {
+        return Err(ParseError::Syntax {
+            line: 0,
+            message: format!("invalid name '{}': dangling backslash escape", name),
+        });
     }
     if has_unescaped_trailing_dot(name) {
         DnsName::from_str(name).map_err(|e| ParseError::Syntax {
@@ -4790,6 +4801,23 @@ mod presentation_tests {
             resolve_name(r"foo\\.", &origin).expect("double backslash before dot is absolute");
         assert_eq!(absolute_escaped_backslash.wire_labels().len(), 1);
         assert_eq!(absolute_escaped_backslash.wire_labels()[0], b"foo\\");
+
+        // Dangling odd trailing backslashes must fail instead of escaping the
+        // appended origin separator dot.
+        for bad in [r"foo\", r"foo\\\"] {
+            assert!(
+                resolve_name(bad, &origin).is_err(),
+                "dangling backslash {bad} must fail under non-root origin"
+            );
+            assert!(
+                resolve_name(bad, &root).is_err(),
+                "dangling backslash {bad} must fail under root origin"
+            );
+        }
+        let escaped_backslash_relative =
+            resolve_name(r"foo\\", &origin).expect("even trailing backslashes are valid");
+        assert_eq!(escaped_backslash_relative.wire_labels().len(), 3);
+        assert_eq!(escaped_backslash_relative.wire_labels()[0], b"foo\\");
     }
 
     #[test]

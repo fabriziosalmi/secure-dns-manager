@@ -1646,3 +1646,82 @@ async fn glueless_loop_detection_stops_before_depth_or_budget_limits() {
         root.questions()
     );
 }
+
+/// Security audit Finding #5: in forwarding mode with DNSSEC enabled, non-IN
+/// classes such as QCLASS=ANY must not set CD=1 upstream when local validation
+/// does not run, and non-IN NXDOMAIN responses must not evict cached IN data.
+#[tokio::test]
+async fn non_in_forwarder_does_not_set_cd_or_evict_in_cache() {
+    let seen = Arc::new(Mutex::new(Vec::<(RecordClass, bool)>::new()));
+    let seen_ref = Arc::clone(&seen);
+    let forwarder = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let q = &query.questions[0];
+        seen_ref.lock().unwrap().push((q.qclass, query.header.cd));
+        if q.qclass == RecordClass::CH {
+            let mut nx = response(query, false, Rcode::NxDomain);
+            nx.header.ra = true;
+            nx.authority.push(soa_record("test."));
+            return Some(finish(nx));
+        }
+        let mut ok = response(query, false, Rcode::NoError);
+        ok.header.ra = true;
+        if q.qclass == RecordClass::IN {
+            ok.answers.push(a_record(
+                &q.name.to_dotted(),
+                300,
+                Ipv4Addr::new(192, 0, 2, 55),
+            ));
+        }
+        Some(finish(ok))
+    }))
+    .await;
+
+    let cache = CacheStore::new(1000, 0, 86400, 300);
+    // Pre-populate a class-IN cache entry directly.
+    let in_key = CacheKey::new(name("keep.test."), RecordType::A, RecordClass::IN);
+    cache.insert(
+        in_key.clone(),
+        crate::cache::entry::CacheEntry::new(
+            vec![a_record("keep.test.", 300, Ipv4Addr::new(192, 0, 2, 55))],
+            Vec::new(),
+            Vec::new(),
+            300,
+            false,
+            Rcode::NoError,
+        ),
+    );
+
+    let resolver = Resolver::new(
+        cache.clone(),
+        vec![forwarder.address],
+        16,
+        DnssecValidator::new(true),
+        false,
+        30,
+    );
+
+    // 1. QCLASS=ANY with CD=0 must NOT send CD=1 to the forwarder.
+    let _ = resolver
+        .resolve(
+            &name("anyclass.test."),
+            RecordType::A,
+            RecordClass::ANY,
+            false,
+        )
+        .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(RecordClass::ANY, false)],
+        "non-IN forwarder query with CD=0 must keep CD=0 upstream"
+    );
+
+    // 2. CH NXDOMAIN for keep.test. must not evict the cached IN entry.
+    let ch_nx = resolver
+        .resolve(&name("keep.test."), RecordType::A, RecordClass::CH, false)
+        .await;
+    assert_eq!(ch_nx.header.rcode, Rcode::NxDomain);
+    assert!(
+        cache.lookup_internal(&in_key).is_some(),
+        "CH NXDOMAIN must not flush cached IN records for the same owner"
+    );
+}

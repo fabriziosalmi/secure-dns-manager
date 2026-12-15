@@ -8,11 +8,53 @@ project="rdns-parity-$suffix"
 temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/rdns-parity.XXXXXX")
 env_file="$temp_dir/stack.env"
 config_file="$temp_dir/rdns.toml"
-api_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-ui_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-dns_port=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-restore_api_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-restore_dns_port=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+eval "$(python3 - <<'PY'
+import socket
+
+held = []
+used = set()
+
+def alloc(dual=False):
+    for _ in range(64):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            tcp.bind(("127.0.0.1", 0))
+            port = tcp.getsockname()[1]
+            if port in used:
+                tcp.close()
+                continue
+            if dual:
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    udp.bind(("127.0.0.1", port))
+                except OSError:
+                    udp.close()
+                    tcp.close()
+                    continue
+                held.append(udp)
+            held.append(tcp)
+            used.add(port)
+            return port
+        except OSError:
+            tcp.close()
+    raise SystemExit("could not allocate distinct free loopback ports")
+
+try:
+    ports = {
+        "api_port": alloc(False),
+        "ui_port": alloc(False),
+        "dns_port": alloc(True),
+        "restore_api_port": alloc(False),
+        "restore_dns_port": alloc(True),
+    }
+finally:
+    for sock in held:
+        sock.close()
+
+for name, value in ports.items():
+    print(f"{name}={value}")
+PY
+)"
 
 cleanup() {
   docker rm -f -v "${project}-restore-app" "${project}-restore-postgres" >/dev/null 2>&1 || true

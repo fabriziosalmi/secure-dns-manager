@@ -500,6 +500,59 @@ mod inner {
         }
     }
 
+    /// Return the canonical uppercase mnemonic for any RRTYPE supported by
+    /// `parse_rtype`, preventing RFC 3597 aliases such as `TYPE5` or `TYPE39`
+    /// from bypassing string-keyed CNAME/DNAME/SRV/RRset invariants.
+    pub fn canonical_rtype_name(rtype: RecordType) -> String {
+        match rtype {
+            RecordType::A => "A".to_string(),
+            RecordType::AAAA => "AAAA".to_string(),
+            RecordType::NS => "NS".to_string(),
+            RecordType::CNAME => "CNAME".to_string(),
+            RecordType::SOA => "SOA".to_string(),
+            RecordType::PTR => "PTR".to_string(),
+            RecordType::MX => "MX".to_string(),
+            RecordType::AFSDB => "AFSDB".to_string(),
+            RecordType::X25 => "X25".to_string(),
+            RecordType::ISDN => "ISDN".to_string(),
+            RecordType::RT => "RT".to_string(),
+            RecordType::TXT => "TXT".to_string(),
+            RecordType::HINFO => "HINFO".to_string(),
+            RecordType::SRV => "SRV".to_string(),
+            RecordType::CAA => "CAA".to_string(),
+            RecordType::DS => "DS".to_string(),
+            RecordType::DNSKEY => "DNSKEY".to_string(),
+            RecordType::RRSIG => "RRSIG".to_string(),
+            RecordType::NSEC => "NSEC".to_string(),
+            RecordType::NSEC3 => "NSEC3".to_string(),
+            RecordType::SVCB => "SVCB".to_string(),
+            RecordType::HTTPS => "HTTPS".to_string(),
+            RecordType::Unknown(3) => "MD".to_string(),
+            RecordType::Unknown(4) => "MF".to_string(),
+            RecordType::Unknown(7) => "MB".to_string(),
+            RecordType::Unknown(8) => "MG".to_string(),
+            RecordType::Unknown(9) => "MR".to_string(),
+            RecordType::Unknown(11) => "WKS".to_string(),
+            RecordType::Unknown(14) => "MINFO".to_string(),
+            RecordType::Unknown(17) => "RP".to_string(),
+            RecordType::Unknown(29) => "LOC".to_string(),
+            RecordType::Unknown(35) => "NAPTR".to_string(),
+            RecordType::Unknown(37) => "CERT".to_string(),
+            RecordType::Unknown(39) => "DNAME".to_string(),
+            RecordType::Unknown(44) => "SSHFP".to_string(),
+            RecordType::Unknown(51) => "NSEC3PARAM".to_string(),
+            RecordType::Unknown(52) => "TLSA".to_string(),
+            RecordType::Unknown(53) => "SMIMEA".to_string(),
+            RecordType::Unknown(59) => "CDS".to_string(),
+            RecordType::Unknown(60) => "CDNSKEY".to_string(),
+            RecordType::Unknown(61) => "OPENPGPKEY".to_string(),
+            RecordType::Unknown(62) => "CSYNC".to_string(),
+            RecordType::Unknown(63) => "ZONEMD".to_string(),
+            RecordType::Unknown(256) => "URI".to_string(),
+            other => format!("TYPE{}", u16::from(other)),
+        }
+    }
+
     pub fn parse_rclass(s: &str) -> anyhow::Result<RecordClass> {
         let upper = s.to_ascii_uppercase();
         match upper.as_str() {
@@ -880,6 +933,6 @@ mod inner {
 
 #[cfg(feature = "postgres")]
 pub use inner::{
-    DatabaseBackend, DatabaseSyncHealth, DatabaseSyncSnapshot, ZoneLoadStatus, parse_rclass,
-    parse_rdata_str, parse_rtype,
+    DatabaseBackend, DatabaseSyncHealth, DatabaseSyncSnapshot, ZoneLoadStatus,
+    canonical_rtype_name, parse_rclass, parse_rdata_str, parse_rtype,
 };

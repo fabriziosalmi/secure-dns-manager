@@ -5,14 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSocket } from 'node:dgram';
+import { createServer } from 'node:net';
 
 const apiUrl = process.env.RDNS_PARITY_API_URL;
 const envFile = process.env.RDNS_PARITY_ENV_FILE;
 const composeFile = process.env.RDNS_PARITY_COMPOSE_FILE;
 const project = process.env.RDNS_PARITY_PROJECT;
-const apiPort = Number(process.env.RDNS_PARITY_RESTORE_API_PORT);
-const dnsPort = Number(process.env.RDNS_PARITY_RESTORE_DNS_PORT);
-assert.ok(apiUrl && envFile && composeFile && project && apiPort && dnsPort, 'run tests/parity/run.sh to provide an isolated stack');
+let activeApiPort = Number(process.env.RDNS_PARITY_RESTORE_API_PORT);
+let activeDnsPort = Number(process.env.RDNS_PARITY_RESTORE_DNS_PORT);
+assert.ok(apiUrl && envFile && composeFile && project && activeApiPort && activeDnsPort, 'run tests/parity/run.sh to provide an isolated stack');
 
 const envSecrets = Object.fromEntries((await import('node:fs')).readFileSync(envFile, 'utf8')
   .trim().split('\n').map(line => line.split(/=(.*)/s).slice(0, 2)));
@@ -47,6 +48,78 @@ function compose(args, options) {
 
 function docker(args, options) {
   return command('docker', args, options);
+}
+
+function pickFreeTcpPort(avoid = new Set()) {
+  return new Promise((resolve, reject) => {
+    let attempts = 0;
+    const tryBind = () => {
+      attempts += 1;
+      const server = createServer();
+      server.unref();
+      server.once('error', error => {
+        server.close(() => {
+          if (attempts < 32) tryBind();
+          else reject(error);
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => {
+          if (!port || avoid.has(port)) {
+            if (attempts < 32) tryBind();
+            else reject(new Error('could not allocate a free loopback TCP port'));
+          } else {
+            resolve(port);
+          }
+        });
+      });
+    };
+    tryBind();
+  });
+}
+
+function pickFreeUdpTcpPort(avoid = new Set()) {
+  return new Promise((resolve, reject) => {
+    let attempts = 0;
+    const tryBind = () => {
+      attempts += 1;
+      const server = createServer();
+      server.unref();
+      server.once('error', error => {
+        server.close(() => {
+          if (attempts < 64) tryBind();
+          else reject(error);
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        if (!port || avoid.has(port)) {
+          server.close(() => {
+            if (attempts < 64) tryBind();
+            else reject(new Error('could not allocate a free loopback UDP+TCP port'));
+          });
+          return;
+        }
+        const udp = createSocket('udp4');
+        udp.once('error', () => {
+          try { udp.close(); } catch { /* ignore */ }
+          server.close(() => {
+            if (attempts < 64) tryBind();
+            else reject(new Error('could not allocate a free loopback UDP+TCP port'));
+          });
+        });
+        udp.bind(port, '127.0.0.1', () => {
+          udp.close(() => {
+            server.close(() => resolve(port));
+          });
+        });
+      });
+    };
+    tryBind();
+  });
 }
 
 async function request(base, method, path, body, { etag, expected = 200 } = {}) {
@@ -133,7 +206,7 @@ function dnsQuery(name, qtype = 1) {
         finish(error);
       }
     });
-    socket.send(packet, dnsPort, '127.0.0.1', error => { if (error) finish(error); });
+    socket.send(packet, activeDnsPort, '127.0.0.1', error => { if (error) finish(error); });
   });
 }
 
@@ -243,13 +316,35 @@ try {
   const restoredDbUrl = `postgres://rdns:${encodeURIComponent(dbPassword)}@${restoreDbName}:5432/rdns_restore`;
   const appImage = compose(['images', '-q', 'rdns']);
   assert.match(appImage, /^(?:sha256:)?[0-9a-f]{64}$/i, 'could not resolve the tested rDNS image');
-  docker(['run', '-d', '--name', restoreAppName, '--network', network, '--cap-add', 'NET_BIND_SERVICE',
-    '-v', `${configPath}:/etc/rdns/rdns.toml:ro`,
-    '-p', `127.0.0.1:${apiPort}:8080`, '-p', `127.0.0.1:${dnsPort}:53/udp`, '-p', `127.0.0.1:${dnsPort}:53/tcp`,
-    '-e', 'RDNS_DATABASE_URL', '-e', 'RDNS_API_TOKEN', appImage], {
-    env: { ...process.env, RDNS_DATABASE_URL: restoredDbUrl, RDNS_API_TOKEN: token },
-  });
-  const restoredBase = `http://127.0.0.1:${apiPort}`;
+  // Allocate fresh loopback ports right before starting the restored container
+  // (earlier steps in run.sh take several minutes, during which ephemeral ports
+  // chosen at startup can be reused by other host sockets) and retry on bind races.
+  let startedRestoredApp = false;
+  let lastStartError = '';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    activeApiPort = await pickFreeTcpPort();
+    activeDnsPort = await pickFreeUdpTcpPort(new Set([activeApiPort]));
+    const startResult = spawnSync('docker', ['run', '-d', '--name', restoreAppName, '--network', network, '--cap-add', 'NET_BIND_SERVICE',
+      '-v', `${configPath}:/etc/rdns/rdns.toml:ro`,
+      '-p', `127.0.0.1:${activeApiPort}:8080`, '-p', `127.0.0.1:${activeDnsPort}:53/udp`, '-p', `127.0.0.1:${activeDnsPort}:53/tcp`,
+      '-e', 'RDNS_DATABASE_URL', '-e', 'RDNS_API_TOKEN', appImage], {
+      encoding: 'utf8',
+      timeout: 30000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: { ...process.env, RDNS_DATABASE_URL: restoredDbUrl, RDNS_API_TOKEN: token },
+    });
+    if (startResult.status === 0) {
+      startedRestoredApp = true;
+      break;
+    }
+    lastStartError = `${startResult.stderr || startResult.stdout || ''}`.trim();
+    spawnSync('docker', ['rm', '-f', restoreAppName], { encoding: 'utf8', timeout: 10000 });
+    if (!/address already in use|port is already allocated/i.test(lastStartError)) {
+      break;
+    }
+  }
+  assert.ok(startedRestoredApp, `docker run ${restoreAppName} failed: ${lastStartError}`);
+  const restoredBase = `http://127.0.0.1:${activeApiPort}`;
   let healthy = false;
   for (let attempt = 0; attempt < 50; attempt += 1) {
     try {

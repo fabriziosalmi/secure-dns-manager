@@ -50,6 +50,7 @@ struct FastCacheInner {
     rejected_admissions: AtomicU64,
     evictions: AtomicU64,
     flushes: AtomicU64,
+    invalidation_epoch: AtomicU64,
 }
 
 impl FastCacheStore {
@@ -99,6 +100,7 @@ impl FastCacheStore {
                 rejected_admissions: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
                 flushes: AtomicU64::new(0),
+                invalidation_epoch: AtomicU64::new(0),
             }),
         }
     }
@@ -110,9 +112,17 @@ impl FastCacheStore {
     }
 
     /// Monotonic counter incremented on every full cache flush.
+    #[cfg(test)]
     #[inline]
     pub fn flush_epoch(&self) -> u64 {
         self.inner.flushes.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic counter incremented on every explicit cache flush or
+    /// operator per-name flush so auxiliary resolver caches stay synchronized.
+    #[inline]
+    pub fn invalidation_epoch(&self) -> u64 {
+        self.inner.invalidation_epoch.load(Ordering::Acquire)
     }
 
     /// Whether this cache can retain any entry under its configured limits.
@@ -480,17 +490,42 @@ impl FastCacheStore {
             .fetch_sub(bytes, Ordering::Relaxed);
         self.inner.flushes.fetch_add(1, Ordering::Relaxed);
         self.inner
+            .invalidation_epoch
+            .fetch_add(1, Ordering::Release);
+        self.inner
             .evictions
             .fetch_add(total as u64, Ordering::Relaxed);
     }
 
     pub fn flush_name(&self, name: &crate::protocol::name::DnsName) {
+        self.flush_name_filter(name, None);
+        self.inner
+            .invalidation_epoch
+            .fetch_add(1, Ordering::Release);
+    }
+
+    /// Flush cached entries for `name` strictly within `rclass` so non-IN
+    /// negative responses never evict class-IN records.
+    pub fn flush_name_class(
+        &self,
+        name: &crate::protocol::name::DnsName,
+        rclass: crate::protocol::record::RecordClass,
+    ) {
+        self.flush_name_filter(name, Some(rclass));
+    }
+
+    fn flush_name_filter(
+        &self,
+        name: &crate::protocol::name::DnsName,
+        rclass: Option<crate::protocol::record::RecordClass>,
+    ) {
         let mut bytes = 0usize;
         for shard in &self.inner.shards {
             let mut s = shard.write();
             let before = s.len();
             s.retain(|k, entry| {
-                if &k.name == name {
+                let class_matches = rclass.is_none_or(|wanted| k.rclass == wanted);
+                if &k.name == name && class_matches {
                     bytes = bytes.saturating_add(entry.accounted_bytes);
                     false
                 } else {
