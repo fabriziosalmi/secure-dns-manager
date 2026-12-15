@@ -1,8 +1,8 @@
 # Comparison
 
-Side-by-side comparison of rDNS against established DNS servers, stating clearly where rDNS is complete and where it is partial or intentionally scoped out.
+Side-by-side comparison of Secure DNS Manager (built on the `rDNS` Rust engine) against established DNS servers, stating clearly where it is complete and where it is partial or intentionally scoped out.
 
-| Feature | rDNS | Unbound | BIND | PowerDNS | CoreDNS | Pi-hole |
+| Feature | Secure DNS Manager (rDNS) | Unbound | BIND | PowerDNS | CoreDNS | Pi-hole |
 |---|---|---|---|---|---|---|
 | Language | Rust | C | C | C++ | Go | PHP / dnsmasq |
 | Memory-safe implementation language | yes | no | no | no | yes | partial |
