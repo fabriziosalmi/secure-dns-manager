@@ -259,7 +259,15 @@ pub(super) async fn create_record(
     )
     .await?;
     if input.active {
-        enforce_cname_exclusivity(&mut tx, zone_id, &input.name, &input.rtype, None).await?;
+        enforce_cname_exclusivity(
+            &mut tx,
+            zone_id,
+            &zone_name,
+            &input.name,
+            &input.rtype,
+            None,
+        )
+        .await?;
         enforce_dname_rules(&mut tx, zone_id, &zone_name, &input, None).await?;
         enforce_rrset_ttl(
             &mut tx,
@@ -405,6 +413,7 @@ pub(super) async fn update_record(
         enforce_cname_exclusivity(
             &mut tx,
             current.zone_id,
+            &zone_name,
             &merged.name,
             &merged.rtype,
             Some(record_id),
@@ -917,10 +926,21 @@ async fn fetch_record(
 async fn enforce_cname_exclusivity(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     zone_id: i64,
+    zone_name: &str,
     name: &str,
     rtype: &str,
     exclude_id: Option<i64>,
 ) -> Result<(), ApiError> {
+    // RFC 1034 §3.6.2 / RFC 2181 §10.1: the zone apex always holds the
+    // synthesized SOA record, so an active CNAME at the apex is forbidden even
+    // while the zone is an inactive draft without apex NS records yet.
+    if rtype == "CNAME" && name == zone_name {
+        return Err(ApiError::conflict_field(
+            ErrorCode::CnameConflict,
+            "name",
+            "CNAME records cannot be placed at the zone apex",
+        ));
+    }
     let Some(exclude_id) = exclude_id else {
         return enforce_cname_conflict(tx, zone_id, name, rtype, None).await;
     };

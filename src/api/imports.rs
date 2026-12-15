@@ -500,9 +500,10 @@ fn validate_complete_zone(zone: &ImportZone, records: &[ImportRecord]) -> Result
     }
     for (owner, types) in &active_types {
         if types.contains("CNAME")
-            && types
-                .iter()
-                .any(|rtype| !matches!(rtype.as_str(), "CNAME" | "RRSIG" | "NSEC"))
+            && (owner == &zone.name
+                || types
+                    .iter()
+                    .any(|rtype| !matches!(rtype.as_str(), "CNAME" | "RRSIG" | "NSEC")))
         {
             return Err(ApiError::bad_request_field(
                 ErrorCode::CnameConflict,

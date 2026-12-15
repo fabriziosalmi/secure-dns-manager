@@ -73,6 +73,7 @@ fi
 NETWORK="rdns-dnssec-conformance-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-conformance.XXXXXX")"
 WORK_DIR="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WORK_DIR")"
+chmod 0755 "$WORK_DIR"
 NAMES=(rdns-dnssec-nsec-$$ rdns-dnssec-nsec3-$$ bind-dnssec-nsec-$$ bind-dnssec-nsec3-$$ unbound-dnssec-$$ bind-dnssec-child-$$ rdns-dnssec-knot-parent-$$ knot-dnssec-$$)
 
 cleanup() {
@@ -213,6 +214,7 @@ docker run --platform linux/amd64 --rm \
     else
       dnssec-signzone -3 DEADBEEF -S -K /work/zones_nsec3/keys -o test. -f /work/zones_nsec3/test.zone /work/db.test
     fi
+    chmod -R a+rwX /work
   '
 
 python3 - "$WORK_DIR" "${SIGNING_ALGORITHMS[*]}" <<'PY'
@@ -346,29 +348,40 @@ options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 
 zone "child.test" { type master; file "/work/child/db.child"; };
 CONFIG
 
+chmod -R a+rX "$WORK_DIR"
 if (( OWN_IMAGE == 1 )); then
   docker build -t "$IMAGE" "$ROOT_DIR"
 fi
 docker network create --internal --subnet 198.18.0.0/24 "$NETWORK" >/dev/null
-docker run -d --rm --name "${NAMES[0]}" --network "$NETWORK" \
+docker run -d --name "${NAMES[0]}" --network "$NETWORK" \
   -v "$WORK_DIR/zones/nsec:/etc/rdns/zones:ro" -v "$WORK_DIR/rdns.toml:/run/rdns.toml:ro" \
   "$IMAGE" --config /run/rdns.toml >/dev/null
-docker run -d --rm --name "${NAMES[1]}" --network "$NETWORK" \
+docker run -d --name "${NAMES[1]}" --network "$NETWORK" \
   -v "$WORK_DIR/zones_nsec3:/etc/rdns/zones:ro" -v "$WORK_DIR/rdns.toml:/run/rdns.toml:ro" \
   "$IMAGE" --config /run/rdns.toml >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[2]}" --network "$NETWORK" \
+docker run --platform linux/amd64 -d --name "${NAMES[2]}" --network "$NETWORK" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-nsec.conf -g >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[3]}" --network "$NETWORK" \
+docker run --platform linux/amd64 -d --name "${NAMES[3]}" --network "$NETWORK" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-nsec3.conf -g >/dev/null
-docker run --platform linux/amd64 -d --rm --name "${NAMES[5]}" --network "$NETWORK" --ip 198.18.0.54 \
+docker run --platform linux/amd64 -d --name "${NAMES[5]}" --network "$NETWORK" --ip 198.18.0.54 \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -c /work/named-child.conf -g >/dev/null
 
-for attempt in {1..30}; do
-  if docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
-    @"${NAMES[0]}" -p 1053 www.test A +time=1 +tries=1 +short >/dev/null 2>&1; then
-    break
+for target_port in "${NAMES[0]}:1053" "${NAMES[1]}:1053" "${NAMES[2]}:53" "${NAMES[3]}:53"; do
+  target="${target_port%%:*}"
+  port="${target_port##*:}"
+  ready=0
+  for attempt in {1..30}; do
+    if docker run --platform linux/amd64 --rm --network "$NETWORK" --entrypoint /usr/bin/dig "$BIND_IMAGE" \
+      @"$target" -p "$port" www.test A +time=1 +tries=1 +short >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if (( ready == 0 )); then
+    echo "authoritative container $target:$port did not become ready" >&2
+    exit 1
   fi
-  sleep 1
 done
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"

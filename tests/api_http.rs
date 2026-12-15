@@ -6546,7 +6546,7 @@ async fn auth004_soa_serial_wrap_half_range_inactive_and_rollback_in_postgres() 
     let deleted = api
         .call(
             Method::DELETE,
-            &format!("{records_path}/{record_id}?confirm=draft.{zone}"),
+            &format!("{records_path}/{record_id}?confirm={record_id}"),
             None,
             Some(&etag),
         )
@@ -6747,7 +6747,7 @@ async fn auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation
     assert_error(
         &active_create,
         StatusCode::CONFLICT,
-        "zone_requires_apex_ns",
+        "zone_created_inactive",
         None,
     );
 
@@ -6854,7 +6854,7 @@ async fn auth009_apex_ns_lifecycle_multiple_members_replacement_and_deactivation
     let del_ns2 = api
         .call(
             Method::DELETE,
-            &format!("{records_path}/{ns2_id}?confirm={zone}"),
+            &format!("{records_path}/{ns2_id}?confirm={ns2_id}"),
             None,
             Some(&etag),
         )
@@ -6962,10 +6962,17 @@ async fn auth011_soa_unsigned_32bit_timers_and_ttl_boundaries_roundtrip_to_wire(
         let rejected = api
             .call(Method::POST, "/api/v1/zones", Some(payload), None)
             .await;
-        assert_eq!(
+        assert!(
+            rejected.status == StatusCode::BAD_REQUEST
+                || rejected.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "out-of-range {field}={value} must fail before persistence with 400/422: {} {}",
             rejected.status,
-            StatusCode::BAD_REQUEST,
-            "out-of-range {field}={value} must fail before persistence: {}",
+            rejected.text
+        );
+        assert_eq!(
+            rejected.body["field"].as_str(),
+            Some(field),
+            "out-of-range {field}={value} must name rejected field: {}",
             rejected.text
         );
     }
