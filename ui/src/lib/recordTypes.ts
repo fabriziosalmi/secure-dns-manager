@@ -523,44 +523,62 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function quoteDnsCharacterString(value: string): string {
+  return `"${value.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+function quoteIsdnCharacterString(value: string): string {
+  return `"${Array.from(value).map(character => {
+    const code = character.charCodeAt(0);
+    if (code < 0x20 || code > 0x7e) return `\\${String(code).padStart(3, '0')}`;
+    return character === '"' || character === '\\' ? `\\${character}` : character;
+  }).join('')}"`;
+}
+
+function normalizeTokenList(value: string | undefined): string {
+  return (value ?? '').trim().replace(/\s+/g, ' ');
+}
+
+function joinValues(values: Record<string, string>, keys: string[]): string {
+  return keys.map(key => values[key] ?? '').join(' ').trim();
+}
+
+type RecordEncoder = (values: Record<string, string>) => string;
+
+const encodeMailboxTarget: RecordEncoder = values => values.target ?? '';
+
+const RECORD_ENCODERS: Partial<Record<RecordType, RecordEncoder>> = {
+  WKS: values => `${values.address ?? ''} ${values.protocol ?? ''} ${normalizeTokenList(values.services)}`.trim(),
+  MD: encodeMailboxTarget,
+  MF: encodeMailboxTarget,
+  MB: encodeMailboxTarget,
+  MG: encodeMailboxTarget,
+  MR: encodeMailboxTarget,
+  MINFO: values => joinValues(values, ['mailboxName', 'errorMailboxName']),
+  ISDN: values => `${quoteIsdnCharacterString(values.address ?? '')}${values.subaddress ? ` ${quoteIsdnCharacterString(values.subaddress)}` : ''}`,
+  CSYNC: values => `${values.serial ?? ''} ${values.flags ?? ''} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NSEC3PARAM: values => joinValues(values, ['algorithm', 'flags', 'iterations', 'salt']),
+  NSEC3: values => `${joinValues(values, ['algorithm', 'flags', 'iterations', 'salt', 'nextHash'])} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NSEC: values => `${values.nextName ?? ''} ${normalizeTokenList(values.typesPresent)}`.trim(),
+  NAPTR: values => `${values.order ?? ''} ${values.preference ?? ''} ${quoteDnsCharacterString(values.flags ?? '')} ${quoteDnsCharacterString(values.service ?? '')} ${quoteDnsCharacterString(values.regexp ?? '')} ${values.replacement ?? ''}`.trim(),
+  CERT: values => `${values.certificateType ?? ''} ${values.keyTag ?? ''} ${values.algorithm ?? ''} ${(values.certificate ?? '').replace(/\s+/g, '')}`.trim(),
+  CDS: values => joinValues(values, ['keyTag', 'algorithm', 'digestType', 'digest']),
+  CDNSKEY: values => joinValues(values, ['flags', 'protocol', 'algorithm', 'publicKey']),
+  OPENPGPKEY: values => (values.publicKey ?? '').replace(/\s+/g, ''),
+  ZONEMD: values => `${values.serial ?? ''} ${values.scheme ?? ''} ${values.hashAlgorithm ?? ''} ${(values.digest ?? '').replace(/\s+/g, '')}`.trim(),
+  URI: values => `${values.priority ?? ''} ${values.weight ?? ''} "${values.uriTarget ?? ''}"`.trim(),
+  LOC: values => joinValues(values, [
+    'latitudeDegrees', 'latitudeMinutes', 'latitudeSeconds', 'latitudeDirection',
+    'longitudeDegrees', 'longitudeMinutes', 'longitudeSeconds', 'longitudeDirection',
+    'altitude', 'size', 'horizontalPrecision', 'verticalPrecision',
+  ]),
+  CAA: values => `${values.flags ?? ''} ${values.tag ?? ''} ${quoteDnsCharacterString(values.value ?? '')}`.trim(),
+  HINFO: values => `${quoteDnsCharacterString(values.cpu ?? '')} ${quoteDnsCharacterString(values.os ?? '')}`,
+};
+
 export function encodeRecordFields(type: RecordType, values: Record<string, string>): string {
-  if (type === 'WKS') return `${values.address ?? ''} ${values.protocol ?? ''} ${(values.services ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (['MD', 'MF', 'MB', 'MG', 'MR'].includes(type)) return values.target ?? '';
-  if (type === 'MINFO') return `${values.mailboxName ?? ''} ${values.errorMailboxName ?? ''}`.trim();
-  if (type === 'ISDN') {
-    const quote = (value: string) => `"${Array.from(value).map(character => {
-      const code = character.charCodeAt(0);
-      if (code < 0x20 || code > 0x7e) return `\\${String(code).padStart(3, '0')}`;
-      return character === '"' || character === '\\' ? `\\${character}` : character;
-    }).join('')}"`;
-    return `${quote(values.address ?? '')}${values.subaddress ? ` ${quote(values.subaddress)}` : ''}`;
-  }
-  if (type === 'CSYNC') return `${values.serial ?? ''} ${values.flags ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NSEC3PARAM') return `${values.algorithm ?? ''} ${values.flags ?? ''} ${values.iterations ?? ''} ${values.salt ?? ''}`.trim();
-  if (type === 'NSEC3') return `${values.algorithm ?? ''} ${values.flags ?? ''} ${values.iterations ?? ''} ${values.salt ?? ''} ${values.nextHash ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NSEC') return `${values.nextName ?? ''} ${(values.typesPresent ?? '').trim().replace(/\s+/g, ' ')}`.trim();
-  if (type === 'NAPTR') {
-    const quote = (value: string) => `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${values.order ?? ''} ${values.preference ?? ''} ${quote(values.flags ?? '')} ${quote(values.service ?? '')} ${quote(values.regexp ?? '')} ${values.replacement ?? ''}`.trim();
-  }
-  if (type === 'CERT') {
-    return `${values.certificateType ?? ''} ${values.keyTag ?? ''} ${values.algorithm ?? ''} ${(values.certificate ?? '').replace(/\s+/g, '')}`.trim();
-  }
-  if (type === 'CDS') return `${values.keyTag ?? ''} ${values.algorithm ?? ''} ${values.digestType ?? ''} ${values.digest ?? ''}`.trim();
-  if (type === 'CDNSKEY') return `${values.flags ?? ''} ${values.protocol ?? ''} ${values.algorithm ?? ''} ${values.publicKey ?? ''}`.trim();
-  if (type === 'OPENPGPKEY') return (values.publicKey ?? '').replace(/\s+/g, '');
-  if (type === 'ZONEMD') return `${values.serial ?? ''} ${values.scheme ?? ''} ${values.hashAlgorithm ?? ''} ${(values.digest ?? '').replace(/\s+/g, '')}`.trim();
-  if (type === 'URI') return `${values.priority ?? ''} ${values.weight ?? ''} "${values.uriTarget ?? ''}"`.trim();
-  if (type === 'LOC') return `${values.latitudeDegrees ?? ''} ${values.latitudeMinutes ?? ''} ${values.latitudeSeconds ?? ''} ${values.latitudeDirection ?? ''} ${values.longitudeDegrees ?? ''} ${values.longitudeMinutes ?? ''} ${values.longitudeSeconds ?? ''} ${values.longitudeDirection ?? ''} ${values.altitude ?? ''} ${values.size ?? ''} ${values.horizontalPrecision ?? ''} ${values.verticalPrecision ?? ''}`.trim();
-  if (type === 'CAA') {
-    const value = values.value ?? '';
-    const quoted = `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${values.flags ?? ''} ${values.tag ?? ''} ${quoted}`.trim();
-  }
-  if (type === 'HINFO') {
-    const quote = (value: string) => `"${value.replace(/(["\\])/g, '\\$1')}"`;
-    return `${quote(values.cpu ?? '')} ${quote(values.os ?? '')}`;
-  }
+  const encoder = RECORD_ENCODERS[type];
+  if (encoder) return encoder(values);
   return RECORD_INPUTS[type].fields.map(item => values[item.key] ?? '').join(' ').trim();
 }
 
