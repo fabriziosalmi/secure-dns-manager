@@ -6,6 +6,24 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-15
+
+### Added
+- **Live OpenAPI 3.1 contract endpoint (`API-001`, `MGMT-021`, `#42`)**: embedded `spec/openapi/api-v1.openapi.json` verbatim in `src/api/capabilities.rs` and served it behind Bearer authentication at `GET /api/v1/openapi.json`, verified by unit and live PostgreSQL HTTP tests.
+- **Explicit feature-level capability states (`MGMT-026`, `#42`)**: extended `GET /api/v1/capabilities` and its OpenAPI schema with `features` reporting `enabled | disabled | partial | unsupported` for `dnssec`, `rpz`, `dns64`, `import_export`, `cache_flush`, `diagnostics`, `audit_hash_chain`, `async_jobs`, and `runtime_settings_api`.
+- **MCP tool annotations and structured results (`MCP-001`, `MCP-002`, `#42`)**: added standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 20 tools in `mcp/rdns_mcp.py` and emitted `structuredContent` alongside `content` in `tools/call` responses.
+- **Cross-surface contract anti-drift gate (`ARCH-006`, `#42`)**: added `tests/openapi/check_surface_parity.py` enforcing 1:1 parity across OpenAPI 3.1 (21 operations), REST, `rdns-admin` CLI, MCP (20 tools, strict `additionalProperties=false`, stdlib-only AST check, zero DB credentials), and React UI endpoints.
+- **Explicit RPZ precedence and per-zone action overrides (`POL-002`, `#41`)**: added `[rpz].precedence` (`exact_first` default | `first_zone`) and per-zone `action_override` (`nxdomain` | `nodata` | `passthru` | `drop`), persisted across `reload_all`.
+- **10-domain architecture boundary gate & release evidence index (`ARCH-005`, `ARCH-007`, `ARCH-008`, `VER-005`, `#41`)**: expanded `scripts/check_architecture_boundaries.py` across `protocol`, `dnssec`, `cache`, `rpz`, `resolver`, `listener`, `auth_core`, `cli`, `mcp`, and `ui` with break-tests in CI, added burst/reordered catalog revision and `O(N log N)` / 1,000-RRset-cap tests, and added `scripts/requirements_gate.py evidence-index`.
+- **Shipped PostgreSQL backup & restore scripts (`IO-005`, `#43`)**: added hardened `deploy/scripts/backup-postgres.sh` and `deploy/scripts/restore-postgres.sh` (MVCC snapshot boundary, `umask 077`, CLI URL credential refusal, fail-closed SHA-256 verification before `pg_restore`), documented in `docs/backup-restore.md` and tested in `tests/deploy/test_wave2_distribution.py`.
+- **UI/IO verification completeness (`UI-001/002/005/009/010`, `IO-001/002`, `#43`)**: added live post-logout HTTP `401` check in `ui/tests/management-parity.mjs`, localized read-only/restart/no-secrets server capabilities boundary note on `Settings` with zero-HTTP-write `localStorage` test, and `IO-001`/`IO-002` negative and byte-identical preview determinism tests.
+- **Requirement verification milestone**: ledger advanced from `72/141` (`v1.19.0`) to **`106/141 verified` (`75.2%`)**, `118/141` with evidence (L4 Management `42/54`, Architecture `4/8`, L1 `10/18`, L2 `6/11`, L3 `11/13`, Security `13/14`, Operations `6/6`, Performance `6/6`, Release `8/11`).
+
+### Fixed
+- **Strict typed RDATA parsing (`RR-013`, `#41`)**: rejected trailing tokens on `MX`, `NS`, `CNAME`, and `PTR` in `src/auth/database.rs` and rejected RFC 9460 section 2.4.2 `SvcParams` in `SVCB`/`HTTPS` AliasMode (`priority == 0`) in `src/auth/zone_parser.rs`.
+- **Cross-cloud benchmark normalization (`PERF-005`, `#41`)**: normalized `--compare-manifests` p99 latency checks in `bench/reproducible/run.py` against the interleaved immutable Unbound control when runner cloud/kernel flavors shift (e.g. AWS to Azure), while failing closed on any relative rDNS regression.
+- **Playwright parity cleanup (`#43`)**: handled `response.text()` rejection on browser teardown in `ui/tests/management-parity.mjs`.
+
 ## [1.19.0] - 2026-12-15
 
 ### Added
