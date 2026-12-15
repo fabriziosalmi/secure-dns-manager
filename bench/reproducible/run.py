@@ -789,7 +789,7 @@ def wait_for_dns_service(
     raise RuntimeError(f"DNS service {service} did not become ready: {last_output}\ncontainer logs:\n{logs.stdout}")
 
 
-def main() -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, help="new result directory; default is bench/results/runs/<UTC>-<commit>")
     parser.add_argument(
@@ -825,17 +825,10 @@ def main() -> int:
         "--prediction", help="prediction recorded in the manifest; required for saturation measurements",
     )
     parser.add_argument("--miss-count", type=int, default=120000, help="unique QNAMEs per resolver/repetition (default: 120000)")
-    args = parser.parse_args()
-    if args.compare_manifests:
-        base_manifest = json.loads(args.compare_manifests[0].read_text(encoding="utf-8"))
-        cand_manifest = json.loads(args.compare_manifests[1].read_text(encoding="utf-8"))
-        cmp_errors = compare_manifests(base_manifest, cand_manifest)
-        if cmp_errors:
-            for err in cmp_errors:
-                print(f"FAIL benchmark regression: {err}", file=sys.stderr)
-            return 1
-        print("PASS PERF-005 candidate manifest within variance-aware baseline thresholds")
-        return 0
+    return parser
+
+
+def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[int]:
     host_error = check_benchmark_host(platform.system(), args.reject_developer_host)
     if host_error:
         parser.error(host_error)
@@ -860,14 +853,512 @@ def main() -> int:
                 f"--miss-count must be at least {required_misses} so each forwarded-miss saturation sample "
                 "gets a unique QNAME corpus with 10% headroom"
             )
+    return inflight_schedule
+
+
+def _run_compare_manifests(paths: list[Path]) -> int:
+    base_manifest = json.loads(paths[0].read_text(encoding="utf-8"))
+    cand_manifest = json.loads(paths[1].read_text(encoding="utf-8"))
+    cmp_errors = compare_manifests(base_manifest, cand_manifest)
+    if cmp_errors:
+        for err in cmp_errors:
+            print(f"FAIL benchmark regression: {err}", file=sys.stderr)
+        return 1
+    print("PASS PERF-005 candidate manifest within variance-aware baseline thresholds")
+    return 0
+
+
+def _order_profile_specs(profile_specs: list[tuple[str, str, str]], repetition: int) -> list[tuple[str, str, str]]:
+    # Alternate the paired resolver order to reduce fixed order bias.
+    order = ["resolver", "unbound"] if repetition % 2 == 0 else ["unbound", "resolver"]
+    first = [spec for spec in profile_specs if spec[1] not in ("resolver", "unbound") or spec[1] == order[0]]
+    second = [spec for spec in profile_specs if spec[1] in ("resolver", "unbound") and spec[1] == order[1]]
+    return first + second
+
+
+def _run_initial_warmups(
+    compose: list[str],
+    env: dict[str, str],
+    run_dir: Path,
+    profile_set: str,
+    initial_inflight_limit: int,
+    records: list[dict[str, object]],
+    failures: list[str],
+) -> None:
+    for target in recursive_targets(profile_set):
+        warm_file = "/bench/run/queries/validation.txt"
+        warm = run([
+            *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53", "-d", warm_file,
+            "-n", "1", "-c", "1", "-m", "udp",
+        ], check=False, env=env)
+        warm_path = run_dir / "raw" / f"initial-warmup-{target}.txt"
+        warm_path.write_text(warm.stdout, encoding="utf-8")
+        warm_metrics, warm_errors = inspect_dnsperf(warm.stdout, warm.returncode, require_histogram=False)
+        if warm_errors:
+            failures.extend(f"initial warmup/{target}: {failure}" for failure in warm_errors)
+        warm_resource: dict[str, object] = {}
+        if target == "resolver":
+            cache_stats, cache_error = resolver_stats(compose, env)
+            memory_stats, memory_error = recursive_memory_snapshot(compose, env)
+            warm_resource = {**cache_stats, **memory_stats}
+            if cache_stats.get("udp_inflight_limit") != initial_inflight_limit:
+                failures.append(
+                    "initial warmup/resolver: configured UDP in-flight limit does not match control stats"
+                )
+            for error in (cache_error, memory_error):
+                if error:
+                    failures.append(f"initial warmup/{target}: {error}")
+        records.append({
+            "stage": "warmup",
+            "profile": "initial-cache-warmup",
+            "target": target,
+            "transport": "udp",
+            "raw_output": str(warm_path.relative_to(run_dir)),
+            **warm_metrics,
+            **warm_resource,
+            **({"validation_errors": warm_errors} if warm_errors else {}),
+        })
+
+
+def _collect_target_post_sample_stats(
+    compose: list[str],
+    env: dict[str, str],
+    target: str,
+    resolver_stats_before: dict[str, int],
+    include_interleaved_limit: bool,
+    include_authority_memory: bool,
+) -> tuple[dict[str, object], list[str]]:
+    extra: dict[str, object] = {}
+    errors: list[str] = []
+    if target == "resolver":
+        if include_interleaved_limit:
+            extra["udp_max_inflight"] = resolver_stats_before.get("udp_inflight_limit")
+        cache_stats, cache_stats_error = resolver_stats(compose, env)
+        query_counter_delta, query_counter_error = resolver_udp_counter_delta(resolver_stats_before, cache_stats)
+        memory_stats, memory_error = recursive_memory_snapshot(compose, env)
+        extra.update(cache_stats)
+        extra.update(query_counter_delta)
+        extra.update(memory_stats)
+        for err in (cache_stats_error, query_counter_error, memory_error):
+            if err:
+                errors.append(err)
+    elif target == "authority" and include_authority_memory:
+        memory_stats, memory_error = recursive_memory_snapshot(compose, env, service="authority")
+        extra.update(memory_stats)
+        if memory_error:
+            errors.append(memory_error)
+    return extra, errors
+
+
+def _run_dnsperf_sample(
+    compose: list[str],
+    env: dict[str, str],
+    containers: dict[str, str],
+    stats_file: Path,
+    target: str,
+    transport: str,
+    relative_query: str,
+    raw_path: Path,
+    context: dict[str, str],
+    args: argparse.Namespace,
+    qps_cap: int,
+    expected_inflight_limit: int,
+    inflight_mismatch_msg: str,
+    allow_loss: bool,
+) -> tuple[dict[str, object], list[str], dict[str, object], dict[str, object], dict[str, int]]:
+    resolver_stats_before: dict[str, int] = {}
+    resolver_stats_before_error = None
+    if target == "resolver":
+        resolver_stats_before, resolver_stats_before_error = resolver_stats(compose, env)
+        if resolver_stats_before.get("udp_inflight_limit") != expected_inflight_limit:
+            resolver_stats_before_error = inflight_mismatch_msg
+    udp_before, udp_before_errors = sample_udp_counters(containers, target)
+    udp_sockets_before, udp_sockets_before_errors = sample_udp_socket_counters(containers, target)
+    with StatsSampler(containers[target], stats_file, context):
+        result = run([
+            *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53",
+            "-d", relative_query, "-m", transport, "-l", str(args.duration),
+            "-c", str(args.clients), "-T", str(args.threads), "-t", "5", "-q", "10000",
+            "-Q", str(qps_cap), "-S", "1", "-O", "latency-histogram",
+        ], check=False, env=env)
+    udp_after, udp_after_errors = sample_udp_counters(containers, target)
+    udp_sockets_after, udp_sockets_after_errors = sample_udp_socket_counters(containers, target)
+    raw_path.write_text(result.stdout, encoding="utf-8")
+    metrics, sample_failures = inspect_dnsperf(result.stdout, result.returncode, allow_loss=allow_loss)
+    udp_sample, udp_errors = complete_udp_counter_sample(udp_before, udp_after)
+    udp_sockets_sample, udp_sockets_errors = complete_udp_socket_counter_sample(udp_sockets_before, udp_sockets_after)
+    all_errors = [
+        *sample_failures, *udp_before_errors, *udp_after_errors, *udp_errors,
+        *udp_sockets_before_errors, *udp_sockets_after_errors, *udp_sockets_errors,
+    ]
+    if resolver_stats_before_error:
+        all_errors.append(f"resolver stats before sample: {resolver_stats_before_error}")
+    return metrics, all_errors, udp_sample, udp_sockets_sample, resolver_stats_before
+
+
+def _run_cache_hit_warmup(
+    compose: list[str],
+    env: dict[str, str],
+    target: str,
+    relative_query: str,
+    warm_path: Path | None,
+) -> list[str]:
+    warm = run([
+        *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53",
+        "-d", relative_query, "-n", "1", "-c", "1", "-m", "udp",
+    ], check=False, env=env)
+    if warm_path is not None:
+        warm_path.write_text(warm.stdout, encoding="utf-8")
+    _, warm_errors = inspect_dnsperf(warm.stdout, warm.returncode, require_histogram=False)
+    return warm_errors
+
+
+def _run_fixed_load_phase(
+    compose: list[str],
+    env: dict[str, str],
+    containers: dict[str, str],
+    run_dir: Path,
+    stats_file: Path,
+    validation_file: Path,
+    profile_specs: list[tuple[str, str, str]],
+    inflight_schedule: list[int],
+    args: argparse.Namespace,
+    records: list[dict[str, object]],
+    failures: list[str],
+) -> None:
+    for repetition in range(args.repetitions):
+        for profile, target, transport in _order_profile_specs(profile_specs, repetition):
+            if profile == "recursive-cache-miss-forwarded":
+                target_tag = "rdns" if target == "resolver" else "unbound"
+                prefix = f"miss-{target_tag}-{repetition}"
+                query_file = run_dir / "queries" / f"{prefix}.txt"
+                write_query_file(query_file, [f"{prefix}-{index:07d}" for index in range(args.miss_count)])
+                relative_query = f"/bench/run/queries/{query_file.name}"
+            else:
+                query_file = validation_file
+                relative_query = "/bench/run/queries/validation.txt"
+
+            warm_errors: list[str] = []
+            if profile == "recursive-cache-hit":
+                warm_path = run_dir / "raw" / f"warmup-{profile}-{target}-rep{repetition + 1}.txt"
+                warm_errors = _run_cache_hit_warmup(compose, env, target, relative_query, warm_path)
+                if warm_errors:
+                    failures.extend(f"warmup/{profile}/{target}/rep{repetition + 1}: {err}" for err in warm_errors)
+
+            raw_path = run_dir / "raw" / f"{profile}-{target}-{transport}-rep{repetition + 1}.txt"
+            context = {"profile": profile, "target": target, "repetition": str(repetition + 1)}
+            metrics, sample_errors, udp_sample, udp_sockets_sample, resolver_stats_before = _run_dnsperf_sample(
+                compose, env, containers, stats_file, target, transport, relative_query, raw_path, context,
+                args, args.qps_cap, inflight_schedule[0],
+                "reported UDP in-flight limit differs from the configured initial limit", allow_loss=False,
+            )
+            extra, post_errors = _collect_target_post_sample_stats(
+                compose, env, target, resolver_stats_before,
+                include_interleaved_limit=bool(args.interleaved_udp_inflight_limits),
+                include_authority_memory=True,
+            )
+            sample_failures = [*warm_errors, *sample_errors, *post_errors]
+            sample: dict[str, object] = {
+                **context,
+                "transport": transport,
+                "workload_sha256": sha256(query_file),
+                "raw_output": str(raw_path.relative_to(run_dir)),
+                "udp_counters": udp_sample,
+                "udp_socket_counters": udp_sockets_sample,
+                **metrics,
+                **extra,
+            }
+            if sample_failures:
+                sample["validation_errors"] = sample_failures
+                failures.extend(f"{profile}/{target}/rep{repetition + 1}: {err}" for err in sample_failures)
+            records.append(sample)
+            print(
+                f"{profile:34} {target:9} rep={repetition + 1} qps={metrics['qps']:.1f} "
+                f"latency_avg_ms={metrics['average_latency_seconds'] * 1000:.3f} "
+                f"lost={metrics['queries_lost']}",
+                flush=True,
+            )
+
+
+def _restart_resolver_for_inflight_limit(
+    compose: list[str],
+    env: dict[str, str],
+    run_dir: Path,
+    recursive_config: Path,
+    write_resolver_config,
+    active_inflight_limit: int,
+    repetition: int,
+) -> Path:
+    write_resolver_config(active_inflight_limit)
+    snapshot = run_dir / "config" / f"recursive-limit-{active_inflight_limit}-rep{repetition + 1}.toml"
+    snapshot.write_text(recursive_config.read_text(encoding="utf-8"), encoding="utf-8")
+    run([*compose, "restart", "resolver"], env=env)
+    wait_for_dns_service(compose, env, "resolver", recursive=True)
+    active_stats, active_error = resolver_stats(compose, env)
+    if active_error:
+        raise RuntimeError(f"failed to verify resolver limits for repetition {repetition + 1}: {active_error}")
+    if active_stats["udp_inflight_limit"] != active_inflight_limit:
+        raise RuntimeError(
+            f"resolver reports UDP in-flight limit {active_stats['udp_inflight_limit']}, "
+            f"expected {active_inflight_limit}"
+        )
+    return snapshot
+
+
+def _rotate_saturation_caps(caps: list[int], repetition: int) -> list[int]:
+    rotated = caps
+    if repetition % len(caps) != 0:
+        shift = repetition % len(caps)
+        rotated = caps[shift:] + caps[:shift]
+    return list(reversed(rotated)) if repetition % 2 else rotated
+
+
+def _run_saturation_phase(
+    compose: list[str],
+    env: dict[str, str],
+    containers: dict[str, str],
+    run_dir: Path,
+    stats_file: Path,
+    validation_file: Path,
+    recursive_config: Path,
+    write_resolver_config,
+    profile_specs: list[tuple[str, str, str]],
+    inflight_schedule: list[int],
+    args: argparse.Namespace,
+    records: list[dict[str, object]],
+    failures: list[str],
+) -> None:
+    for repetition in range(args.repetitions):
+        active_inflight_limit = inflight_schedule[repetition]
+        resolver_config_snapshot = (
+            _restart_resolver_for_inflight_limit(
+                compose, env, run_dir, recursive_config, write_resolver_config, active_inflight_limit, repetition,
+            )
+            if args.interleaved_udp_inflight_limits
+            else None
+        )
+        caps = _rotate_saturation_caps(args.saturation_qps_caps, repetition)
+        ordered_specs = _order_profile_specs(profile_specs, repetition)
+        for load_index, qps_cap in enumerate(caps):
+            for profile, target, transport in ordered_specs:
+                if profile == "recursive-cache-miss-forwarded":
+                    cohort = repetition // 2 + 1 if args.interleaved_udp_inflight_limits else repetition + 1
+                    suffix = f"pair{cohort}" if args.interleaved_udp_inflight_limits else f"r{cohort}"
+                    prefix = f"satmiss-q{qps_cap}-{suffix}"
+                    query_file = run_dir / "queries" / f"{prefix}.txt"
+                    write_query_file(query_file, [f"{prefix}-{index:07d}" for index in range(args.miss_count)])
+                    relative_query = f"/bench/run/queries/{query_file.name}"
+                else:
+                    query_file = validation_file
+                    relative_query = "/bench/run/queries/validation.txt"
+
+                warm_errors: list[str] = []
+                if profile == "recursive-cache-hit":
+                    warm_errors = _run_cache_hit_warmup(compose, env, target, relative_query, None)
+                    if warm_errors:
+                        failures.extend(
+                            f"saturation warmup/{profile}/{target}/cap{qps_cap}/rep{repetition + 1}: {err}"
+                            for err in warm_errors
+                        )
+
+                raw_path = run_dir / "raw" / f"saturation-{profile}-{target}-{transport}-qps{qps_cap}-rep{repetition + 1}.txt"
+                context = {
+                    "profile": f"saturation-{profile}-qps{qps_cap}",
+                    "target": target,
+                    "repetition": str(repetition + 1),
+                    "udp_max_inflight": str(active_inflight_limit),
+                }
+                metrics, sample_errors, udp_sample, udp_sockets_sample, resolver_stats_before = _run_dnsperf_sample(
+                    compose, env, containers, stats_file, target, transport, relative_query, raw_path, context,
+                    args, qps_cap, active_inflight_limit,
+                    "reported UDP in-flight limit differs from the interleaved schedule", allow_loss=True,
+                )
+                extra, post_errors = _collect_target_post_sample_stats(
+                    compose, env, target, resolver_stats_before,
+                    include_interleaved_limit=bool(args.interleaved_udp_inflight_limits),
+                    include_authority_memory=False,
+                )
+                sample_failures = [*warm_errors, *sample_errors, *post_errors]
+                sample: dict[str, object] = {
+                    "stage": "saturation",
+                    "profile": profile,
+                    "target": target,
+                    "repetition": str(repetition + 1),
+                    "transport": transport,
+                    "offered_qps_cap": qps_cap,
+                    **({"udp_max_inflight": active_inflight_limit} if args.interleaved_udp_inflight_limits else {}),
+                    **({"resolver_config": str(resolver_config_snapshot.relative_to(run_dir))} if resolver_config_snapshot else {}),
+                    "load_order_index": load_index,
+                    "load_outcome": (
+                        "lossless"
+                        if metrics["queries_lost"] == 0
+                        and metrics["response_codes"] == {"NOERROR": metrics["queries_completed"]}
+                        else "overloaded_or_error"
+                    ),
+                    "loss_rate": metrics["queries_lost"] / metrics["queries_sent"] if metrics["queries_sent"] else None,
+                    "non_noerror_responses": sum(
+                        count for code, count in metrics["response_codes"].items() if code != "NOERROR"
+                    ),
+                    "workload_sha256": sha256(query_file),
+                    "raw_output": str(raw_path.relative_to(run_dir)),
+                    "udp_counters": udp_sample,
+                    "udp_socket_counters": udp_sockets_sample,
+                    **metrics,
+                    **extra,
+                }
+                if sample_failures:
+                    sample["validation_errors"] = sample_failures
+                    failures.extend(
+                        f"saturation/{profile}/{target}/cap{qps_cap}/rep{repetition + 1}: {err}"
+                        for err in sample_failures
+                    )
+                records.append(sample)
+                print(
+                    f"saturation {profile:29} {target:8} cap={qps_cap:7} "
+                    f"completed_qps={metrics['completed_qps']:.1f} "
+                    f"loss={sample['loss_rate']} codes={metrics['response_codes']}",
+                    flush=True,
+                )
+
+
+def _build_benchmark_manifest(
+    run_dir: Path,
+    source_hash: str,
+    dirty: bool,
+    server_image: str,
+    tools_image: str,
+    image_ids: dict[str, str],
+    containers: dict[str, str],
+    env: dict[str, str],
+    project: str,
+    benchmark_env: dict[str, object],
+    args: argparse.Namespace,
+    records: list[dict[str, object]],
+    failures: list[str],
+    summary: dict[str, object],
+) -> dict[str, object]:
+    cpu_model = (
+        run(["sysctl", "-n", "machdep.cpu.brand_string"], check=False).stdout.strip()
+        if platform.system() == "Darwin"
+        else platform.processor()
+    )
+    memory_bytes = (
+        run(["sysctl", "-n", "hw.memsize"], check=False).stdout.strip()
+        if platform.system() == "Darwin"
+        else "unknown"
+    )
+    binary_path = run_dir / "rdns-tested"
+    run(["docker", "cp", f"{containers['resolver']}:/usr/local/bin/rdns", str(binary_path)])
+    builder_image, compile_command = dockerfile_builder_spec(REPO / "Dockerfile")
+    builder_image_id = resolve_builder_image_id(builder_image)
+    container_kernel = tool_output(env, project, "uname", "-r").strip()
+    return {
+        "schema_version": 2,
+        "status": "failed" if failures else "passed",
+        "failures": failures,
+        "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source": {"git_commit": source_hash, "git_dirty": dirty, "cargo_lock_sha256": sha256(REPO / "Cargo.lock")},
+        "host": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "container_kernel": container_kernel,
+            "machine": platform.machine(),
+            "cpu_model": cpu_model,
+            "logical_cpus": os.cpu_count(),
+            "memory_bytes": memory_bytes,
+            "rustc": run(["rustc", "--version"]).stdout.strip(),
+            "cargo": run(["cargo", "--version"]).stdout.strip(),
+            "docker_server": run(["docker", "info", "--format", "{{.ServerVersion}} {{.OSType}}/{{.Architecture}}"]).stdout.strip(),
+        },
+        "container_images": {
+            "rdns": {"reference": server_image, "image_id": image_ids["rdns"]},
+            "tools": {"reference": tools_image, "image_id": image_ids["tools"]},
+            "rust_builder": {
+                "reference": builder_image,
+                "image_id": builder_image_id,
+                "compile_command": compile_command,
+                "cargo_features": extract_cargo_features(compile_command),
+                "rustflags": "unset",
+            },
+        },
+        "tested_binary": {"path": str(binary_path.relative_to(run_dir)), "sha256": sha256(binary_path)},
+        "tools": {
+            "dnsperf_package": tool_output(env, project, "dpkg-query", "-W", "-f=${Version}", "dnsperf").strip(),
+            "unbound": tool_output(env, project, "unbound", "-V").splitlines()[0],
+        },
+        "settings": benchmark_env,
+        "performance_gate": evaluate_saturation_gate(records),
+        "validation": {
+            "fixture": "192.0.2.80 wildcard A in bench.example.com served by local rDNS authoritative instance",
+            "transports": ["udp", "tcp"],
+            "targets": [
+                "rDNS authoritative",
+                *("rDNS forwarder" for target in recursive_targets(args.profile_set) if target == "resolver"),
+                *("Unbound forwarder" for target in recursive_targets(args.profile_set) if target == "unbound"),
+            ],
+            "sampled_before_measurement": True,
+            "udp_namespace_counters_captured_before_and_after_each_measured_sample": True,
+            "udp_per_socket_drop_snapshots_captured_before_and_after_each_measured_sample": True,
+            "udp_per_socket_drop_counter_identity": "Linux /proc/net/udp and /proc/net/udp6 inode; deltas only for sockets present in both snapshots",
+            "udp_drop_counters_include_target_and_loadgen": True,
+            "dnsperf_requires_zero_loss_and_all_NOERROR_for_fixed_load": True,
+            "fixed_load_requires_zero_loss_and_all_NOERROR": True,
+            "saturation_records_loss_and_response_codes_as_measured_outcomes": True,
+        },
+        "samples": records,
+        "summary": summary,
+        "artifacts": {
+            str(path.relative_to(run_dir)): {"sha256": sha256(path), "size_bytes": path.stat().st_size}
+            for path in sorted(run_dir.rglob("*")) if path.is_file() and path.name != "manifest.json"
+        },
+        "harness_sha256": {
+            path.name: sha256(path)
+            for path in sorted(HARNESS.rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        },
+        "source_artifact_sha256": {
+            str(path.relative_to(REPO)): sha256(path)
+            for path in (REPO / "Dockerfile", REPO / "Cargo.toml", HARNESS / "Dockerfile.tools", COMPOSE)
+            if path.is_file()
+        },
+    }
+
+
+def _validate_dns_services(
+    compose: list[str],
+    env: dict[str, str],
+    run_dir: Path,
+    profile_set: str,
+    hit_count: int,
+) -> None:
+    validation_services = [("authority", False), *((target, True) for target in recursive_targets(profile_set))]
+    for service, recursive in validation_services:
+        wait_for_dns_service(compose, env, service, recursive)
+    for service, recursive in validation_services:
+        for transport in ("udp", "tcp"):
+            attempt = run([
+                *compose, "exec", "-T", "loadgen", "python3", "/bench/harness/validate.py",
+                "--server", service, "--transport", transport, "--names", "/bench/run/queries/validation.txt",
+                "--count", str(hit_count), *(["--recursive"] if recursive else []),
+            ], check=False, env=env)
+            if attempt.returncode:
+                raise RuntimeError(f"response validation failed for {service}/{transport}\n{attempt.stdout}")
+            (run_dir / "raw" / f"validation-{service}-{transport}.txt").write_text(attempt.stdout, encoding="utf-8")
+
+
+def main() -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+    if args.compare_manifests:
+        return _run_compare_manifests(args.compare_manifests)
+    inflight_schedule = _validate_cli_args(parser, args)
 
     source_hash = run(["git", "rev-parse", "HEAD"]).stdout.strip()
     dirty = bool(run(["git", "status", "--porcelain"]).stdout.strip())
     if dirty:
         parser.error("source checkout must be clean; commit harness and source changes first")
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = args.run_dir or (REPO / "bench" / "results" / "runs" / f"{timestamp}-{source_hash[:12]}")
-    run_dir = run_dir.resolve()
+    run_dir = (args.run_dir or (REPO / "bench" / "results" / "runs" / f"{timestamp}-{source_hash[:12]}")).resolve()
     if run_dir.exists():
         parser.error(f"run directory already exists: {run_dir}")
     run_dir.mkdir(parents=True)
@@ -891,15 +1382,12 @@ def main() -> int:
     records: list[dict[str, object]] = []
     failures: list[str] = []
     containers: dict[str, str] = {}
-    image_ids: dict[str, str] = {}
     network_created = False
-    network_subnet = ""
     try:
         network_subnet, network_addresses = allocate_internal_network(network_name)
         network_created = True
         recursive_config = run_dir / "config" / "recursive.toml"
         unbound_config = run_dir / "config" / "unbound.conf"
-        resolver_config_template = HARNESS / "config" / "recursive.toml"
         resolver_config_values = {
             "@@AUTHORITY_IP@@": network_addresses["RDNS_BENCH_AUTHORITY_IP"],
             "@@NETWORK_CIDR@@": network_addresses["RDNS_BENCH_NETWORK_CIDR"],
@@ -907,7 +1395,7 @@ def main() -> int:
 
         def write_resolver_config(limit: int) -> None:
             render_network_config(
-                resolver_config_template,
+                HARNESS / "config" / "recursive.toml",
                 recursive_config,
                 {**resolver_config_values, "@@UDP_MAX_INFLIGHT@@": str(limit)},
             )
@@ -935,29 +1423,14 @@ def main() -> int:
             containers[service] = run([*compose, "ps", "-q", service], env=env).stdout.strip()
             if not containers[service]:
                 raise RuntimeError(f"compose did not start service {service}")
-
         if "unbound" in services:
             run([*compose, "exec", "-T", "loadgen", "unbound-checkconf", "/bench/config/unbound.conf"], env=env)
 
         validation_file = run_dir / "queries" / "validation.txt"
         hit_labels = [f"hit-{index:05d}" for index in range(512)]
         write_query_file(validation_file, hit_labels)
-        probe_file = run_dir / "queries" / "probe.txt"
-        write_query_file(probe_file, ["probe"])
-        validation_services = [("authority", False), *((target, True) for target in recursive_targets(args.profile_set))]
-        for service, recursive in validation_services:
-            wait_for_dns_service(compose, env, service, recursive)
-
-        for service, recursive in validation_services:
-            for transport in ("udp", "tcp"):
-                attempt = run([
-                    *compose, "exec", "-T", "loadgen", "python3", "/bench/harness/validate.py",
-                    "--server", service, "--transport", transport, "--names", "/bench/run/queries/validation.txt",
-                    "--count", str(len(hit_labels)), *( ["--recursive"] if recursive else [] ),
-                ], check=False, env=env)
-                if attempt.returncode:
-                    raise RuntimeError(f"response validation failed for {service}/{transport}\n{attempt.stdout}")
-                (run_dir / "raw" / f"validation-{service}-{transport}.txt").write_text(attempt.stdout, encoding="utf-8")
+        write_query_file(run_dir / "queries" / "probe.txt", ["probe"])
+        _validate_dns_services(compose, env, run_dir, args.profile_set, len(hit_labels))
 
         benchmark_env: dict[str, object] = {
             "profile_set": args.profile_set,
@@ -981,398 +1454,24 @@ def main() -> int:
             "network": "Docker internal network; no external DNS route",
             "network_subnet": network_subnet,
         }
-
-        for target in recursive_targets(args.profile_set):
-            warm_file = "/bench/run/queries/validation.txt"
-            warm = run([
-                *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53", "-d", warm_file,
-                "-n", "1", "-c", "1", "-m", "udp",
-            ], check=False, env=env)
-            warm_path = run_dir / "raw" / f"initial-warmup-{target}.txt"
-            warm_path.write_text(warm.stdout, encoding="utf-8")
-            warm_metrics, warm_errors = inspect_dnsperf(warm.stdout, warm.returncode, require_histogram=False)
-            if warm_errors:
-                failures.extend(f"initial warmup/{target}: {failure}" for failure in warm_errors)
-            warm_resource = {}
-            if target == "resolver":
-                cache_stats, cache_error = resolver_stats(compose, env)
-                memory_stats, memory_error = recursive_memory_snapshot(compose, env)
-                warm_resource = {**cache_stats, **memory_stats}
-                if cache_stats.get("udp_inflight_limit") != inflight_schedule[0]:
-                    failures.append(
-                        "initial warmup/resolver: configured UDP in-flight limit does not match control stats"
-                    )
-                for error in (cache_error, memory_error):
-                    if error:
-                        failures.append(f"initial warmup/{target}: {error}")
-            records.append({
-                "stage": "warmup",
-                "profile": "initial-cache-warmup",
-                "target": target,
-                "transport": "udp",
-                "raw_output": str(warm_path.relative_to(run_dir)),
-                **warm_metrics,
-                **warm_resource,
-                **({"validation_errors": warm_errors} if warm_errors else {}),
-            })
-
+        _run_initial_warmups(compose, env, run_dir, args.profile_set, inflight_schedule[0], records, failures)
         profile_specs = select_profile_specs(args.profile_set)
-        for repetition in range(args.repetitions):
-            # Alternate the paired resolver order to reduce fixed order bias.
-            order = ["resolver", "unbound"] if repetition % 2 == 0 else ["unbound", "resolver"]
-            current_specs = [
-                spec for spec in profile_specs
-                if not spec[0].startswith("recursive-") or spec[1] == order[0]
-            ] + [
-                spec for spec in profile_specs
-                if spec[0].startswith("recursive-") and spec[1] == order[1]
-            ]
-            for profile, target, transport in current_specs:
-                if profile == "recursive-cache-miss-forwarded":
-                    target_tag = "rdns" if target == "resolver" else "unbound"
-                    prefix = f"miss-{target_tag}-{repetition}"
-                    query_file = run_dir / "queries" / f"{prefix}.txt"
-                    write_query_file(query_file, [f"{prefix}-{index:07d}" for index in range(args.miss_count)])
-                    relative_query = f"/bench/run/queries/{query_file.name}"
-                else:
-                    query_file = validation_file
-                    relative_query = "/bench/run/queries/validation.txt"
-
-                if profile == "recursive-cache-hit":
-                    warm = run([
-                        *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53", "-d", relative_query,
-                        "-n", "1", "-c", "1", "-m", "udp",
-                    ], check=False, env=env)
-                    warm_path = run_dir / "raw" / f"warmup-{profile}-{target}-rep{repetition + 1}.txt"
-                    warm_path.write_text(warm.stdout, encoding="utf-8")
-                    _, warm_errors = inspect_dnsperf(warm.stdout, warm.returncode, require_histogram=False)
-                    if warm_errors:
-                        failures.extend(
-                            f"warmup/{profile}/{target}/rep{repetition + 1}: {failure}" for failure in warm_errors
-                        )
-                else:
-                    warm_errors = []
-
-                raw_path = run_dir / "raw" / f"{profile}-{target}-{transport}-rep{repetition + 1}.txt"
-                context = {"profile": profile, "target": target, "repetition": str(repetition + 1)}
-                resolver_stats_before: dict[str, int] = {}
-                resolver_stats_before_error = None
-                if target == "resolver":
-                    resolver_stats_before, resolver_stats_before_error = resolver_stats(compose, env)
-                    if resolver_stats_before.get("udp_inflight_limit") != inflight_schedule[0]:
-                        resolver_stats_before_error = "reported UDP in-flight limit differs from the configured initial limit"
-                udp_before, udp_before_errors = sample_udp_counters(containers, target)
-                udp_sockets_before, udp_sockets_before_errors = sample_udp_socket_counters(containers, target)
-                with StatsSampler(containers[target], stats_file, context):
-                    result = run([
-                        *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53", "-d", relative_query,
-                        "-m", transport, "-l", str(args.duration), "-c", str(args.clients), "-T", str(args.threads),
-                        "-t", "5", "-q", "10000", "-Q", str(args.qps_cap), "-S", "1", "-O", "latency-histogram",
-                    ], check=False, env=env)
-                udp_after, udp_after_errors = sample_udp_counters(containers, target)
-                udp_sockets_after, udp_sockets_after_errors = sample_udp_socket_counters(containers, target)
-                raw_path.write_text(result.stdout, encoding="utf-8")
-                metrics, sample_failures = inspect_dnsperf(result.stdout, result.returncode)
-                udp_sample, udp_errors = complete_udp_counter_sample(udp_before, udp_after)
-                udp_sockets_sample, udp_sockets_errors = complete_udp_socket_counter_sample(
-                    udp_sockets_before, udp_sockets_after,
-                )
-                sample_failures = [
-                    *warm_errors, *sample_failures, *udp_before_errors, *udp_after_errors, *udp_errors,
-                    *udp_sockets_before_errors, *udp_sockets_after_errors, *udp_sockets_errors,
-                ]
-                if resolver_stats_before_error:
-                    sample_failures.append(f"resolver stats before sample: {resolver_stats_before_error}")
-                sample = {
-                    **context,
-                    "transport": transport,
-                    "workload_sha256": sha256(query_file),
-                    "raw_output": str(raw_path.relative_to(run_dir)),
-                    "udp_counters": udp_sample,
-                    "udp_socket_counters": udp_sockets_sample,
-                    **metrics,
-                }
-                if target == "resolver":
-                    if args.interleaved_udp_inflight_limits:
-                        sample["udp_max_inflight"] = resolver_stats_before.get("udp_inflight_limit")
-                    cache_stats, cache_stats_error = resolver_stats(compose, env)
-                    query_counter_delta, query_counter_error = resolver_udp_counter_delta(
-                        resolver_stats_before, cache_stats,
-                    )
-                    memory_stats, memory_error = recursive_memory_snapshot(compose, env)
-                    sample.update(cache_stats)
-                    sample.update(query_counter_delta)
-                    sample.update(memory_stats)
-                    if cache_stats_error:
-                        sample_failures.append(cache_stats_error)
-                    if query_counter_error:
-                        sample_failures.append(query_counter_error)
-                    if memory_error:
-                        sample_failures.append(memory_error)
-                elif target == "authority":
-                    memory_stats, memory_error = recursive_memory_snapshot(compose, env, service="authority")
-                    sample.update(memory_stats)
-                    if memory_error:
-                        sample_failures.append(memory_error)
-                if sample_failures:
-                    sample["validation_errors"] = sample_failures
-                    failures.extend(f"{profile}/{target}/rep{repetition + 1}: {failure}" for failure in sample_failures)
-                records.append(sample)
-                print(
-                    f"{profile:34} {target:9} rep={repetition + 1} qps={metrics['qps']:.1f} "
-                    f"latency_avg_ms={metrics['average_latency_seconds'] * 1000:.3f} "
-                    f"lost={metrics['queries_lost']}",
-                    flush=True,
-                )
-
+        _run_fixed_load_phase(
+            compose, env, containers, run_dir, stats_file, validation_file,
+            profile_specs, inflight_schedule, args, records, failures,
+        )
         if args.saturation_qps_caps:
-            saturation_specs = profile_specs
-            for repetition in range(args.repetitions):
-                active_inflight_limit = inflight_schedule[repetition]
-                resolver_config_snapshot = None
-                if args.interleaved_udp_inflight_limits:
-                    write_resolver_config(active_inflight_limit)
-                    resolver_config_snapshot = run_dir / "config" / (
-                        f"recursive-limit-{active_inflight_limit}-rep{repetition + 1}.toml"
-                    )
-                    resolver_config_snapshot.write_text(recursive_config.read_text(encoding="utf-8"), encoding="utf-8")
-                    run([*compose, "restart", "resolver"], env=env)
-                    wait_for_dns_service(compose, env, "resolver", recursive=True)
-                    active_stats, active_error = resolver_stats(compose, env)
-                    if active_error:
-                        raise RuntimeError(f"failed to verify resolver limits for repetition {repetition + 1}: {active_error}")
-                    if active_stats["udp_inflight_limit"] != active_inflight_limit:
-                        raise RuntimeError(
-                            f"resolver reports UDP in-flight limit {active_stats['udp_inflight_limit']}, "
-                            f"expected {active_inflight_limit}"
-                        )
-                caps = args.saturation_qps_caps
-                if repetition % len(caps) != 0:
-                    shift = repetition % len(caps)
-                    caps = caps[shift:] + caps[:shift]
-                if repetition % 2:
-                    caps = list(reversed(caps))
-                target_order = ["resolver", "unbound"] if repetition % 2 == 0 else ["unbound", "resolver"]
-                ordered_specs = [
-                    spec for spec in saturation_specs
-                    if not spec[1] in ("resolver", "unbound") or spec[1] == target_order[0]
-                ] + [
-                    spec for spec in saturation_specs
-                    if spec[1] in ("resolver", "unbound") and spec[1] == target_order[1]
-                ]
-                for load_index, qps_cap in enumerate(caps):
-                    for profile, target, transport in ordered_specs:
-                        if profile == "recursive-cache-miss-forwarded":
-                            cohort = repetition // 2 + 1 if args.interleaved_udp_inflight_limits else repetition + 1
-                            suffix = f"pair{cohort}" if args.interleaved_udp_inflight_limits else f"r{cohort}"
-                            prefix = f"satmiss-q{qps_cap}-{suffix}"
-                            query_file = run_dir / "queries" / f"{prefix}.txt"
-                            write_query_file(
-                                query_file,
-                                [f"{prefix}-{index:07d}" for index in range(args.miss_count)],
-                            )
-                            relative_query = f"/bench/run/queries/{query_file.name}"
-                        else:
-                            query_file = validation_file
-                            relative_query = "/bench/run/queries/validation.txt"
-
-                        if profile == "recursive-cache-hit":
-                            warm = run([
-                                *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53",
-                                "-d", relative_query, "-n", "1", "-c", "1", "-m", "udp",
-                            ], check=False, env=env)
-                            _, warm_errors = inspect_dnsperf(
-                                warm.stdout, warm.returncode, require_histogram=False,
-                            )
-                            if warm_errors:
-                                failures.extend(
-                                    f"saturation warmup/{profile}/{target}/cap{qps_cap}/rep{repetition + 1}: {error}"
-                                    for error in warm_errors
-                                )
-                        else:
-                            warm_errors = []
-
-                        raw_path = run_dir / "raw" / (
-                            f"saturation-{profile}-{target}-{transport}-qps{qps_cap}-rep{repetition + 1}.txt"
-                        )
-                        context = {
-                            "profile": f"saturation-{profile}-qps{qps_cap}",
-                            "target": target,
-                            "repetition": str(repetition + 1),
-                            "udp_max_inflight": str(active_inflight_limit),
-                        }
-                        resolver_stats_before: dict[str, int] = {}
-                        resolver_stats_before_error = None
-                        if target == "resolver":
-                            resolver_stats_before, resolver_stats_before_error = resolver_stats(compose, env)
-                            if resolver_stats_before.get("udp_inflight_limit") != active_inflight_limit:
-                                resolver_stats_before_error = "reported UDP in-flight limit differs from the interleaved schedule"
-                        udp_before, udp_before_errors = sample_udp_counters(containers, target)
-                        udp_sockets_before, udp_sockets_before_errors = sample_udp_socket_counters(containers, target)
-                        with StatsSampler(containers[target], stats_file, context):
-                            result = run([
-                                *compose, "exec", "-T", "loadgen", "dnsperf", "-s", target, "-p", "53",
-                                "-d", relative_query, "-m", transport, "-l", str(args.duration),
-                                "-c", str(args.clients), "-T", str(args.threads), "-t", "5", "-q", "10000",
-                                "-Q", str(qps_cap), "-S", "1", "-O", "latency-histogram",
-                            ], check=False, env=env)
-                        udp_after, udp_after_errors = sample_udp_counters(containers, target)
-                        udp_sockets_after, udp_sockets_after_errors = sample_udp_socket_counters(containers, target)
-                        raw_path.write_text(result.stdout, encoding="utf-8")
-                        metrics, sample_failures = inspect_dnsperf(
-                            result.stdout, result.returncode, allow_loss=True,
-                        )
-                        udp_sample, udp_errors = complete_udp_counter_sample(udp_before, udp_after)
-                        udp_sockets_sample, udp_sockets_errors = complete_udp_socket_counter_sample(
-                            udp_sockets_before, udp_sockets_after,
-                        )
-                        sample_failures = [
-                            *warm_errors, *sample_failures, *udp_before_errors, *udp_after_errors, *udp_errors,
-                            *udp_sockets_before_errors, *udp_sockets_after_errors, *udp_sockets_errors,
-                        ]
-                        if resolver_stats_before_error:
-                            sample_failures.append(f"resolver stats before sample: {resolver_stats_before_error}")
-                        sample = {
-                            "stage": "saturation",
-                            "profile": profile,
-                            "target": target,
-                            "repetition": str(repetition + 1),
-                            "transport": transport,
-                            "offered_qps_cap": qps_cap,
-                            **({"udp_max_inflight": active_inflight_limit}
-                               if args.interleaved_udp_inflight_limits else {}),
-                            **({"resolver_config": str(resolver_config_snapshot.relative_to(run_dir))}
-                               if resolver_config_snapshot else {}),
-                            "load_order_index": load_index,
-                            "load_outcome": (
-                                "lossless"
-                                if metrics["queries_lost"] == 0
-                                and metrics["response_codes"] == {"NOERROR": metrics["queries_completed"]}
-                                else "overloaded_or_error"
-                            ),
-                            "loss_rate": (
-                                metrics["queries_lost"] / metrics["queries_sent"]
-                                if metrics["queries_sent"] else None
-                            ),
-                            "non_noerror_responses": sum(
-                                count for code, count in metrics["response_codes"].items() if code != "NOERROR"
-                            ),
-                            "workload_sha256": sha256(query_file),
-                            "raw_output": str(raw_path.relative_to(run_dir)),
-                            "udp_counters": udp_sample,
-                            "udp_socket_counters": udp_sockets_sample,
-                            **metrics,
-                        }
-                        if target == "resolver":
-                            if args.interleaved_udp_inflight_limits:
-                                sample["udp_max_inflight"] = resolver_stats_before.get("udp_inflight_limit")
-                            cache_stats, cache_stats_error = resolver_stats(compose, env)
-                            query_counter_delta, query_counter_error = resolver_udp_counter_delta(
-                                resolver_stats_before, cache_stats,
-                            )
-                            memory_stats, memory_error = recursive_memory_snapshot(compose, env)
-                            sample.update(cache_stats)
-                            sample.update(query_counter_delta)
-                            sample.update(memory_stats)
-                            if cache_stats_error:
-                                sample_failures.append(cache_stats_error)
-                            if query_counter_error:
-                                sample_failures.append(query_counter_error)
-                            if memory_error:
-                                sample_failures.append(memory_error)
-                        if sample_failures:
-                            sample["validation_errors"] = sample_failures
-                            failures.extend(
-                                f"saturation/{profile}/{target}/cap{qps_cap}/rep{repetition + 1}: {error}"
-                                for error in sample_failures
-                            )
-                        records.append(sample)
-                        print(
-                            f"saturation {profile:29} {target:8} cap={qps_cap:7} "
-                            f"completed_qps={metrics['completed_qps']:.1f} "
-                            f"loss={sample['loss_rate']} codes={metrics['response_codes']}",
-                            flush=True,
-                        )
+            _run_saturation_phase(
+                compose, env, containers, run_dir, stats_file, validation_file,
+                recursive_config, write_resolver_config, profile_specs, inflight_schedule, args, records, failures,
+            )
 
         summary = summarize([record for record in records if record.get("stage") != "warmup"])
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        cpu_model = run(["sysctl", "-n", "machdep.cpu.brand_string"], check=False).stdout.strip() if platform.system() == "Darwin" else platform.processor()
-        memory_bytes = run(["sysctl", "-n", "hw.memsize"], check=False).stdout.strip() if platform.system() == "Darwin" else "unknown"
-        binary_path = run_dir / "rdns-tested"
-        run(["docker", "cp", f"{containers['resolver']}:/usr/local/bin/rdns", str(binary_path)])
-        builder_image, compile_command = dockerfile_builder_spec(REPO / "Dockerfile")
-        builder_image_id = resolve_builder_image_id(builder_image)
-        container_kernel = tool_output(env, project, "uname", "-r").strip()
-        manifest = {
-            "schema_version": 2,
-            "status": "failed" if failures else "passed",
-            "failures": failures,
-            "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-            "source": {"git_commit": source_hash, "git_dirty": dirty, "cargo_lock_sha256": sha256(REPO / "Cargo.lock")},
-            "host": {
-                "system": platform.system(),
-                "release": platform.release(),
-                "container_kernel": container_kernel,
-                "machine": platform.machine(),
-                "cpu_model": cpu_model,
-                "logical_cpus": os.cpu_count(),
-                "memory_bytes": memory_bytes,
-                "rustc": run(["rustc", "--version"]).stdout.strip(),
-                "cargo": run(["cargo", "--version"]).stdout.strip(),
-                "docker_server": run(["docker", "info", "--format", "{{.ServerVersion}} {{.OSType}}/{{.Architecture}}"]).stdout.strip(),
-            },
-            "container_images": {
-                "rdns": {"reference": server_image, "image_id": image_ids["rdns"]},
-                "tools": {"reference": tools_image, "image_id": image_ids["tools"]},
-                "rust_builder": {
-                    "reference": builder_image,
-                    "image_id": builder_image_id,
-                    "compile_command": compile_command,
-                    "cargo_features": extract_cargo_features(compile_command),
-                    "rustflags": "unset",
-                },
-            },
-            "tested_binary": {"path": str(binary_path.relative_to(run_dir)), "sha256": sha256(binary_path)},
-            "tools": {
-                "dnsperf_package": tool_output(env, project, "dpkg-query", "-W", "-f=${Version}", "dnsperf").strip(),
-                "unbound": tool_output(env, project, "unbound", "-V").splitlines()[0],
-            },
-            "settings": benchmark_env,
-            "performance_gate": evaluate_saturation_gate(records),
-            "validation": {
-                "fixture": "192.0.2.80 wildcard A in bench.example.com served by local rDNS authoritative instance",
-                "transports": ["udp", "tcp"],
-                "targets": [
-                    "rDNS authoritative",
-                    *("rDNS forwarder" for target in recursive_targets(args.profile_set) if target == "resolver"),
-                    *("Unbound forwarder" for target in recursive_targets(args.profile_set) if target == "unbound"),
-                ],
-                "sampled_before_measurement": True,
-                "udp_namespace_counters_captured_before_and_after_each_measured_sample": True,
-                "udp_per_socket_drop_snapshots_captured_before_and_after_each_measured_sample": True,
-                "udp_per_socket_drop_counter_identity": "Linux /proc/net/udp and /proc/net/udp6 inode; deltas only for sockets present in both snapshots",
-                "udp_drop_counters_include_target_and_loadgen": True,
-                "dnsperf_requires_zero_loss_and_all_NOERROR_for_fixed_load": True,
-                "fixed_load_requires_zero_loss_and_all_NOERROR": True,
-                "saturation_records_loss_and_response_codes_as_measured_outcomes": True,
-            },
-            "samples": records,
-            "summary": summary,
-            "artifacts": {
-                str(path.relative_to(run_dir)): {"sha256": sha256(path), "size_bytes": path.stat().st_size}
-                for path in sorted(run_dir.rglob("*")) if path.is_file() and path.name != "manifest.json"
-            },
-            "harness_sha256": {
-                path.name: sha256(path)
-                for path in sorted(HARNESS.rglob("*"))
-                if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
-            },
-            "source_artifact_sha256": {
-                str(path.relative_to(REPO)): sha256(path)
-                for path in (REPO / "Dockerfile", REPO / "Cargo.toml", HARNESS / "Dockerfile.tools", COMPOSE)
-                if path.is_file()
-            },
-        }
+        manifest = _build_benchmark_manifest(
+            run_dir, source_hash, dirty, server_image, tools_image, image_ids,
+            containers, env, project, benchmark_env, args, records, failures, summary,
+        )
         manifest_path = run_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"benchmark manifest: {manifest_path}", flush=True)
