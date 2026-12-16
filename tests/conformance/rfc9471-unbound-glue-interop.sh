@@ -15,6 +15,7 @@ RDNS_CONTAINER="$RUN_ID-rdns"
 UNBOUND_CONTAINER="$RUN_ID-unbound"
 CHILD_CONTAINERS=()
 WORK_DIR="$(mktemp -d /tmp/rdns-rfc9471-unbound.XXXXXX)"
+chmod 0755 "$WORK_DIR"
 cleanup() {
   rc=$?
   trap - EXIT
@@ -122,6 +123,7 @@ socket = "/tmp/control.sock"
 level = "info"
 format = "text"
 query_log = true
+query_log_redact = false
 [security]
 sandbox = false
 [edns]
@@ -191,7 +193,7 @@ grep -Eq 'status: NOERROR' <<< "$resolution"
 grep -Eq 'www\.child\.example\.corp\..*A[[:space:]]+192\.0\.2\.90' <<< "$resolution"
 rdns_log="$(docker logs "$RDNS_CONTAINER" 2>&1 | python3 -c 'import re,sys; print(re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read()))')"
 printf '%s\n' "$rdns_log" > "$WORK_DIR/rdns-query-log.txt"
-grep -Eq 'src=198\.41\.0\.23:.*qname=www\.child\.example\.corp\.? .*transport="udp"' <<< "$rdns_log"
-grep -Eq 'src=198\.41\.0\.23:.*qname=www\.child\.example\.corp\.? .*transport="tcp"' <<< "$rdns_log"
+grep -Eq 'client=198\.41\.0\.23 .*qname=www\.child\.example\.corp\.? .*transport="udp"' <<< "$rdns_log"
+grep -Eq 'client=198\.41\.0\.23 .*qname=www\.child\.example\.corp\.? .*transport="tcp"' <<< "$rdns_log"
 echo "unbound_upstream_transports=udp,tcp"
 echo "PASS Unbound 1.26.2 independently resolved the child A record after rDNS returned TC over UDP and the full 8-NS/128-glue referral over TCP"

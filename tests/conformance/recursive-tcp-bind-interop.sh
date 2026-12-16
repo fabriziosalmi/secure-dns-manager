@@ -11,6 +11,7 @@ validate_interop_timeout
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-recursive-tcp-bind-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-recursive-tcp-bind.XXXXXX")"
+chmod 0755 "$WORK_DIR"
 QUERY_COUNT="${RDNS_INTEROP_QUERY_COUNT:-2}"
 if [[ ! "$QUERY_COUNT" =~ ^[0-9]+$ ]] || (( QUERY_COUNT < 2 || QUERY_COUNT > 26 )); then
   echo "RDNS_INTEROP_QUERY_COUNT must be in [2, 26]" >&2

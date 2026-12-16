@@ -12,6 +12,7 @@ UNBOUND_IMAGE_DIGEST="sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3
 NAME="rdns-rfc2308-bind-$$"
 NETWORK="$NAME-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-rfc2308-bind.XXXXXX")"
+chmod 0755 "$WORK_DIR"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 UNBOUND_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 

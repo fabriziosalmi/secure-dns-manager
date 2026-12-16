@@ -15,6 +15,7 @@ NETWORK="rdns-rfc5011-staged-$SUFFIX"
 UNBOUND_NAME="rdns-rfc5011-unbound-$SUFFIX"
 NAMES=("rdns-rfc5011-initial-$SUFFIX" "rdns-rfc5011-promoted-$SUFFIX" "rdns-rfc5011-revoked-$SUFFIX" "rdns-rfc5011-unauth-revoke-$SUFFIX" "rdns-rfc5011-invalid-revoke-$SUFFIX" "rdns-rfc5011-removed-$SUFFIX")
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-rfc5011-staged.XXXXXX")"
+chmod 0755 "$WORK_DIR"
 PORT_LIST="$(python3 - <<'PY'
 import socket
 sockets=[]
