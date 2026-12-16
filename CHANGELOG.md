@@ -6,6 +6,23 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-16
+
+### Added
+- **Persistent Asynchronous Jobs & Commit-Boundary Cancellation (`MGMT-015`, `MGMT-027`, `#54`)**:
+  - Added PostgreSQL `jobs` table (`migrations/20261216000200_async_jobs.sql`) tracking all six explicit states (`queued`, `running`, `succeeded`, `failed`, `cancellation_requested`, `cancelled`), RFC 3339 UTC timestamps, bounded `0..=100` progress, sanitized terminal errors, and explicit terminal-only retention that never prunes active jobs.
+  - Added `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `DELETE /api/v1/jobs/{job_id}` (admin-only, hash-chain audited), and opt-in `POST /api/v1/imports?mode=create|replace&async=true` (`202 Accepted`) with `FOR UPDATE` commit-boundary atomicity so already committed mutations stay `succeeded` and pre-commit cancellations roll back completely.
+  - Exposed full four-surface parity across OpenAPI 3.1, CLI (`rdns-admin jobs list/get/cancel`, `zones import apply --async`), MCP (`dns_list_jobs`, `dns_get_job`, `dns_cancel_job`), and Web UI (`Import` jobs panel, WCAG 2.2 AA), and promoted `capabilities.features.async_jobs = "enabled"`.
+- **Schema-Driven Runtime Settings API & Configuration Secret Redaction (`MGMT-018`, `MGMT-028`, `SEC-011`, `#55`)**:
+  - Added PostgreSQL `runtime_settings` and monotonic `settings_meta` (`revision`) tables (`migrations/20261216000300_runtime_settings.sql`).
+  - Added `GET /api/v1/settings` and `PATCH /api/v1/settings` (admin-only, hash-chain audited, optional `If-Match` concurrency, no-op revision preservation) with shared schema metadata (`value_type`, `units`, `min`/`max`, `default_value`, `effective_value`, `effective_source`, `mutability`, `reload_behavior`, `is_secret`, `configured`) and deterministic precedence `env > database > config_file > default`.
+  - Wired immediate live runtime mutation of `cache.max_ttl`, `cache.negative_ttl`, `cache.stale_max_ttl`, `security.rate_limit` (verified live on UDP DNS wire), and `jobs.retention_days`, and promoted `capabilities.features.runtime_settings_api = "enabled"`.
+  - Enforced `SEC-011` secret management: raw configuration secrets are never returned after submission, omitted secrets preserve stored values, rotation and clearing require explicit audited actions without logging secret values, job results redact secret keys, and zone export DNS RDATA remains unaltered.
+  - Exposed full four-surface parity across OpenAPI 3.1 (`28` operations, `29` DTOs), CLI (`rdns-admin settings get/set`, `--rotate-env`, `--clear`), MCP (`dns_get_settings`, `dns_update_settings`), and Web UI (`Settings` runtime configuration panel, WCAG 2.2 AA).
+- **Product Owner Live Acceptance Walkthrough (`VAL-001`)**:
+  - Completed and recorded the B0/B1 live acceptance walkthrough in `docs/val-001-walkthrough.md` against candidate build `9b00758f56b58fb534424cc3ebae32e759ecbc57` (live PostgreSQL 17, `rdns` UDP/TCP DNS + REST API, Web UI) with zero blocking usability defects and automated verification in `scripts/check_change_governance.py`.
+- **100% Specification Verification Milestone**: ledger reached **`141 / 141 verified` (`100.0%`)**, **all 9 layers at 100%** (Architecture `8/8`, L1 Wire & Records `18/18`, L2 Authoritative `11/11`, L3 Resolver & Policy `13/13`, L4 Management Surfaces `54/54`, Security `14/14`, Operations `6/6`, Performance `6/6`, Release & Process `11/11`), with `0` `implemented-unverified`, `0` `planned`, and `0` waivers.
+
 ## [1.22.0] - 2026-12-16
 
 ### Added

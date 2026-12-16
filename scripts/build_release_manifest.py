@@ -72,7 +72,7 @@ def build_manifest(
     output_dir: Path,
     candidate_commit: str,
     version: str,
-    release_increment: str = "B1",
+    release_increment: str | None = None,
 ) -> tuple[Path, Path]:
     spec_path = repo_root / "SPECS.md"
     ledger_path = repo_root / "spec" / "requirements.toml"
@@ -144,14 +144,19 @@ def build_manifest(
         for req_id in required_ids
     ]
 
+    highest_accepted = compute_highest_accepted_increment(spec_reqs, verified_ids)
+    effective_release_increment = (
+        release_increment
+        if release_increment is not None
+        else (highest_accepted if highest_accepted != "none" else "B1")
+    )
+
     manifest = {
         "schema_version": 1,
         "product": "secure-dns-manager",
         "version": version,
-        "release_increment": release_increment,
-        "highest_fully_accepted_increment": compute_highest_accepted_increment(
-            spec_reqs, verified_ids
-        ),
+        "release_increment": effective_release_increment,
+        "highest_fully_accepted_increment": highest_accepted,
         "candidate_commit": candidate_commit,
         "required_requirement_ids": required_ids,
         "incomplete_requirements": incomplete,
@@ -184,7 +189,7 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     parser.add_argument("--candidate-commit")
     parser.add_argument("--version")
-    parser.add_argument("--release-increment", default="B1")
+    parser.add_argument("--release-increment", default=None)
     args = parser.parse_args()
 
     commit = resolve_commit(args.repo_root, args.candidate_commit)

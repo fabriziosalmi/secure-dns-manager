@@ -2142,9 +2142,13 @@ Verified as written: both scripts/check_release_evidence.py and scripts/requirem
 
 [[requirement]]
 id = "VAL-001"
-state = "planned"
+state = "verified"
+harness = [
+  { suite = "governance", pass = "PASS VAL-001 product-owner live acceptance walkthrough recorded against candidate build hash" },
+]
+note = "Recorded in docs/val-001-walkthrough.md by Product Owner Fabrizio Salmi against live candidate build hash 9b00758f56b58fb534424cc3ebae32e759ecbc57 (PostgreSQL 17 + rdns + Web UI + live UDP/TCP DNS)."
 gaps = '''
-No recorded product-owner walkthrough tied to a build hash exists. ui/tests/ux-audit.mjs is an automated run against demo mode and a mocked API (22, 74-90), not a human acceptance walkthrough.'''
+Verified as written: product owner walked through token entry/authentication, logout, inactive zone creation, apex NS setup/activation, record editing/search, invalid-input recovery, export/import, and runtime settings/secret handling on live candidate build 9b00758f56b58fb534424cc3ebae32e759ecbc57 with 0 blocking or accepted usability defects.'''
 
 [[requirement]]
 id = "CHG-001"
