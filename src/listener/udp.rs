@@ -651,6 +651,12 @@ fn try_handle_sync(
         match auth_result {
             AuthResult::Answer(mut response) => {
                 ctx.telemetry.record_query_path(QueryPath::Authoritative);
+                super::record_authoritative_zone_query(
+                    &ctx.telemetry,
+                    auth_engine,
+                    &name,
+                    &response,
+                );
                 response.header.id = id;
                 response.header.rd = rd;
                 response.header.ra = recursion_allowed && ctx.resolver.is_some();

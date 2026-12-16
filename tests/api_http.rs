@@ -7850,8 +7850,12 @@ async fn rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire() {
     assert!(expected_a_zone.starts_with("xn--mnchen-"));
     let a_zone_seg = expected_a_zone.trim_end_matches('.');
 
-    // Break-tests: malformed A-label and non-ASCII dot separator must fail with 400.
-    for bad in ["xn--invalid---.example.", "evil\u{3002}example."] {
+    // Break-tests: malformed A-label, trailing hyphen, and non-ASCII dot separator must fail with 400.
+    for (bad, expected_code) in [
+        ("xn--abc.example.", "invalid_dns_label"),
+        ("evil\u{3002}example.", "invalid_dns_label"),
+        ("xn--invalid---.example.", "dns_label_hyphen"),
+    ] {
         let rej = api
             .call(
                 Method::POST,
@@ -7866,7 +7870,7 @@ async fn rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire() {
             )
             .await;
         assert_eq!(rej.status, StatusCode::BAD_REQUEST, "{bad}: {}", rej.text);
-        assert_eq!(rej.body["code"], "invalid_dns_label", "{bad}: {}", rej.text);
+        assert_eq!(rej.body["code"], expected_code, "{bad}: {}", rej.text);
     }
 
     // Create zone with U-label input; API stores canonical lowercase A-label.

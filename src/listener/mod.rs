@@ -1304,6 +1304,28 @@ pub(crate) async fn handle_query(
     handle_query_observed(buf, cache, resolver, auth, rpz, recursion_allowed, None).await
 }
 
+pub(super) fn record_authoritative_zone_query(
+    telemetry: &MetricsRegistry,
+    auth_engine: &AuthEngine,
+    qname: &DnsName,
+    response: &Message,
+) {
+    if let Some(origin) = auth_engine.zone_origin_for(qname) {
+        let rcode_class = match response.header.rcode {
+            crate::protocol::Rcode::NoError => crate::telemetry::RcodeClass::NoError,
+            crate::protocol::Rcode::NxDomain => crate::telemetry::RcodeClass::NxDomain,
+            crate::protocol::Rcode::FormErr => crate::telemetry::RcodeClass::FormErr,
+            crate::protocol::Rcode::ServFail => crate::telemetry::RcodeClass::ServFail,
+            crate::protocol::Rcode::NotImp => crate::telemetry::RcodeClass::NotImp,
+            crate::protocol::Rcode::Refused => crate::telemetry::RcodeClass::Refused,
+            _ => crate::telemetry::RcodeClass::Other,
+        };
+        let is_nodata =
+            response.header.rcode == crate::protocol::Rcode::NoError && response.answers.is_empty();
+        telemetry.record_zone_query(&origin.to_dotted(), rcode_class, is_nodata);
+    }
+}
+
 /// Process a single DNS query, optionally recording path telemetry.
 pub(crate) async fn handle_query_observed(
     buf: &[u8],
@@ -1451,31 +1473,8 @@ pub(crate) async fn handle_query_observed(
             match auth_result {
                 AuthResult::Answer(mut response) => {
                     record_path(QueryPath::Authoritative);
-                    if let Some(reg) = telemetry
-                        && let Some(origin) = auth.as_ref().and_then(|a| a.zone_origin_for(&name))
-                    {
-                        let rcode_class = match response.header.rcode {
-                            crate::protocol::Rcode::NoError => {
-                                crate::telemetry::RcodeClass::NoError
-                            }
-                            crate::protocol::Rcode::NxDomain => {
-                                crate::telemetry::RcodeClass::NxDomain
-                            }
-                            crate::protocol::Rcode::FormErr => {
-                                crate::telemetry::RcodeClass::FormErr
-                            }
-                            crate::protocol::Rcode::ServFail => {
-                                crate::telemetry::RcodeClass::ServFail
-                            }
-                            crate::protocol::Rcode::NotImp => crate::telemetry::RcodeClass::NotImp,
-                            crate::protocol::Rcode::Refused => {
-                                crate::telemetry::RcodeClass::Refused
-                            }
-                            _ => crate::telemetry::RcodeClass::Other,
-                        };
-                        let is_nodata = response.header.rcode == crate::protocol::Rcode::NoError
-                            && response.answers.is_empty();
-                        reg.record_zone_query(&origin.to_dotted(), rcode_class, is_nodata);
+                    if let Some(reg) = telemetry {
+                        record_authoritative_zone_query(reg, auth_engine, &name, &response);
                     }
                     response.header.id = id;
                     response.header.rd = rd;
