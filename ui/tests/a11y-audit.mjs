@@ -170,6 +170,51 @@ class MockApi {
       }]));
       return reply(200, { schema_version: 1, server_version: '1.0.0', api_schema_version: 'v1', mode: 'both', transports });
     }
+    if (path === '/settings' && (method === 'GET' || method === 'PATCH')) {
+      const settingsDoc = {
+        schema_version: 1,
+        revision: method === 'PATCH' ? 2 : 1,
+        etag: method === 'PATCH' ? '"settings-revision-2"' : '"settings-revision-1"',
+        precedence: ['env', 'database', 'config_file', 'default'],
+        items: [
+          {
+            key: 'cache.max_ttl',
+            category: 'cache',
+            value_type: 'integer',
+            units: 'seconds',
+            min: 60,
+            max: 604800,
+            default_value: 86400,
+            effective_value: 86400,
+            effective_source: 'default',
+            mutability: 'runtime',
+            reload_behavior: 'immediate',
+            is_secret: false,
+            configured: true,
+            updated_at: null,
+            description: 'Upper TTL ceiling applied to cached positive DNS answers.',
+          },
+          {
+            key: 'notifications.webhook_secret',
+            category: 'secrets',
+            value_type: 'secret',
+            units: null,
+            min: null,
+            max: null,
+            default_value: null,
+            effective_value: null,
+            effective_source: 'default',
+            mutability: 'runtime',
+            reload_behavior: 'immediate',
+            is_secret: true,
+            configured: false,
+            updated_at: null,
+            description: 'HMAC signing secret for outbound operator webhook notifications.',
+          },
+        ],
+      };
+      return reply(200, settingsDoc, { ETag: settingsDoc.etag });
+    }
     if (method === 'GET' && (path === '/runtime/stats' || path === '/stats')) {
       return reply(200, { schema_version: 1, sampled_at_unix_ms: Date.UTC(2026, 10, 6, 12), cache: { entries: 812, max_entries: 10000, estimated_bytes: 1_843_200, max_estimated_bytes: 67_108_864, hits: 120_442, misses: 8_311, insertions: 8_300, rejected_admissions: 11, evictions: 0 }, udp: { inflight_rejections: 0, resolution_timeouts: 3, inflight_limit: 1024 } });
     }

@@ -350,6 +350,11 @@ VALID_CALLS = {
         {"id": "job_0123456789abcdef0123456789abcdef"},
         ("DELETE", "/api/v1/jobs/job_0123456789abcdef0123456789abcdef"),
     ),
+    "dns_get_settings": ({}, ("GET", "/api/v1/settings")),
+    "dns_update_settings": (
+        {"settings": {"cache.max_ttl": 3600}, "if_match": '"settings-revision-1"'},
+        ("PATCH", "/api/v1/settings", {"settings": {"cache.max_ttl": 3600}}, {"If-Match": '"settings-revision-1"'}),
+    ),
     "dns_list_zones": (
         {"limit": 2, "cursor": "c1", "q": "ex", "active": True, "sort": "-name"},
         ("GET", "/api/v1/zones?limit=2&cursor=c1&q=ex&active=true&sort=-name"),
@@ -465,6 +470,7 @@ class McpSchemaEnforcementTests(unittest.TestCase):
         for tool in ("dns_get_job", "dns_cancel_job"):
             self.assert_rejected_without_request(tool, {"id": "../etc/passwd"}, "invalid format")
             self.assert_rejected_without_request(tool, {"id": "job_nothex"}, "invalid format")
+        self.assert_rejected_without_request("dns_update_settings", {"settings": {}}, "at least one setting")
         with patch.object(rdns_mcp, "api", return_value={"id": "job_0123456789abcdef0123456789abcdef", "state": "queued"}) as api:
             rdns_mcp.call_tool(
                 "dns_start_import",

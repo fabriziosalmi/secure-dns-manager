@@ -424,8 +424,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             ipv6_prefix_len = cfg.security.rate_limit_ipv6_prefix_len,
             "Per-source rate limiting enforced"
         );
-        handles.push(rate_limiter.clone().spawn_cleanup_task());
     }
+    // Always keep rate-limiter shard cleanup active so runtime rate-limit
+    // updates via PATCH /api/v1/settings remain bounded even when startup limit = 0.
+    handles.push(rate_limiter.clone().spawn_cleanup_task());
     let rrl = ResponseRateLimiter::from_config(RrlConfig {
         responses_per_second: cfg.security.rrl_responses_per_second,
         slip: cfg.security.rrl_slip,
@@ -727,6 +729,28 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         let api_identity = runtime_identity.clone();
         let api_telemetry = telemetry.clone();
         let api_capabilities = capabilities.clone();
+        let api_rate_limiter = rate_limiter.clone();
+        let api_settings_snapshot = crate::api::settings::SettingsSnapshot {
+            server_mode: match cfg.server.mode {
+                ServerMode::Resolver => "resolver",
+                ServerMode::Authoritative => "authoritative",
+                ServerMode::Both => "both",
+            }
+            .to_string(),
+            cache_max_entries: cfg.cache.max_entries,
+            cache_max_estimated_bytes: cfg.cache.max_bytes,
+            cache_max_ttl: cfg.cache.max_ttl,
+            cache_negative_ttl: cfg.cache.negative_ttl,
+            cache_stale_max_ttl: cfg.cache.stale_max_ttl,
+            security_rate_limit: cfg.security.rate_limit,
+            security_rate_limit_ipv6_prefix_len: cfg.security.rate_limit_ipv6_prefix_len,
+            database_source_is_env: cfg
+                .authoritative
+                .database
+                .as_ref()
+                .is_some_and(|db| db.connection.starts_with("env:")),
+            api_token_source_is_env: true,
+        };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         services.spawn(async move {
             let result = crate::api::serve(
@@ -743,6 +767,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 api_identity,
                 api_telemetry,
                 api_capabilities,
+                api_rate_limiter,
+                api_settings_snapshot,
                 api_shutdown,
                 Some(started_tx),
             )

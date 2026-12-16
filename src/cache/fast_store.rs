@@ -38,8 +38,8 @@ struct FastCacheInner {
     estimated_bytes: AtomicUsize,
     eviction_lock: Mutex<()>,
     evict_cursor: AtomicUsize,
-    max_ttl: u32,
-    negative_ttl: u32,
+    max_ttl: AtomicU32,
+    negative_ttl: AtomicU32,
     /// Seconds past expiry that expired entries remain eligible for
     /// serve-stale (RFC 8767). Zero ⇒ feature disabled; entries evicted
     /// at expiry like a non-serve-stale cache.
@@ -91,8 +91,8 @@ impl FastCacheStore {
                 estimated_bytes: AtomicUsize::new(0),
                 eviction_lock: Mutex::new(()),
                 evict_cursor: AtomicUsize::new(0),
-                max_ttl,
-                negative_ttl,
+                max_ttl: AtomicU32::new(max_ttl),
+                negative_ttl: AtomicU32::new(negative_ttl),
                 stale_window_secs: AtomicU32::new(0),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -108,7 +108,23 @@ impl FastCacheStore {
     /// Configured positive maximum TTL ceiling in seconds.
     #[inline]
     pub fn max_ttl(&self) -> u32 {
-        self.inner.max_ttl
+        self.inner.max_ttl.load(Ordering::Relaxed)
+    }
+
+    /// Update the positive maximum TTL ceiling at runtime (MGMT-028).
+    pub fn set_max_ttl(&self, secs: u32) {
+        self.inner.max_ttl.store(secs, Ordering::Relaxed);
+    }
+
+    /// Configured negative TTL ceiling in seconds.
+    #[inline]
+    pub fn negative_ttl(&self) -> u32 {
+        self.inner.negative_ttl.load(Ordering::Relaxed)
+    }
+
+    /// Update the negative TTL ceiling at runtime (MGMT-028).
+    pub fn set_negative_ttl(&self, secs: u32) {
+        self.inner.negative_ttl.store(secs, Ordering::Relaxed);
     }
 
     /// Monotonic counter incremented on every full cache flush.
@@ -287,9 +303,9 @@ impl FastCacheStore {
             return;
         }
         entry.original_ttl = if entry.negative {
-            entry.original_ttl.min(self.inner.negative_ttl)
+            entry.original_ttl.min(self.negative_ttl())
         } else {
-            entry.original_ttl.min(self.inner.max_ttl)
+            entry.original_ttl.min(self.max_ttl())
         };
 
         self.insert_entry(key, entry);

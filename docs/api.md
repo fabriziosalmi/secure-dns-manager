@@ -38,6 +38,8 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `GET` | `/api/v1/jobs` | List asynchronous jobs (optional `state` filter and `limit`), with explicit retention window (`retention_days`) |
 | `GET` | `/api/v1/jobs/{job_id}` | Inspect one asynchronous job's state, timestamps, bounded `0..=100` progress, result, or safe terminal error |
 | `DELETE` | `/api/v1/jobs/{job_id}` | Request cancellation of an asynchronous job (`admin` only, audited); preserves `succeeded` if already committed |
+| `GET` | `/api/v1/settings` | Read the schema-driven server settings catalog (type, units, range, default, effective value/source, mutability, reload behavior; secrets redacted to status/source only) |
+| `PATCH` | `/api/v1/settings` | Update runtime-mutable settings or explicitly rotate/clear mutable secrets (`admin` only, audited, returns effective post-update state and `ETag`) |
 | `PATCH` | `/api/v1/zones/{zone}` | Change SOA fields or active state |
 | `DELETE` | `/api/v1/zones/{zone}?confirm={zone}` | Delete zone and its records (requires exact-target confirmation) |
 | `GET` | `/api/v1/zones/{zone}/records` | One page of a zone's records (see Pagination) |
@@ -259,6 +261,8 @@ Status is the HTTP status the code is returned with.
 | `database_unavailable` | 503 | The database is temporarily unavailable; retry after the indicated duration. `Retry-After`. |
 | `invalid_idempotency_key` | 400 | The `Idempotency-Key` header is empty, overlong, or contains invalid characters. `field` is `Idempotency-Key`. |
 | `idempotency_key_conflict` | 409 | The `Idempotency-Key` was already used with a different request payload. `field` is `Idempotency-Key`. |
+| `unknown_setting` | 400 | The setting key is not defined in the server settings schema. |
+| `setting_read_only` | 409 | The setting is read-only or requires a restart and cannot be modified at runtime. |
 <!-- error-codes:end -->
 
 The import preview (`POST /api/v1/imports/validate`) is not an error, but its `conflicts` and `warnings` are text: `conflict_codes` and `warning_codes` give one code for each, in the same order. A conflict is `zone_exists` (create mode, the zone exists) or `zone_not_found` (replace mode, the zone does not exist); a warning is `source_serial_informational` (the document's SOA serial is shown but the server applies its own effective serial).

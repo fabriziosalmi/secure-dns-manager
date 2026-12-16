@@ -992,6 +992,79 @@
           "503": { "$ref": "#/components/responses/Overloaded" }
         }
       }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "operationId": "getSettings",
+        "summary": "Read schema-driven global server settings, precedence, effective values, and redacted secret metadata",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-018",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin. Raw secret values are never returned (SEC-011).",
+        "x-resource-limit": "Bounded schema catalog; at most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Effective settings catalog with revision and ETag.",
+            "headers": {
+              "ETag": { "$ref": "#/components/headers/ETag" },
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SettingsDocument" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      },
+      "patch": {
+        "operationId": "updateSettings",
+        "summary": "Update runtime-mutable global settings or explicitly rotate/clear mutable configuration secrets",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-018",
+        "x-idempotency": "conditional-write-if-match",
+        "x-auth-policy": "Requires a valid Bearer token with role admin. Secret rotation/clearing requires explicit action objects and is audited without storing values (SEC-011).",
+        "x-resource-limit": "Maximum request body 1 MiB; at most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "Optional settings revision ETag returned by getSettings for optimistic concurrency.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateSettingsRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Effective post-update settings catalog applied immediately to runtime subsystems.",
+            "headers": {
+              "ETag": { "$ref": "#/components/headers/ETag" },
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SettingsDocument" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "412": { "$ref": "#/components/responses/PreconditionFailed" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
     }
   },
   "components": {
@@ -1739,6 +1812,64 @@
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/Job" } },
           "retention_days": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "SettingItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "category",
+          "value_type",
+          "units",
+          "min",
+          "max",
+          "default_value",
+          "effective_value",
+          "effective_source",
+          "mutability",
+          "reload_behavior",
+          "is_secret",
+          "configured",
+          "updated_at",
+          "description"
+        ],
+        "properties": {
+          "key": { "type": "string" },
+          "category": { "type": "string" },
+          "value_type": { "type": "string", "enum": ["integer", "boolean", "string", "secret"] },
+          "units": { "type": ["string", "null"] },
+          "min": { "type": ["integer", "null"], "format": "int64" },
+          "max": { "type": ["integer", "null"], "format": "int64" },
+          "default_value": {},
+          "effective_value": {},
+          "effective_source": { "type": "string", "enum": ["env", "database", "config_file", "default"] },
+          "mutability": { "type": "string", "enum": ["runtime", "restart_required", "read_only"] },
+          "reload_behavior": { "type": "string", "enum": ["immediate", "restart_required", "none"] },
+          "is_secret": { "type": "boolean" },
+          "configured": { "type": "boolean" },
+          "updated_at": { "type": ["string", "null"], "format": "date-time" },
+          "description": { "type": "string" }
+        }
+      },
+      "SettingsDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "revision", "etag", "precedence", "items"],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "revision": { "type": "integer", "format": "int64", "minimum": 1 },
+          "etag": { "type": "string" },
+          "precedence": { "type": "array", "items": { "type": "string" } },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/SettingItem" } }
+        }
+      },
+      "UpdateSettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["settings"],
+        "properties": {
+          "settings": { "type": "object" }
         }
       },
       "Error": {

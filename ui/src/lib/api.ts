@@ -92,6 +92,30 @@ export interface JobList {
   items: Job[];
   retention_days: number;
 }
+export interface SettingItem {
+  key: string;
+  category: string;
+  value_type: 'integer' | 'boolean' | 'string' | 'secret' | string;
+  units: string | null;
+  min: number | null;
+  max: number | null;
+  default_value: unknown;
+  effective_value: unknown;
+  effective_source: 'env' | 'database' | 'config_file' | 'default' | string;
+  mutability: 'runtime' | 'restart_required' | 'read_only' | string;
+  reload_behavior: 'immediate' | 'restart_required' | 'none' | string;
+  is_secret: boolean;
+  configured: boolean;
+  updated_at: string | null;
+  description: string;
+}
+export interface SettingsDocument {
+  schema_version: number;
+  revision: number;
+  etag: string;
+  precedence: string[];
+  items: SettingItem[];
+}
 /** One read of the health endpoint: its body and the HTTP status it came with. */
 export interface HealthReading { health: ApiHealth; httpStatus: number }
 export interface TransportDirectionCapability {

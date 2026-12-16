@@ -6,6 +6,7 @@ import { ThemeProvider } from '../components/ThemeProvider';
 import { TableDensityProvider } from '../components/TableDensityProvider';
 import { I18nProvider } from '../i18n/I18nProvider';
 import { setToken } from '../lib/session';
+import type { SettingsDocument } from '../lib/api';
 import { Settings } from './Settings';
 
 function settingsTree() {
@@ -205,5 +206,115 @@ describe('global settings', () => {
       return method !== 'GET' && method !== 'HEAD';
     });
     expect(writeCalls).toEqual([]);
+  });
+
+  it('renders global server settings, updates a runtime integer setting, and rotates/clears a secret without exposing raw values (MGMT-018, MGMT-028, SEC-011)', async () => {
+    setToken('test-token');
+    localStorage.setItem('rdns_locale', 'en');
+    const capabilities = {
+      schema_version: 1, server_version: '1.22.0', api_schema_version: 'v1', mode: 'both',
+      transports: {
+        udp: { listener: { implementation: 'implemented', state: 'enabled', addresses: ['127.0.0.1:53'] }, upstream: { implementation: 'implemented', state: 'enabled' } },
+      },
+    };
+    let currentSettings: SettingsDocument = {
+      schema_version: 1,
+      revision: 1,
+      etag: '"settings-revision-1"',
+      precedence: ['env', 'database', 'config_file', 'default'],
+      items: [
+        {
+          key: 'cache.max_ttl', category: 'cache', value_type: 'integer', units: 'seconds',
+          min: 60, max: 604800, default_value: 86400, effective_value: 86400, effective_source: 'default',
+          mutability: 'runtime', reload_behavior: 'immediate', is_secret: false, configured: true,
+          updated_at: null, description: 'Upper TTL ceiling.',
+        },
+        {
+          key: 'notifications.webhook_secret', category: 'secrets', value_type: 'secret', units: null,
+          min: null, max: null, default_value: null, effective_value: null, effective_source: 'default',
+          mutability: 'runtime', reload_behavior: 'immediate', is_secret: true, configured: false,
+          updated_at: null, description: 'Webhook signing secret.',
+        },
+      ],
+    };
+    const patchPayloads: Array<{ body: unknown; ifMatch: string | null }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.endsWith('/capabilities')) {
+        return new Response(JSON.stringify(capabilities), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith('/settings') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(currentSettings), { status: 200, headers: { 'Content-Type': 'application/json', ETag: currentSettings.etag } });
+      }
+      if (url.endsWith('/settings') && init?.method === 'PATCH') {
+        const headers = new Headers(init.headers);
+        const parsed = JSON.parse(String(init.body)) as { settings: Record<string, unknown> };
+        patchPayloads.push({ body: parsed, ifMatch: headers.get('If-Match') });
+        if (typeof parsed.settings['cache.max_ttl'] === 'number') {
+          currentSettings = {
+            ...currentSettings,
+            revision: currentSettings.revision + 1,
+            etag: `"settings-revision-${currentSettings.revision + 1}"`,
+            items: currentSettings.items.map(item => item.key === 'cache.max_ttl'
+              ? { ...item, effective_value: parsed.settings['cache.max_ttl'], effective_source: 'database' }
+              : item),
+          };
+        }
+        const secretOp = parsed.settings['notifications.webhook_secret'] as { action?: string } | undefined;
+        if (secretOp?.action === 'rotate') {
+          currentSettings = {
+            ...currentSettings,
+            revision: currentSettings.revision + 1,
+            etag: `"settings-revision-${currentSettings.revision + 1}"`,
+            items: currentSettings.items.map(item => item.key === 'notifications.webhook_secret'
+              ? { ...item, configured: true, effective_value: null, effective_source: 'database' }
+              : item),
+          };
+        }
+        return new Response(JSON.stringify(currentSettings), { status: 200, headers: { 'Content-Type': 'application/json', ETag: currentSettings.etag } });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }));
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root?.render(settingsTree()));
+    await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+
+    expect(container.querySelector('[data-setting-key="cache.max_ttl"]')).not.toBeNull();
+    const ttlInput = container.querySelector<HTMLInputElement>('[data-setting-key="cache.max_ttl"] input[type="number"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(ttlInput, '7200');
+      ttlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveBtn = container.querySelector<HTMLButtonElement>('[data-setting-key="cache.max_ttl"] button')!;
+    await act(async () => saveBtn.click());
+    await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+
+    expect(patchPayloads[0]).toEqual({
+      body: { settings: { 'cache.max_ttl': 7200 } },
+      ifMatch: '"settings-revision-1"',
+    });
+
+    const secretInput = container.querySelector<HTMLInputElement>('[data-setting-key="notifications.webhook_secret"] input[type="password"]')!;
+    const secretVal = 'super-secret-ui-rotation-2026';
+    await act(async () => {
+      setter.call(secretInput, secretVal);
+      secretInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const rotateBtn = container.querySelector<HTMLButtonElement>('[data-setting-key="notifications.webhook_secret"] button')!;
+    await act(async () => rotateBtn.click());
+    await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+
+    expect(patchPayloads[1]).toEqual({
+      body: { settings: { 'notifications.webhook_secret': { action: 'rotate', value: secretVal } } },
+      ifMatch: '"settings-revision-2"',
+    });
+    // SEC-011: raw secret must NEVER appear in the rendered DOM or remain in the input.
+    expect(container.textContent).not.toContain(secretVal);
+    expect(secretInput.value).toBe('');
+    expect(container.querySelector('[data-setting-key="notifications.webhook_secret"]')?.textContent).toContain('Configured');
   });
 });

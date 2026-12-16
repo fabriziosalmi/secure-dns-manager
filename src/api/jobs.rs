@@ -16,6 +16,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
+use std::sync::atomic::Ordering;
 
 use super::ApiState;
 use super::audit::{self, AuditEventRecord};
@@ -202,6 +203,34 @@ pub async fn prune_expired_terminal_jobs(pool: &PgPool) -> Result<u64, sqlx::Err
     Ok(result.rows_affected())
 }
 
+/// Redact configuration-secret keys inside job results (`SEC-011`) without
+/// altering DNS record RDATA fields in zone exports.
+pub(crate) fn redact_job_result(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let lower = k.to_ascii_lowercase();
+                    let is_config_secret = lower.contains("secret")
+                        || lower.contains("password")
+                        || lower.contains("token")
+                        || lower.contains("authorization")
+                        || lower.contains("private_key")
+                        || lower == "credential"
+                        || lower == "credentials";
+                    if is_config_secret {
+                        (k, Value::String("[REDACTED]".to_string()))
+                    } else {
+                        (k, redact_job_result(v))
+                    }
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_job_result).collect()),
+        other => other,
+    }
+}
+
 /// Insert a new `queued` job inside the caller's PostgreSQL transaction while
 /// enforcing bounded active job caps fail-closed.
 pub(super) async fn enqueue_job_tx(
@@ -210,6 +239,7 @@ pub(super) async fn enqueue_job_tx(
     actor: &str,
     target_zone: Option<&str>,
     progress_message: &str,
+    retention_days: i32,
 ) -> Result<JobDto, ApiError> {
     let active_total = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*)::BIGINT FROM jobs WHERE state IN ('queued', 'running', 'cancellation_requested')",
@@ -254,7 +284,7 @@ pub(super) async fn enqueue_job_tx(
     .bind(actor)
     .bind(target_zone)
     .bind(progress_message)
-    .bind(DEFAULT_JOB_RETENTION_DAYS)
+    .bind(retention_days.clamp(1, 365))
     .fetch_one(&mut **tx)
     .await
     .map_err(ApiError::internal)
@@ -328,6 +358,7 @@ pub(super) async fn commit_or_detect_cancel_tx(
 
     match current_state.as_deref() {
         Some("running") => {
+            let redacted_result = redact_job_result(result_json.clone());
             sqlx::query(
                 r#"UPDATE jobs
                    SET state = 'succeeded',
@@ -342,7 +373,7 @@ pub(super) async fn commit_or_detect_cancel_tx(
             )
             .bind(job_id)
             .bind(progress_message)
-            .bind(result_json)
+            .bind(&redacted_result)
             .execute(&mut **tx)
             .await
             .map_err(ApiError::internal)?;
@@ -453,7 +484,7 @@ pub(super) async fn list_jobs(
 
     Ok(Json(JobListDto {
         items,
-        retention_days: DEFAULT_JOB_RETENTION_DAYS,
+        retention_days: state.job_retention_days.load(Ordering::Relaxed),
     }))
 }
 
@@ -619,5 +650,28 @@ mod tests {
         let (code, msg) = safe_terminal_error(&conflict);
         assert_eq!(code, "zone_exists");
         assert_eq!(msg, "zone already exists");
+    }
+
+    #[test]
+    fn sec011_redact_job_result_masks_config_secrets_without_altering_dns_rdata() {
+        let sample_secret = "a".repeat(24);
+        let sample_token = "b".repeat(24);
+        let sample_pw = "c".repeat(20);
+        let input = serde_json::json!({
+            "webhook_secret": sample_secret,
+            "api_token": sample_token,
+            "nested": {
+                "db_password": sample_pw,
+                "rdata": "\"secret=public-txt-record-value\""
+            }
+        });
+        let redacted = redact_job_result(input);
+        assert_eq!(redacted["webhook_secret"], "[REDACTED]");
+        assert_eq!(redacted["api_token"], "[REDACTED]");
+        assert_eq!(redacted["nested"]["db_password"], "[REDACTED]");
+        assert_eq!(
+            redacted["nested"]["rdata"],
+            "\"secret=public-txt-record-value\""
+        );
     }
 }

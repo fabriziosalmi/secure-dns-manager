@@ -2,6 +2,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 /// Default IPv6 prefix length used to group clients into per-source buckets.
@@ -47,8 +48,8 @@ pub struct RateLimiter {
 struct RateLimiterInner {
     /// Per-source bucket state, sharded to reduce contention.
     shards: Vec<Mutex<HashMap<IpAddr, Bucket>>>,
-    /// Maximum queries per second per source key.
-    limit: u32,
+    /// Maximum queries per second per source key (0 = disabled).
+    limit: AtomicU32,
     /// Prefix length (`1..=128`) used to aggregate IPv6 clients.
     ipv6_prefix_len: u8,
 }
@@ -78,9 +79,21 @@ impl RateLimiter {
         Self {
             inner: Arc::new(RateLimiterInner {
                 shards,
-                limit,
+                limit: AtomicU32::new(limit),
                 ipv6_prefix_len: ipv6_prefix_len.clamp(1, 128),
             }),
+        }
+    }
+
+    /// Update the per-source rate limit at runtime (MGMT-028). Existing
+    /// buckets are reset so a tightened or newly enabled limit applies
+    /// immediately on the next query.
+    pub fn set_limit(&self, limit: u32) {
+        let prev = self.inner.limit.swap(limit, Ordering::Relaxed);
+        if prev != limit {
+            for shard in &self.inner.shards {
+                shard.lock().clear();
+            }
         }
     }
 
@@ -88,7 +101,8 @@ impl RateLimiter {
     /// Returns `true` if allowed, `false` if rate-limited.
     #[inline]
     pub fn check(&self, ip: IpAddr) -> bool {
-        if self.inner.limit == 0 {
+        let current_limit = self.inner.limit.load(Ordering::Relaxed);
+        if current_limit == 0 {
             return true;
         }
         let ip = match canonicalize_ip(ip) {
@@ -113,7 +127,7 @@ impl RateLimiter {
         }
 
         let now = Instant::now();
-        let limit = self.inner.limit as f64;
+        let limit = current_limit as f64;
 
         let bucket = shard.entry(ip).or_insert_with(|| Bucket {
             tokens: limit,

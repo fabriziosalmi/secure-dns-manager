@@ -188,6 +188,10 @@ error_codes! {
     InvalidIdempotencyKey => "invalid_idempotency_key",
     /// 409: an Idempotency-Key was reused with a different request payload.
     IdempotencyKeyConflict => "idempotency_key_conflict",
+    /// 400: the setting key is not defined in the server settings schema.
+    UnknownSetting => "unknown_setting",
+    /// 409: the setting is read-only or requires a restart and cannot be modified at runtime.
+    SettingReadOnly => "setting_read_only",
 }
 
 impl Serialize for ErrorCode {

@@ -113,6 +113,8 @@ TOOLS = [
     {"name": "dns_list_jobs", "description": "List asynchronous management jobs with optional state filter and limit, plus the server's explicit retention_days policy.", "inputSchema": schema({"state": {"type": "string", "enum": JOB_STATES}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}})},
     {"name": "dns_get_job", "description": "Inspect one asynchronous management job by ID, including state, timestamps, bounded 0..100 progress, result, or safe terminal error.", "inputSchema": schema({"id": STRING}, ["id"])},
     {"name": "dns_cancel_job", "description": "Request cancellation of a queued or running asynchronous management job. Requires an admin API token; already committed operations remain succeeded.", "inputSchema": schema({"id": STRING}, ["id"])},
+    {"name": "dns_get_settings", "description": "Read the schema-driven global server settings catalog (type, units, range, default, effective value/source, mutability, reload behavior). Configuration secrets expose only configured status and source metadata, never raw values.", "inputSchema": schema({})},
+    {"name": "dns_update_settings", "description": "Update runtime-mutable global settings or explicitly rotate/clear mutable secrets ({action: rotate, value: ...} or {action: clear}). Requires an admin API token; returns effective post-update state.", "inputSchema": schema({"settings": {"type": "object"}, "if_match": STRING}, ["settings"])},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
@@ -224,6 +226,7 @@ _READONLY_TOOLS = {
     "dns_verify_audit_chain",
     "dns_list_jobs",
     "dns_get_job",
+    "dns_get_settings",
     "dns_list_zones",
     "dns_get_zone",
     "dns_export_zone",
@@ -344,6 +347,15 @@ def call_tool(name: str, args: dict):
     if name == "dns_cancel_job":
         job_id = validate_header_value("id", args["id"], JOB_ID_RE)
         return api("DELETE", f"/api/v1/jobs/{job_id}")
+    if name == "dns_get_settings":
+        return api("GET", "/api/v1/settings")
+    if name == "dns_update_settings":
+        if not args["settings"]:
+            raise ValueError("provide at least one setting to update")
+        headers = None
+        if "if_match" in args:
+            headers = {"If-Match": validate_header_value("if_match", args["if_match"], HEADER_TOKEN_RE)}
+        return api("PATCH", "/api/v1/settings", {"settings": args["settings"]}, headers)
     if name == "dns_list_zones":
         return api("GET", "/api/v1/zones" + list_query(args, {}))
     if name == "dns_get_zone":
