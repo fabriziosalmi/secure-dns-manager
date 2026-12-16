@@ -139,3 +139,18 @@ allow_recursion = ["127.0.0.0/8", "::1/128"]
 # headers to avoid IP fragmentation. Values below 512 are clamped up to
 # 512 per RFC 6891.
 udp_payload_size = 1232
+# RFC 7873 / RFC 9018 interoperable DNS Cookies (SipHash-2-4).
+cookies_enabled = true
+# When true, UDP queries with a client-only or invalid server cookie receive
+# BADCOOKIE (RCODE 23) with a fresh server cookie. TCP/DoT are never rejected.
+cookies_require_valid = false
+# Optional 32-hex-char (128-bit) shared secret for anycast clusters (supports
+# "env:VAR_NAME" or RDNS_COOKIE_SECRET). Random at startup if omitted.
+# cookie_secret = "env:RDNS_COOKIE_SECRET"
+# cookie_previous_secret = "env:RDNS_COOKIE_PREVIOUS_SECRET"
+# Optional RFC 5001 Name Server Identifier (NSID), disabled by default.
+# nsid = "rdns-eu-west-1"
+# RFC 7828 edns-tcp-keepalive on TCP/DoT listeners (never emitted on UDP).
+tcp_keepalive_enabled = true
+# RFC 8914 Extended DNS Errors (EDE) on EDNS responses.
+extended_dns_errors = true

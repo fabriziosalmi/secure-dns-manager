@@ -103,6 +103,7 @@ pub(crate) fn payload(
         "disabled_by_config"
     };
     let authoritative_enabled = mode == "authoritative" || mode == "both";
+    let edns_rt = crate::protocol::edns::runtime();
 
     serde_json::json!({
         "schema_version": 1,
@@ -137,6 +138,10 @@ pub(crate) fn payload(
             "zone_transfers": "unsupported",
             "async_jobs": "enabled",
             "runtime_settings_api": "enabled",
+            "dns_cookies": if edns_rt.cookies_enabled { "enabled" } else { "disabled" },
+            "extended_dns_errors": if edns_rt.extended_dns_errors { "enabled" } else { "disabled" },
+            "tcp_keepalive": if edns_rt.tcp_keepalive_enabled { "enabled" } else { "disabled" },
+            "nsid": if edns_rt.nsid.is_some() { "enabled" } else { "disabled" },
         },
         "transports": {
             "udp": {
@@ -243,6 +248,10 @@ mod tests {
         assert_eq!(value["features"]["audit_hash_chain"], "enabled");
         assert_eq!(value["features"]["async_jobs"], "enabled");
         assert_eq!(value["features"]["runtime_settings_api"], "enabled");
+        assert_eq!(value["features"]["dns_cookies"], "enabled");
+        assert_eq!(value["features"]["extended_dns_errors"], "enabled");
+        assert_eq!(value["features"]["tcp_keepalive"], "enabled");
+        assert_eq!(value["features"]["nsid"], "disabled");
         assert_eq!(
             value["dns64"]["supported_prefix_lengths"],
             serde_json::json!([32, 40, 48, 56, 64, 96])

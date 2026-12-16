@@ -1210,7 +1210,11 @@
               "audit_hash_chain",
               "zone_transfers",
               "async_jobs",
-              "runtime_settings_api"
+              "runtime_settings_api",
+              "dns_cookies",
+              "extended_dns_errors",
+              "tcp_keepalive",
+              "nsid"
             ],
             "properties": {
               "dnssec": { "$ref": "#/components/schemas/FeatureState" },
@@ -1223,7 +1227,11 @@
               "audit_hash_chain": { "$ref": "#/components/schemas/FeatureState" },
               "zone_transfers": { "$ref": "#/components/schemas/FeatureState" },
               "async_jobs": { "$ref": "#/components/schemas/FeatureState" },
-              "runtime_settings_api": { "$ref": "#/components/schemas/FeatureState" }
+              "runtime_settings_api": { "$ref": "#/components/schemas/FeatureState" },
+              "dns_cookies": { "$ref": "#/components/schemas/FeatureState" },
+              "extended_dns_errors": { "$ref": "#/components/schemas/FeatureState" },
+              "tcp_keepalive": { "$ref": "#/components/schemas/FeatureState" },
+              "nsid": { "$ref": "#/components/schemas/FeatureState" }
             }
           },
           "transports": {
