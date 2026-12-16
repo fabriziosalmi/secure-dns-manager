@@ -9,10 +9,10 @@ import { withBase } from 'vitepress'
         <div class="sdm-hero-inner">
           <a
             class="sdm-eyebrow"
-            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.22.0"
+            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.1.0"
           >
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v1.22.0 · Rust · MIT · 135/141 Specs Verified</span>
+            <span>v2.1.0 · Rust · MIT · 141/141 Specs Verified</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
@@ -65,42 +65,42 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v2.0.0</span>
+              <span class="sdm-badge">LATEST · v2.1.0</span>
               <span class="sdm-release-title">
-                100% Verified (141/141): Async Jobs, Runtime Settings &amp; Secret Management
+                Full Protocol Conformance: DoH, DoT Upstream, AXFR/IXFR/NOTIFY/TSIG &amp; Online DNSSEC Signing
               </span>
             </div>
             <a
               class="sdm-release-link"
-              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.0.0"
+              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.1.0"
             >
               Release notes &amp; artifacts
             </a>
           </div>
           <ul class="sdm-release-list">
             <li>
-              <strong>Persistent Async Jobs (<code>MGMT-015</code>, <code>MGMT-027</code>):</strong>
-              <code>GET/DELETE /api/v1/jobs</code> and opt-in <code>POST /api/v1/imports?async=true</code>
-              with six explicit states, bounded <code>0..=100</code> progress, <code>FOR UPDATE</code>
-              commit-boundary cancellation, and terminal-only retention across all 4 surfaces.
+              <strong>Encrypted Transports (RFC 7858 &amp; RFC 8484):</strong>
+              strict-PKIX DNS-over-TLS upstream forwarding (<code>[[resolver.dot_forwarders]]</code>)
+              with hedged failover and ALPN <code>"dot"</code>, plus an HTTPS DNS-over-HTTPS
+              listener (<code>[listeners.doh]</code>) serving <code>GET</code>/<code>POST</code>
+              <code>application/dns-message</code> with <code>Cache-Control: max-age</code> and hot certificate reload.
             </li>
             <li>
-              <strong>Schema-Driven Runtime Settings &amp; Secrets (<code>MGMT-018</code>, <code>MGMT-028</code>, <code>SEC-011</code>):</strong>
-              <code>GET/PATCH /api/v1/settings</code> with deterministic
-              <code>env &gt; database &gt; config_file &gt; default</code> precedence, live UDP
-              rate-limit and cache TTL mutation, explicit secret rotation/clearing, and audit/log
-              redaction that preserves DNS zone export RDATA.
+              <strong>Zone Transfers, NOTIFY &amp; TSIG (RFC 5936 / 1995 / 1996 / 8945):</strong>
+              opt-in fail-closed <code>[authoritative.transfer]</code> with multi-message TCP/DoT
+              AXFR, bounded serial-journal IXFR with automatic AXFR fallback, inbound/outbound
+              NOTIFY, and <code>HMAC-SHA256</code>/<code>384</code>/<code>512</code> TSIG chaining.
             </li>
             <li>
-              <strong>Full Interop &amp; Release Evidence:</strong> BIND 9, Unbound 1.26.2, and
-              Knot Resolver CI conformance, WCAG 2.2 AA zero-violation UI audit, and candidate-scoped
-              <code>release-evidence.json</code> bundled in every Linux archive.
+              <strong>Online Authoritative DNSSEC Signing (RFC 4035 / 5155 / 6781):</strong>
+              opt-in <code>[authoritative.dnssec]</code> supporting Ed25519 (alg 15) and ECDSA
+              P-256 (alg 13), persistent <code>0600</code> KSK/ZSK key bundles, NSEC/NSEC3/Opt-Out
+              synthesis, DS export, RFC 6781 rollover, and scheduled periodic re-signing.
             </li>
             <li>
-              <strong>All 9 Specification Layers at 100%:</strong> <code>141 / 141</code> verified
-              in <code>spec/requirements.toml</code> including the recorded live
-              <code>VAL-001</code> product-owner acceptance walkthrough and zero open CodeQL or
-              Dependabot alerts.
+              <strong>EDNS Conformance &amp; 141/141 Baseline:</strong> RFC 7873/9018 DNS Cookies,
+              RFC 8914 Extended DNS Errors, RFC 7828 TCP keepalive, RFC 5001 NSID, RFC 6672 DNAME,
+              RFC 8659 CAA, and all <code>141 / 141</code> specification requirements verified.
             </li>
           </ul>
         </div>
