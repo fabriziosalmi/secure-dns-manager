@@ -647,6 +647,209 @@ pub struct AuthoritativeConfig {
     /// default so unconfigured deployments fail closed with `NOTIMP`.
     #[serde(default)]
     pub transfer: TransferConfig,
+
+    /// Opt-in online authoritative DNSSEC signing (RFC 4035 / RFC 5155 /
+    /// RFC 6781). Disabled by default so unconfigured zones serve only
+    /// explicitly pre-signed records.
+    #[serde(default)]
+    pub dnssec: AuthoritativeDnssecConfig,
+}
+
+/// Online authoritative DNSSEC signing configuration (`[authoritative.dnssec]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoritativeDnssecConfig {
+    #[serde(default)]
+    pub enabled: bool,
+
+    #[serde(default = "default_dnssec_key_dir")]
+    pub key_directory: PathBuf,
+
+    /// Signing algorithm: `"ed25519"` (default, alg 15) or `"ecdsa-p256-sha256"` (alg 13).
+    #[serde(default = "default_dnssec_signing_algorithm")]
+    pub algorithm: String,
+
+    /// Authenticated denial mode: `"nsec3"` (default, RFC 5155/9276) or `"nsec"` (RFC 4034).
+    #[serde(default = "default_dnssec_denial")]
+    pub denial: String,
+
+    /// NSEC3 additional hash iterations (`0..=150`, default `0` per RFC 9276).
+    #[serde(default)]
+    pub nsec3_iterations: u16,
+
+    /// Enable NSEC3 Opt-Out for unsigned delegations (RFC 5155 §6).
+    #[serde(default)]
+    pub nsec3_opt_out: bool,
+
+    /// Optional hex-encoded NSEC3 salt (empty by default per RFC 9276).
+    #[serde(default)]
+    pub nsec3_salt_hex: String,
+
+    /// RRSIG validity window in seconds (default 14 days, minimum 3,600 s).
+    #[serde(default = "default_dnssec_sig_validity")]
+    pub signature_validity_secs: u32,
+
+    /// RRSIG inception backdate in seconds for clock-skew tolerance (default 1 hour).
+    #[serde(default = "default_dnssec_inception_offset")]
+    pub inception_offset_secs: u32,
+
+    /// Re-sign zones automatically when earliest RRSIG expiry is within this window (default 3 days).
+    #[serde(default = "default_dnssec_resign_before")]
+    pub resign_before_expiry_secs: u32,
+
+    /// DNSKEY RRset TTL in seconds (default 3,600 s, minimum 60 s).
+    #[serde(default = "default_dnssec_dnskey_ttl")]
+    pub dnskey_ttl: u32,
+
+    /// Optional explicit zone origins to sign. Empty means sign every authoritative zone.
+    #[serde(default)]
+    pub zones: Vec<String>,
+}
+
+fn default_dnssec_key_dir() -> PathBuf {
+    "/var/lib/rdns/keys".into()
+}
+fn default_dnssec_signing_algorithm() -> String {
+    "ed25519".to_string()
+}
+fn default_dnssec_denial() -> String {
+    "nsec3".to_string()
+}
+fn default_dnssec_sig_validity() -> u32 {
+    crate::auth::signer::DEFAULT_SIGNATURE_VALIDITY_SECS
+}
+fn default_dnssec_inception_offset() -> u32 {
+    crate::auth::signer::DEFAULT_INCEPTION_OFFSET_SECS
+}
+fn default_dnssec_resign_before() -> u32 {
+    crate::auth::signer::DEFAULT_RESIGN_BEFORE_EXPIRY_SECS
+}
+fn default_dnssec_dnskey_ttl() -> u32 {
+    crate::auth::signer::DEFAULT_DNSKEY_TTL
+}
+
+impl Default for AuthoritativeDnssecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_directory: default_dnssec_key_dir(),
+            algorithm: default_dnssec_signing_algorithm(),
+            denial: default_dnssec_denial(),
+            nsec3_iterations: 0,
+            nsec3_opt_out: false,
+            nsec3_salt_hex: String::new(),
+            signature_validity_secs: default_dnssec_sig_validity(),
+            inception_offset_secs: default_dnssec_inception_offset(),
+            resign_before_expiry_secs: default_dnssec_resign_before(),
+            dnskey_ttl: default_dnssec_dnskey_ttl(),
+            zones: Vec::new(),
+        }
+    }
+}
+
+fn decode_hex_salt(hex: &str) -> anyhow::Result<Vec<u8>> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !trimmed.len().is_multiple_of(2) || trimmed.len() > 510 {
+        anyhow::bail!("authoritative.dnssec.nsec3_salt_hex must be even-length hex <= 255 bytes");
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
+        let s =
+            std::str::from_utf8(pair).map_err(|_| anyhow::anyhow!("non-ASCII nsec3_salt_hex"))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| anyhow::anyhow!("invalid hex byte '{s}' in nsec3_salt_hex"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+impl AuthoritativeDnssecConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if crate::auth::signer::SigningAlgorithm::parse(&self.algorithm).is_none() {
+            anyhow::bail!(
+                "authoritative.dnssec.algorithm {:?} is unsupported (use 'ed25519' or 'ecdsa-p256-sha256')",
+                self.algorithm
+            );
+        }
+        let denial = self.denial.trim().to_ascii_lowercase();
+        if !matches!(denial.as_str(), "nsec" | "nsec3") {
+            anyhow::bail!(
+                "authoritative.dnssec.denial {:?} must be 'nsec' or 'nsec3'",
+                self.denial
+            );
+        }
+        if self.nsec3_iterations > crate::auth::signer::MAX_NSEC3_ITERATIONS {
+            anyhow::bail!(
+                "authoritative.dnssec.nsec3_iterations {} exceeds maximum {}",
+                self.nsec3_iterations,
+                crate::auth::signer::MAX_NSEC3_ITERATIONS
+            );
+        }
+        let _ = decode_hex_salt(&self.nsec3_salt_hex)?;
+        if self.signature_validity_secs < 3_600 {
+            anyhow::bail!(
+                "authoritative.dnssec.signature_validity_secs must be >= 3600 (got {})",
+                self.signature_validity_secs
+            );
+        }
+        if self.resign_before_expiry_secs >= self.signature_validity_secs {
+            anyhow::bail!(
+                "authoritative.dnssec.resign_before_expiry_secs ({}) must be smaller than signature_validity_secs ({})",
+                self.resign_before_expiry_secs,
+                self.signature_validity_secs
+            );
+        }
+        if self.dnskey_ttl < 60 {
+            anyhow::bail!(
+                "authoritative.dnssec.dnskey_ttl must be >= 60 (got {})",
+                self.dnskey_ttl
+            );
+        }
+        for z in &self.zones {
+            crate::protocol::name::DnsName::from_str(z)
+                .map_err(|e| anyhow::anyhow!("authoritative.dnssec.zones {:?}: {e}", z))?;
+        }
+        Ok(())
+    }
+
+    pub fn build_signer(
+        &self,
+    ) -> anyhow::Result<Option<std::sync::Arc<crate::auth::signer::OnlineDnssecSigner>>> {
+        self.validate()?;
+        if !self.enabled {
+            return Ok(None);
+        }
+        let algorithm = crate::auth::signer::SigningAlgorithm::parse(&self.algorithm)
+            .expect("validated algorithm");
+        let denial = match self.denial.trim().to_ascii_lowercase().as_str() {
+            "nsec" => crate::auth::signer::DenialMode::Nsec,
+            _ => crate::auth::signer::DenialMode::Nsec3 {
+                salt: decode_hex_salt(&self.nsec3_salt_hex)?,
+                iterations: self.nsec3_iterations,
+                opt_out: self.nsec3_opt_out,
+            },
+        };
+        let mut zones = std::collections::HashSet::with_capacity(self.zones.len());
+        for z in &self.zones {
+            let origin = crate::protocol::name::DnsName::from_str(z)?;
+            zones.insert(origin.to_dotted().to_ascii_lowercase());
+        }
+        let signer =
+            crate::auth::signer::OnlineDnssecSigner::new(crate::auth::signer::SigningPolicy {
+                key_directory: self.key_directory.clone(),
+                algorithm,
+                denial,
+                signature_validity_secs: self.signature_validity_secs,
+                inception_offset_secs: self.inception_offset_secs,
+                resign_before_expiry_secs: self.resign_before_expiry_secs,
+                dnskey_ttl: self.dnskey_ttl,
+                zones,
+            })?;
+        Ok(Some(std::sync::Arc::new(signer)))
+    }
 }
 
 /// RFC 8945 TSIG shared-key entry in `[authoritative.transfer]`.
@@ -1218,6 +1421,7 @@ impl Default for AuthoritativeConfig {
             directory: default_zone_dir(),
             database: None,
             transfer: TransferConfig::default(),
+            dnssec: AuthoritativeDnssecConfig::default(),
         }
     }
 }
@@ -1462,6 +1666,7 @@ impl AuthoritativeConfig {
             db.validate()?;
         }
         self.transfer.validate()?;
+        self.dnssec.validate()?;
         Ok(())
     }
 }
@@ -2184,5 +2389,45 @@ secret = "{synth_secret}"
         );
         let cfg_bad: super::Config = toml::from_str(&unknown_key_ref).unwrap();
         assert!(cfg_bad.validate().is_err());
+    }
+
+    #[test]
+    fn authoritative_dnssec_online_signing_config_validates_strictly() {
+        let valid = r#"
+[server]
+mode = "authoritative"
+
+[authoritative.dnssec]
+enabled = true
+key_directory = "/tmp/rdns-keys"
+algorithm = "ecdsa-p256-sha256"
+denial = "nsec3"
+nsec3_iterations = 0
+nsec3_opt_out = false
+nsec3_salt_hex = "aabb"
+signature_validity_secs = 1209600
+resign_before_expiry_secs = 259200
+zones = ["example.test."]
+"#;
+        let cfg: super::Config = toml::from_str(valid).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        for bad in [
+            "algorithm = \"rsasha1\"",
+            "denial = \"nsec5\"",
+            "nsec3_iterations = 200",
+            "nsec3_salt_hex = \"abc\"",
+            "signature_validity_secs = 60",
+            "signature_validity_secs = 7200\nresign_before_expiry_secs = 7200",
+            "dnskey_ttl = 10",
+        ] {
+            let raw =
+                format!("[server]\nmode = \"authoritative\"\n[authoritative.dnssec]\n{bad}\n");
+            let parsed: super::Config = toml::from_str(&raw).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "must reject invalid authoritative.dnssec config: {bad}"
+            );
+        }
     }
 }

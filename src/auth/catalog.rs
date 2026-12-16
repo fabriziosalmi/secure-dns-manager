@@ -1,3 +1,4 @@
+use super::signer::OnlineDnssecSigner;
 use super::transfer::{ZoneDelta, ZoneJournal};
 use super::zone::Zone;
 use super::zone_parser;
@@ -13,6 +14,7 @@ pub struct ZoneCatalog {
     inner: Arc<RwLock<ZoneTree>>,
     journal: Arc<ZoneJournal>,
     notify_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<DnsName>>>>,
+    signer: Arc<RwLock<Option<Arc<OnlineDnssecSigner>>>>,
 }
 
 impl ZoneCatalog {
@@ -21,7 +23,64 @@ impl ZoneCatalog {
             inner: Arc::new(RwLock::new(ZoneTree::new())),
             journal: Arc::new(ZoneJournal::new()),
             notify_tx: Arc::new(RwLock::new(None)),
+            signer: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach an online authoritative DNSSEC signer so every loaded, reloaded,
+    /// or PostgreSQL-synced zone matching the signer's policy is signed
+    /// transparently before publication.
+    pub fn set_signer(&self, signer: Arc<OnlineDnssecSigner>) {
+        *self.signer.write() = Some(signer);
+    }
+
+    fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
+        let signer = self.signer.read().clone();
+        let Some(signer) = signer else {
+            return Ok(zone);
+        };
+        if !signer.should_sign(&zone.origin) {
+            return Ok(zone);
+        }
+        signer.sign_zone(&zone)
+    }
+
+    /// Re-sign any loaded zone whose RRSIGs are approaching expiration,
+    /// bumping the SOA serial atomically so IXFR and outbound NOTIFY propagate
+    /// the refreshed signatures.
+    pub fn resign_expiring_zones(&self, now_unix: u32) -> usize {
+        let Some(signer) = self.signer.read().clone() else {
+            return 0;
+        };
+        let origins = self.zone_names();
+        let mut resigned = 0usize;
+        for origin in origins {
+            if !signer.should_sign(&origin) {
+                continue;
+            }
+            let Some(current) = self.find_zone(&origin).filter(|z| z.origin == origin) else {
+                continue;
+            };
+            if !signer.needs_resign(&current, now_unix) {
+                continue;
+            }
+            let mut next_input = (*current).clone();
+            next_input.soa.serial = next_input.soa.serial.wrapping_add(1);
+            match signer.sign_zone_at(&next_input, now_unix) {
+                Ok(signed) => {
+                    self.insert_presigned(signed);
+                    resigned += 1;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        zone = %origin,
+                        error = %err,
+                        "Scheduled DNSSEC re-signing failed; keeping existing signed snapshot"
+                    );
+                }
+            }
+        }
+        resigned
     }
 
     /// Attach a bounded outbound RFC 1996 NOTIFY sender triggered whenever a
@@ -133,6 +192,13 @@ impl ZoneCatalog {
                     path.display()
                 )
             })?;
+            let zone = self.maybe_sign_zone(zone).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to sign zone '{}' from {}: {e}",
+                    origin,
+                    path.display()
+                )
+            })?;
             next.insert(zone);
             count += 1;
         }
@@ -162,8 +228,19 @@ impl ZoneCatalog {
         Ok(count)
     }
 
-    /// Insert or replace a zone.
+    /// Insert or replace a zone, applying online DNSSEC signing when configured.
     pub fn insert(&self, zone: Zone) {
+        let zone = match self.maybe_sign_zone(zone) {
+            Ok(signed) => signed,
+            Err(err) => {
+                tracing::error!(error = %err, "Online DNSSEC signing failed on zone insert; skipping update");
+                return;
+            }
+        };
+        self.insert_presigned(zone);
+    }
+
+    fn insert_presigned(&self, zone: Zone) {
         let origin = zone.origin.clone();
         let (prev, curr) = {
             let mut tree = self.inner.write();
@@ -186,6 +263,29 @@ impl ZoneCatalog {
     /// Insert a PostgreSQL snapshot unless it would replace a newer revision.
     pub fn insert_versioned(&self, mut zone: Zone, zone_id: i64, revision: i64) -> bool {
         let origin = zone.origin.clone();
+        {
+            let tree = self.inner.read();
+            if let Some(current) = tree.source_version(&origin) {
+                let current_generation = (current.zone_id, current.revision);
+                let incoming_generation = (zone_id, revision);
+                if current_generation > incoming_generation
+                    || (current_generation == incoming_generation && !current.active)
+                {
+                    return false;
+                }
+            }
+        }
+        zone = match self.maybe_sign_zone(zone) {
+            Ok(signed) => signed,
+            Err(err) => {
+                tracing::error!(
+                    zone = %origin,
+                    error = %err,
+                    "Online DNSSEC signing failed on PostgreSQL zone snapshot; keeping last-known-good snapshot"
+                );
+                return false;
+            }
+        };
         let (prev, curr) = {
             let mut tree = self.inner.write();
             let incoming = ZoneSourceVersion {

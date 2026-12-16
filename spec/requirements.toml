@@ -291,9 +291,12 @@ tests = [
   "api::capabilities::tests::auth008_capabilities_separate_dnssec_storage_from_signing_and_rollover",
   "auth::engine::tests::serves_dnssec_records_loaded_from_signed_zone_text",
   "auth::dnssec_proof_tests::dnssec_answer_carries_one_rrsig_per_rrset",
+  "auth::signer::tests::online_signer_validates_ed25519_nsec_and_ecdsa_p256_nsec3_with_production_validator",
+  "auth::signer::tests::rfc6781_zsk_prepublish_and_ksk_double_signature_rollovers_preserve_validation",
+  "auth::signer::tests::catalog_auto_signs_on_insert_and_refreshes_expiring_signatures",
 ]
 gaps = '''
-Verified as written (claim discipline): GET /api/v1/capabilities and OpenAPI 3.1 explicitly separate authoritative_dnssec.record_storage_and_serving ("enabled" in authoritative/both mode, "disabled" in resolver mode) from online_zone_signing ("unsupported"), key_rollover ("unsupported"), and authenticated_responses_require_pre_signed_records (true), verified across unit tests, live API contract tests, and independent BIND/Unbound/Knot serving conformance.'''
+Verified as written: GET /api/v1/capabilities and OpenAPI 3.1 report authoritative_dnssec.record_storage_and_serving ("enabled" in authoritative/both mode), online_zone_signing ("enabled" when [authoritative.dnssec].enabled = true, "disabled" otherwise), key_rollover ("enabled"/"disabled"), and authenticated_responses_require_pre_signed_records. Opt-in online DNSSEC signing supports Ed25519 (alg 15) and ECDSA P-256/SHA-256 (alg 13), persistent 0600 KSK/ZSK key bundles, NSEC/NSEC3/Opt-Out chains, DS export (SHA-256/SHA-384), RFC 6781 ZSK pre-publish and KSK double-signature rollovers, and automatic periodic re-signing.'''
 
 [[requirement]]
 id = "AUTH-009"

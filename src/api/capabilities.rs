@@ -31,6 +31,7 @@ pub(crate) fn payload(
     doh_path: Option<&str>,
     dot_upstream_configured: bool,
     zone_transfers_configured: bool,
+    online_dnssec_signing_configured: bool,
     resolver_enabled: bool,
     dnssec_enabled: bool,
     qname_minimization_configured: bool,
@@ -138,9 +139,9 @@ pub(crate) fn payload(
         },
         "authoritative_dnssec": {
             "record_storage_and_serving": if authoritative_enabled { "enabled" } else { "disabled" },
-            "online_zone_signing": "unsupported",
-            "key_rollover": "unsupported",
-            "authenticated_responses_require_pre_signed_records": true,
+            "online_zone_signing": if authoritative_enabled && online_dnssec_signing_configured { "enabled" } else { "disabled" },
+            "key_rollover": if authoritative_enabled && online_dnssec_signing_configured { "enabled" } else { "disabled" },
+            "authenticated_responses_require_pre_signed_records": !(authoritative_enabled && online_dnssec_signing_configured),
         },
         "features": {
             "dnssec": if resolver_enabled && dnssec_enabled { "enabled" } else { "disabled" },
@@ -272,6 +273,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             4096,
             64,
             0,
@@ -294,6 +296,15 @@ mod tests {
         assert_eq!(value["features"]["diagnostics"], "enabled");
         assert_eq!(value["features"]["audit_hash_chain"], "enabled");
         assert_eq!(value["features"]["zone_transfers"], "enabled");
+        assert_eq!(
+            value["authoritative_dnssec"]["online_zone_signing"],
+            "enabled"
+        );
+        assert_eq!(value["authoritative_dnssec"]["key_rollover"], "enabled");
+        assert_eq!(
+            value["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
+            false
+        );
         assert_eq!(value["features"]["async_jobs"], "enabled");
         assert_eq!(value["features"]["runtime_settings_api"], "enabled");
         assert_eq!(value["features"]["dns_cookies"], "enabled");
@@ -362,6 +373,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             true,
             false,
@@ -407,6 +419,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             false,
             false,
@@ -434,6 +447,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             false,
             true,
@@ -478,6 +492,7 @@ mod tests {
             Some(&dot),
             None,
             None,
+            false,
             false,
             false,
             false,
@@ -564,6 +579,7 @@ mod tests {
             None,
             false,
             false,
+            false,
             true,
             true,
             true,
@@ -600,6 +616,7 @@ mod tests {
             None,
             false,
             false,
+            false,
             true,
             true,
             false,
@@ -631,6 +648,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             false,
             true,
@@ -671,6 +689,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             1024,
             64,
             0,
@@ -681,14 +700,47 @@ mod tests {
         );
         assert_eq!(
             auth["authoritative_dnssec"]["online_zone_signing"],
-            "unsupported"
+            "disabled"
         );
-        assert_eq!(auth["authoritative_dnssec"]["key_rollover"], "unsupported");
+        assert_eq!(auth["authoritative_dnssec"]["key_rollover"], "disabled");
         assert_eq!(
             auth["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
             true
         );
         assert_eq!(auth["features"]["zone_transfers"], "disabled");
+
+        let auth_signed = payload(
+            "authoritative",
+            "none",
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(
+            auth_signed["authoritative_dnssec"]["online_zone_signing"],
+            "enabled"
+        );
+        assert_eq!(
+            auth_signed["authoritative_dnssec"]["key_rollover"],
+            "enabled"
+        );
+        assert_eq!(
+            auth_signed["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
+            false
+        );
 
         let resolver_only = payload(
             "resolver",
@@ -699,6 +751,7 @@ mod tests {
             None,
             None,
             false,
+            true,
             true,
             true,
             true,
@@ -715,11 +768,11 @@ mod tests {
         );
         assert_eq!(
             resolver_only["authoritative_dnssec"]["online_zone_signing"],
-            "unsupported"
+            "disabled"
         );
         assert_eq!(
             resolver_only["authoritative_dnssec"]["key_rollover"],
-            "unsupported"
+            "disabled"
         );
         assert_eq!(resolver_only["features"]["zone_transfers"], "disabled");
     }
