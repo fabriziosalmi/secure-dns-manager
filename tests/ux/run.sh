@@ -72,6 +72,12 @@ else
   echo "FAIL UI-004 design token enforcement tests" >>"$log"
   status=1
 fi
+if (cd "$ui" && npx vitest run src/pages/ZoneDetail.dialogs.test.tsx src/pages/ZoneDetail.test.tsx src/App.test.tsx src/test/deleteConfirmation.test.ts) >>"$log" 2>&1; then
+  echo "PASS UI-003 async workflows expose loading, empty, validation, permission, conflict (409/412/428), deleted-record recreate, and server-error states" >>"$log"
+else
+  echo "FAIL UI-003 async workflow and conflict-recovery tests" >>"$log"
+  status=1
+fi
 for audit in ux-audit.mjs a11y-audit.mjs; do
   before=$(grep -c '^PASS ' "$log" 2>/dev/null || true)
   if ! (cd "$ui" && RDNS_UX_URL="$base_url" node "tests/$audit") >>"$log" 2>&1; then

@@ -2626,6 +2626,165 @@ mod ra_header_tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), tcp_task).await;
     }
 
+    /// Zone transfers (AXFR/IXFR) and DNS NOTIFY are not claimed as supported
+    /// (AUTH-006); they fail closed with NOTIMP over live UDP and TCP listeners
+    /// without disclosing zone records, and capabilities explicitly report
+    /// `features.zone_transfers = "unsupported"`.
+    #[tokio::test]
+    async fn auth006_transfers_and_notify_fail_closed_notimp_across_udp_tcp_and_capabilities() {
+        use crate::listener::{PerSourceStreamLimiter, StreamContext, tcp, udp};
+        use crate::security::acl::RecursionAcl;
+        use crate::security::rate_limit::RateLimiter;
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let origin = DnsName::from_str("xfer.example.test").unwrap();
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns1.xfer.example.test. hostmaster.xfer.example.test. 7 3600 900 604800 300\n@ NS ns1.xfer.example.test.\nns1 A 192.0.2.1\nsecret-host A 192.0.2.99\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let auth = AuthEngine::new(catalog);
+
+        let telemetry = Arc::new(crate::telemetry::MetricsRegistry::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let udp_sock =
+            udp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let udp_ctx = udp::UdpListenerContext {
+            cache: CacheStore::new(16, 60, 3600, 300),
+            resolver: None,
+            auth: Some(auth.clone()),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            rrl: crate::security::rrl::ResponseRateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            inflight: Arc::new(tokio::sync::Semaphore::new(64)),
+            telemetry: telemetry.clone(),
+        };
+        let udp_task = tokio::spawn(udp::serve_sockets(udp_sock, udp_ctx, shutdown_rx.clone()));
+
+        let tcp_sock =
+            tcp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let tcp_addr = tcp_sock.local_addr().unwrap();
+        let tcp_ctx = StreamContext {
+            cache: CacheStore::new(16, 60, 3600, 300),
+            resolver: None,
+            auth: Some(auth.clone()),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: Arc::new(tokio::sync::Semaphore::new(64)),
+            per_source_budget: Arc::new(PerSourceStreamLimiter::default()),
+            telemetry: telemetry.clone(),
+        };
+        let tcp_task = tokio::spawn(tcp::serve_listener(tcp_sock, tcp_ctx, shutdown_rx));
+
+        let cases = [
+            ("AXFR", Opcode::Query, RecordType::Unknown(252)),
+            ("IXFR", Opcode::Query, RecordType::Unknown(251)),
+            ("NOTIFY", Opcode::Notify, RecordType::SOA),
+        ];
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp_stream = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+
+        for (index, (label, opcode, qtype)) in cases.iter().enumerate() {
+            let id = 0x6600 + index as u16;
+            let req = Message {
+                header: Header {
+                    id,
+                    qr: false,
+                    opcode: *opcode,
+                    aa: false,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qd_count: 1,
+                    an_count: 0,
+                    ns_count: 0,
+                    ar_count: 0,
+                },
+                questions: vec![Question {
+                    name: origin.clone(),
+                    qtype: *qtype,
+                    qclass: RecordClass::IN,
+                }],
+                answers: Vec::new(),
+                authority: Vec::new(),
+                additional: Vec::new(),
+                edns: None,
+            }
+            .encode();
+
+            client_udp.send_to(&req, udp_addr).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(2), client_udp.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let udp_resp = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(udp_resp.header.rcode, Rcode::NotImp, "UDP {label}");
+            assert_eq!(udp_resp.header.opcode, *opcode, "UDP {label} opcode");
+            assert!(
+                udp_resp.answers.is_empty(),
+                "UDP {label} must not leak records"
+            );
+
+            tcp_stream
+                .write_all(&(req.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            tcp_stream.write_all(&req).await.unwrap();
+            let mut len_buf = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(2), tcp_stream.read_exact(&mut len_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut tcp_buf = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            tcp_stream.read_exact(&mut tcp_buf).await.unwrap();
+            let tcp_resp = Message::decode(&tcp_buf).unwrap();
+            assert_eq!(tcp_resp.header.rcode, Rcode::NotImp, "TCP {label}");
+            assert_eq!(tcp_resp.header.opcode, *opcode, "TCP {label} opcode");
+            assert!(
+                tcp_resp.answers.is_empty(),
+                "TCP {label} must not leak records"
+            );
+        }
+        drop(tcp_stream);
+
+        #[cfg(feature = "postgres")]
+        {
+            let caps = crate::api::capabilities::payload(
+                "both",
+                "iterative",
+                &[udp_addr],
+                &[tcp_addr],
+                None,
+                true,
+                true,
+                true,
+                false,
+                false,
+                1024,
+                64,
+                0,
+            );
+            assert_eq!(caps["features"]["zone_transfers"], "unsupported");
+        }
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), udp_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), tcp_task).await;
+    }
+
     #[tokio::test]
     async fn authoritative_answer_advertises_recursion_only_when_available_to_client() {
         let origin = DnsName::from_str("example.test.").unwrap();

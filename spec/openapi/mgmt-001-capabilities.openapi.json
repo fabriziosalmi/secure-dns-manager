@@ -66,6 +66,22 @@
               }
             }
           },
+          "authoritative_dnssec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "record_storage_and_serving",
+              "online_zone_signing",
+              "key_rollover",
+              "authenticated_responses_require_pre_signed_records"
+            ],
+            "properties": {
+              "record_storage_and_serving": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] },
+              "online_zone_signing": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] },
+              "key_rollover": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] },
+              "authenticated_responses_require_pre_signed_records": { "type": "boolean" }
+            }
+          },
           "features": {
             "type": "object",
             "additionalProperties": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] }

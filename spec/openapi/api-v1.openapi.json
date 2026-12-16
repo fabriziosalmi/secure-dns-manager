@@ -976,6 +976,22 @@
               }
             }
           },
+          "authoritative_dnssec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "record_storage_and_serving",
+              "online_zone_signing",
+              "key_rollover",
+              "authenticated_responses_require_pre_signed_records"
+            ],
+            "properties": {
+              "record_storage_and_serving": { "$ref": "#/components/schemas/FeatureState" },
+              "online_zone_signing": { "$ref": "#/components/schemas/FeatureState" },
+              "key_rollover": { "$ref": "#/components/schemas/FeatureState" },
+              "authenticated_responses_require_pre_signed_records": { "type": "boolean" }
+            }
+          },
           "features": {
             "type": "object",
             "additionalProperties": false,
@@ -988,6 +1004,7 @@
               "cache_flush",
               "diagnostics",
               "audit_hash_chain",
+              "zone_transfers",
               "async_jobs",
               "runtime_settings_api"
             ],
@@ -1000,6 +1017,7 @@
               "cache_flush": { "$ref": "#/components/schemas/FeatureState" },
               "diagnostics": { "$ref": "#/components/schemas/FeatureState" },
               "audit_hash_chain": { "$ref": "#/components/schemas/FeatureState" },
+              "zone_transfers": { "$ref": "#/components/schemas/FeatureState" },
               "async_jobs": { "$ref": "#/components/schemas/FeatureState" },
               "runtime_settings_api": { "$ref": "#/components/schemas/FeatureState" }
             }
