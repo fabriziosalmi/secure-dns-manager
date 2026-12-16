@@ -117,8 +117,8 @@ group = "rdns"
 pidfile = "/var/run/rdns/rdns.pid"
 
 [listeners]
-udp = ["0.0.0.0:53"]
-tcp = ["0.0.0.0:53"]
+udp = ["0.0.0.0:1053"]
+tcp = ["0.0.0.0:1053"]
 
 [cache]
 max_entries = 10000
@@ -216,9 +216,9 @@ docker run --platform linux/amd64 -d --rm --name "$BIND64_NAME" \
 if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
   docker build -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null
 fi
-docker run -d --rm --name "$RDNS_NAME" \
+docker run -d --name "$RDNS_NAME" \
   --network "$NETWORK" \
-  -p "127.0.0.1:${RDNS_PORT}:53/udp" -p "127.0.0.1:${RDNS_PORT}:53/tcp" \
+  -p "127.0.0.1:${RDNS_PORT}:1053/udp" -p "127.0.0.1:${RDNS_PORT}:1053/tcp" \
   -v "$WORK_DIR/rdns.toml:/etc/rdns/rdns.toml:ro" "$RDNS_IMAGE" >/dev/null
 
 wait_dns() {
