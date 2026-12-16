@@ -14791,6 +14791,127 @@ mod tests {
             assert_eq!(unchecked.header.rcode, Rcode::NoError);
         }
 
+        /// REC-005: adversarial Bogus and Indeterminate DNSSEC matrix verifying
+        /// fail-closed rejection (SERVFAIL, AD=0) and CD=1 bypass discipline
+        /// across tampered RDATA, expired RRSIG, future-inception RRSIG,
+        /// stripped signatures, broken DS->DNSKEY digest, revoked KSK, and
+        /// provably insecure delegation (AD=0, NOERROR).
+        #[tokio::test]
+        async fn rec005_adversarial_bogus_and_indeterminate_validation_matrix() {
+            // 1. Tampered A RDATA after signing -> Bogus (SERVFAIL, AD=0); CD=1 returns answer with AD=0.
+            {
+                let hierarchy = Hierarchy::new();
+                let mut signed =
+                    hierarchy.signed(&[a("www.example", "192.0.2.80", 60)], &hierarchy.example);
+                signed[0] = a("www.example", "192.0.2.66", 60);
+                hierarchy.answer("www.example", RecordType::A, signed);
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "tampered A RDATA")
+                    .await;
+                let cd_resp = hierarchy.resolve("www.example", RecordType::A, true).await;
+                assert_eq!(cd_resp.header.rcode, Rcode::NoError);
+                assert!(!cd_resp.header.ad, "CD=1 bypass must never set AD=1");
+                assert!(has_address(&cd_resp, "192.0.2.66"));
+            }
+
+            // 2. Expired RRSIG (expiration in the past) -> Bogus (SERVFAIL, AD=0).
+            {
+                let hierarchy = Hierarchy::new();
+                let rrset = vec![a("www.example", "192.0.2.80", 60)];
+                let expired_sig = test_sign_rrset_with_validity(
+                    &rrset,
+                    &hierarchy.example.name,
+                    &hierarchy.example.key,
+                    &hierarchy.example.pair,
+                    2,
+                    hierarchy.now - 7200,
+                    hierarchy.now - 3600,
+                );
+                let mut answer = rrset;
+                answer.push(expired_sig);
+                hierarchy.answer("www.example", RecordType::A, answer);
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "expired RRSIG")
+                    .await;
+            }
+
+            // 3. Future-inception RRSIG (not yet valid) -> Bogus (SERVFAIL, AD=0).
+            {
+                let hierarchy = Hierarchy::new();
+                let rrset = vec![a("www.example", "192.0.2.80", 60)];
+                let future_sig = test_sign_rrset_with_validity(
+                    &rrset,
+                    &hierarchy.example.name,
+                    &hierarchy.example.key,
+                    &hierarchy.example.pair,
+                    2,
+                    hierarchy.now + 3600,
+                    hierarchy.now + 7200,
+                );
+                let mut answer = rrset;
+                answer.push(future_sig);
+                hierarchy.answer("www.example", RecordType::A, answer);
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "future-inception RRSIG")
+                    .await;
+            }
+
+            // 4. Stripped RRSIG in a signed zone -> Bogus (SERVFAIL, AD=0).
+            {
+                let hierarchy = Hierarchy::new();
+                hierarchy.answer(
+                    "www.example",
+                    RecordType::A,
+                    vec![a("www.example", "192.0.2.80", 60)],
+                );
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "stripped RRSIG")
+                    .await;
+            }
+
+            // 5. Broken DS->DNSKEY chain (corrupted DS digest) -> Bogus (SERVFAIL, AD=0).
+            {
+                let hierarchy = Hierarchy::new();
+                let mut bad_ds = test_ds_record(&hierarchy.example.name, &hierarchy.example.key);
+                if let RData::Raw { data, .. } = &mut bad_ds.rdata {
+                    *data.last_mut().unwrap() ^= 0xff;
+                }
+                hierarchy.answer(
+                    "example",
+                    RecordType::DS,
+                    hierarchy.signed(&[bad_ds], &hierarchy.root),
+                );
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "broken DS digest")
+                    .await;
+            }
+
+            // 6. Revoked child KSK (REVOKE flag 0x0080 set) cannot authenticate zone -> Bogus.
+            {
+                let hierarchy = Hierarchy::new();
+                let mut revoked_key = hierarchy.example.key.clone();
+                revoked_key.flags |= 0x0080;
+                let revoked_dnskey = test_dnskey_record(&hierarchy.example.name, &revoked_key);
+                hierarchy.answer(
+                    "example",
+                    RecordType::DNSKEY,
+                    hierarchy.signed(&[revoked_dnskey], &hierarchy.example),
+                );
+                hierarchy
+                    .assert_fails_closed("www.example", RecordType::A, "revoked child KSK")
+                    .await;
+            }
+
+            // 7. Authenticated unsigned delegation remains Insecure (NOERROR, AD=0).
+            {
+                let hierarchy = Hierarchy::new();
+                let insecure = hierarchy.resolve("x.unsigned", RecordType::A, false).await;
+                assert_eq!(insecure.header.rcode, Rcode::NoError);
+                assert!(!insecure.header.ad);
+                assert!(has_address(&insecure, "192.0.2.99"));
+            }
+        }
+
         /// RFC 4035 section 5: the chain follows DS RRsets at zone cuts. A
         /// signed zone delegated across an empty non-terminal (a.b.example
         /// from example, with b.example an ENT) used to stop at the ENT and

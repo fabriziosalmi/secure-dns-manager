@@ -2890,4 +2890,134 @@ ns NSEC example.com. A RRSIG NSEC
         );
         assert!(matches!(result, AuthResult::NotAuthoritative));
     }
+
+    #[test]
+    fn auth001_nested_zones_ent_refused_and_rfc9471_referral_matrix() {
+        let parent_origin = DnsName::from_str("example.com").unwrap();
+        let child_origin = DnsName::from_str("sub.example.com").unwrap();
+        let parent = crate::auth::zone_parser::parse_zone_str(
+            "\
+$TTL 300
+@ SOA ns1.example.com. hostmaster.example.com. 1 3600 900 604800 120
+@ NS ns1.example.com.
+ns1 A 192.0.2.1
+deep.mid.ancestor A 192.0.2.10
+del NS ns1.del.example.com.
+del NS ns2.del.example.com.
+ns1.del A 192.0.2.21
+ns2.del AAAA 2001:db8::22
+sub NS ns1.sub.example.com.
+ns1.sub A 192.0.2.30
+",
+            &parent_origin,
+        )
+        .unwrap();
+        let child = crate::auth::zone_parser::parse_zone_str(
+            "\
+$TTL 300
+@ SOA ns1.sub.example.com. hostmaster.sub.example.com. 1 3600 900 604800 90
+@ NS ns1.sub.example.com.
+ns1 A 192.0.2.30
+app A 192.0.2.31
+",
+            &child_origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parent);
+        catalog.insert(child);
+        let engine = AuthEngine::new(catalog);
+
+        // Longest matching active nested zone owns answers and negative SOA.
+        let AuthResult::Answer(child_ans) = engine.query(
+            &DnsName::from_str("app.sub.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("nested child zone must answer app.sub.example.com");
+        };
+        assert!(child_ans.header.aa);
+        assert_eq!(child_ans.header.rcode, Rcode::NoError);
+        assert_eq!(child_ans.answers.len(), 1);
+
+        let AuthResult::Answer(child_nx) = engine.query(
+            &DnsName::from_str("missing.sub.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("nested child zone must own negative answers below its apex");
+        };
+        assert!(child_nx.header.aa);
+        assert_eq!(child_nx.header.rcode, Rcode::NxDomain);
+        assert_eq!(child_nx.authority[0].name, child_origin);
+
+        // Ancestor-only Empty Non-Terminals return authoritative NODATA (never NXDOMAIN).
+        for ent in ["ancestor.example.com", "mid.ancestor.example.com"] {
+            let AuthResult::Answer(resp) = engine.query(
+                &DnsName::from_str(ent).unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("ENT {ent} must be answered authoritatively");
+            };
+            assert!(resp.header.aa);
+            assert_eq!(
+                resp.header.rcode,
+                Rcode::NoError,
+                "ENT {ent} must be NODATA"
+            );
+            assert!(resp.answers.is_empty());
+            assert_eq!(resp.authority[0].rtype, RecordType::SOA);
+        }
+
+        // Delegation referral includes all in-domain glue (A and AAAA) with AA=0 (RFC 9471 §3.1).
+        let AuthResult::Answer(referral) = engine.query(
+            &DnsName::from_str("host.del.example.com").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("delegated zone cut must produce a referral");
+        };
+        assert!(!referral.header.aa);
+        assert_eq!(referral.header.rcode, Rcode::NoError);
+        assert_eq!(referral.authority.len(), 2);
+        assert!(
+            referral.additional.iter().any(
+                |rr| rr.rtype == RecordType::A && rr.name.to_dotted() == "ns1.del.example.com."
+            ),
+            "referral must carry in-domain A glue"
+        );
+        assert!(
+            referral
+                .additional
+                .iter()
+                .any(|rr| rr.rtype == RecordType::AAAA
+                    && rr.name.to_dotted() == "ns2.del.example.com."),
+            "referral must carry in-domain AAAA glue"
+        );
+
+        // Out-of-zone name and non-IN class return NotAuthoritative (-> REFUSED AA=0 RA=0 in listener).
+        assert!(matches!(
+            engine.query(
+                &DnsName::from_str("outside.invalid").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            ),
+            AuthResult::NotAuthoritative
+        ));
+        assert!(matches!(
+            engine.query(
+                &DnsName::from_str("app.sub.example.com").unwrap(),
+                RecordType::A,
+                RecordClass::CH,
+                false,
+            ),
+            AuthResult::NotAuthoritative
+        ));
+    }
 }

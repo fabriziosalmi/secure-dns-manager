@@ -214,6 +214,57 @@ jobs:
           RDNS_UNBOUND_UPSTREAM: rdns-nsec3
           RDNS_INCLUDE_ED448_NSEC3: "1"
         run: bash tests/conformance/dnssec-authoritative-interop.sh
+      - name: Independent Unbound RFC 9471 oversized referral glue conformance (AUTH-001)
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
+        run: bash tests/conformance/rfc9471-unbound-glue-interop.sh
+
+  interop-conformance:
+    name: interop-conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install BIND dig utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bind9-dnsutils
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-interop-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-interop-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Pull pinned BIND 9 and Unbound conformance images
+        run: |
+          docker pull internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590
+          docker pull madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb
+          docker pull madnuttah/unbound:1.26.2-0
+      - name: AUTH-002 BIND 9 + Unbound RFC 2308 negative-cache and CNAME scope interop
+        run: bash tests/conformance/rfc2308-bind-interop.sh
+      - name: WIRE-001 BIND 9 recursive TCP pooling, truncation, and pipelining interop
+        run: bash tests/conformance/recursive-tcp-bind-interop.sh
+      - name: WIRE-001 Authoritative max-frame TCP/UDP listener interop
+        run: bash tests/conformance/authoritative-tcp-listener-max-frame.sh
+      - name: REC-005 BIND 9 mixed-algorithm RFC 5011 root rollover interop
+        run: bash tests/conformance/rfc5011-bind-rollover-interop.sh
+      - name: REC-005 BIND 9 + Unbound staged RFC 5011 add/promote/revoke/remove interop
+        run: bash tests/conformance/rfc5011-bind-staged-rollover-interop.sh
+      - name: REC-006 BIND 9 RFC 9156/8020 QNAME minimization NXDOMAIN-cut and DNAME interop
+        run: bash tests/conformance/qname-minimization-bind-interop.sh
+      - name: REC-006 BIND 9 signed NSEC/NSEC3 QNAME minimization intermediate-cache interop
+        run: bash tests/conformance/qname-minimization-dnssec-bind-interop.sh
 
   supply-chain:
     name: supply-chain

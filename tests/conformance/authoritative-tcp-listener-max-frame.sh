@@ -97,7 +97,11 @@ done
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
 echo "working_tree_dirty=$(git -C "$ROOT_DIR" status --porcelain | wc -l | tr -d ' ')"
-echo "rdns_binary_sha256=$(shasum -a 256 "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+if command -v sha256sum >/dev/null 2>&1; then
+  echo "rdns_binary_sha256=$(sha256sum "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+else
+  echo "rdns_binary_sha256=$(shasum -a 256 "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+fi
 python3 "$ROOT_DIR/tests/conformance/both-mode-tcp-frame-contract.py" \
   "$TCP_PORT" authoritative auth-a.test 16
 python3 "$ROOT_DIR/tests/conformance/both-mode-tcp-frame-contract.py" \
@@ -115,7 +119,7 @@ for name in auth-a.test auth-b.test; do
     --server 127.0.0.1 --port "$UDP_PORT" --name "$name" --transport udp --expect-aa set
   python3 "$ROOT_DIR/tests/conformance/recursive-tcp-listener-max-frame-probe.py" \
     --server 127.0.0.1 --port "$TCP_PORT" --name "$name" --transport tcp \
-    --expect-aa set --expect-tc set --allow-short-tcp-frame
+    --expect-aa set --expect-tc clear --allow-short-tcp-frame
 done
 echo "PASS authoritative-only listeners return AA, UDP TC within EDNS 1232, and bounded TCP messages with the complete answer RRset"
 if [[ "${RDNS_LISTENER_LOG_LEVEL:-info}" == debug ]]; then

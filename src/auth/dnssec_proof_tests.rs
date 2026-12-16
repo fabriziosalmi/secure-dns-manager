@@ -697,3 +697,109 @@ fn dnssec_answer_carries_one_rrsig_per_rrset() {
     );
     zone.assert_signed(&response);
 }
+
+/// AUTH-002 (RFC 2308 §§3, 5 + RFC 9077): verify every negative-answer shape
+/// (NXDOMAIN, NODATA, ENT NODATA, wildcard NODATA, CNAME->NXDOMAIN, CNAME->NODATA)
+/// across all SOA TTL / MINIMUM combinations (TTL < MINIMUM, TTL > MINIMUM,
+/// MINIMUM == 0, SOA TTL == 0) plus signed NSEC/NSEC3 + RRSIG TTL capping
+/// that never raises a shorter stored TTL.
+#[test]
+fn auth002_rfc2308_negative_soa_ttl_and_rfc9077_denial_ttl_matrix() {
+    let origin = name("neg.example.test.");
+    for (soa_ttl, soa_min, expected_neg_ttl) in [
+        (120u32, 600u32, 120u32),
+        (900u32, 180u32, 180u32),
+        (300u32, 0u32, 0u32),
+        (0u32, 300u32, 0u32),
+    ] {
+        let zone_text = format!(
+            "\
+$TTL 300
+@ {soa_ttl} IN SOA ns.neg.example.test. hostmaster.neg.example.test. 1 3600 900 604800 {soa_min}
+@ 300 IN NS ns.neg.example.test.
+ns 300 IN A 192.0.2.1
+www 300 IN A 192.0.2.2
+leaf.branch 300 IN A 192.0.2.3
+*.wild 300 IN A 192.0.2.4
+alias-nx 300 IN CNAME missing-target.neg.example.test.
+alias-nodata 300 IN CNAME www.neg.example.test.
+"
+        );
+        let zone = crate::auth::zone_parser::parse_zone_str(&zone_text, &origin).unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        let cases = [
+            ("absent.neg.example.test.", RecordType::A, Rcode::NxDomain),
+            ("www.neg.example.test.", RecordType::TXT, Rcode::NoError),
+            ("branch.neg.example.test.", RecordType::A, Rcode::NoError),
+            (
+                "any.wild.neg.example.test.",
+                RecordType::TXT,
+                Rcode::NoError,
+            ),
+            ("alias-nx.neg.example.test.", RecordType::A, Rcode::NxDomain),
+            (
+                "alias-nodata.neg.example.test.",
+                RecordType::AAAA,
+                Rcode::NoError,
+            ),
+        ];
+        for (qname, qtype, expected_rcode) in cases {
+            let AuthResult::Answer(resp) =
+                engine.query(&name(qname), qtype, RecordClass::IN, false)
+            else {
+                panic!("expected authoritative negative answer for {qname}");
+            };
+            assert!(resp.header.aa, "{qname} must set AA=1");
+            assert_eq!(
+                resp.header.rcode, expected_rcode,
+                "{qname} ({soa_ttl}/{soa_min})"
+            );
+            let soa = resp
+                .authority
+                .iter()
+                .find(|rr| rr.rtype == RecordType::SOA)
+                .expect("RFC 2308 negative response must carry authority SOA");
+            assert_eq!(
+                soa.ttl, expected_neg_ttl,
+                "RFC 2308 §3/§5 negative SOA TTL for {qname} with SOA({soa_ttl},{soa_min})"
+            );
+        }
+    }
+
+    // Signed NSEC / NSEC3 / NSEC3-Opt-Out denial TTLs are capped at min(SOA TTL, SOA MINIMUM)
+    // and verified across wire round-trip (RFC 9077).
+    for denial in ALL {
+        let signed = SignedZone::new(denial);
+        for (qname, qtype, expected_rcode) in [
+            ("missing.example.com.", RecordType::A, Rcode::NxDomain),
+            ("www.example.com.", RecordType::AAAA, Rcode::NoError),
+            ("leaf.example.com.", RecordType::A, Rcode::NoError),
+            ("x.wild.example.com.", RecordType::TXT, Rcode::NoError),
+        ] {
+            let resp = signed.query(qname, qtype);
+            assert_eq!(resp.header.rcode, expected_rcode);
+            let wire = resp.encode();
+            let decoded = Message::decode(&wire).expect("negative DNSSEC response decodes");
+            let soa = decoded
+                .authority
+                .iter()
+                .find(|rr| rr.rtype == RecordType::SOA)
+                .expect("signed negative answer carries SOA");
+            assert_eq!(soa.ttl, RFC9077_TTL);
+            for rr in decoded.authority.iter().filter(|rr| {
+                matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3)
+                    || matches!(covered_type(rr), Some(RecordType::NSEC | RecordType::NSEC3))
+            }) {
+                assert!(
+                    rr.ttl <= RFC9077_TTL,
+                    "RFC 9077 denial/RRSIG TTL {} exceeded cap {RFC9077_TTL}",
+                    rr.ttl
+                );
+            }
+            signed.assert_signed(&decoded);
+        }
+    }
+}

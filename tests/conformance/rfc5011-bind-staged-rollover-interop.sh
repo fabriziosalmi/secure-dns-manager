@@ -6,6 +6,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UNBOUND_IMAGE="${RDNS_RFC5011_UNBOUND_IMAGE:-madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb}"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 UNBOUND_VERSION="${RDNS_RFC5011_UNBOUND_VERSION:-1.26.2}"
 OLD_ALGORITHM="${RDNS_RFC5011_BIND_OLD_ALGORITHM:-ED25519}"
 NEW_ALGORITHM="${RDNS_RFC5011_BIND_NEW_ALGORITHM:-ECDSAP256SHA256}"
@@ -14,6 +15,7 @@ NETWORK="rdns-rfc5011-staged-$SUFFIX"
 UNBOUND_NAME="rdns-rfc5011-unbound-$SUFFIX"
 NAMES=("rdns-rfc5011-initial-$SUFFIX" "rdns-rfc5011-promoted-$SUFFIX" "rdns-rfc5011-revoked-$SUFFIX" "rdns-rfc5011-unauth-revoke-$SUFFIX" "rdns-rfc5011-invalid-revoke-$SUFFIX" "rdns-rfc5011-removed-$SUFFIX")
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-rfc5011-staged.XXXXXX")"
+chmod 0755 "$WORK_DIR"
 PORT_LIST="$(python3 - <<'PY'
 import socket
 sockets=[]
@@ -40,7 +42,7 @@ cleanup() {
     for name in "${NAMES[@]}"; do docker logs "$name" >>"$WORK_DIR/bind-logs.txt" 2>&1 || true; done
     echo "rfc5011_staged_artifacts=$WORK_DIR" >&2
   else
-    rm -rf "$WORK_DIR"
+    rm -rf "$WORK_DIR" 2>/dev/null || true
   fi
   exit "$exit_code"
 }
@@ -403,9 +405,15 @@ start_unbound() {
   local stage="$1" seed="${2:-}"
   docker stop -t 10 "$UNBOUND_NAME" >/dev/null 2>&1 || true
   docker rm "$UNBOUND_NAME" >/dev/null 2>&1 || true
-  if [[ -n "$seed" ]]; then cp "$seed" "$WORK_DIR/unbound-state/root.key"; fi
-  if [[ ! -f "$WORK_DIR/unbound-state/root.key" ]]; then
+  if [[ -n "$seed" ]]; then
+    rm -f "$WORK_DIR/unbound-state/root.key"
+    cp "$seed" "$WORK_DIR/unbound-state/root.key"
+  elif [[ ! -f "$WORK_DIR/unbound-state/root.key" ]]; then
     cp "$WORK_DIR/unbound-state/root.seed" "$WORK_DIR/unbound-state/root.key"
+  else
+    cp "$WORK_DIR/unbound-state/root.key" "$WORK_DIR/unbound-state/root.key.tmp"
+    rm -f "$WORK_DIR/unbound-state/root.key"
+    mv "$WORK_DIR/unbound-state/root.key.tmp" "$WORK_DIR/unbound-state/root.key"
   fi
   chmod 666 "$WORK_DIR/unbound-state/root.key"
   python3 - "$WORK_DIR/unbound-state/root.key" <<'PY'
@@ -421,10 +429,10 @@ if n != 1: raise SystemExit(f'expected one last_queried metadata line, found {n}
 p.write_text(s)
 PY
   write_probe_config "$stage"
-  docker run --platform linux/arm64 -d --name "$UNBOUND_NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --name "$UNBOUND_NAME" --network "$NETWORK" \
     -v "$WORK_DIR/unbound-state:/state" -v "$WORK_DIR/unbound.conf:/work/unbound.conf:ro" \
     --entrypoint unbound "$UNBOUND_IMAGE" -d -c /work/unbound.conf >/dev/null
-  docker run --platform linux/arm64 --rm --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" --rm --network "$NETWORK" \
     -v "$WORK_DIR/unbound-state:/state" -v "$WORK_DIR/unbound.conf:/work/unbound.conf:ro" --entrypoint unbound-checkconf \
     "$UNBOUND_IMAGE" /work/unbound.conf >/dev/null
   unbound_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$UNBOUND_NAME")"

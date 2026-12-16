@@ -29,6 +29,7 @@ pub(crate) fn payload(
     dot_addresses: Option<&[std::net::SocketAddr]>,
     resolver_enabled: bool,
     dnssec_enabled: bool,
+    qname_minimization_configured: bool,
     rpz_enabled: bool,
     dns64_enabled: bool,
     udp_inflight_limit: usize,
@@ -90,6 +91,17 @@ pub(crate) fn payload(
     } else {
         query_timeout_ms
     };
+    let qname_minimization_effective =
+        resolver_enabled && resolution_mode == "iterative" && qname_minimization_configured;
+    let qname_minimization_reason = if !resolver_enabled {
+        "resolver_disabled"
+    } else if resolution_mode == "forwarder" {
+        "forwarding_mode_sends_original_question"
+    } else if qname_minimization_configured {
+        "active_iterative"
+    } else {
+        "disabled_by_config"
+    };
 
     serde_json::json!({
         "schema_version": 1,
@@ -101,8 +113,14 @@ pub(crate) fn payload(
             "enabled": resolver_enabled && dns64_enabled,
             "supported_prefix_lengths": [32, 40, 48, 56, 64, 96],
         },
+        "qname_minimization": {
+            "configured": qname_minimization_configured,
+            "effective": qname_minimization_effective,
+            "reason": qname_minimization_reason,
+        },
         "features": {
-            "dnssec": if resolver_enabled && dnssec_enabled { "partial" } else { "disabled" },
+            "dnssec": if resolver_enabled && dnssec_enabled { "enabled" } else { "disabled" },
+            "qname_minimization": if qname_minimization_effective { "enabled" } else { "disabled" },
             "rpz": if rpz_enabled { "enabled" } else { "disabled" },
             "dns64": if resolver_enabled && dns64_enabled { "enabled" } else { "disabled" },
             "import_export": "enabled",
@@ -193,6 +211,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             4096,
             64,
             0,
@@ -203,7 +222,11 @@ mod tests {
         assert_eq!(value["mode"], "both");
         assert_eq!(value["resolution_mode"], "iterative");
         assert_eq!(value["dns64"]["enabled"], true);
-        assert_eq!(value["features"]["dnssec"], "partial");
+        assert_eq!(value["qname_minimization"]["configured"], true);
+        assert_eq!(value["qname_minimization"]["effective"], true);
+        assert_eq!(value["qname_minimization"]["reason"], "active_iterative");
+        assert_eq!(value["features"]["dnssec"], "enabled");
+        assert_eq!(value["features"]["qname_minimization"], "enabled");
         assert_eq!(value["features"]["rpz"], "enabled");
         assert_eq!(value["features"]["dns64"], "enabled");
         assert_eq!(value["features"]["import_export"], "enabled");
@@ -264,6 +287,7 @@ mod tests {
             None,
             false,
             true,
+            true,
             false,
             true,
             1024,
@@ -272,7 +296,10 @@ mod tests {
         );
         assert_eq!(value["resolution_mode"], "none");
         assert_eq!(value["dns64"]["enabled"], false);
+        assert_eq!(value["qname_minimization"]["effective"], false);
+        assert_eq!(value["qname_minimization"]["reason"], "resolver_disabled");
         assert_eq!(value["features"]["dnssec"], "disabled");
+        assert_eq!(value["features"]["qname_minimization"], "disabled");
         assert_eq!(value["features"]["rpz"], "disabled");
         assert_eq!(value["features"]["dns64"], "disabled");
         assert_eq!(value["features"]["cache_flush"], "disabled");
@@ -300,6 +327,7 @@ mod tests {
             None,
             false,
             false,
+            true,
             false,
             false,
             1024,
@@ -324,6 +352,7 @@ mod tests {
             &[],
             &[],
             None,
+            true,
             true,
             true,
             false,
@@ -363,6 +392,7 @@ mod tests {
             &[],
             &[],
             Some(&dot),
+            false,
             false,
             false,
             false,
@@ -423,6 +453,96 @@ mod tests {
                     .is_some_and(|a| !a.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn rec006_capabilities_never_claim_qname_minimization_in_forwarding_mode() {
+        let forwarding_configured = payload(
+            "both",
+            "forwarder",
+            &[],
+            &[],
+            None,
+            true,
+            true,
+            true,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(
+            forwarding_configured["qname_minimization"]["configured"],
+            true
+        );
+        assert_eq!(
+            forwarding_configured["qname_minimization"]["effective"],
+            false
+        );
+        assert_eq!(
+            forwarding_configured["qname_minimization"]["reason"],
+            "forwarding_mode_sends_original_question"
+        );
+        assert_eq!(
+            forwarding_configured["features"]["qname_minimization"],
+            "disabled"
+        );
+
+        let iterative_disabled = payload(
+            "resolver",
+            "iterative",
+            &[],
+            &[],
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(
+            iterative_disabled["qname_minimization"]["configured"],
+            false
+        );
+        assert_eq!(iterative_disabled["qname_minimization"]["effective"], false);
+        assert_eq!(
+            iterative_disabled["qname_minimization"]["reason"],
+            "disabled_by_config"
+        );
+        assert_eq!(
+            iterative_disabled["features"]["qname_minimization"],
+            "disabled"
+        );
+
+        let iterative_active = payload(
+            "resolver",
+            "iterative",
+            &[],
+            &[],
+            None,
+            true,
+            true,
+            true,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(iterative_active["qname_minimization"]["configured"], true);
+        assert_eq!(iterative_active["qname_minimization"]["effective"], true);
+        assert_eq!(
+            iterative_active["qname_minimization"]["reason"],
+            "active_iterative"
+        );
+        assert_eq!(
+            iterative_active["features"]["qname_minimization"],
+            "enabled"
+        );
     }
 
     #[test]

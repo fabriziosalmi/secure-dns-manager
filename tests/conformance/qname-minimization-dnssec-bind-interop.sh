@@ -8,6 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-qname-dnssec-bind-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-qname-dnssec-bind.XXXXXX")"
+chmod 0755 "$WORK_DIR"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 
 cleanup() {
@@ -15,7 +16,7 @@ cleanup() {
   trap - EXIT
   if (( exit_code != 0 )); then docker logs "$NAME" 2>/dev/null || true; fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  rm -rf "$WORK_DIR"
+  rm -rf "$WORK_DIR" 2>/dev/null || true
   exit "$exit_code"
 }
 trap cleanup EXIT

@@ -48,6 +48,24 @@
               }
             }
           },
+          "qname_minimization": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["configured", "effective", "reason"],
+            "properties": {
+              "configured": { "type": "boolean" },
+              "effective": { "type": "boolean" },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "active_iterative",
+                  "disabled_by_config",
+                  "forwarding_mode_sends_original_question",
+                  "resolver_disabled"
+                ]
+              }
+            }
+          },
           "features": {
             "type": "object",
             "additionalProperties": { "type": "string", "enum": ["enabled", "disabled", "partial", "unsupported"] }

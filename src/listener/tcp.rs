@@ -1104,4 +1104,395 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
     }
+
+    /// WIRE-001 (RFC 7766 §§5, 6.2.1–6.2.4, 7, 8 + RFC 1035 §§4.2.1–4.2.2):
+    /// Explicit negative-input, truncation, pipelining, fragmented-read, and
+    /// partial-frame timeout matrix executed independently for EVERY supported
+    /// server mode (`authoritative`, `resolver`, `both`) on both UDP and TCP.
+    #[tokio::test]
+    async fn wire001_all_server_modes_udp_tcp_negative_input_truncation_and_timeout_matrix() {
+        use crate::auth::{AuthEngine, ZoneCatalog};
+        use crate::dnssec::DnssecValidator;
+        use crate::protocol::header::Header;
+        use crate::protocol::message::Message;
+        use crate::protocol::name::DnsName;
+        use crate::protocol::opcode::Opcode;
+        use crate::protocol::rcode::Rcode;
+        use crate::protocol::rdata::RData;
+        use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
+        use crate::resolver::Resolver;
+        use crate::security::rrl::ResponseRateLimiter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UdpSocket;
+
+        async fn spawn_upstream_mock() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .unwrap();
+            let addr = sock.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(req) = Message::decode(&buf[..len]) else {
+                        continue;
+                    };
+                    let q = &req.questions[0];
+                    let mut resp = Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: req.header.opcode,
+                            aa: false,
+                            tc: false,
+                            rd: req.header.rd,
+                            ra: true,
+                            ad: false,
+                            cd: req.header.cd,
+                            rcode: Rcode::NoError,
+                            qd_count: 1,
+                            an_count: 0,
+                            ns_count: 0,
+                            ar_count: 0,
+                        },
+                        questions: req.questions.clone(),
+                        answers: Vec::new(),
+                        authority: Vec::new(),
+                        additional: Vec::new(),
+                        edns: None,
+                    };
+                    if q.name.to_dotted() == "big.remote.test." {
+                        for i in 0..6u8 {
+                            resp.answers.push(ResourceRecord {
+                                name: q.name.clone(),
+                                rtype: RecordType::TXT,
+                                rclass: RecordClass::IN,
+                                ttl: 60,
+                                rdata: RData::TXT(vec![vec![b'x'; 130], vec![b'0' + (i % 10); 20]]),
+                            });
+                        }
+                    } else {
+                        resp.answers.push(ResourceRecord {
+                            name: q.name.clone(),
+                            rtype: RecordType::A,
+                            rclass: RecordClass::IN,
+                            ttl: 60,
+                            rdata: RData::A(Ipv4Addr::new(198, 51, 100, 42)),
+                        });
+                    }
+                    resp.header.an_count = resp.answers.len() as u16;
+                    let wire = resp.encode();
+                    let _ = sock.send_to(&wire, peer).await;
+                }
+            });
+            (addr, task)
+        }
+
+        fn build_auth_engine() -> AuthEngine {
+            let origin = DnsName::from_str("local.test").unwrap();
+            let mut text = String::from(
+                "$TTL 300\n@ SOA ns.local.test. hostmaster.local.test. 1 3600 900 604800 300\n@ NS ns.local.test.\nns A 192.0.2.1\nsmall A 192.0.2.10\n",
+            );
+            for i in 0..18 {
+                let payload = "a".repeat(200);
+                text.push_str(&format!("big TXT \"{payload}-{i}\"\n"));
+            }
+            let zone = crate::auth::zone_parser::parse_zone_str(&text, &origin).unwrap();
+            let catalog = ZoneCatalog::new();
+            catalog.insert(zone);
+            AuthEngine::new(catalog)
+        }
+
+        fn make_query(id: u16, qname: &str, qtype: RecordType) -> Vec<u8> {
+            let msg = Message {
+                header: Header {
+                    id,
+                    qr: false,
+                    opcode: Opcode::Query,
+                    aa: false,
+                    tc: false,
+                    rd: true,
+                    ra: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qd_count: 1,
+                    an_count: 0,
+                    ns_count: 0,
+                    ar_count: 0,
+                },
+                questions: vec![Question {
+                    name: DnsName::from_str(qname).unwrap(),
+                    qtype,
+                    qclass: RecordClass::IN,
+                }],
+                answers: Vec::new(),
+                authority: Vec::new(),
+                additional: Vec::new(),
+                edns: None,
+            };
+            msg.encode()
+        }
+
+        async fn read_tcp_frame(stream: &mut TcpStream) -> Message {
+            let len = tokio::time::timeout(Duration::from_secs(3), stream.read_u16())
+                .await
+                .expect("TCP response length should arrive")
+                .expect("TCP response length should read") as usize;
+            let mut body = vec![0u8; len];
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut body))
+                .await
+                .expect("TCP response body should arrive")
+                .expect("TCP response body should read");
+            Message::decode(&body).expect("TCP response must decode")
+        }
+
+        async fn verify_mode(
+            mode_label: &'static str,
+            auth: Option<AuthEngine>,
+            resolver: Option<Resolver>,
+            small_qname: &'static str,
+            big_qname: &'static str,
+            expected_ra: bool,
+        ) {
+            let cache = CacheStore::new(64, 0, 3600, 60);
+            let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let telemetry = std::sync::Arc::new(crate::telemetry::MetricsRegistry::new());
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+            let udp_sockets = crate::listener::udp::bind(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                0,
+            )))
+            .unwrap();
+            let udp_addr = udp_sockets.local_addr().unwrap();
+            let udp_ctx = crate::listener::udp::UdpListenerContext {
+                cache: cache.clone(),
+                resolver: resolver.clone(),
+                auth: auth.clone(),
+                rpz: RpzEngine::new(),
+                rate_limiter: RateLimiter::new(0),
+                rrl: ResponseRateLimiter::new(0),
+                acl: RecursionAcl::allow_all_for_test(),
+                inflight: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
+                telemetry: telemetry.clone(),
+            };
+            let udp_task = tokio::spawn(crate::listener::udp::serve_sockets(
+                udp_sockets,
+                udp_ctx,
+                shutdown_rx.clone(),
+            ));
+
+            let tcp_listener =
+                super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let tcp_addr = tcp_listener.local_addr().unwrap();
+            let tcp_ctx = StreamContext {
+                cache,
+                resolver,
+                auth,
+                rpz: RpzEngine::new(),
+                rate_limiter: RateLimiter::new(0),
+                acl: RecursionAcl::allow_all_for_test(),
+                connection_budget: budget.clone(),
+                per_source_budget: std::sync::Arc::new(
+                    crate::listener::PerSourceStreamLimiter::default(),
+                ),
+                telemetry,
+            };
+            let tcp_task = tokio::spawn(super::serve_listener(tcp_listener, tcp_ctx, shutdown_rx));
+
+            // 1. UDP valid query + RA discipline for this mode.
+            let client_udp =
+                UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                    .await
+                    .unwrap();
+            let q_small = make_query(0x1101, small_qname, RecordType::A);
+            client_udp.send_to(&q_small, udp_addr).await.unwrap();
+            let mut buf = [0u8; 4096];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), client_udp.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("{mode_label}: UDP small query timed out"))
+                    .unwrap();
+            let resp_small = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(resp_small.header.id, 0x1101, "{mode_label}: UDP ID");
+            assert_eq!(
+                resp_small.header.rcode,
+                Rcode::NoError,
+                "{mode_label}: UDP small"
+            );
+            assert_eq!(resp_small.header.ra, expected_ra, "{mode_label}: UDP RA");
+
+            // 2. UDP negative input: malformed truncated question -> FORMERR.
+            let malformed = [
+                0x11, 0x02, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, b'a',
+                b'b',
+            ];
+            client_udp.send_to(&malformed, udp_addr).await.unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), client_udp.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("{mode_label}: UDP malformed query timed out"))
+                    .unwrap();
+            let formerr = Message::decode(&buf[..n]).unwrap();
+            assert_eq!(formerr.header.id, 0x1102, "{mode_label}: FORMERR ID");
+            assert_eq!(
+                formerr.header.rcode,
+                Rcode::FormErr,
+                "{mode_label}: UDP FORMERR"
+            );
+
+            // 3. UDP negative input: QR=1 packet must be silently dropped.
+            let mut qr1 = make_query(0x1103, small_qname, RecordType::A);
+            qr1[2] |= 0x80;
+            client_udp.send_to(&qr1, udp_addr).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), client_udp.recv_from(&mut buf))
+                    .await
+                    .is_err(),
+                "{mode_label}: UDP listener must never answer a QR=1 message"
+            );
+
+            // 4. UDP truncation (512-byte legacy payload -> TC=1) + TCP full untruncated retry.
+            let q_big = make_query(0x1104, big_qname, RecordType::TXT);
+            client_udp.send_to(&q_big, udp_addr).await.unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), client_udp.recv_from(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("{mode_label}: UDP big query timed out"))
+                    .unwrap();
+            let udp_tc = Message::decode(&buf[..n]).unwrap();
+            assert!(
+                udp_tc.header.tc,
+                "{mode_label}: oversized UDP answer must set TC=1"
+            );
+            assert!(
+                n <= 512,
+                "{mode_label}: legacy UDP response must stay <= 512 bytes"
+            );
+
+            // 5. TCP fragmented 2-octet prefix/body + pipelined queries on the same connection (RFC 7766 §§6.2.1, 8).
+            let mut tcp = TcpStream::connect(tcp_addr).await.unwrap();
+            let frame_big_len = (q_big.len() as u16).to_be_bytes();
+            tcp.write_all(&frame_big_len[..1]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tcp.write_all(&frame_big_len[1..]).await.unwrap();
+            tcp.write_all(&q_big[..6]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tcp.write_all(&q_big[6..]).await.unwrap();
+
+            // Pipeline a second query immediately on the same TCP stream.
+            let q_pipe = make_query(0x1105, small_qname, RecordType::A);
+            let mut pipe_frame = Vec::with_capacity(2 + q_pipe.len());
+            pipe_frame.extend_from_slice(&(q_pipe.len() as u16).to_be_bytes());
+            pipe_frame.extend_from_slice(&q_pipe);
+            tcp.write_all(&pipe_frame).await.unwrap();
+
+            let r1 = read_tcp_frame(&mut tcp).await;
+            let r2 = read_tcp_frame(&mut tcp).await;
+            let mut by_id =
+                std::collections::HashMap::from([(r1.header.id, r1), (r2.header.id, r2)]);
+            let tcp_big = by_id.remove(&0x1104).expect("pipelined big response");
+            let tcp_small = by_id.remove(&0x1105).expect("pipelined small response");
+            assert!(
+                !tcp_big.header.tc,
+                "{mode_label}: TCP retry must not be truncated"
+            );
+            assert!(
+                tcp_big.answers.len() >= 6,
+                "{mode_label}: TCP retry must carry full RRset"
+            );
+            assert_eq!(
+                tcp_small.header.rcode,
+                Rcode::NoError,
+                "{mode_label}: TCP pipelined small"
+            );
+            drop(tcp);
+
+            // 6. TCP negative input: zero-length frame closes connection cleanly.
+            let mut zero_conn = TcpStream::connect(tcp_addr).await.unwrap();
+            zero_conn.write_all(&[0, 0]).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), zero_conn.read_u8())
+                    .await
+                    .expect("zero-length TCP frame should close")
+                    .is_err(),
+                "{mode_label}: zero-length TCP frame must close stream"
+            );
+            drop(zero_conn);
+
+            // 7. TCP frame-read timeout on partial payload closes stream and releases connection budget.
+            let mut slow_conn = TcpStream::connect(tcp_addr).await.unwrap();
+            slow_conn
+                .write_all(&[0x00, 0x20, 0x11, 0x06])
+                .await
+                .unwrap();
+            let timeout_res = tokio::time::timeout(Duration::from_secs(7), slow_conn.read_u8())
+                .await
+                .unwrap_or_else(|_| panic!("{mode_label}: partial TCP payload must time out"));
+            assert!(
+                timeout_res.is_err(),
+                "{mode_label}: partial TCP payload must be closed on frame timeout"
+            );
+            drop(slow_conn);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while budget.available_permits() != 4 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{mode_label}: connection budget must recover after timeout")
+            });
+
+            shutdown_tx.send(true).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(2), udp_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), tcp_task).await;
+        }
+
+        let (upstream_addr, upstream_task) = spawn_upstream_mock().await;
+        let auth = build_auth_engine();
+        let make_resolver = || {
+            Resolver::new(
+                CacheStore::new(64, 0, 3600, 60),
+                vec![upstream_addr],
+                8,
+                DnssecValidator::new(false),
+                false,
+                30,
+            )
+        };
+
+        // Run all 3 server modes concurrently so the 5s TCP partial-frame timeouts overlap.
+        tokio::join!(
+            verify_mode(
+                "authoritative",
+                Some(auth.clone()),
+                None,
+                "small.local.test.",
+                "big.local.test.",
+                false,
+            ),
+            verify_mode(
+                "resolver",
+                None,
+                Some(make_resolver()),
+                "small.remote.test.",
+                "big.remote.test.",
+                true,
+            ),
+            verify_mode(
+                "both",
+                Some(auth),
+                Some(make_resolver()),
+                "small.local.test.",
+                "big.remote.test.",
+                true,
+            ),
+        );
+        upstream_task.abort();
+    }
 }

@@ -47,6 +47,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .map(|tls| tls.addresses.as_slice()),
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
         cfg.resolver.dnssec,
+        cfg.resolver.qname_minimization,
         !cfg.rpz.zones.is_empty(),
         cfg.resolver.dns64,
         cfg.limits.udp_max_inflight,
@@ -199,6 +200,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let probed_forwarders = forwarders.clone();
     let resolver = match cfg.server.mode {
         ServerMode::Resolver | ServerMode::Both => {
+            if !forwarders.is_empty() && cfg.resolver.qname_minimization {
+                tracing::warn!(
+                    forwarder_count = forwarders.len(),
+                    "qname_minimization is enabled in configuration but inactive in forwarding mode: configured forwarders receive the original client question (REC-006)"
+                );
+            }
             let mut resolver = if cfg.resolver.forward_zones.is_empty() {
                 Resolver::new(
                     cache.clone(),
