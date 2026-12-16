@@ -15,6 +15,7 @@ AUTH_NAME="rdns-dns64-authority-$$"
 BIND64_NAME="rdns-dns64-bind64-$$"
 RDNS_NAME="rdns-dns64-rdns-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dns64-interop.XXXXXX")"
+chmod 755 "$WORK_DIR"
 AUTH_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 BIND64_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 RDNS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -161,8 +162,9 @@ allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192
 udp_payload_size = 1232
 CONF
 
+chmod -R a+rX "$WORK_DIR"
 docker network create "$NETWORK" >/dev/null
-docker run --platform linux/amd64 -d --rm --name "$AUTH_NAME" \
+docker run --platform linux/amd64 -d --name "$AUTH_NAME" \
   --network "$NETWORK" --network-alias authority \
   -p "127.0.0.1:${AUTH_PORT}:53/udp" -p "127.0.0.1:${AUTH_PORT}:53/tcp" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/authority.conf >/dev/null
@@ -207,7 +209,8 @@ zone "0.192.in-addr.arpa" {
 };
 CONF
 
-docker run --platform linux/amd64 -d --rm --name "$BIND64_NAME" \
+chmod -R a+rX "$WORK_DIR"
+docker run --platform linux/amd64 -d --name "$BIND64_NAME" \
   --network "$NETWORK" \
   -p "127.0.0.1:${BIND64_PORT}:53/udp" -p "127.0.0.1:${BIND64_PORT}:53/tcp" \
   -v "$WORK_DIR/bind64.conf:/work/bind64.conf:ro" \

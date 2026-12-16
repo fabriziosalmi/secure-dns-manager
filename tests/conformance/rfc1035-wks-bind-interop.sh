@@ -11,6 +11,7 @@ NETWORK="rdns-wks-bind-interop-$$"
 RDNS_NAME="rdns-wks-bind-interop-server-$$"
 BIND_NAME="rdns-wks-bind-interop-bind-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-wks-bind-interop.XXXXXX")"
+chmod 755 "$WORK_DIR"
 
 cleanup() {
   local exit_code=$?

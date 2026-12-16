@@ -9,6 +9,7 @@ NETWORK="rdns-rfc2782-srv-bind-interop-$$"
 RDNS_NAME="rdns-rfc2782-srv-bind-server-$$"
 BIND_NAME="rdns-rfc2782-srv-bind-bind-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-rfc2782-srv-bind.XXXXXX")"
+chmod 755 "$WORK_DIR"
 
 cleanup() {
   local exit_code=$?
