@@ -1,3 +1,4 @@
+use super::transfer::{ZoneDelta, ZoneJournal};
 use super::zone::Zone;
 use super::zone_parser;
 use super::zone_tree::{ZoneSourceVersion, ZoneTree};
@@ -10,13 +11,44 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ZoneCatalog {
     inner: Arc<RwLock<ZoneTree>>,
+    journal: Arc<ZoneJournal>,
+    notify_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<DnsName>>>>,
 }
 
 impl ZoneCatalog {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(ZoneTree::new())),
+            journal: Arc::new(ZoneJournal::new()),
+            notify_tx: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach a bounded outbound RFC 1996 NOTIFY sender triggered whenever a
+    /// zone snapshot is replaced with a newer SOA serial.
+    pub fn set_notify_sender(&self, tx: tokio::sync::mpsc::Sender<DnsName>) {
+        *self.notify_tx.write() = Some(tx);
+    }
+
+    fn emit_zone_change(&self, old: Option<Arc<Zone>>, new: &Zone) {
+        if let Some(prev) = old {
+            self.journal.record_transition(&prev, new);
+            if super::transfer::serial_gt(new.soa.serial, prev.soa.serial)
+                && let Some(tx) = self.notify_tx.read().as_ref()
+            {
+                let _ = tx.try_send(new.origin.clone());
+            }
+        }
+    }
+
+    /// Look up contiguous RFC 1995 IXFR deltas bridging `from_serial` to `to_serial`.
+    pub fn journal_deltas(
+        &self,
+        origin: &DnsName,
+        from_serial: u32,
+        to_serial: u32,
+    ) -> Option<Vec<ZoneDelta>> {
+        self.journal.deltas_since(origin, from_serial, to_serial)
     }
 
     /// Load all zone files from a directory.
@@ -105,38 +137,88 @@ impl ZoneCatalog {
             count += 1;
         }
 
-        *self.inner.write() = next;
+        let mut changed: Vec<(Arc<Zone>, DnsName)> = Vec::new();
+        {
+            let mut tree = self.inner.write();
+            for origin in next.zone_names().into_iter().cloned().collect::<Vec<_>>() {
+                if let (Some(prev), Some(curr)) = (tree.find_zone(&origin), next.find_zone(&origin))
+                    && prev.origin == origin
+                    && curr.origin == origin
+                {
+                    self.journal.record_transition(prev, curr);
+                    if super::transfer::serial_gt(curr.soa.serial, prev.soa.serial) {
+                        changed.push((Arc::clone(curr), origin));
+                    }
+                }
+            }
+            *tree = next;
+        }
+        if let Some(tx) = self.notify_tx.read().as_ref() {
+            for (_, origin) in changed {
+                let _ = tx.try_send(origin);
+            }
+        }
         tracing::info!(zones = count, dir = %dir.display(), "Atomically reloaded zone files");
         Ok(count)
     }
 
     /// Insert or replace a zone.
     pub fn insert(&self, zone: Zone) {
-        let mut tree = self.inner.write();
-        tree.insert(zone);
+        let origin = zone.origin.clone();
+        let (prev, curr) = {
+            let mut tree = self.inner.write();
+            let prev = tree
+                .find_zone(&origin)
+                .filter(|z| z.origin == origin)
+                .map(Arc::clone);
+            tree.insert(zone);
+            let curr = tree
+                .find_zone(&origin)
+                .filter(|z| z.origin == origin)
+                .map(Arc::clone);
+            (prev, curr)
+        };
+        if let Some(curr) = curr {
+            self.emit_zone_change(prev, &curr);
+        }
     }
 
     /// Insert a PostgreSQL snapshot unless it would replace a newer revision.
     pub fn insert_versioned(&self, mut zone: Zone, zone_id: i64, revision: i64) -> bool {
-        let mut tree = self.inner.write();
-        let incoming = ZoneSourceVersion {
-            zone_id,
-            revision,
-            active: true,
-        };
-        if let Some(current) = tree.source_version(&zone.origin) {
-            let current_generation = (current.zone_id, current.revision);
-            let incoming_generation = (zone_id, revision);
-            if current_generation > incoming_generation
-                || (current_generation == incoming_generation && !current.active)
-            {
-                return false;
+        let origin = zone.origin.clone();
+        let (prev, curr) = {
+            let mut tree = self.inner.write();
+            let incoming = ZoneSourceVersion {
+                zone_id,
+                revision,
+                active: true,
+            };
+            if let Some(current) = tree.source_version(&origin) {
+                let current_generation = (current.zone_id, current.revision);
+                let incoming_generation = (zone_id, revision);
+                if current_generation > incoming_generation
+                    || (current_generation == incoming_generation && !current.active)
+                {
+                    return false;
+                }
             }
+            let prev = tree
+                .find_zone(&origin)
+                .filter(|z| z.origin == origin)
+                .map(Arc::clone);
+            tree.set_source_version(origin.clone(), incoming);
+            zone.source_zone_id = Some(zone_id);
+            zone.source_revision = Some(revision);
+            tree.insert(zone);
+            let curr = tree
+                .find_zone(&origin)
+                .filter(|z| z.origin == origin)
+                .map(Arc::clone);
+            (prev, curr)
+        };
+        if let Some(curr) = curr {
+            self.emit_zone_change(prev, &curr);
         }
-        tree.set_source_version(zone.origin.clone(), incoming);
-        zone.source_zone_id = Some(zone_id);
-        zone.source_revision = Some(revision);
-        tree.insert(zone);
         true
     }
 

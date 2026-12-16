@@ -7280,7 +7280,7 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert!(caps.body["qname_minimization"]["configured"].is_boolean());
     assert!(caps.body["qname_minimization"]["effective"].is_boolean());
     assert!(caps.body["qname_minimization"]["reason"].is_string());
-    assert_eq!(features["zone_transfers"], "unsupported");
+    assert_eq!(features["zone_transfers"], "disabled");
     assert_eq!(
         caps.body["authoritative_dnssec"]["record_storage_and_serving"],
         "enabled"

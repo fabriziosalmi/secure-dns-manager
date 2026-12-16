@@ -61,8 +61,12 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **RFC 7858 DNS-over-TLS Upstream**: encrypted forwarding (`[[resolver.dot_forwarders]]`) with strict PKIX CA and SNI/SAN hostname verification, ALPN `"dot"`, optional custom `ca_file`, hedged failover, and RFC 5452 response matching without silent plaintext fallback.
 - **RFC 8484 DNS-over-HTTPS (DoH) Listener**: HTTPS listener (`[listeners.doh]`) serving `POST` (`application/dns-message`, 65,535-byte streaming cap) and `GET` (`?dns=<base64url-no-pad>`) on configurable `/dns-query`, RFC 8484 §5.1 `Cache-Control: max-age=<min_ttl>`, hot certificate reload, shared stream/per-source connection caps, rate limiting, recursion ACL, and `Transport::Doh` telemetry.
 
-### Wave 4: Enterprise Authoritative Interop (Next)
-- **Zone Transfers and Notify**: AXFR (RFC 5936), IXFR (RFC 1995), NOTIFY (RFC 1996), and TSIG authentication (RFC 8945) for multi-vendor primary/secondary topologies.
+### Wave 4A: Zone Transfers, NOTIFY, and TSIG (Completed)
+- **RFC 5936 AXFR & RFC 1995 IXFR**: opt-in `[authoritative.transfer]` (disabled fail-closed by default), multi-message TCP and DoT (XFR-over-TLS) streaming with opening/closing SOA framing, bounded per-zone IXFR delta journal with RFC 1982 serial arithmetic, automatic full-AXFR fallback, and UDP single-SOA hint.
+- **RFC 1996 NOTIFY**: authenticated inbound NOTIFY across UDP/TCP/DoT and asynchronous outbound `also_notify` worker triggered on zone serial updates.
+- **RFC 8945 TSIG**: `HMAC-SHA256`, `HMAC-SHA384`, and `HMAC-SHA512` with constant-time MAC validation, strict clock-fudge enforcement (`BADTIME` with 48-bit server time), `BADKEY`/`BADSIG` responses, `env:VAR` secret loading, and §5.3.1 chained multi-message response signing.
+
+### Wave 4B: Online Authoritative DNSSEC Signing (Next)
 - **Online Authoritative DNSSEC Signing**: automated zone signing, NSEC/NSEC3 chain maintenance, and ZSK/KSK rollover (RFC 4035, RFC 6781).
 
 ## Deployment profile parameters

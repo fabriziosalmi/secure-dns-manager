@@ -263,9 +263,13 @@ tests = [
   "listener::ra_header_tests::auth006_transfers_and_notify_fail_closed_notimp_across_udp_tcp_and_capabilities",
   "listener::ra_header_tests::unsupported_opcodes_and_zone_transfer_types_return_notimp",
   "listener::udp::shutdown_tests::unsupported_zone_transfer_and_notify_requests_use_sync_notimp_path",
+  "protocol::tsig::tests::tsig_request_and_multimessage_chain_roundtrip_all_algorithms",
+  "protocol::tsig::tests::tsig_rejects_badkey_badsig_badtime_and_nonfinal_tsig",
+  "auth::transfer::tests::axfr_ixfr_notify_and_tsig_end_to_end_with_break_tests",
+  "auth::transfer::tests::live_tcp_axfr_multimessage_tsig_and_udp_notify_roundtrip",
 ]
 gaps = '''
-Verified as written (claim discipline): primary/secondary transfers (AXFR, IXFR) and DNS NOTIFY are never claimed as supported; GET /api/v1/capabilities explicitly reports features.zone_transfers = "unsupported", and live UDP/TCP listeners fail closed with NOTIMP without disclosing zone records or mutating state.'''
+Verified as written: primary/secondary zone transfers (RFC 5936 AXFR, RFC 1995 IXFR with bounded serial journal and AXFR fallback), RFC 1996 inbound/outbound NOTIFY, and RFC 8945 TSIG (HMAC-SHA256/384/512 with chained multi-message signing) are implemented as opt-in `[authoritative.transfer]` (disabled fail-closed by default with NOTIMP and `features.zone_transfers = "disabled"`, switching to `"enabled"` when configured).'''
 
 [[requirement]]
 id = "AUTH-007"

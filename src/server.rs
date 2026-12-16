@@ -51,6 +51,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .map(|doh| doh.addresses.as_slice()),
         cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
         !cfg.resolver.dot_forwarders.is_empty(),
+        cfg.authoritative.transfer.enabled,
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
         cfg.resolver.dnssec,
         cfg.resolver.qname_minimization,
@@ -394,7 +395,82 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 }
             }
 
-            Some(AuthEngine::new(catalog))
+            let mut transfer_policy = cfg.authoritative.transfer.build_policy()?;
+            if transfer_policy.is_enabled()
+                && let Some((ref reload_catalog, ref reload_dir)) = reloadable_zone_files
+            {
+                let cb_catalog = reload_catalog.clone();
+                let cb_dir = reload_dir.clone();
+                transfer_policy = transfer_policy.with_on_notify(std::sync::Arc::new(
+                    move |origin| {
+                        let cat = cb_catalog.clone();
+                        let dir = cb_dir.clone();
+                        let zone_name = origin.to_dotted();
+                        tokio::task::spawn_blocking(move || match cat.reload_directory(&dir) {
+                            Ok(count) => tracing::info!(
+                                zone = %zone_name,
+                                zones = count,
+                                "Reloaded zone files after authenticated RFC 1996 NOTIFY"
+                            ),
+                            Err(err) => tracing::warn!(
+                                zone = %zone_name,
+                                error = %err,
+                                "Zone-file reload after RFC 1996 NOTIFY failed; keeping last-known-good catalog"
+                            ),
+                        });
+                    },
+                ));
+            }
+            let transfer_policy = std::sync::Arc::new(transfer_policy);
+            if transfer_policy.is_enabled() {
+                let (notify_tx, mut notify_rx) =
+                    tokio::sync::mpsc::channel::<crate::protocol::name::DnsName>(256);
+                catalog.set_notify_sender(notify_tx);
+                let worker_policy = transfer_policy.clone();
+                let mut worker_shutdown = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        let origin = tokio::select! {
+                            biased;
+                            _ = worker_shutdown.changed() => {
+                                if *worker_shutdown.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            maybe = notify_rx.recv() => match maybe {
+                                Some(o) => o,
+                                None => break,
+                            },
+                        };
+                        let (targets, key) = worker_policy.notify_targets_for(&origin);
+                        for target in targets {
+                            match crate::auth::transfer::send_notify_udp(
+                                &origin,
+                                target,
+                                key.as_ref(),
+                            )
+                            .await
+                            {
+                                Ok(rcode) => tracing::info!(
+                                    zone = %origin,
+                                    %target,
+                                    ?rcode,
+                                    "Sent RFC 1996 NOTIFY to secondary"
+                                ),
+                                Err(err) => tracing::warn!(
+                                    zone = %origin,
+                                    %target,
+                                    error = %err,
+                                    "Outbound RFC 1996 NOTIFY failed"
+                                ),
+                            }
+                        }
+                    }
+                }));
+                info!("Authoritative zone transfers (AXFR/IXFR/NOTIFY/TSIG) enabled");
+            }
+            Some(AuthEngine::new(catalog).with_transfer_policy(transfer_policy))
         }
         ServerMode::Resolver => None,
     };

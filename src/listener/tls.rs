@@ -475,6 +475,27 @@ async fn handle_tls_connection(
         }
 
         let started = Instant::now();
+        if let Some(auth) = ctx.auth.as_ref()
+            && let Some(frames) = crate::auth::transfer::handle_stream_transfer(
+                &buf,
+                src.ip(),
+                Some(auth),
+                auth.transfer_policy(),
+            )
+        {
+            for mut frame in frames {
+                super::limit_dns_stream_response(&mut frame)?;
+                super::write_dns_stream_frame(&mut stream, &frame, DOT_WRITE_TIMEOUT, "DoT")
+                    .await?;
+                ctx.telemetry.record_query_response(
+                    Transport::Dot,
+                    RcodeClass::from_wire_response(&frame),
+                    started.elapsed(),
+                );
+                super::log_query(src, &buf, &frame, "tls");
+            }
+            continue;
+        }
         let req_meta = super::ClientRequestMeta {
             client_ip: Some(src.ip()),
             is_udp: false,

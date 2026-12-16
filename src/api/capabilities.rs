@@ -30,6 +30,7 @@ pub(crate) fn payload(
     doh_addresses: Option<&[std::net::SocketAddr]>,
     doh_path: Option<&str>,
     dot_upstream_configured: bool,
+    zone_transfers_configured: bool,
     resolver_enabled: bool,
     dnssec_enabled: bool,
     qname_minimization_configured: bool,
@@ -150,7 +151,7 @@ pub(crate) fn payload(
             "cache_flush": if resolver_enabled { "enabled" } else { "disabled" },
             "diagnostics": "enabled",
             "audit_hash_chain": "enabled",
-            "zone_transfers": "unsupported",
+            "zone_transfers": if authoritative_enabled && zone_transfers_configured { "enabled" } else { "disabled" },
             "async_jobs": "enabled",
             "runtime_settings_api": "enabled",
             "dns_cookies": if edns_rt.cookies_enabled { "enabled" } else { "disabled" },
@@ -270,6 +271,7 @@ mod tests {
             true,
             true,
             true,
+            true,
             4096,
             64,
             0,
@@ -291,6 +293,7 @@ mod tests {
         assert_eq!(value["features"]["cache_flush"], "enabled");
         assert_eq!(value["features"]["diagnostics"], "enabled");
         assert_eq!(value["features"]["audit_hash_chain"], "enabled");
+        assert_eq!(value["features"]["zone_transfers"], "enabled");
         assert_eq!(value["features"]["async_jobs"], "enabled");
         assert_eq!(value["features"]["runtime_settings_api"], "enabled");
         assert_eq!(value["features"]["dns_cookies"], "enabled");
@@ -358,6 +361,7 @@ mod tests {
             None,
             false,
             false,
+            false,
             true,
             true,
             false,
@@ -402,6 +406,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true,
             false,
             false,
@@ -429,6 +434,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             true,
             true,
@@ -472,6 +478,7 @@ mod tests {
             Some(&dot),
             None,
             None,
+            false,
             false,
             false,
             false,
@@ -556,6 +563,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             true,
             true,
             true,
@@ -591,6 +599,7 @@ mod tests {
             None,
             None,
             false,
+            false,
             true,
             true,
             false,
@@ -622,6 +631,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             false,
             true,
             true,
@@ -660,6 +670,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             1024,
             64,
             0,
@@ -677,7 +688,7 @@ mod tests {
             auth["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
             true
         );
-        assert_eq!(auth["features"]["zone_transfers"], "unsupported");
+        assert_eq!(auth["features"]["zone_transfers"], "disabled");
 
         let resolver_only = payload(
             "resolver",
@@ -688,6 +699,7 @@ mod tests {
             None,
             None,
             false,
+            true,
             true,
             true,
             true,
@@ -709,7 +721,7 @@ mod tests {
             resolver_only["authoritative_dnssec"]["key_rollover"],
             "unsupported"
         );
-        assert_eq!(resolver_only["features"]["zone_transfers"], "unsupported");
+        assert_eq!(resolver_only["features"]["zone_transfers"], "disabled");
     }
 
     #[test]
