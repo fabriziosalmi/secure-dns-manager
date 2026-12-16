@@ -527,9 +527,8 @@ mod tests {
                 .expect("openssl required for DoH TLS test");
             assert!(
                 out.status.success(),
-                "openssl {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
+                "openssl test fixture generation failed with status {:?}",
+                out.status.code()
             );
         };
 

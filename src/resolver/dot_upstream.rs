@@ -367,8 +367,8 @@ mod tests {
             let out = Command::new("openssl").args(args).output().unwrap();
             assert!(
                 out.status.success(),
-                "openssl {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+                "openssl test fixture generation failed with status {:?}",
+                out.status.code()
             );
         };
 
