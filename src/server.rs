@@ -26,7 +26,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     #[cfg(feature = "postgres")]
     let resolution_mode = if cfg.server.mode == ServerMode::Authoritative {
         "none"
-    } else if !cfg.resolver.forwarders.is_empty() {
+    } else if !cfg.resolver.forwarders.is_empty() || !cfg.resolver.dot_forwarders.is_empty() {
         "forwarder"
     } else {
         "iterative"
@@ -45,6 +45,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .tls
             .as_ref()
             .map(|tls| tls.addresses.as_slice()),
+        cfg.listeners
+            .doh
+            .as_ref()
+            .map(|doh| doh.addresses.as_slice()),
+        cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
+        !cfg.resolver.dot_forwarders.is_empty(),
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
         cfg.resolver.dnssec,
         cfg.resolver.qname_minimization,
@@ -157,6 +163,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         })
         .collect();
 
+    // Parse RFC 7858 DNS-over-TLS forwarder targets (strict PKIX)
+    let mut dot_forwarders = Vec::with_capacity(cfg.resolver.dot_forwarders.len());
+    for target_cfg in &cfg.resolver.dot_forwarders {
+        let addr = target_cfg.socket_addr()?;
+        let target = crate::resolver::dot_upstream::DotUpstreamTarget::new(
+            addr,
+            target_cfg.server_name.trim(),
+            target_cfg.ca_file.as_deref(),
+        )?;
+        dot_forwarders.push(target);
+    }
+
     // Create DNSSEC validator
     let dnssec_validator = DnssecValidator::new(cfg.resolver.dnssec);
 
@@ -195,11 +213,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Create resolver (used in resolver and both modes)
     let probed_forwarders = forwarders.clone();
+    let has_dot_forwarders = !dot_forwarders.is_empty();
     let resolver = match cfg.server.mode {
         ServerMode::Resolver | ServerMode::Both => {
-            if !forwarders.is_empty() && cfg.resolver.qname_minimization {
+            if (!forwarders.is_empty() || has_dot_forwarders) && cfg.resolver.qname_minimization {
                 tracing::warn!(
                     forwarder_count = forwarders.len(),
+                    dot_forwarder_count = dot_forwarders.len(),
                     "qname_minimization is enabled in configuration but inactive in forwarding mode: configured forwarders receive the original client question (REC-006)"
                 );
             }
@@ -223,6 +243,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     &cfg.resolver.forward_zones,
                 )
             };
+            if has_dot_forwarders {
+                info!(
+                    count = dot_forwarders.len(),
+                    "RFC 7858 DNS-over-TLS upstream forwarding enabled (strict PKIX)"
+                );
+                resolver.set_dot_forwarders(dot_forwarders)?;
+            }
             resolver = resolver.with_telemetry(telemetry.clone());
             if cfg.resolver.query_timeout_ms != 0 {
                 resolver.set_query_timeout(Duration::from_millis(cfg.resolver.query_timeout_ms))?;
@@ -503,12 +530,38 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         }
     }
 
+    let mut bound_doh = Vec::new();
+    let mut reloadable_doh_tls = None;
+    if let Some(ref doh_cfg) = cfg.listeners.doh {
+        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files_with_alpn(
+            doh_cfg.cert.clone(),
+            doh_cfg.key.clone(),
+            vec![b"http/1.1".to_vec()],
+        )?;
+        reloadable_doh_tls = Some(acceptor.clone());
+        for addr in &doh_cfg.addresses {
+            let sock = listener::doh::bind(*addr)
+                .map_err(|e| anyhow::anyhow!("failed to bind DoH listener {addr}: {e}"))?;
+            let listener_id = component_health.register_listener("doh", *addr);
+            bound_doh.push((
+                *addr,
+                listener_id,
+                sock,
+                acceptor.clone(),
+                doh_cfg.path.clone(),
+            ));
+        }
+    }
+
     let mut reload_coordinator = ReloadCoordinator::new()
         .with_rpz(rpz_engine_arc.clone())
         .with_telemetry(telemetry.clone())
         .with_component_health(component_health.clone());
     if let Some(tls) = reloadable_tls {
         reload_coordinator = reload_coordinator.with_tls(tls);
+    }
+    if let Some(doh_tls) = reloadable_doh_tls {
+        reload_coordinator = reload_coordinator.with_doh_tls(doh_tls);
     }
     if let Some((catalog, dir)) = reloadable_zone_files {
         reload_coordinator = reload_coordinator.with_zone_files(catalog, dir);
@@ -558,7 +611,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Spawn background resolver housekeeping tasks only after privileges are
     // dropped and the sandbox is active.
-    if resolver.is_some() && cfg.resolver.dnssec {
+    if resolver.is_some() && cfg.resolver.dnssec && !has_dot_forwarders {
         handles.push(tokio::spawn(async move {
             use crate::resolver::dnssec_probe;
             let found = if probed_forwarders.is_empty() {
@@ -586,7 +639,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     if let Some(resolver) = resolver
         .as_ref()
-        .filter(|_| cfg.resolver.forwarders.is_empty())
+        .filter(|_| cfg.resolver.forwarders.is_empty() && !has_dot_forwarders)
     {
         let resolver = resolver.clone();
         handles.push(tokio::spawn(async move {
@@ -708,6 +761,34 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             }
         });
         info!(%addr, "DNS-over-TLS listener started");
+    }
+
+    for (addr, listener_id, sock, acceptor, doh_path) in bound_doh {
+        let ctx = listener::StreamContext {
+            cache: cache.clone(),
+            resolver: resolver.clone(),
+            auth: auth_engine.clone(),
+            rpz: rpz_engine.clone(),
+            rate_limiter: rate_limiter.clone(),
+            acl: recursion_acl.clone(),
+            connection_budget: stream_connection_budget.clone(),
+            per_source_budget: stream_per_source_budget.clone(),
+            telemetry: telemetry.clone(),
+        };
+        let listener_shutdown = shutdown_rx.clone();
+        component_health.mark_ready(listener_id);
+        services.spawn(async move {
+            let result =
+                listener::doh::serve_listener(sock, acceptor, doh_path, ctx, listener_shutdown)
+                    .await;
+            ServiceExit {
+                name: format!("doh:{addr}"),
+                listener_id: Some(listener_id),
+                essential: true,
+                result,
+            }
+        });
+        info!(%addr, "DNS-over-HTTPS listener started");
     }
 
     #[cfg(feature = "postgres")]

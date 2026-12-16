@@ -19,11 +19,18 @@ udp_max_inflight = 4096
 udp = ["0.0.0.0:53", "[::]:53"]
 tcp = ["0.0.0.0:53", "[::]:53"]
 
-# Uncomment to enable DNS-over-TLS
+# Uncomment to enable DNS-over-TLS (RFC 7858)
 # [listeners.tls]
 # addresses = ["0.0.0.0:853", "[::]:853"]
 # cert = "/etc/rdns/tls/cert.pem"
 # key = "/etc/rdns/tls/key.pem"
+
+# Uncomment to enable DNS-over-HTTPS (RFC 8484, GET/POST application/dns-message)
+# [listeners.doh]
+# addresses = ["0.0.0.0:443", "[::]:443"]
+# cert = "/etc/rdns/tls/cert.pem"
+# key = "/etc/rdns/tls/key.pem"
+# path = "/dns-query"
 
 [cache]
 max_entries = 1_000_000
@@ -41,6 +48,12 @@ stale_answer_ttl = 30       # TTL sent to clients on stale answers
 # Set to upstream servers for forwarder mode
 forwarders = []
 # forwarders = ["1.1.1.1", "8.8.8.8"]
+# RFC 7858 DNS-over-TLS upstream forwarders with strict PKIX hostname validation.
+# When configured, global forwarding runs exclusively over TLS (no plaintext fallback).
+# [[resolver.dot_forwarders]]
+# address = "1.1.1.1:853"
+# server_name = "cloudflare-dns.com"
+# ca_file = "/etc/rdns/tls/custom-ca.pem"  # optional; defaults to system CA bundle
 # DNSSEC validation is enabled by default; set false only to opt out.
 # dnssec = false
 # RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.

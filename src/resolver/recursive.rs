@@ -124,6 +124,9 @@ struct ResolverInner {
     /// callers never observe pre-flush auxiliary caches while clearing runs.
     last_flush_epoch: tokio::sync::Mutex<u64>,
     forwarders: Vec<SocketAddr>,
+    /// RFC 7858 DNS-over-TLS upstream targets with strict PKIX hostname verification.
+    /// When non-empty, global forwarding uses TLS exclusively (no silent plaintext fallback).
+    dot_forwarders: Vec<super::dot_upstream::DotUpstreamTarget>,
     root_hints: Vec<SocketAddr>,
     primed_root_hints: arc_swap::ArcSwapOption<PrimedRootHints>,
     max_depth: u8,
@@ -329,6 +332,27 @@ impl Resolver {
         Ok(())
     }
 
+    /// Configure RFC 7858 DNS-over-TLS upstream forwarders before this resolver
+    /// is shared with listeners or other tasks. When non-empty, global
+    /// forwarding runs exclusively over TLS with strict PKIX verification.
+    pub fn set_dot_forwarders(
+        &mut self,
+        targets: Vec<super::dot_upstream::DotUpstreamTarget>,
+    ) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!(
+                "resolver DoT forwarders must be configured before sharing the resolver"
+            )
+        })?;
+        inner.dot_forwarders = targets;
+        Ok(())
+    }
+
+    #[inline]
+    fn has_global_forwarders(&self) -> bool {
+        !self.inner.forwarders.is_empty() || !self.inner.dot_forwarders.is_empty()
+    }
+
     /// Replace the root hints before this resolver is shared, so a test can
     /// point iterative resolution at its own hermetic root.
     #[cfg(test)]
@@ -365,7 +389,7 @@ impl Resolver {
     /// verification, or missing usable glue, the compiled-in root hints remain
     /// active and an error description is returned.
     pub async fn prime_root_servers(&self) -> Result<usize, String> {
-        if !self.inner.forwarders.is_empty() {
+        if self.has_global_forwarders() {
             return Ok(0);
         }
         let hints = self.inner.root_hints.clone();
@@ -601,6 +625,7 @@ impl Resolver {
                 failure_cache_ttl: DEFAULT_FAILURE_CACHE_TTL,
                 last_flush_epoch: tokio::sync::Mutex::new(flush_epoch),
                 forwarders,
+                dot_forwarders: Vec::new(),
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
@@ -673,6 +698,7 @@ impl Resolver {
                 failure_cache_ttl: DEFAULT_FAILURE_CACHE_TTL,
                 last_flush_epoch: tokio::sync::Mutex::new(flush_epoch),
                 forwarders,
+                dot_forwarders: Vec::new(),
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
@@ -1696,7 +1722,7 @@ impl Resolver {
                 forward_cd,
             )
             .await
-        } else if self.inner.forwarders.is_empty() {
+        } else if !self.has_global_forwarders() {
             if rclass != RecordClass::IN {
                 let mut refused = self.build_servfail(name, rtype, rclass);
                 refused.header.rcode = Rcode::Refused;
@@ -2882,7 +2908,7 @@ impl Resolver {
                 true,
             )
             .await
-        } else if !self.inner.forwarders.is_empty() {
+        } else if self.has_global_forwarders() {
             self.resolve_forwarded(name, rtype, RecordClass::IN, true, true)
                 .await
         } else {
@@ -3031,6 +3057,18 @@ impl Resolver {
         checking_disabled: bool,
         dnssec_ok: bool,
     ) -> anyhow::Result<Message> {
+        if !self.inner.dot_forwarders.is_empty() {
+            return super::dot_upstream::forward_dot(
+                name,
+                rtype,
+                rclass,
+                &self.inner.dot_forwarders,
+                self.inner.query_timeout,
+                dnssec_ok,
+                checking_disabled,
+            )
+            .await;
+        }
         super::forwarder::forward_with_tcp_pool(
             name,
             rtype,

@@ -1678,10 +1678,12 @@ try {
   assert.equal(capabilities.data.api_schema_version, 'v1');
   assert.equal(typeof capabilities.data.server_version, 'string');
   assert.equal(capabilities.data.transports.udp.listener.state, 'enabled');
-  assert.equal(capabilities.data.transports.dot.upstream.implementation, 'unsupported');
+  assert.equal(capabilities.data.transports.dot.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.dot.upstream.state, 'disabled');
-  assert.equal(capabilities.data.transports.doh.listener.implementation, 'unsupported');
+  assert.equal(capabilities.data.transports.doh.listener.implementation, 'partially_supported');
   assert.equal(capabilities.data.transports.doh.listener.state, 'disabled');
+  assert.equal(capabilities.data.transports.doh.upstream.implementation, 'unsupported');
+  assert.equal(capabilities.data.transports.doh.upstream.state, 'disabled');
   assert.equal(capabilities.data.transports.doq.upstream.implementation, 'unsupported');
   assert.equal(capabilities.data.transports.doq.upstream.state, 'disabled');
   const cliCapabilities = cli(['capabilities']);
@@ -2084,11 +2086,11 @@ try {
   assert.match((await tcpCapability.textContent()) ?? '', /768/);
   assert.match((await tcpCapability.textContent()) ?? '', /512/);
   const dohCapability = page.getByRole('row').filter({ hasText: 'DOH' });
-  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(not supported\)\s*Not in use \(not supported\)/i);
+  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
   assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(not supported\)\s*Not in use \(not supported\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });
-  assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
+  assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   assert.match((await dotCapability.textContent()) ?? '', /256/);
   assert.match((await dotCapability.textContent()) ?? '', /TLS handshake timeout \(s\)|Timeout handshake TLS \(s\)/);
   pass('authenticated Settings page renders live role-specific transport capabilities and limitations');

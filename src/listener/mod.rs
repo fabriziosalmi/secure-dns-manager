@@ -1,3 +1,4 @@
+pub mod doh;
 #[cfg(test)]
 mod stream_acl_tests;
 mod stream_context;
@@ -3149,6 +3150,9 @@ mod ra_header_tests {
                 &[udp_addr],
                 &[tcp_addr],
                 None,
+                None,
+                None,
+                false,
                 true,
                 true,
                 true,

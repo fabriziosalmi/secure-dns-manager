@@ -1,4 +1,5 @@
 pub mod dnssec_probe;
+pub mod dot_upstream;
 pub mod forwarder;
 #[cfg(test)]
 mod iterative_tests;

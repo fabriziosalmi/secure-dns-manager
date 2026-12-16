@@ -57,11 +57,11 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **RFC 8659 CAA §4.2 and §4.3**: enforce property-value syntax for `issue`, `issuewild`, and `iodef` while keeping extension tags forward-compatible.
 - **CI conformance and fuzz gates**: promote offline BIND 9.20.30 and Unbound 1.26.2 suites (`dot-interop`, `dns64`, `rfc9460`, `rfc2782`, `rfc1035-wks`) into `interop-conformance`, and gate all three `fuzz/` targets in CI (`RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked`).
 
-### Wave 3: Encrypted Transports Completeness (Next)
-- **RFC 7858 DNS-over-TLS Upstream**: encrypted forwarding to DoT upstreams with PKIX/SAN verification and connection pooling, plus SNI multi-host certificate support on the DoT listener.
-- **RFC 8484 DNS-over-HTTPS (DoH)**: `GET`/`POST` `/dns-query` (`application/dns-message`) listener and optional DoH upstream.
+### Wave 3: Encrypted Transports Completeness (Completed)
+- **RFC 7858 DNS-over-TLS Upstream**: encrypted forwarding (`[[resolver.dot_forwarders]]`) with strict PKIX CA and SNI/SAN hostname verification, ALPN `"dot"`, optional custom `ca_file`, hedged failover, and RFC 5452 response matching without silent plaintext fallback.
+- **RFC 8484 DNS-over-HTTPS (DoH) Listener**: HTTPS listener (`[listeners.doh]`) serving `POST` (`application/dns-message`, 65,535-byte streaming cap) and `GET` (`?dns=<base64url-no-pad>`) on configurable `/dns-query`, RFC 8484 §5.1 `Cache-Control: max-age=<min_ttl>`, hot certificate reload, shared stream/per-source connection caps, rate limiting, recursion ACL, and `Transport::Doh` telemetry.
 
-### Wave 4: Enterprise Authoritative Interop (Planned)
+### Wave 4: Enterprise Authoritative Interop (Next)
 - **Zone Transfers and Notify**: AXFR (RFC 5936), IXFR (RFC 1995), NOTIFY (RFC 1996), and TSIG authentication (RFC 8945) for multi-vendor primary/secondary topologies.
 - **Online Authoritative DNSSEC Signing**: automated zone signing, NSEC/NSEC3 chain maintenance, and ZSK/KSK rollover (RFC 4035, RFC 6781).
 
