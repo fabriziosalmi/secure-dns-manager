@@ -6,6 +6,18 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-16
+
+### Security
+- **TSIG and Zone Transfer ACL Hardening (`#63`)**: validated every `allow_transfer` and `allow_notify` CIDR in `TransferConfig::validate`, introduced explicit global `allowed_tsig_keys` instead of leaking zone-scoped or outbound `notify_tsig_key` entries into global fallback, enforced per-capability IP ACLs independently for AXFR/IXFR and NOTIFY, and capped server-side TSIG fudge acceptance to 300 seconds.
+- **Online DNSSEC Signer Key Storage and NSEC Delegation Proofs (`#63`)**: enforced effective-UID ownership and `0700` permission checks on key directories, replaced read TOCTOU with `O_NOFOLLOW | O_CLOEXEC` plus `fstat` (`0600`, UID, 1 MiB cap, zone match), wrote temp key bundles with CSPRNG nonce + `O_EXCL | O_NOFOLLOW | O_CLOEXEC`, held the bundles mutex across rollovers, and signed parent-authoritative delegation-point `NSEC` records per RFC 4035.
+- **DoH and Management API Write Timeouts and Rate Limiting (`#63`)**: added reusable `WriteTimeoutIo` adapter (5 s on DoH, 10 s on Management API) with bounded shutdown drain; enforced pre-handshake and early per-request rate limiting with `Connection: close` on HTTP 429 and RFC 8484 65,535-byte response capping on DoH; guarded X.509 ASN.1 time slicing with `bytes.is_ascii()`.
+- **EDNS OPT Bounds and UDP NOTIFY Coalescing (`#63`)**: bounded forwarded upstream RFC 8914 EDE options and added fallible `encode_response_safe` so OPT `RDLENGTH` cannot overflow or panic; enforced EDNS/BADCOOKIE evaluation prior to UDP NOTIFY dispatch; coalesced inbound NOTIFY zone-file directory reloads through a debounced singleflight worker; rejected contradictory `cookies_enabled = false` + `cookies_require_valid = true`.
+- **UI Dependency Security (`#63`)**: upgraded `vite` to `^8.3.7` and resolved all npm audit / Dependabot advisories (`0` open alerts).
+
+### Performance
+- **Bulk Import Database Indexing and Allocation (`#63`)**: added composite Postgres index `import_previews (consumed_at, expires_at)` (`20261216000400_import_previews_consumed_expires_idx.sql`) and pre-allocated validated import record vectors using bounded `record_count`.
+
 ## [2.1.0] - 2026-12-16
 
 ### Added
