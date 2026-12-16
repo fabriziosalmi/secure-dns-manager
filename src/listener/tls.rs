@@ -86,6 +86,9 @@ fn civil_to_unix_secs(
 }
 
 fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> anyhow::Result<u64> {
+    if !bytes.is_ascii() {
+        anyhow::bail!("non-ASCII X.509 validity timestamp");
+    }
     let s = std::str::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("non-ASCII X.509 validity timestamp"))?;
     let (year, rest) = match tag {
@@ -1139,5 +1142,13 @@ mod shutdown_tests {
             .unwrap()
             .unwrap();
         let _ = std::fs::remove_dir_all(cert_path.parent().unwrap());
+    }
+
+    #[test]
+    fn sec_audit_h1_asn1_time_rejects_multibyte_utf8_without_panic() {
+        // 13-byte valid UTF-8 starting with 2-byte 'é' (0xC3 0xA9): previously panicked on s[0..2] / s[2..12].
+        let non_ascii = "é0101000000Z".as_bytes();
+        assert_eq!(non_ascii.len(), 13);
+        assert!(super::parse_asn1_time_unix(0x17, non_ascii).is_err());
     }
 }

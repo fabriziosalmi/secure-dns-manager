@@ -262,6 +262,9 @@ impl Default for EdnsConfig {
 
 impl EdnsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.cookies_enabled && self.cookies_require_valid {
+            anyhow::bail!("edns.cookies_require_valid = true requires edns.cookies_enabled = true");
+        }
         if let Some(ref nsid) = self.nsid {
             if nsid.is_empty() {
                 anyhow::bail!("edns.nsid must not be empty when configured");
@@ -918,6 +921,11 @@ pub struct TransferConfig {
     /// Require valid TSIG authentication on all transfer/notify requests.
     #[serde(default)]
     pub require_tsig: bool,
+    /// Optional explicit global allowlist of TSIG key names authorized for unlisted
+    /// zones falling back to the global rule. Empty fails closed when `require_tsig`
+    /// is true so zone-scoped or outbound `notify_tsig_key` secrets never leak globally.
+    #[serde(default)]
+    pub allowed_tsig_keys: Vec<String>,
     /// Optional TSIG key name used to sign outbound RFC 1996 NOTIFY messages.
     #[serde(default)]
     pub notify_tsig_key: Option<String>,
@@ -931,6 +939,14 @@ pub struct TransferConfig {
 
 impl TransferConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        for cidr in &self.allow_transfer {
+            crate::security::acl::RecursionAcl::validate_cidr(cidr)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_transfer {e}"))?;
+        }
+        for cidr in &self.allow_notify {
+            crate::security::acl::RecursionAcl::validate_cidr(cidr)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_notify {e}"))?;
+        }
         let mut key_names = std::collections::HashSet::new();
         for key in &self.tsig_keys {
             let parsed_name = crate::protocol::name::DnsName::from_str(&key.name).map_err(|e| {
@@ -963,6 +979,20 @@ impl TransferConfig {
                 );
             }
         }
+        for k in &self.allowed_tsig_keys {
+            let canonical = crate::protocol::name::DnsName::from_str(k)
+                .map_err(|e| {
+                    anyhow::anyhow!("authoritative.transfer.allowed_tsig_keys {:?}: {e}", k)
+                })?
+                .to_dotted()
+                .to_ascii_lowercase();
+            if !key_names.contains(&canonical) {
+                anyhow::bail!(
+                    "authoritative.transfer.allowed_tsig_keys references unknown key {:?}",
+                    k
+                );
+            }
+        }
         if let Some(ref notify_key) = self.notify_tsig_key {
             let canonical = crate::protocol::name::DnsName::from_str(notify_key)
                 .map_err(|e| {
@@ -988,6 +1018,19 @@ impl TransferConfig {
                 .to_ascii_lowercase();
             if !seen_zones.insert(origin) {
                 anyhow::bail!("authoritative.transfer.zones duplicate zone {:?}", z.zone);
+            }
+            for cidr in &z.allow_transfer {
+                crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.transfer.zones '{}' allow_transfer {e}",
+                        z.zone
+                    )
+                })?;
+            }
+            for cidr in &z.allow_notify {
+                crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
+                    anyhow::anyhow!("authoritative.transfer.zones '{}' allow_notify {e}", z.zone)
+                })?;
             }
             for k in &z.tsig_keys {
                 let canonical = crate::protocol::name::DnsName::from_str(k)
@@ -1037,7 +1080,6 @@ impl TransferConfig {
             return Ok(crate::auth::transfer::TransferPolicy::disabled());
         }
         let mut keyring = crate::protocol::tsig::TsigKeyRing::new();
-        let mut all_key_ids = Vec::with_capacity(self.tsig_keys.len());
         for entry in &self.tsig_keys {
             let secret_b64 = if let Some(var) = entry.secret.strip_prefix("env:") {
                 std::env::var(var).map_err(|_| {
@@ -1054,18 +1096,21 @@ impl TransferConfig {
                 &entry.algorithm,
                 &secret_b64,
             )?;
-            all_key_ids.push(key.canonical_key_id());
             keyring.insert(key);
         }
+        let global_allowed_keys: Vec<String> = self
+            .allowed_tsig_keys
+            .iter()
+            .map(|k| {
+                crate::protocol::name::DnsName::from_str(k)
+                    .map(|n| n.to_dotted().to_ascii_lowercase())
+            })
+            .collect::<Result<_, _>>()?;
         let global = crate::auth::transfer::ZoneTransferRule {
             allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_transfer),
             allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_notify),
             also_notify: self.also_notify.clone(),
-            allowed_tsig_keys: if self.require_tsig {
-                all_key_ids
-            } else {
-                Vec::new()
-            },
+            allowed_tsig_keys: global_allowed_keys,
             require_tsig: self.require_tsig,
             notify_tsig_key: self.notify_tsig_key.clone(),
         };
@@ -2429,5 +2474,30 @@ zones = ["example.test."]
                 "must reject invalid authoritative.dnssec config: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn sec_audit_f1_and_h3_validate_rejects_bad_transfer_cidrs_and_contradictory_cookies() {
+        // F1: malformed CIDR entries (e.g. ip:port or bad prefix) MUST fail validation instead
+        // of being silently dropped by RecursionAcl::from_cidrs.
+        for bad_transfer in [
+            "allow_transfer = [\"10.0.0.1:53\"]",
+            "allow_notify = [\"not-an-ip\"]",
+            "allow_transfer = [\"10.0.0.0/33\"]",
+        ] {
+            let raw = format!(
+                "[server]\nmode = \"authoritative\"\n[authoritative.transfer]\nenabled = true\n{bad_transfer}\n"
+            );
+            let parsed: super::Config = toml::from_str(&raw).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "must reject malformed transfer CIDR: {bad_transfer}"
+            );
+        }
+
+        // H3: cookies_require_valid = true with cookies_enabled = false MUST fail validation.
+        let bad_cookies = "[server]\nmode = \"authoritative\"\n[edns]\ncookies_enabled = false\ncookies_require_valid = true\n";
+        let parsed: super::Config = toml::from_str(bad_cookies).unwrap();
+        assert!(parsed.validate().is_err());
     }
 }

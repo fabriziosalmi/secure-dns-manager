@@ -155,7 +155,7 @@ export function ZoneDetail() {
   // touched (`keep`), so "Load more" progress survives an edit (UX-03,
   // useServerList.reload); a zone that changes again meanwhile falls back to
   // page 1 with the restart notice.
-  const refresh = async (keep?: number) => Promise.all([
+  const refresh = (keep?: number) => Promise.all([
     client.invalidateQueries({ queryKey: ['zone', zone] }),
     restartList(client, ['zones']),
     list.reload(keep === undefined ? {} : { keep: record => record.id === keep }),

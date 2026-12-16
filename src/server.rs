@@ -409,14 +409,51 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             if transfer_policy.is_enabled()
                 && let Some((ref reload_catalog, ref reload_dir)) = reloadable_zone_files
             {
-                let cb_catalog = reload_catalog.clone();
-                let cb_dir = reload_dir.clone();
-                transfer_policy = transfer_policy.with_on_notify(std::sync::Arc::new(
-                    move |origin| {
-                        let cat = cb_catalog.clone();
-                        let dir = cb_dir.clone();
-                        let zone_name = origin.to_dotted();
-                        tokio::task::spawn_blocking(move || match cat.reload_directory(&dir) {
+                // Coalesce inbound RFC 1996 NOTIFY bursts into a single sequential
+                // debounced reload task so a burst cannot saturate Tokio's blocking pool
+                // or contend concurrently on ZoneCatalog's write lock.
+                let notify_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
+                let last_notified_zone =
+                    std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+                let cb_trigger = notify_trigger.clone();
+                let cb_zone = last_notified_zone.clone();
+                transfer_policy =
+                    transfer_policy.with_on_notify(std::sync::Arc::new(move |origin| {
+                        *cb_zone.lock() = origin.to_dotted();
+                        cb_trigger.notify_one();
+                    }));
+
+                let worker_catalog = reload_catalog.clone();
+                let worker_dir = reload_dir.clone();
+                let worker_zone = last_notified_zone;
+                let mut reload_shutdown = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    const NOTIFY_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = reload_shutdown.changed() => {
+                                if *reload_shutdown.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ = notify_trigger.notified() => {}
+                        }
+                        // Coalesce additional NOTIFY packets arriving within the debounce window.
+                        tokio::select! {
+                            biased;
+                            _ = reload_shutdown.changed() => {
+                                if *reload_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(NOTIFY_RELOAD_DEBOUNCE) => {}
+                        }
+                        let cat = worker_catalog.clone();
+                        let dir = worker_dir.clone();
+                        let zone_name = worker_zone.lock().clone();
+                        let _ = tokio::task::spawn_blocking(move || match cat.reload_directory(&dir) {
                             Ok(count) => tracing::info!(
                                 zone = %zone_name,
                                 zones = count,
@@ -427,9 +464,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                                 error = %err,
                                 "Zone-file reload after RFC 1996 NOTIFY failed; keeping last-known-good catalog"
                             ),
-                        });
-                    },
-                ));
+                        })
+                        .await;
+                    }
+                }));
             }
             let transfer_policy = std::sync::Arc::new(transfer_policy);
             if transfer_policy.is_enabled() {

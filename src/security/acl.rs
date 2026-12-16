@@ -56,6 +56,34 @@ pub struct RecursionAcl {
 }
 
 impl RecursionAcl {
+    /// Validate a single IP or CIDR string using the exact parsing rules of [`Self::from_cidrs`].
+    pub fn validate_cidr(s: &str) -> Result<(), String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Err("CIDR entry must not be empty".to_string());
+        }
+        let (addr_str, prefix_len) = if let Some(idx) = s.find('/') {
+            let prefix: u8 = s[idx + 1..]
+                .parse()
+                .map_err(|_| format!("invalid CIDR prefix length in {s:?}"))?;
+            (&s[..idx], Some(prefix))
+        } else {
+            (s, None)
+        };
+        let addr: IpAddr = addr_str
+            .parse()
+            .map_err(|_| format!("invalid IP address in CIDR {s:?}"))?;
+        if let Some(prefix_len) = prefix_len {
+            let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+            if prefix_len > max_prefix {
+                return Err(format!(
+                    "prefix length {prefix_len} exceeds max {max_prefix} for {s:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parse an ACL from a list of CIDR strings (e.g., ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]).
     pub fn from_cidrs(cidrs: &[String]) -> Self {
         let entries = cidrs

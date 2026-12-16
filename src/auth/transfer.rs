@@ -190,8 +190,10 @@ impl ZoneTransferRule {
             let Some(k) = key else {
                 return false;
             };
+            // Fail closed: require_tsig without an explicit allowed_tsig_keys list
+            // never grants access to arbitrary keys in the shared keyring.
             if self.allowed_tsig_keys.is_empty() {
-                return true;
+                return false;
             }
             let kid = k.canonical_key_id();
             return self.allowed_tsig_keys.iter().any(|allowed| allowed == &kid);
@@ -200,25 +202,16 @@ impl ZoneTransferRule {
     }
 
     fn authorizes_transfer(&self, client_ip: IpAddr, key: Option<&TsigKey>) -> bool {
-        let has_acl = self.allow_transfer.is_configured();
-        let has_tsig_policy = self.require_tsig || !self.allowed_tsig_keys.is_empty();
-        // Fail closed when neither IP ACL nor TSIG key policy is configured.
-        if !has_acl && !has_tsig_policy {
-            return false;
-        }
-        if has_acl && !self.allow_transfer.is_allowed(client_ip) {
+        // Fail closed per capability: AXFR/IXFR requires an explicit matching allow_transfer ACL.
+        if !self.allow_transfer.is_configured() || !self.allow_transfer.is_allowed(client_ip) {
             return false;
         }
         self.key_allowed(key)
     }
 
     fn authorizes_notify(&self, client_ip: IpAddr, key: Option<&TsigKey>) -> bool {
-        let has_acl = self.allow_notify.is_configured();
-        let has_tsig_policy = self.require_tsig || !self.allowed_tsig_keys.is_empty();
-        if !has_acl && !has_tsig_policy {
-            return false;
-        }
-        if has_acl && !self.allow_notify.is_allowed(client_ip) {
+        // Fail closed per capability: inbound NOTIFY requires an explicit matching allow_notify ACL.
+        if !self.allow_notify.is_configured() || !self.allow_notify.is_allowed(client_ip) {
             return false;
         }
         self.key_allowed(key)
@@ -1162,5 +1155,108 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = tcp_task.await;
         let _ = udp_task.await;
+    }
+
+    #[test]
+    fn sec_audit_f1_tsig_acl_blocks_cross_zone_and_cross_capability_bypass() {
+        let catalog = ZoneCatalog::new();
+        let tenant_origin = DnsName::from_str("tenant-a.test.").unwrap();
+        let tenant_zone = zone_parser::parse_zone_str(
+            "$ORIGIN tenant-a.test.\n$TTL 300\n@ IN SOA ns1.tenant-a.test. hostmaster.tenant-a.test. 1 3600 900 604800 300\n@ IN NS ns1.tenant-a.test.\na 300 IN A 198.51.100.1\n",
+            &tenant_origin,
+        )
+        .unwrap();
+        let internal_origin = DnsName::from_str("internal.test.").unwrap();
+        let internal_zone = zone_parser::parse_zone_str(
+            "$ORIGIN internal.test.\n$TTL 300\n@ IN SOA ns1.internal.test. hostmaster.internal.test. 1 3600 900 604800 300\n@ IN NS ns1.internal.test.\nsecret 300 IN TXT \"private\"\n",
+            &internal_origin,
+        )
+        .unwrap();
+        catalog.insert(tenant_zone);
+        catalog.insert(internal_zone);
+        let auth = AuthEngine::new(catalog);
+
+        let key_a_b64 = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=";
+        let notify_key_b64 = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+        let cfg_toml = format!(
+            r#"
+[server]
+mode = "authoritative"
+[authoritative.transfer]
+enabled = true
+require_tsig = true
+[[authoritative.transfer.tsig_keys]]
+name = "key-a.test."
+algorithm = "hmac-sha256"
+secret = "{key_a_b64}"
+[[authoritative.transfer.tsig_keys]]
+name = "notify-only.test."
+algorithm = "hmac-sha256"
+secret = "{notify_key_b64}"
+[[authoritative.transfer.zones]]
+zone = "tenant-a.test."
+allow_transfer = ["10.0.0.1/32"]
+tsig_keys = ["key-a.test."]
+require_tsig = true
+"#
+        );
+        let cfg: crate::config::Config = toml::from_str(&cfg_toml).unwrap();
+        let policy = cfg.authoritative.transfer.build_policy().unwrap();
+        let key_a = TsigKey::from_base64("key-a.test.", "hmac-sha256", key_a_b64).unwrap();
+        let arbitrary_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let tenant_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+        // 1. Cross-zone fallback MUST fail closed: key-a cannot AXFR unlisted internal.test.
+        let (axfr_internal, _) = build_query(
+            "internal.test.",
+            QTYPE_AXFR,
+            Opcode::Query,
+            vec![],
+            Some(&key_a),
+        );
+        let resp =
+            handle_stream_transfer(&axfr_internal, arbitrary_ip, Some(&auth), &policy).unwrap();
+        let ex = extract_tsig(&resp[0]).unwrap().unwrap();
+        assert_eq!(
+            Message::decode(&ex.unsigned_message).unwrap().header.rcode,
+            Rcode::Refused,
+            "zone-scoped key must not pull unlisted zones via global fallback"
+        );
+
+        // 2. Cross-capability escalation MUST fail closed: transfer-only rule denies NOTIFY
+        // from both arbitrary IPs and even the transfer-allowed IP.
+        for ip in [arbitrary_ip, tenant_ip] {
+            let (notify_req, _) =
+                build_query("tenant-a.test.", 6, Opcode::Notify, vec![], Some(&key_a));
+            let notify_resp =
+                handle_udp_transfer_or_notify(&notify_req, ip, Some(&auth), &policy).unwrap();
+            let ex_n = extract_tsig(&notify_resp).unwrap().unwrap();
+            assert_eq!(
+                Message::decode(&ex_n.unsigned_message)
+                    .unwrap()
+                    .header
+                    .rcode,
+                Rcode::Refused,
+                "transfer-only rule with empty allow_notify must deny NOTIFY from {ip}"
+            );
+        }
+
+        // 3. Authorized AXFR of tenant-a.test. from 10.0.0.1 with key-a STILL succeeds.
+        let (axfr_ok, _) = build_query(
+            "tenant-a.test.",
+            QTYPE_AXFR,
+            Opcode::Query,
+            vec![],
+            Some(&key_a),
+        );
+        let ok_frames = handle_stream_transfer(&axfr_ok, tenant_ip, Some(&auth), &policy).unwrap();
+        let ex_ok = extract_tsig(&ok_frames[0]).unwrap().unwrap();
+        assert_eq!(
+            Message::decode(&ex_ok.unsigned_message)
+                .unwrap()
+                .header
+                .rcode,
+            Rcode::NoError
+        );
     }
 }

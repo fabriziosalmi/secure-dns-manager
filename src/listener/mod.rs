@@ -161,6 +161,96 @@ where
     }
 }
 
+/// `AsyncRead + AsyncWrite` adapter that enforces an upper bound on any stalled
+/// write, flush, or shutdown operation so a slow-reading HTTP/1.1 peer cannot
+/// permanently pin listener/process connection permits while TCP send buffers
+/// remain full.
+pub(crate) struct WriteTimeoutIo<T> {
+    inner: T,
+    timeout: Duration,
+    deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> WriteTimeoutIo<T> {
+    pub(crate) fn new(inner: T, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            deadline: None,
+        }
+    }
+
+    fn poll_write_op<R>(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        op: impl FnOnce(
+            std::pin::Pin<&mut T>,
+            &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<R>>,
+    ) -> std::task::Poll<std::io::Result<R>>
+    where
+        T: Unpin,
+    {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let this = self.get_mut();
+        match op(std::pin::Pin::new(&mut this.inner), cx) {
+            Poll::Ready(res) => {
+                this.deadline = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let sleep = this
+                    .deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    this.deadline = None;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP response write timed out",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteTimeoutIo<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteTimeoutIo<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_write(cx, buf))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.poll_write_op(cx, |inner, cx| inner.poll_shutdown(cx))
+    }
+}
+
 #[cfg(test)]
 mod shared_stream_frame_tests {
     use super::{CacheStore, HEADER_SIZE, Rcode, read_dns_stream_frame};
@@ -1023,23 +1113,82 @@ pub(super) fn set_client_response_edns_with_options(
     let rt = edns::runtime();
     let mut server_edns = server_edns_opt();
     server_edns.dnssec_ok = client_edns.dnssec_ok;
+
+    // Reserve exact OPT RDATA budget for mandatory server-generated options
+    // (COOKIE, TCP_KEEPALIVE, NSID) and any local EDE before retaining upstream
+    // EDEs so total OPT RDLENGTH can never exceed u16::MAX (65,535 octets).
+    const MAX_UPSTREAM_EDE_COUNT: usize = 4;
+    const MAX_UPSTREAM_EDE_DATA_LEN: usize = 512;
+    let response_opts_wire_len: usize = response_options
+        .iter()
+        .map(|opt| 4usize.saturating_add(opt.data.len()))
+        .sum();
+    let local_ede_wire_len: usize = if rt.extended_dns_errors {
+        extra_ede
+            .map(|(_, text)| 4usize.saturating_add(2).saturating_add(text.len()))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut opt_wire_used = response_opts_wire_len.saturating_add(local_ede_wire_len);
+
     if let Some(upstream_edns) = upstream_edns {
         server_edns.extended_rcode = upstream_edns.extended_rcode;
         if rt.extended_dns_errors {
-            server_edns.options = upstream_edns
-                .options
-                .into_iter()
-                .filter(|option| option.code == edns::opt_code::EXTENDED_DNS_ERROR)
-                .collect();
+            let mut retained = 0usize;
+            for option in upstream_edns.options {
+                if option.code != edns::opt_code::EXTENDED_DNS_ERROR {
+                    continue;
+                }
+                if retained >= MAX_UPSTREAM_EDE_COUNT
+                    || option.data.len() > MAX_UPSTREAM_EDE_DATA_LEN
+                {
+                    continue;
+                }
+                let wire_len = 4usize.saturating_add(option.data.len());
+                if opt_wire_used.saturating_add(wire_len) > usize::from(u16::MAX) {
+                    break;
+                }
+                opt_wire_used += wire_len;
+                retained += 1;
+                server_edns.options.push(option);
+            }
         }
     }
     if rt.extended_dns_errors
         && let Some((code, text)) = extra_ede
+        && response_opts_wire_len.saturating_add(local_ede_wire_len) <= usize::from(u16::MAX)
     {
         server_edns.push_ede(code, text);
     }
-    server_edns.options.extend(response_options.iter().cloned());
+    let mut current_wire_len: usize = server_edns
+        .options
+        .iter()
+        .map(|opt| 4usize.saturating_add(opt.data.len()))
+        .sum();
+    for opt in response_options {
+        let wire_len = 4usize.saturating_add(opt.data.len());
+        if current_wire_len.saturating_add(wire_len) <= usize::from(u16::MAX) {
+            current_wire_len += wire_len;
+            server_edns.options.push(opt.clone());
+        }
+    }
     response.edns = Some(server_edns);
+}
+
+/// Fallibly encode a DNS response on a network-facing listener path, dropping
+/// optional EDNS options rather than panicking if OPT RDLENGTH ever exceeds `u16::MAX`.
+fn encode_response_safe(response: &mut Message) -> Vec<u8> {
+    if let Ok(wire) = response.try_encode() {
+        return wire;
+    }
+    if let Some(edns) = response.edns.as_mut() {
+        edns.options.clear();
+        if let Ok(wire) = response.try_encode() {
+            return wire;
+        }
+    }
+    Message::servfail(response).encode()
 }
 
 #[cfg(test)]
@@ -1869,7 +2018,7 @@ pub(crate) async fn handle_query_with_meta(
                     &response_options,
                     None,
                 );
-                return response.encode();
+                return encode_response_safe(&mut response);
             } else {
                 record_path(QueryPath::RefusedAcl);
                 // Client wants recursion but is not allowed — return REFUSED
@@ -6753,5 +6902,268 @@ mod edns_conformance_pack_tests {
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), udp_task).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), tcp_task).await;
+    }
+
+    #[tokio::test]
+    async fn sec_audit_f3_write_timeout_io_aborts_stalled_writer() {
+        use tokio::io::AsyncWriteExt;
+
+        struct StalledWriter;
+        impl tokio::io::AsyncWrite for StalledWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let mut io = WriteTimeoutIo::new(StalledWriter, std::time::Duration::from_millis(50));
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            io.write_all(b"HTTP/1.1 200 OK\r\n\r\n"),
+        )
+        .await
+        .expect("WriteTimeoutIo must fire before outer timeout")
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn sec_audit_f4_upstream_ede_plus_server_options_never_overflows_or_panics() {
+        use crate::protocol::Opcode;
+        use crate::protocol::edns::{EdnsOpt, EdnsOption, opt_code};
+        use crate::protocol::header::Header;
+        use crate::protocol::record::{Question, RecordClass};
+
+        let mut response = Message {
+            header: Header {
+                id: 0x4242,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: true,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 0,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: DnsName::from_str("a.co.").unwrap(),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }],
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+            edns: Some(EdnsOpt {
+                udp_payload_size: 1232,
+                extended_rcode: 0,
+                version: 0,
+                dnssec_ok: false,
+                z: 0,
+                options: vec![EdnsOption {
+                    code: opt_code::EXTENDED_DNS_ERROR,
+                    data: vec![0x41; 65_498],
+                }],
+            }),
+        };
+
+        let client_edns = EdnsOpt {
+            udp_payload_size: 1232,
+            extended_rcode: 0,
+            version: 0,
+            dnssec_ok: false,
+            z: 0,
+            options: Vec::new(),
+        };
+        let server_opts = vec![
+            EdnsOption {
+                code: opt_code::COOKIE,
+                data: vec![0x11; 24],
+            },
+            EdnsOption {
+                code: opt_code::TCP_KEEPALIVE,
+                data: 100u16.to_be_bytes().to_vec(),
+            },
+            EdnsOption {
+                code: opt_code::NSID,
+                data: vec![0x6e; 255],
+            },
+        ];
+
+        set_client_response_edns_with_options(
+            &mut response,
+            Some(&client_edns),
+            &server_opts,
+            None,
+        );
+        let wire = encode_response_safe(&mut response);
+        let decoded = Message::decode(&wire).expect("encoded response must decode cleanly");
+        let opts = &decoded.edns.expect("OPT must be preserved").options;
+        assert!(opts.iter().any(|o| o.code == opt_code::COOKIE));
+        assert!(opts.iter().any(|o| o.code == opt_code::TCP_KEEPALIVE));
+        assert!(opts.iter().any(|o| o.code == opt_code::NSID));
+    }
+
+    #[tokio::test]
+    async fn sec_audit_f6_udp_notify_enforces_badcookie_before_dispatch() {
+        use crate::auth::transfer::{TransferPolicy, ZoneTransferRule};
+        use crate::auth::{AuthEngine, ZoneCatalog, zone_parser};
+        use crate::protocol::Opcode;
+        use crate::protocol::edns::{EdnsOpt, EdnsOption, EdnsRuntime, opt_code};
+        use crate::protocol::header::Header;
+        use crate::protocol::record::{Question, RecordClass};
+        use crate::protocol::tsig::TsigKeyRing;
+        use std::collections::HashMap;
+        use std::net::{SocketAddr, SocketAddrV4};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::watch;
+
+        let rt = EdnsRuntime {
+            cookies_enabled: true,
+            cookies_require_valid: true,
+            cookie_engine: CookieEngine::new([0x55; 16], None),
+            ..EdnsRuntime::default()
+        };
+        let _guard = ScopedEdnsRuntime::install(rt);
+
+        let catalog = ZoneCatalog::new();
+        let origin = DnsName::from_str("notify.test.").unwrap();
+        let zone = zone_parser::parse_zone_str(
+            "$ORIGIN notify.test.\n$TTL 300\n@ IN SOA ns1.notify.test. hostmaster.notify.test. 1 3600 900 604800 300\n@ IN NS ns1.notify.test.\n",
+            &origin,
+        )
+        .unwrap();
+        catalog.insert(zone);
+
+        let notify_hits = Arc::new(AtomicUsize::new(0));
+        let notify_hits_cb = notify_hits.clone();
+        let policy = Arc::new(
+            TransferPolicy::new(
+                true,
+                TsigKeyRing::new(),
+                ZoneTransferRule {
+                    allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(&[]),
+                    allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&[
+                        "127.0.0.0/8".into()
+                    ]),
+                    also_notify: Vec::new(),
+                    allowed_tsig_keys: Vec::new(),
+                    require_tsig: false,
+                    notify_tsig_key: None,
+                },
+                HashMap::new(),
+            )
+            .with_on_notify(Arc::new(move |_| {
+                notify_hits_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        let auth = AuthEngine::new(catalog).with_transfer_policy(policy);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let udp_bound =
+            crate::listener::udp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .unwrap();
+        let udp_addr = udp_bound.local_addr().unwrap();
+        let udp_ctx = crate::listener::udp::UdpListenerContext {
+            cache: CacheStore::new(64, 60, 3600, 300),
+            resolver: None,
+            auth: Some(auth),
+            rpz: RpzEngine::new(),
+            rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+            acl: crate::security::acl::RecursionAcl::from_cidrs(&[]),
+            inflight: Arc::new(tokio::sync::Semaphore::new(64)),
+            telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
+            rrl: crate::security::rrl::ResponseRateLimiter::new(0),
+        };
+        let udp_task = tokio::spawn(crate::listener::udp::serve_sockets(
+            udp_bound,
+            udp_ctx,
+            shutdown_rx,
+        ));
+
+        let notify_msg = Message {
+            header: Header {
+                id: 0x9191,
+                qr: false,
+                opcode: Opcode::Notify,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 0,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: origin,
+                qtype: RecordType::SOA,
+                qclass: RecordClass::IN,
+            }],
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+            edns: Some(EdnsOpt {
+                udp_payload_size: 1232,
+                extended_rcode: 0,
+                version: 0,
+                dnssec_ok: false,
+                z: 0,
+                options: vec![EdnsOption {
+                    code: opt_code::COOKIE,
+                    data: vec![0xAA; 8],
+                }],
+            }),
+        };
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&notify_msg.encode(), udp_addr)
+            .await
+            .unwrap();
+        let mut resp_buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut resp_buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let decoded = Message::decode(&resp_buf[..n]).unwrap();
+        let ext_rcode = (u16::from(decoded.edns.as_ref().unwrap().extended_rcode) << 4)
+            | u16::from(u8::from(decoded.header.rcode));
+        assert_eq!(ext_rcode, 23, "expected BADCOOKIE (extended RCODE 23)");
+        assert_eq!(
+            notify_hits.load(Ordering::SeqCst),
+            0,
+            "BADCOOKIE-rejected UDP NOTIFY must not invoke on_notify"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), udp_task).await;
     }
 }

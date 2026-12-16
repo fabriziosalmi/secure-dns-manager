@@ -58,6 +58,9 @@ const DOH_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for reading the POST request body.
 const DOH_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Timeout for flushing an HTTP/1.1 response to a slow-reading peer (matches TCP/DoT 5 s cap).
+const DOH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default overall DNS resolution timeout for a single DoH query.
 const DOH_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -140,6 +143,13 @@ pub async fn serve_listener(
 
         super::configure_dns_tcp_stream(&tcp_stream);
 
+        if !ctx.rate_limiter.check(src.ip()) {
+            ctx.telemetry.record_query_path(QueryPath::RateLimited);
+            tracing::debug!(%src, "DoH connection rate-limited before handshake");
+            drop(tcp_stream);
+            continue;
+        }
+
         let listener_permit = match semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
@@ -210,15 +220,15 @@ pub async fn serve_listener(
             builder
                 .timer(TokioTimer::new())
                 .header_read_timeout(DOH_HEADER_TIMEOUT);
-            let conn =
-                builder.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app));
+            let io = TokioIo::new(super::WriteTimeoutIo::new(tls_stream, DOH_WRITE_TIMEOUT));
+            let conn = builder.serve_connection(io, TowerToHyperService::new(app));
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => return,
                 _ = wait_shutdown(&mut conn_stop) => {}
             }
             conn.as_mut().graceful_shutdown();
-            let _ = conn.await;
+            let _ = tokio::time::timeout(DOH_WRITE_TIMEOUT, conn).await;
         });
     }
 
@@ -312,11 +322,27 @@ async fn handle_doh_request(
     State(state): State<DohConnectionState>,
     req: Request,
 ) -> Response<Body> {
+    let started = Instant::now();
+    if !state.ctx.rate_limiter.check(state.src.ip()) {
+        state
+            .ctx
+            .telemetry
+            .record_query_path(QueryPath::RateLimited);
+        state.ctx.telemetry.record_query_response(
+            Transport::Doh,
+            RcodeClass::Refused,
+            started.elapsed(),
+        );
+        let mut resp = plain_status(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return resp;
+    }
+
     if req.uri().path() != state.path.as_ref() {
         return plain_status(StatusCode::NOT_FOUND, "not found");
     }
 
-    let started = Instant::now();
     let method = req.method().clone();
     let wire: Vec<u8> = match method {
         Method::POST => {
@@ -376,19 +402,6 @@ async fn handle_doh_request(
         }
     };
 
-    if !state.ctx.rate_limiter.check(state.src.ip()) {
-        state
-            .ctx
-            .telemetry
-            .record_query_path(QueryPath::RateLimited);
-        state.ctx.telemetry.record_query_response(
-            Transport::Doh,
-            RcodeClass::Refused,
-            started.elapsed(),
-        );
-        return plain_status(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
-    }
-
     if super::is_dns_response(&wire) {
         state.ctx.telemetry.record_query_path(QueryPath::Malformed);
         state.ctx.telemetry.record_query_response(
@@ -401,7 +414,7 @@ async fn handle_doh_request(
 
     let recursion_allowed = state.ctx.acl.is_allowed(state.src.ip());
     let query_timeout = super::effective_query_timeout(DOH_QUERY_TIMEOUT);
-    let response = match tokio::time::timeout(
+    let mut response = match tokio::time::timeout(
         query_timeout,
         super::handle_query_with_meta(
             &wire,
@@ -442,6 +455,19 @@ async fn handle_doh_request(
         );
         super::log_query(state.src, &wire, &response, "doh");
         return plain_status(StatusCode::FORBIDDEN, "query blocked by policy");
+    }
+
+    // Enforce RFC 8484 §6 65,535-byte DNS wire response limit (matching TCP/DoT).
+    if super::limit_dns_stream_response(&mut response).is_err() {
+        state.ctx.telemetry.record_query_response(
+            Transport::Doh,
+            RcodeClass::ServFail,
+            started.elapsed(),
+        );
+        return plain_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DNS response exceeds 65535-byte wire limit",
+        );
     }
 
     let max_age = compute_doh_cache_max_age(&response);
