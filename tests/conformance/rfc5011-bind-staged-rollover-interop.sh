@@ -487,7 +487,7 @@ force_next_probe() {
 start_unbound 0 "$WORK_DIR/unbound-state/root.seed"
 query_unbound candidate-first-sighting
 wait_new_anchor_state 1
-sleep 1.2
+sleep 2.2
 force_next_probe
 start_unbound 1
 query_unbound candidate-second-sighting
@@ -499,7 +499,7 @@ for control in 3 4; do
   if (( control == 3 )); then label=unauthenticated; else label=invalid-signature; fi
   start_unbound "$control" "$WORK_DIR/unbound-state/root.promoted"
   query_unbound "$label-first-probe"
-  sleep 1.2
+  sleep 2.2
   force_next_probe
   start_unbound "$control"
   query_unbound "$label-second-probe"
@@ -517,11 +517,11 @@ wait_anchor_state authenticated-revoke "$(cat "$WORK_DIR/unbound-state/old-publi
 cp "$WORK_DIR/unbound-state/root.key" "$WORK_DIR/unbound-state/root.revoked"
 echo "PASS Unbound accepted the authenticated REVOKE and entered REVOKED"
 
-sleep 1.2
+sleep 2.2
 force_next_probe
 start_unbound 5
 query_unbound removal-hold-down
-sleep 1.2
+sleep 2.2
 force_next_probe
 start_unbound 5
 query_unbound removal-confirmation
