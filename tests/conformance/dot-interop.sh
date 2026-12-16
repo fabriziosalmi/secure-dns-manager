@@ -337,8 +337,10 @@ with stream:
         stream, "auth-a.test", 16, with_opt=True
     )
     assert len(response) <= 0xffff, f"oversized DoT answer exceeded 65535 bytes: {len(response)}"
-    assert flags & 0x000f == 0 and flags & 0x0400 and flags & 0x0200, (
-        "oversized DoT answer must be authoritative and set TC"
+    # RFC 2181 §9: dropping only optional authority/additional while retaining
+    # all 245 required Answer TXT records leaves TC=0.
+    assert flags & 0x000f == 0 and flags & 0x0400 and (flags & 0x0200) == 0, (
+        "oversized DoT answer with complete 245-TXT RRset must be authoritative with TC=0"
     )
     assert answers == 245, f"expected all 245 complete TXT answers, got {answers}"
     assert additional >= 1, "EDNS response OPT must survive DoT answer truncation"
@@ -349,7 +351,7 @@ with stream:
     assert set(answer_txt_records(response)) == expected_txt, (
         "oversized DoT answer did not preserve every TXT RDATA value"
     )
-    print(f"dot_oversized_authoritative_response={len(response)} bytes/{answers} TXT/TC")
+    print(f"dot_oversized_authoritative_response={len(response)} bytes/{answers} TXT/TC=0")
 
     # Send every incomplete DNS header size through a real TLS handshake.
     # The listener must return FORMERR and preserve the next DNS/TCP frame
