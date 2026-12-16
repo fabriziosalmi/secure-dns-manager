@@ -623,4 +623,152 @@ mod tests {
         assert_eq!(final_zone.source_revision, Some(20));
         assert_eq!(final_zone.soa.serial, 20);
     }
+
+    #[test]
+    fn arch001_in_memory_catalog_answers_queries_without_storage_and_scales_boundedly() {
+        use crate::auth::AuthEngine;
+        use crate::auth::engine::AuthResult;
+        use crate::protocol::Rcode;
+        use std::net::Ipv4Addr;
+
+        // Populate 64 zones x 64 A records (4,096 records total) purely in memory.
+        let catalog = ZoneCatalog::new();
+        for z in 0..64u32 {
+            let origin = DnsName::from_str(&format!("z{z}.arch001.test.")).unwrap();
+            let mut zone = Zone::new(
+                origin.clone(),
+                SoaData {
+                    mname: DnsName::from_str(&format!("ns1.z{z}.arch001.test.")).unwrap(),
+                    rname: DnsName::from_str(&format!("hostmaster.z{z}.arch001.test.")).unwrap(),
+                    serial: 1,
+                    refresh: 3600,
+                    retry: 900,
+                    expire: 604_800,
+                    minimum: 300,
+                },
+                300,
+            );
+            zone.add_record(ResourceRecord {
+                name: origin.clone(),
+                rtype: RecordType::NS,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::NS(DnsName::from_str(&format!("ns1.z{z}.arch001.test.")).unwrap()),
+            })
+            .unwrap();
+            for r in 0..64u8 {
+                zone.add_record(ResourceRecord {
+                    name: DnsName::from_str(&format!("h{r}.z{z}.arch001.test.")).unwrap(),
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::A(Ipv4Addr::new(192, 0, 2, r)),
+                })
+                .unwrap();
+            }
+            catalog.insert(zone);
+        }
+        assert_eq!(catalog.zone_count(), 64);
+
+        let engine = AuthEngine::new(catalog);
+        // Verify fast, storage-free lookups across first, middle, and last zones.
+        for (z, r) in [(0u32, 0u8), (31, 42), (63, 63)] {
+            let qname = DnsName::from_str(&format!("h{r}.z{z}.arch001.test.")).unwrap();
+            let AuthResult::Answer(resp) =
+                engine.query(&qname, RecordType::A, RecordClass::IN, false)
+            else {
+                panic!("expected authoritative answer for {qname}");
+            };
+            assert_eq!(resp.header.rcode, Rcode::NoError);
+            assert!(matches!(
+                resp.answers.first().map(|rr| &rr.rdata),
+                Some(RData::A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, r)
+            ));
+        }
+    }
+
+    #[test]
+    fn arch004_failed_zone_file_reload_preserves_last_known_good_catalog() {
+        use crate::auth::AuthEngine;
+        use crate::auth::engine::AuthResult;
+        use std::net::Ipv4Addr;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rdns-arch004-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alpha_path = dir.join("alpha.test.zone");
+        let beta_path = dir.join("beta.test.zone");
+        let valid_alpha = "$ORIGIN alpha.test.\n\
+            @ 300 IN SOA ns1.alpha.test. hostmaster.alpha.test. 1 3600 900 604800 300\n\
+            @ 300 IN NS ns1.alpha.test.\n\
+            www 300 IN A 192.0.2.10\n";
+        let valid_beta = "$ORIGIN beta.test.\n\
+            @ 300 IN SOA ns1.beta.test. hostmaster.beta.test. 1 3600 900 604800 300\n\
+            @ 300 IN NS ns1.beta.test.\n\
+            www 300 IN A 192.0.2.20\n";
+        std::fs::write(&alpha_path, valid_alpha).unwrap();
+        std::fs::write(&beta_path, valid_beta).unwrap();
+
+        let catalog = ZoneCatalog::new();
+        assert_eq!(catalog.load_directory(&dir).unwrap(), 2);
+        let engine = AuthEngine::new(catalog.clone());
+
+        let assert_a = |qname: &str, expected: Ipv4Addr| {
+            let name = DnsName::from_str(qname).unwrap();
+            let AuthResult::Answer(resp) =
+                engine.query(&name, RecordType::A, RecordClass::IN, false)
+            else {
+                panic!("expected authoritative answer for {qname}");
+            };
+            assert!(matches!(
+                resp.answers.first().map(|rr| &rr.rdata),
+                Some(RData::A(ip)) if *ip == expected
+            ));
+        };
+        assert_a("www.alpha.test.", Ipv4Addr::new(192, 0, 2, 10));
+        assert_a("www.beta.test.", Ipv4Addr::new(192, 0, 2, 20));
+
+        // Break-test 1: syntax error in alpha.test.zone must fail reload and keep BOTH zones live.
+        std::fs::write(
+            &alpha_path,
+            "$ORIGIN alpha.test.\nwww 300 IN A not-an-ip-address\n",
+        )
+        .unwrap();
+        assert!(
+            catalog.reload_directory(&dir).is_err(),
+            "corrupted zone file must fail directory reload"
+        );
+        assert_eq!(catalog.zone_count(), 2);
+        assert_a("www.alpha.test.", Ipv4Addr::new(192, 0, 2, 10));
+        assert_a("www.beta.test.", Ipv4Addr::new(192, 0, 2, 20));
+
+        // Break-test 2: broken $INCLUDE directive must also fail reload and preserve last-known-good.
+        std::fs::write(
+            &alpha_path,
+            "$ORIGIN alpha.test.\n$INCLUDE nonexistent-file.zone\n",
+        )
+        .unwrap();
+        assert!(catalog.reload_directory(&dir).is_err());
+        assert_a("www.alpha.test.", Ipv4Addr::new(192, 0, 2, 10));
+        assert_a("www.beta.test.", Ipv4Addr::new(192, 0, 2, 20));
+
+        // Recovery: repairing alpha.test.zone publishes the new version cleanly.
+        let repaired_alpha = "$ORIGIN alpha.test.\n\
+            @ 300 IN SOA ns1.alpha.test. hostmaster.alpha.test. 2 3600 900 604800 300\n\
+            @ 300 IN NS ns1.alpha.test.\n\
+            www 300 IN A 192.0.2.99\n";
+        std::fs::write(&alpha_path, repaired_alpha).unwrap();
+        assert_eq!(catalog.reload_directory(&dir).unwrap(), 2);
+        assert_a("www.alpha.test.", Ipv4Addr::new(192, 0, 2, 99));
+        assert_a("www.beta.test.", Ipv4Addr::new(192, 0, 2, 20));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

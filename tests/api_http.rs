@@ -7979,3 +7979,422 @@ async fn rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire() {
         "IDNA A-label {a_qname} was not answered on live DNS wire"
     );
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn arch001_dns_query_path_answers_from_memory_while_postgres_is_exclusively_locked() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.arch001.test.", unique("arch001"));
+    let zone_seg = zone.trim_end_matches('.');
+
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let mut etag = created.etag.unwrap();
+    for payload in [
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true}),
+        json!({"name": format!("www.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.101", "active": true}),
+    ] {
+        let r = api
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{zone_seg}/records"),
+                Some(payload),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        etag = r.etag.unwrap();
+    }
+    let act = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK, "{}", act.text);
+
+    // Wait until the zone is loaded in memory on the DNS listener.
+    let qname = format!("www.{zone}");
+    let mut live = false;
+    for _ in 0..40 {
+        let (ans, rcode, aa) = dns_answers(dns_port, &qname, 1);
+        if rcode == 0
+            && aa
+            && ans
+                .iter()
+                .any(|(_, t, d)| *t == 1 && d == &[192, 0, 2, 101])
+        {
+            live = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(live, "zone {zone} did not load on live UDP listener");
+
+    // Break-test: hold ACCESS EXCLUSIVE LOCK on both zones and records tables in PostgreSQL.
+    // Any synchronous SQL query on the DNS request path would block/timeout here.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE zones, records IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    for _ in 0..25 {
+        let (ans, rcode, aa) = dns_answers(dns_port, &qname, 1);
+        assert_eq!(rcode, 0);
+        assert!(aa);
+        assert!(
+            ans.iter()
+                .any(|(_, t, d)| *t == 1 && d == &[192, 0, 2, 101])
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "25 in-memory DNS queries took unexpectedly long ({elapsed:?}) while DB was locked"
+    );
+
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn arch002_committed_mutations_propagate_within_documented_bound_across_repeated_samples() {
+    // Documented release parameter (docs/api.md, ARCH-002): max <= 2,000 ms, p95 <= 1,000 ms.
+    const MAX_PROPAGATION_MS: u128 = 2_000;
+    const P95_PROPAGATION_MS: u128 = 1_000;
+
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.arch002.test.", unique("arch002"));
+    let zone_seg = zone.trim_end_matches('.');
+
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let mut etag = created.etag.unwrap();
+
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED);
+    etag = ns.etag.unwrap();
+
+    let initial_a = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({"name": format!("target.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.1", "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(initial_a.status, StatusCode::CREATED);
+    let rec_id = initial_a.body["id"].as_i64().unwrap();
+    etag = initial_a.etag.unwrap();
+
+    let act = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK);
+    etag = act.etag.unwrap();
+
+    let qname = format!("target.{zone}");
+    let wait_for_ip = |expected_last_octet: u8| -> u128 {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() <= MAX_PROPAGATION_MS {
+            let (ans, rcode, aa) = dns_answers(dns_port, &qname, 1);
+            if rcode == 0
+                && aa
+                && ans
+                    .iter()
+                    .any(|(_, t, d)| *t == 1 && d == &[192, 0, 2, expected_last_octet])
+            {
+                return start.elapsed().as_millis();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "ARCH-002 propagation exceeded {MAX_PROPAGATION_MS} ms waiting for 192.0.2.{expected_last_octet}"
+        );
+    };
+
+    let mut samples_ms = Vec::with_capacity(10);
+    // Sample 1: zone activation visibility.
+    samples_ms.push(wait_for_ip(1));
+
+    // Samples 2..=9: 8 consecutive PUT record updates.
+    for octet in 2u8..=9 {
+        let upd = api
+            .call(
+                Method::PUT,
+                &format!("/api/v1/zones/{zone_seg}/records/{rec_id}"),
+                Some(json!({
+                    "name": qname,
+                    "rtype": "A",
+                    "rclass": "IN",
+                    "ttl": 300,
+                    "rdata": format!("192.0.2.{octet}"),
+                    "active": true
+                })),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(upd.status, StatusCode::OK, "{}", upd.text);
+        etag = upd.etag.unwrap();
+        samples_ms.push(wait_for_ip(octet));
+    }
+
+    // Sample 10: DELETE record -> NXDOMAIN visibility on wire.
+    let del = api
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/zones/{zone_seg}/records/{rec_id}?confirm={rec_id}"),
+            None,
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text);
+    let del_start = std::time::Instant::now();
+    let mut deleted_ms = None;
+    while del_start.elapsed().as_millis() <= MAX_PROPAGATION_MS {
+        let (ans, rcode, aa) = dns_answers(dns_port, &qname, 1);
+        if rcode == 3 && aa && ans.is_empty() {
+            deleted_ms = Some(del_start.elapsed().as_millis());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    samples_ms.push(deleted_ms.expect("DELETE did not propagate within 2000 ms"));
+
+    samples_ms.sort_unstable();
+    let max_ms = *samples_ms.last().unwrap();
+    let p95_ms = samples_ms[(samples_ms.len() * 95 / 100).min(samples_ms.len() - 1)];
+    assert!(
+        max_ms <= MAX_PROPAGATION_MS,
+        "ARCH-002 max propagation {max_ms} ms exceeded {MAX_PROPAGATION_MS} ms: {samples_ms:?}"
+    );
+    assert!(
+        p95_ms <= P95_PROPAGATION_MS,
+        "ARCH-002 p95 propagation {p95_ms} ms exceeded {P95_PROPAGATION_MS} ms: {samples_ms:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn arch003_concurrent_writers_and_failed_multi_record_import_leave_no_partial_state() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.arch003.test.", unique("arch003"));
+    let zone_seg = zone.trim_end_matches('.');
+
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let mut etag = created.etag.unwrap();
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true})),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED);
+    etag = ns.etag.unwrap();
+    let act = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK);
+    let shared_etag = act.etag.unwrap();
+    let rev_before = act.body["revision"].as_i64().unwrap();
+    let serial_before = act.body["soa_serial"].as_i64().unwrap();
+
+    // 1. Concurrent writers racing on the exact same ETag: exactly 1 succeeds (201),
+    // exactly 1 fails (412), revision and serial advance by exactly +1, zero partial writes.
+    let records_path = format!("/api/v1/zones/{zone_seg}/records");
+    let req_a = api.call(
+        Method::POST,
+        &records_path,
+        Some(json!({"name": format!("a.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.10", "active": true})),
+        Some(&shared_etag),
+    );
+    let req_b = api.call(
+        Method::POST,
+        &records_path,
+        Some(json!({"name": format!("b.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.20", "active": true})),
+        Some(&shared_etag),
+    );
+    let (res_a, res_b) = tokio::join!(req_a, req_b);
+    let mut statuses = [res_a.status, res_b.status];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::PRECONDITION_FAILED],
+        "expected one 201 winner and one 412 loser, got a={} b={}",
+        res_a.text,
+        res_b.text
+    );
+
+    let after_race = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(after_race.status, StatusCode::OK);
+    assert_eq!(
+        after_race.body["revision"].as_i64().unwrap(),
+        rev_before + 1
+    );
+    assert_eq!(
+        after_race.body["soa_serial"].as_i64().unwrap(),
+        serial_before + 1
+    );
+    let current_etag = after_race.etag.unwrap();
+    let winner_qname = if res_a.status == StatusCode::CREATED {
+        format!("a.{zone}")
+    } else {
+        format!("b.{zone}")
+    };
+    let loser_qname = if res_a.status == StatusCode::CREATED {
+        format!("b.{zone}")
+    } else {
+        format!("a.{zone}")
+    };
+
+    // 2. Failed multi-record replace import (valid first record + malformed second record):
+    // must roll back completely leaving DB revision/serial/records and DNS wire unchanged.
+    let bad_multi_doc = json!({
+        "format": "secure-dns-manager.zone-export",
+        "version": 1,
+        "zone": {
+            "name": zone,
+            "active": true,
+            "soa": {
+                "mname": format!("ns1.{zone}"),
+                "rname": format!("hostmaster.{zone}"),
+                "serial": serial_before + 10,
+                "refresh": 3600,
+                "retry": 900,
+                "expire": 604800,
+                "minimum": 300,
+                "ttl": 300
+            }
+        },
+        "records": [
+            {"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true},
+            {"name": format!("good1.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.30", "active": true},
+            {"name": format!("bad2.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "999.999.999.999", "active": true}
+        ]
+    });
+    let failed_import = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&bad_multi_doc),
+            &[
+                ("If-Match", &current_etag),
+                (
+                    "X-Import-Plan",
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                ),
+                (
+                    "X-Import-Preview-Id",
+                    "prev_00000000000000000000000000000000",
+                ),
+            ],
+        )
+        .await;
+    assert!(
+        failed_import.status.is_client_error(),
+        "invalid multi-record import must fail 4xx: {}",
+        failed_import.text
+    );
+
+    let after_failed = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        after_failed.body["revision"].as_i64().unwrap(),
+        rev_before + 1
+    );
+    assert_eq!(
+        after_failed.body["soa_serial"].as_i64().unwrap(),
+        serial_before + 1
+    );
+
+    // Wait briefly and verify on live DNS wire: winner exists, loser and good1 do NOT exist.
+    let mut winner_seen = false;
+    for _ in 0..40 {
+        let (ans, rcode, aa) = dns_answers(dns_port, &winner_qname, 1);
+        if rcode == 0 && aa && !ans.is_empty() {
+            winner_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        winner_seen,
+        "winning concurrent write {winner_qname} not visible on wire"
+    );
+    assert_eq!(dns_answers(dns_port, &loser_qname, 1).1, 3);
+    assert_eq!(dns_answers(dns_port, &format!("good1.{zone}"), 1).1, 3);
+}
