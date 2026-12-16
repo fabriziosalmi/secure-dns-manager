@@ -485,4 +485,111 @@ describe('zone detail dialogs keep write failures in the dialog and never resend
     await waitFor(() => writes().length === 2, 'the second activation');
     expect(writes()[1]).toMatchObject({ method: 'PATCH', ifMatch: REV2, status: 200, body: { active: true } });
   });
+
+  it('answers a 428 on record delete confirmation by re-reading the record, keeping the confirmation open, and deleting on confirm (UI-003)', async () => {
+    let detailReads = 0;
+    await render({ respond: request => request.method === 'GET' && request.recordId === 10 && (detailReads += 1) === 1 ? { data: record, etag: null } : undefined });
+    await click(container?.querySelector<HTMLButtonElement>('button[aria-label="Delete www.example.test. A"]'));
+    await waitFor(() => Boolean(alertDialog()), 'the delete confirmation');
+
+    await click(buttonIn(alertDialog(), 'Delete'));
+    await waitFor(() => Boolean(alertDialog()?.querySelector('[role="alert"]')), 'the 428 refusal in the confirmation');
+    await settle(50);
+
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({ method: 'DELETE', path: RECORD_PATH, ifMatch: null, status: 428 });
+    expect(server.record(10)).toBeDefined();
+
+    await click(buttonIn(alertDialog(), 'Delete'));
+    await waitFor(() => !alertDialog(), 'the confirmation to close after retry');
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toMatchObject({ method: 'DELETE', path: RECORD_PATH, ifMatch: REV1, status: 204 });
+    expect(server.record(10)).toBeUndefined();
+  });
+
+  it('answers a 428 on deactivation confirmation by re-reading the zone, keeping the confirmation open, and deactivating on confirm (UI-003)', async () => {
+    await render();
+    queryClient!.setQueryData(['zone', zone.name], { ...server.zone(), etag: '' });
+    await settle();
+
+    await click(buttonIn(container!, 'Deactivate zone'));
+    await waitFor(() => Boolean(alertDialog()), 'the deactivation confirmation');
+    await click(buttonIn(alertDialog(), 'Deactivate'));
+    await waitFor(() => Boolean(alertDialog()?.querySelector('[role="alert"]')), 'the 428 alert inside confirmation');
+    await settle(50);
+
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({ method: 'PATCH', path: ZONE_PATH, ifMatch: null, status: 428 });
+    expect(server.zone().active).toBe(true);
+
+    await click(buttonIn(alertDialog(), 'Deactivate'));
+    await waitFor(() => !alertDialog(), 'the confirmation to close after retry');
+    expect(writes()).toHaveLength(2);
+    expect(writes()[1]).toMatchObject({ method: 'PATCH', path: ZONE_PATH, ifMatch: REV1, status: 200, body: { active: false } });
+    expect(server.zone().active).toBe(false);
+  });
+
+  it('answers a 428 on zone activation by showing an alert, re-reading the zone, and succeeding on retry (UI-003)', async () => {
+    await render({ zones: [{ ...zone, active: false }] });
+    queryClient!.setQueryData(['zone', zone.name], { ...server.zone(), etag: '' });
+    await settle();
+
+    await click(buttonIn(container!.querySelector('[data-onboarding]'), 'Activate zone'));
+    await waitFor(() => Boolean(container!.querySelector('[data-onboarding] [role="alert"]')), 'the 428 alert in onboarding checklist');
+    await settle(50);
+
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({ method: 'PATCH', path: ZONE_PATH, ifMatch: null, status: 428 });
+    expect(server.zone().active).toBe(false);
+
+    await click(buttonIn(container!.querySelector('[data-onboarding]'), 'Activate zone'));
+    await waitFor(() => writes().length === 2, 'the second activation write');
+    expect(writes()[1]).toMatchObject({ method: 'PATCH', path: ZONE_PATH, ifMatch: REV1, status: 200, body: { active: true } });
+    expect(server.zone().active).toBe(true);
+  });
+
+  it('keeps a delete confirmation open with an inline alert when the server rejects it with 409 conflict (UI-003)', async () => {
+    await render({
+      respond: request => request.method === 'DELETE' && request.recordId === 10
+        ? { status: 409, data: { error: 'Cannot remove the last active apex NS record.', code: 'last_apex_ns', request_id: 'req-409' } }
+        : undefined,
+    });
+    await click(container?.querySelector<HTMLButtonElement>('button[aria-label="Delete www.example.test. A"]'));
+    await waitFor(() => Boolean(alertDialog()), 'the delete confirmation');
+
+    await click(buttonIn(alertDialog(), 'Delete'));
+    await waitFor(() => Boolean(alertDialog()?.querySelector('[role="alert"]')), 'the 409 alert inside confirmation');
+    expect(alertDialog()?.querySelector('[role="alert"]')?.textContent).toContain('last active apex NS');
+    expect(alertDialog()?.querySelector('[role="alert"]')?.textContent).toContain('req-409');
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({ method: 'DELETE', path: RECORD_PATH, status: 409 });
+    expect(server.record(10)).toBeDefined();
+  });
+
+  it('offers the deleted-record recreate path when another writer deletes the record being edited, preserving the draft (UI-003)', async () => {
+    await render();
+    await openRecordDialog();
+    server.changeElsewhere({ deleteRecord: 10 });
+
+    await act(async () => { setInput(labelledInput(dialog(), 'TTL (seconds)')!, '900'); });
+    await click(buttonIn(dialog(), 'Save record'));
+    await waitFor(conflictShown, 'the deleted-record conflict view');
+    await settle(50);
+
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({ method: 'PUT', ifMatch: REV1, status: 412 });
+    expect(dialog()?.textContent).toContain('Another change deleted the record you were editing');
+    const recreateBtn = buttonIn(dialog(), 'Recreate the record with my values');
+    expect(recreateBtn).toBeDefined();
+
+    await click(recreateBtn);
+    await waitFor(() => writes().length === 2 && !dialog(), 'the recreated record write');
+    expect(writes()[1]).toMatchObject({
+      method: 'POST',
+      path: LIST_PATH,
+      ifMatch: REV2,
+      status: 201,
+      body: { name: 'www.example.test.', rtype: 'A', ttl: 900, rdata: '192.0.2.10' },
+    });
+  });
 });

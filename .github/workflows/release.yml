@@ -54,12 +54,20 @@ jobs:
         env:
           ARCHIVE_ARCH: ${{ matrix.arch }}
           REF_NAME: ${{ github.ref_name }}
+          CANDIDATE_COMMIT: ${{ github.sha }}
         run: |
           stage="dist-stage/rdns-${REF_NAME}-linux-${ARCHIVE_ARCH}"
-          mkdir -p "$stage/dist"
+          mkdir -p "$stage/dist" "$stage/evidence"
           cp target/release/rdns target/release/rdns-admin target/release/rdns-control "$stage/"
           cp rdns.toml.example LICENSE CHANGELOG.md "$stage/"
           cp dist/rdns.service dist/rdns.rc "$stage/dist/"
+          python3 scripts/build_release_manifest.py \
+            --output-dir "$stage/evidence" \
+            --candidate-commit "$CANDIDATE_COMMIT"
+          python3 scripts/check_release_evidence.py \
+            --manifest "$stage/evidence/release-evidence.json" \
+            --artifact-root "$stage/evidence" \
+            --candidate-commit "$CANDIDATE_COMMIT"
           mkdir -p release-artifacts
           tar -C dist-stage -czf "release-artifacts/rdns-${REF_NAME}-linux-${ARCHIVE_ARCH}.tar.gz" "rdns-${REF_NAME}-linux-${ARCHIVE_ARCH}"
       - name: Generate CycloneDX SBOM

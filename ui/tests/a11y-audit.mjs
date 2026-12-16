@@ -1263,12 +1263,146 @@ async function copyButtonCheck(browser) {
   if (failures.length === before) console.log('PASS UI-006 the copy buttons put the exact zone name, record name, RDATA and SOA serial on the clipboard and announce it in a polite live region');
 }
 
+/* ------------------------------------ 1.4.4, 1.4.11, 1.4.12, 3.3.2/3.3.3 */
+
+async function wcagReflowSpacingAndNonTextContrastCheck(browser) {
+  const before = failures.length;
+  for (const theme of THEMES) {
+    const { context, page, t } = await newContext(browser, { theme, locale: 'en', viewport: 'desktop' });
+    try {
+      // 1.4.4 Resize text (200%): headings stay visible and document does not overflow horizontally.
+      for (const path of ['/', '/zones/small.example.test.', '/settings']) {
+        await open(page, path);
+        await page.locator('h1').first().waitFor({ state: 'visible' });
+        await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+        await settle(page);
+        const resize = await page.evaluate(() => {
+          const h1 = document.querySelector('h1');
+          const rect = h1?.getBoundingClientRect();
+          return {
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            h1Visible: Boolean(rect && rect.width > 0 && rect.height > 0),
+          };
+        });
+        await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
+        if (resize.overflow > 2 || !resize.h1Visible) {
+          fail('wcag-extra', `1.4.4 resize text 200% [${theme}] ${path}: overflow=${resize.overflow}px h1Visible=${resize.h1Visible}`);
+        }
+      }
+
+      // 1.4.12 Text spacing override: interactive buttons keep readable box dimensions without overflow.
+      await open(page, '/zones/small.example.test.');
+      await page.locator('tr[data-record-id]').first().waitFor();
+      await page.addStyleTag({
+        content: '* { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important; } p { margin-bottom: 2em !important; }',
+      });
+      await settle(page);
+      const spacing = await page.evaluate(() => {
+        const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const brokenButtons = [...document.querySelectorAll('main button')]
+          .filter(b => getComputedStyle(b).display !== 'none' && b.offsetParent !== null)
+          .filter(b => {
+            const r = b.getBoundingClientRect();
+            return r.width <= 0 || r.height <= 0;
+          }).length;
+        return { overflow, brokenButtons };
+      });
+      if (spacing.overflow > 2 || spacing.brokenButtons > 0) {
+        fail('wcag-extra', `1.4.12 text spacing [${theme}]: overflow=${spacing.overflow}px brokenButtons=${spacing.brokenButtons}`);
+      }
+
+      // 1.4.11 Non-text contrast (>= 3:1) for focus indicator and form input border.
+      await open(page, '/zones/small.example.test.');
+      await page.locator('tr[data-record-id]').first().waitFor();
+      await page.getByRole('button', { name: t('newRecord') }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor({ state: 'visible' });
+      const nameInput = dialog.locator('input').first();
+      await nameInput.focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Shift+Tab');
+      const nonText = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const parse = value => {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = 'rgba(0, 0, 0, 0)';
+          ctx.fillStyle = value;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          return { r, g, b, a: a / 255 };
+        };
+        const over = (top, bottom) => ({
+          r: top.r * top.a + bottom.r * (1 - top.a),
+          g: top.g * top.a + bottom.g * (1 - top.a),
+          b: top.b * top.a + bottom.b * (1 - top.a),
+          a: 1,
+        });
+        const lum = c => [c.r, c.g, c.b].map(v => v / 255).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const ratio = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+        const bgOf = el => {
+          const layers = [];
+          for (let n = el; n; n = n.parentElement) {
+            const c = parse(getComputedStyle(n).backgroundColor);
+            if (c.a > 0) { layers.push(c); if (c.a >= 1) break; }
+          }
+          let bg = layers.pop() ?? { r: 255, g: 255, b: 255, a: 1 };
+          while (layers.length) bg = over(layers.pop(), bg);
+          return bg;
+        };
+        const active = document.activeElement;
+        if (!active) return { focusRatio: 0, labelledInputs: false };
+        const style = getComputedStyle(active);
+        const bg = bgOf(active.parentElement ?? active);
+        const ringColor = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0
+          ? parse(style.outlineColor)
+          : parse(style.borderTopColor);
+        const focusRatio = ratio(over(ringColor, bg), bg);
+        const inputs = [...document.querySelectorAll('[role="dialog"] input:not([type="hidden"]):not([type="radio"])')];
+        const labelledInputs = inputs.length > 0 && inputs.every(inp =>
+          Boolean(inp.closest('label') || (inp.id && document.querySelector(`label[for="${inp.id}"]`)) || inp.getAttribute('aria-label') || inp.getAttribute('aria-labelledby')),
+        );
+        return { focusRatio, labelledInputs };
+      });
+      if (nonText.focusRatio < 3.0) {
+        fail('wcag-extra', `1.4.11 focus indicator contrast [${theme}]: ${nonText.focusRatio.toFixed(2)}:1 < 3.0:1`);
+      }
+      if (!nonText.labelledInputs) {
+        fail('wcag-extra', `3.3.2 form inputs in new-record dialog missing programmatic labels [${theme}]`);
+      }
+
+      // 3.3.3 Error suggestion: invalid RDATA submit renders accessible descriptive guidance bound via aria-describedby.
+      await dialog.locator('#record-rdata-address').fill('not-an-address');
+      await dialog.getByRole('button', { name: t('saveRecord') }).click();
+      await dialog.locator('#record-rdata-error').waitFor({ state: 'visible', timeout: 3000 });
+      const errorBound = await dialog.locator('#record-rdata-address').evaluate(el => {
+        const invalid = el.getAttribute('aria-invalid') === 'true';
+        const described = (el.getAttribute('aria-describedby') ?? '').includes('record-rdata-error');
+        const msg = document.getElementById('record-rdata-error')?.textContent?.trim() ?? '';
+        return { invalid, described, hasText: msg.length > 5 };
+      });
+      if (!errorBound.invalid || !errorBound.described || !errorBound.hasText) {
+        fail('wcag-extra', `3.3.3 error suggestion binding [${theme}]: ${JSON.stringify(errorBound)}`);
+      }
+    } catch (error) {
+      fail('wcag-extra', `[${theme}] ${error.message.split('\n')[0]}`);
+    } finally {
+      await context.close();
+    }
+  }
+  if (failures.length === before) {
+    console.log('PASS UI-006 WCAG 2.2 AA 1.4.4 resize text (200%), 1.4.11 non-text focus contrast (>= 3:1), 1.4.12 text spacing, and 3.3.2/3.3.3 labels and error suggestions verified in light and dark themes');
+  }
+}
+
 /* ------------------------------------------------------------------ run */
 
 const browser = await chromium.launch({ headless: true });
 const started = Date.now();
 try {
-  const checks = { axe: axeAudit, 'skip-link': skipLinkCheck, focus: focusAndTrapChecks, keyboard: keyboardFlows, motion: reducedMotionCheck, 'target-size': targetSizeCheck, live: liveRegionCheck, palette: commandPaletteCheck, sidebar: collapsedSidebarCheck, skeleton: skeletonCheck, copy: copyButtonCheck };
+  const checks = { axe: axeAudit, 'skip-link': skipLinkCheck, focus: focusAndTrapChecks, keyboard: keyboardFlows, motion: reducedMotionCheck, 'target-size': targetSizeCheck, live: liveRegionCheck, palette: commandPaletteCheck, sidebar: collapsedSidebarCheck, skeleton: skeletonCheck, copy: copyButtonCheck, 'wcag-extra': wcagReflowSpacingAndNonTextContrastCheck };
   for (const [name, check] of Object.entries(checks)) if (!ONLY || ONLY.has(name)) await check(browser);
 } finally {
   await browser.close();

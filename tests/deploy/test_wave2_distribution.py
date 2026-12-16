@@ -176,6 +176,147 @@ class Wave2DistributionTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_hash.returncode, 0)
 
+    def test_sys001_release_manifest_generation_and_archive_bundling(self) -> None:
+        # SYS-001: release artifacts must bundle a verified release-evidence.json
+        # declaring highest_fully_accepted_increment and every incomplete requirement ID.
+        release_text = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/build_release_manifest.py", release_text)
+        self.assertIn("scripts/check_release_evidence.py", release_text)
+        self.assertIn("$stage/evidence/release-evidence.json", release_text)
+
+        commit = subprocess.check_output(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True
+        ).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "evidence"
+            gen = subprocess.run(
+                [
+                    "python3",
+                    str(REPO / "scripts" / "build_release_manifest.py"),
+                    "--output-dir",
+                    str(out_dir),
+                    "--candidate-commit",
+                    commit,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            manifest_path = out_dir / "release-evidence.json"
+            index_path = out_dir / "evidence-index.json"
+            self.assertTrue(manifest_path.is_file())
+            self.assertTrue(index_path.is_file())
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertIn(manifest["highest_fully_accepted_increment"], {"none", "B0", "B1", "B2", "B3"})
+            self.assertEqual(manifest["candidate_commit"], commit)
+            total = len(manifest["evidence"]) + len(manifest["incomplete_requirements"])
+            self.assertEqual(total, 141, "manifest must account for all 141 SPECS.md requirements")
+            for item in manifest["incomplete_requirements"]:
+                self.assertTrue(item["id"])
+                self.assertTrue(item["disposition"].strip())
+
+            check = subprocess.run(
+                [
+                    "python3",
+                    str(REPO / "scripts" / "check_release_evidence.py"),
+                    "--manifest",
+                    str(manifest_path),
+                    "--spec",
+                    str(REPO / "SPECS.md"),
+                    "--artifact-root",
+                    str(out_dir),
+                    "--candidate-commit",
+                    commit,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertIn("PASS release evidence", check.stdout)
+
+    def test_sys002_release_gate_fails_closed_on_missing_or_tampered_evidence(self) -> None:
+        # SYS-002 break-tests: release gate MUST fail when a required requirement
+        # lacks passing candidate-scoped evidence, has a tampered hash, or is deferred.
+        commit = subprocess.check_output(
+            ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True
+        ).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "evidence"
+            subprocess.run(
+                [
+                    "python3",
+                    str(REPO / "scripts" / "build_release_manifest.py"),
+                    "--output-dir",
+                    str(out_dir),
+                    "--candidate-commit",
+                    commit,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            manifest_path = out_dir / "release-evidence.json"
+            original = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            def run_gate(mutated: dict, check_commit: str = commit) -> subprocess.CompletedProcess[str]:
+                p = out_dir / "mutated.json"
+                p.write_text(json.dumps(mutated, indent=2), encoding="utf-8")
+                return subprocess.run(
+                    [
+                        "python3",
+                        str(REPO / "scripts" / "check_release_evidence.py"),
+                        "--manifest",
+                        str(p),
+                        "--spec",
+                        str(REPO / "SPECS.md"),
+                        "--artifact-root",
+                        str(out_dir),
+                        "--candidate-commit",
+                        check_commit,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Missing evidence for a required requirement fails closed.
+            missing = json.loads(json.dumps(original))
+            missing["evidence"] = missing["evidence"][1:]
+            r1 = run_gate(missing)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("missing from both evidence and incomplete", r1.stderr)
+
+            # 2. Required requirement marked FAIL fails closed.
+            failed = json.loads(json.dumps(original))
+            failed["evidence"][0]["result"] = "FAIL"
+            r2 = run_gate(failed)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("result is not PASS", r2.stderr)
+
+            # 3. Mismatched candidate commit fails closed.
+            wrong_commit = ("0" if commit[0] != "0" else "1") + commit[1:]
+            r3 = run_gate(original, check_commit=wrong_commit)
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertIn("does not match the release candidate commit", r3.stderr)
+
+            # 4. Tampered artifact SHA-256 fails closed.
+            tampered = json.loads(json.dumps(original))
+            h = tampered["evidence"][0]["artifact"]["sha256"]
+            tampered["evidence"][0]["artifact"]["sha256"] = ("0" if h[0] != "0" else "1") + h[1:]
+            r4 = run_gate(tampered)
+            self.assertNotEqual(r4.returncode, 0)
+            self.assertIn("SHA-256 mismatch", r4.stderr)
+
+            # 5. Required requirement deferred without a valid waiver fails closed.
+            deferred = json.loads(json.dumps(original))
+            req_id = deferred["evidence"].pop(0)["requirement_id"]
+            deferred["incomplete_requirements"].append(
+                {"id": req_id, "disposition": "deferred without waiver"}
+            )
+            r5 = run_gate(deferred)
+            self.assertNotEqual(r5.returncode, 0)
+            self.assertIn("required requirements cannot be deferred", r5.stderr)
+
 
 if __name__ == "__main__":
     import sys
@@ -187,5 +328,7 @@ if __name__ == "__main__":
         if harness_pass:
             print("PASS UI-009 release UI build verifies THIRD_PARTY_NOTICES.md, MIT notice, and OFL font licenses")
             print("PASS IO-005 shipped backup/restore scripts enforce MVCC boundary, SHA-256 fail-closed verification, and no CLI credentials")
+            print("PASS SYS-001 release artifacts generate and bundle validated release-evidence.json with increment and incomplete requirement dispositions")
+            print("PASS SYS-002 release gate fails closed on missing, failing, stale-commit, tampered-SHA256, or unwaived deferred required evidence")
         sys.exit(0)
     sys.exit(1)

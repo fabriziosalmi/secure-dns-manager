@@ -102,6 +102,7 @@ pub(crate) fn payload(
     } else {
         "disabled_by_config"
     };
+    let authoritative_enabled = mode == "authoritative" || mode == "both";
 
     serde_json::json!({
         "schema_version": 1,
@@ -118,6 +119,12 @@ pub(crate) fn payload(
             "effective": qname_minimization_effective,
             "reason": qname_minimization_reason,
         },
+        "authoritative_dnssec": {
+            "record_storage_and_serving": if authoritative_enabled { "enabled" } else { "disabled" },
+            "online_zone_signing": "unsupported",
+            "key_rollover": "unsupported",
+            "authenticated_responses_require_pre_signed_records": true,
+        },
         "features": {
             "dnssec": if resolver_enabled && dnssec_enabled { "enabled" } else { "disabled" },
             "qname_minimization": if qname_minimization_effective { "enabled" } else { "disabled" },
@@ -127,6 +134,7 @@ pub(crate) fn payload(
             "cache_flush": if resolver_enabled { "enabled" } else { "disabled" },
             "diagnostics": "enabled",
             "audit_hash_chain": "enabled",
+            "zone_transfers": "unsupported",
             "async_jobs": "unsupported",
             "runtime_settings_api": "unsupported",
         },
@@ -543,6 +551,68 @@ mod tests {
             iterative_active["features"]["qname_minimization"],
             "enabled"
         );
+    }
+
+    #[test]
+    fn auth008_capabilities_separate_dnssec_storage_from_signing_and_rollover() {
+        let auth = payload(
+            "authoritative",
+            "none",
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(
+            auth["authoritative_dnssec"]["record_storage_and_serving"],
+            "enabled"
+        );
+        assert_eq!(
+            auth["authoritative_dnssec"]["online_zone_signing"],
+            "unsupported"
+        );
+        assert_eq!(auth["authoritative_dnssec"]["key_rollover"], "unsupported");
+        assert_eq!(
+            auth["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
+            true
+        );
+        assert_eq!(auth["features"]["zone_transfers"], "unsupported");
+
+        let resolver_only = payload(
+            "resolver",
+            "iterative",
+            &[],
+            &[],
+            None,
+            true,
+            true,
+            true,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        assert_eq!(
+            resolver_only["authoritative_dnssec"]["record_storage_and_serving"],
+            "disabled"
+        );
+        assert_eq!(
+            resolver_only["authoritative_dnssec"]["online_zone_signing"],
+            "unsupported"
+        );
+        assert_eq!(
+            resolver_only["authoritative_dnssec"]["key_rollover"],
+            "unsupported"
+        );
+        assert_eq!(resolver_only["features"]["zone_transfers"], "unsupported");
     }
 
     #[test]

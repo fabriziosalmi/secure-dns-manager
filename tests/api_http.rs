@@ -7250,6 +7250,7 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
         "cache_flush",
         "diagnostics",
         "audit_hash_chain",
+        "zone_transfers",
         "async_jobs",
         "runtime_settings_api",
     ] {
@@ -7265,6 +7266,23 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert!(caps.body["qname_minimization"]["configured"].is_boolean());
     assert!(caps.body["qname_minimization"]["effective"].is_boolean());
     assert!(caps.body["qname_minimization"]["reason"].is_string());
+    assert_eq!(features["zone_transfers"], "unsupported");
+    assert_eq!(
+        caps.body["authoritative_dnssec"]["record_storage_and_serving"],
+        "enabled"
+    );
+    assert_eq!(
+        caps.body["authoritative_dnssec"]["online_zone_signing"],
+        "unsupported"
+    );
+    assert_eq!(
+        caps.body["authoritative_dnssec"]["key_rollover"],
+        "unsupported"
+    );
+    assert_eq!(
+        caps.body["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],
+        true
+    );
     assert_eq!(features["import_export"], "enabled");
     assert_eq!(features["audit_hash_chain"], "enabled");
     assert_eq!(features["async_jobs"], "unsupported");
