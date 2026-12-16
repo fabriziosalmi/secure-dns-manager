@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-16
+
+### Added
+- **Full Wire, Authoritative, and Resolver Interoperability Gates (`AUTH-001`, `AUTH-002`, `WIRE-001`, `REC-005`, `REC-006`, `#51`)**:
+  - Added continuous CI `interop-conformance` and extended `dnssec-conformance` running pinned BIND 9, Unbound 1.26.2, and Knot Resolver suites across RFC 9471 oversized referral glue, RFC 2308 negative-cache and CNAME scope, RFC 7766 TCP pooling/pipelining and 65532-byte authoritative max-frame + 752-case `WIRE-A-9` (`QR=1` silent drop) corpus, RFC 5011 mixed-algorithm and staged add/promote/revoke/remove trust-anchor rollover, and RFC 9156/8020 QNAME minimization + DNSSEC intermediate caching.
+  - Added explicit 3-mode (`authoritative`, `resolver`, `both`) x 2-transport (UDP/TCP) negative-input, truncation, pipelining, and partial-frame timeout matrix (`WIRE-001`), complete RFC 2308/9077 negative SOA & NSEC/NSEC3 TTL matrix (`AUTH-002`), adversarial Bogus/Indeterminate DNSSEC fail-closed fixture suite (`REC-005`), and RFC 9156 fallback/parent-QTYPE/forwarding tests (`REC-006`).
+  - Exposed structured `qname_minimization` (`configured`, `effective`, `reason`) and `features.qname_minimization` in `GET /api/v1/capabilities` with startup warning in forwarding mode (never claiming minimization when forwarding) and promoted `features.dnssec` to `"enabled"`.
+- **Authoritative Scope Discipline, UI Recovery/WCAG 2.2 AA, and Release Evidence Packaging (`AUTH-006`, `AUTH-008`, `UI-003`, `UI-006`, `SYS-001`, `SYS-002`, `#52`)**:
+  - Exposed `features.zone_transfers = "unsupported"` and structured `authoritative_dnssec` (`record_storage_and_serving`, `online_zone_signing`, `key_rollover`, `authenticated_responses_require_pre_signed_records`) in `GET /api/v1/capabilities` and OpenAPI 3.1, backed by live UDP/TCP `NOTIMP` fail-closed tests for `AXFR`, `IXFR`, and `NOTIFY`.
+  - Added `scripts/build_release_manifest.py` and wired fail-closed `scripts/check_release_evidence.py` verification into `.github/workflows/release.yml` so every Linux release archive bundles candidate-scoped `evidence/release-evidence.json` and `evidence/evidence-index.json` with SHA-256 bindings and explicit dispositions for all incomplete requirements, backed by 5 break-tests.
+  - Completed `UI-003` Vitest coverage for `428`/`409` confirmation dialogs, activation retries, and deleted-record recreate recovery (`359/359` UI tests), and extended `ui/tests/a11y-audit.mjs` (`CI/ux`, 48 WCAG 2.2 AA checks) with automated 1.4.4 resize text (200%), 1.4.11 non-text focus contrast (>= 3:1), 1.4.12 text spacing, and 3.3.2/3.3.3 label and `aria-describedby` error guidance checks.
+- **Requirement verification milestone**: ledger advanced from `124/141` (`v1.21.0`) to **`135/141 verified` (`95.7%`)**, with **0 `implemented-unverified`** and **6 of 9 layers at 100%** (Architecture `8/8`, L1 Wire & Records `18/18`, L2 Authoritative `11/11`, L3 Resolver & Policy `13/13`, Operations `6/6`, Performance `6/6`; Release & Process `10/11`, Security `13/14`, L4 Management `50/54`).
+
 ## [1.21.0] - 2026-12-16
 
 ### Added
