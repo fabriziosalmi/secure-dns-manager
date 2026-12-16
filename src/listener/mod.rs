@@ -3153,6 +3153,7 @@ mod ra_header_tests {
                 None,
                 None,
                 false,
+                false,
                 true,
                 true,
                 true,
@@ -3162,7 +3163,7 @@ mod ra_header_tests {
                 64,
                 0,
             );
-            assert_eq!(caps["features"]["zone_transfers"], "unsupported");
+            assert_eq!(caps["features"]["zone_transfers"], "disabled");
         }
 
         shutdown_tx.send(true).unwrap();

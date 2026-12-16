@@ -641,6 +641,262 @@ pub struct AuthoritativeConfig {
 
     #[serde(default)]
     pub database: Option<DatabaseConfig>,
+
+    /// Opt-in authoritative zone transfer (AXFR RFC 5936, IXFR RFC 1995),
+    /// NOTIFY (RFC 1996), and TSIG (RFC 8945) configuration. Disabled by
+    /// default so unconfigured deployments fail closed with `NOTIMP`.
+    #[serde(default)]
+    pub transfer: TransferConfig,
+}
+
+/// RFC 8945 TSIG shared-key entry in `[authoritative.transfer]`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TsigKeyConfig {
+    /// DNS key name (e.g. `"xfr-primary.example.com."`).
+    pub name: String,
+    /// Algorithm: `"hmac-sha256"` (default), `"hmac-sha384"`, or `"hmac-sha512"`.
+    #[serde(default = "default_tsig_algorithm")]
+    pub algorithm: String,
+    /// Base64-encoded shared secret (>= 16 decoded bytes) or `"env:VAR_NAME"`.
+    pub secret: String,
+}
+
+fn default_tsig_algorithm() -> String {
+    "hmac-sha256".to_string()
+}
+
+impl std::fmt::Debug for TsigKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsigKeyConfig")
+            .field("name", &self.name)
+            .field("algorithm", &self.algorithm)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Per-zone transfer and notification override.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ZoneTransferConfig {
+    /// Exact authoritative zone origin (e.g. `"example.com."`).
+    pub zone: String,
+    #[serde(default)]
+    pub allow_transfer: Vec<String>,
+    #[serde(default)]
+    pub allow_notify: Vec<String>,
+    #[serde(default)]
+    pub also_notify: Vec<SocketAddr>,
+    #[serde(default)]
+    pub tsig_keys: Vec<String>,
+    #[serde(default)]
+    pub require_tsig: bool,
+    #[serde(default)]
+    pub notify_tsig_key: Option<String>,
+}
+
+/// Authoritative zone transfer (AXFR/IXFR), NOTIFY, and TSIG configuration.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TransferConfig {
+    /// Opt-in gate (default `false` -> fail closed with `NOTIMP`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Global CIDR prefixes allowed to initiate AXFR/IXFR.
+    #[serde(default)]
+    pub allow_transfer: Vec<String>,
+    /// Global CIDR prefixes allowed to send inbound RFC 1996 NOTIFY.
+    #[serde(default)]
+    pub allow_notify: Vec<String>,
+    /// Global secondary endpoints to receive outbound RFC 1996 NOTIFY on serial updates.
+    #[serde(default)]
+    pub also_notify: Vec<SocketAddr>,
+    /// Require valid TSIG authentication on all transfer/notify requests.
+    #[serde(default)]
+    pub require_tsig: bool,
+    /// Optional TSIG key name used to sign outbound RFC 1996 NOTIFY messages.
+    #[serde(default)]
+    pub notify_tsig_key: Option<String>,
+    /// Named RFC 8945 TSIG shared keys.
+    #[serde(default)]
+    pub tsig_keys: Vec<TsigKeyConfig>,
+    /// Per-zone ACL / TSIG / also-notify overrides.
+    #[serde(default)]
+    pub zones: Vec<ZoneTransferConfig>,
+}
+
+impl TransferConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut key_names = std::collections::HashSet::new();
+        for key in &self.tsig_keys {
+            let parsed_name = crate::protocol::name::DnsName::from_str(&key.name).map_err(|e| {
+                anyhow::anyhow!("authoritative.transfer.tsig_keys name {:?}: {e}", key.name)
+            })?;
+            if crate::protocol::tsig::TsigAlgorithm::parse(&key.algorithm).is_none() {
+                anyhow::bail!(
+                    "authoritative.transfer.tsig_keys '{}' unsupported algorithm {:?} (use hmac-sha256, hmac-sha384, or hmac-sha512)",
+                    key.name,
+                    key.algorithm
+                );
+            }
+            if !key.secret.starts_with("env:") {
+                let _ = crate::protocol::tsig::TsigKey::from_base64(
+                    &key.name,
+                    &key.algorithm,
+                    &key.secret,
+                )?;
+            } else if key.secret[4..].trim().is_empty() {
+                anyhow::bail!(
+                    "authoritative.transfer.tsig_keys '{}' secret env: variable name must not be empty",
+                    key.name
+                );
+            }
+            let canonical = parsed_name.to_dotted().to_ascii_lowercase();
+            if !key_names.insert(canonical) {
+                anyhow::bail!(
+                    "authoritative.transfer.tsig_keys duplicate key name {:?}",
+                    key.name
+                );
+            }
+        }
+        if let Some(ref notify_key) = self.notify_tsig_key {
+            let canonical = crate::protocol::name::DnsName::from_str(notify_key)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.transfer.notify_tsig_key {:?}: {e}",
+                        notify_key
+                    )
+                })?
+                .to_dotted()
+                .to_ascii_lowercase();
+            if !key_names.contains(&canonical) {
+                anyhow::bail!(
+                    "authoritative.transfer.notify_tsig_key {:?} is not defined in tsig_keys",
+                    notify_key
+                );
+            }
+        }
+        let mut seen_zones = std::collections::HashSet::new();
+        for z in &self.zones {
+            let origin = crate::protocol::name::DnsName::from_str(&z.zone)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.zones {:?}: {e}", z.zone))?
+                .to_dotted()
+                .to_ascii_lowercase();
+            if !seen_zones.insert(origin) {
+                anyhow::bail!("authoritative.transfer.zones duplicate zone {:?}", z.zone);
+            }
+            for k in &z.tsig_keys {
+                let canonical = crate::protocol::name::DnsName::from_str(k)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "authoritative.transfer.zones '{}' tsig_key {:?}: {e}",
+                            z.zone,
+                            k
+                        )
+                    })?
+                    .to_dotted()
+                    .to_ascii_lowercase();
+                if !key_names.contains(&canonical) {
+                    anyhow::bail!(
+                        "authoritative.transfer.zones '{}' references unknown tsig_key {:?}",
+                        z.zone,
+                        k
+                    );
+                }
+            }
+            if let Some(ref nk) = z.notify_tsig_key {
+                let canonical = crate::protocol::name::DnsName::from_str(nk)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "authoritative.transfer.zones '{}' notify_tsig_key {:?}: {e}",
+                            z.zone,
+                            nk
+                        )
+                    })?
+                    .to_dotted()
+                    .to_ascii_lowercase();
+                if !key_names.contains(&canonical) {
+                    anyhow::bail!(
+                        "authoritative.transfer.zones '{}' references unknown notify_tsig_key {:?}",
+                        z.zone,
+                        nk
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_policy(&self) -> anyhow::Result<crate::auth::transfer::TransferPolicy> {
+        self.validate()?;
+        if !self.enabled {
+            return Ok(crate::auth::transfer::TransferPolicy::disabled());
+        }
+        let mut keyring = crate::protocol::tsig::TsigKeyRing::new();
+        let mut all_key_ids = Vec::with_capacity(self.tsig_keys.len());
+        for entry in &self.tsig_keys {
+            let secret_b64 = if let Some(var) = entry.secret.strip_prefix("env:") {
+                std::env::var(var).map_err(|_| {
+                    anyhow::anyhow!(
+                        "TSIG key '{}' references unset environment variable '{var}'",
+                        entry.name
+                    )
+                })?
+            } else {
+                entry.secret.clone()
+            };
+            let key = crate::protocol::tsig::TsigKey::from_base64(
+                &entry.name,
+                &entry.algorithm,
+                &secret_b64,
+            )?;
+            all_key_ids.push(key.canonical_key_id());
+            keyring.insert(key);
+        }
+        let global = crate::auth::transfer::ZoneTransferRule {
+            allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_transfer),
+            allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_notify),
+            also_notify: self.also_notify.clone(),
+            allowed_tsig_keys: if self.require_tsig {
+                all_key_ids
+            } else {
+                Vec::new()
+            },
+            require_tsig: self.require_tsig,
+            notify_tsig_key: self.notify_tsig_key.clone(),
+        };
+        let mut zones = std::collections::HashMap::new();
+        for z in &self.zones {
+            let origin = crate::protocol::name::DnsName::from_str(&z.zone)?
+                .to_dotted()
+                .to_ascii_lowercase();
+            let allowed_keys: Vec<String> = z
+                .tsig_keys
+                .iter()
+                .map(|k| {
+                    crate::protocol::name::DnsName::from_str(k)
+                        .map(|n| n.to_dotted().to_ascii_lowercase())
+                })
+                .collect::<Result<_, _>>()?;
+            zones.insert(
+                origin,
+                crate::auth::transfer::ZoneTransferRule {
+                    allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(
+                        &z.allow_transfer,
+                    ),
+                    allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&z.allow_notify),
+                    also_notify: z.also_notify.clone(),
+                    allowed_tsig_keys: allowed_keys,
+                    require_tsig: z.require_tsig,
+                    notify_tsig_key: z.notify_tsig_key.clone(),
+                },
+            );
+        }
+        Ok(crate::auth::transfer::TransferPolicy::new(
+            true, keyring, global, zones,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -961,6 +1217,7 @@ impl Default for AuthoritativeConfig {
             source: AuthSource::None,
             directory: default_zone_dir(),
             database: None,
+            transfer: TransferConfig::default(),
         }
     }
 }
@@ -1204,6 +1461,7 @@ impl AuthoritativeConfig {
         if let Some(db) = &self.database {
             db.validate()?;
         }
+        self.transfer.validate()?;
         Ok(())
     }
 }
@@ -1869,5 +2127,62 @@ server_name = ""
 "#;
         let cfg_bad_dot: super::Config = toml::from_str(bad_dot_sni).unwrap();
         assert!(cfg_bad_dot.validate().is_err());
+    }
+
+    #[test]
+    fn authoritative_transfer_tsig_config_validates_and_redacts_secrets() {
+        use base64::Engine as _;
+        let synth_secret = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let valid_toml = format!(
+            r#"
+[server]
+mode = "authoritative"
+
+[authoritative]
+source = "zone-files"
+
+[authoritative.transfer]
+enabled = true
+allow_transfer = ["127.0.0.0/8"]
+allow_notify = ["127.0.0.0/8"]
+also_notify = ["127.0.0.1:5354"]
+require_tsig = true
+notify_tsig_key = "xfr.example.test."
+
+[[authoritative.transfer.tsig_keys]]
+name = "xfr.example.test."
+algorithm = "hmac-sha256"
+secret = "{synth_secret}"
+
+[[authoritative.transfer.zones]]
+zone = "example.test."
+allow_transfer = ["10.0.0.0/8"]
+tsig_keys = ["xfr.example.test."]
+require_tsig = true
+"#
+        );
+        let cfg: super::Config = toml::from_str(&valid_toml).unwrap();
+        assert!(cfg.validate().is_ok());
+        let dbg = format!("{:?}", cfg.authoritative.transfer.tsig_keys[0]);
+        assert!(!dbg.contains(&synth_secret));
+        assert!(dbg.contains("[REDACTED]"));
+        let policy = cfg.authoritative.transfer.build_policy().unwrap();
+        assert!(policy.is_enabled());
+
+        let unknown_key_ref = format!(
+            r#"
+[server]
+mode = "authoritative"
+[authoritative.transfer]
+enabled = true
+notify_tsig_key = "missing.example.test."
+[[authoritative.transfer.tsig_keys]]
+name = "xfr.example.test."
+algorithm = "hmac-sha256"
+secret = "{synth_secret}"
+"#
+        );
+        let cfg_bad: super::Config = toml::from_str(&unknown_key_ref).unwrap();
+        assert!(cfg_bad.validate().is_err());
     }
 }

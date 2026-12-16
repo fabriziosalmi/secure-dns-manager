@@ -10,6 +10,7 @@ pub mod presentation;
 pub mod rcode;
 pub mod rdata;
 pub mod record;
+pub mod tsig;
 
 pub use opcode::Opcode;
 pub use rcode::Rcode;

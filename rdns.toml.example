@@ -83,6 +83,27 @@ directory = "/etc/rdns/zones"
 # acquire_timeout_ms = 5000       # 100..=60000
 # reconcile_interval_secs = 5     # 1..=300
 
+# Opt-in authoritative zone transfers (AXFR RFC 5936, IXFR RFC 1995),
+# NOTIFY (RFC 1996), and TSIG (RFC 8945). Disabled by default (fail-closed).
+# [authoritative.transfer]
+# enabled = true
+# allow_transfer = ["10.0.0.0/8"]
+# allow_notify = ["10.0.0.0/8"]
+# also_notify = ["10.0.0.2:53"]
+# require_tsig = true
+# notify_tsig_key = "xfr-primary.example.com."
+#
+# [[authoritative.transfer.tsig_keys]]
+# name = "xfr-primary.example.com."
+# algorithm = "hmac-sha256"       # hmac-sha256 | hmac-sha384 | hmac-sha512
+# secret = "env:RDNS_TSIG_SECRET" # base64 (>= 16 bytes) or env:VAR_NAME
+#
+# [[authoritative.transfer.zones]]
+# zone = "example.com."
+# allow_transfer = ["10.0.0.2/32"]
+# tsig_keys = ["xfr-primary.example.com."]
+# require_tsig = true
+
 # Management API: enable only for PostgreSQL-backed authoritative zones.
 # Keep the API on loopback unless it is protected by a trusted TLS proxy.
 # The token must be at least 32 bytes and is read from the named environment

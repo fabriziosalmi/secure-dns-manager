@@ -1,4 +1,5 @@
 use super::catalog::ZoneCatalog;
+use super::transfer::TransferPolicy;
 use super::zone::{DNAME, Zone, ZoneCut};
 use crate::dnssec::algorithms::RrsigData;
 use crate::protocol::header::Header;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct AuthEngine {
     catalog: ZoneCatalog,
+    transfer_policy: Arc<TransferPolicy>,
 }
 
 /// Result of an authoritative query.
@@ -59,7 +61,23 @@ fn synthesize(rrset: &super::zone::RRSet, name: &DnsName) -> Vec<ResourceRecord>
 
 impl AuthEngine {
     pub fn new(catalog: ZoneCatalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            transfer_policy: Arc::new(TransferPolicy::disabled()),
+        }
+    }
+
+    pub fn with_transfer_policy(mut self, policy: Arc<TransferPolicy>) -> Self {
+        self.transfer_policy = policy;
+        self
+    }
+
+    pub fn transfer_policy(&self) -> &TransferPolicy {
+        &self.transfer_policy
+    }
+
+    pub fn catalog(&self) -> &ZoneCatalog {
+        &self.catalog
     }
 
     /// Longest matching authoritative zone origin for `name`, if any (`MGMT-017`).
