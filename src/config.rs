@@ -173,7 +173,8 @@ fn default_api_operator_id() -> String {
     "admin".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdnsConfig {
     /// UDP payload size we advertise on OPT records — both on responses
     /// (telling clients how big an answer they can send us over UDP) and on
@@ -183,13 +184,164 @@ pub struct EdnsConfig {
     /// accept at least 512.
     #[serde(default = "default_edns_udp_payload_size")]
     pub udp_payload_size: u16,
+
+    /// Enable RFC 7873 / RFC 9018 interoperable DNS Cookies (SipHash-2-4).
+    /// Responses include a COOKIE option only when the client query carried one.
+    #[serde(default = "default_true")]
+    pub cookies_enabled: bool,
+
+    /// When true, UDP queries carrying a client-only or invalid server cookie
+    /// receive `BADCOOKIE` (extended RCODE 23) with a fresh server cookie.
+    /// TCP and DoT queries are never rejected with `BADCOOKIE` per RFC 7873 §5.2.3.
+    #[serde(default)]
+    pub cookies_require_valid: bool,
+
+    /// Optional 128-bit (32-hex-char) RFC 9018 server cookie secret for anycast
+    /// clusters. Supports `env:VAR_NAME`. When omitted (and `RDNS_COOKIE_SECRET`
+    /// is unset), a cryptographically random secret is generated at startup.
+    #[serde(default)]
+    pub cookie_secret: Option<String>,
+
+    /// Optional previous 128-bit (32-hex-char) server cookie secret for
+    /// zero-downtime key rollover across anycast nodes (RFC 9018 §5).
+    /// Supports `env:VAR_NAME` or `RDNS_COOKIE_PREVIOUS_SECRET`.
+    #[serde(default)]
+    pub cookie_previous_secret: Option<String>,
+
+    /// Optional RFC 5001 Name Server Identifier (NSID) returned when clients
+    /// send an NSID EDNS option. Disabled (`None`) by default so internal
+    /// hostnames are never disclosed unless explicitly configured.
+    #[serde(default)]
+    pub nsid: Option<String>,
+
+    /// Enable RFC 7828 `edns-tcp-keepalive` responses on TCP and DoT listeners.
+    /// Never emitted over UDP (RFC 7828 §3.3.1).
+    #[serde(default = "default_true")]
+    pub tcp_keepalive_enabled: bool,
+
+    /// Enable RFC 8914 Extended DNS Error (EDE) options on EDNS responses.
+    #[serde(default = "default_true")]
+    pub extended_dns_errors: bool,
+}
+
+impl std::fmt::Debug for EdnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdnsConfig")
+            .field("udp_payload_size", &self.udp_payload_size)
+            .field("cookies_enabled", &self.cookies_enabled)
+            .field("cookies_require_valid", &self.cookies_require_valid)
+            .field(
+                "cookie_secret",
+                &self.cookie_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "cookie_previous_secret",
+                &self.cookie_previous_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("nsid", &self.nsid)
+            .field("tcp_keepalive_enabled", &self.tcp_keepalive_enabled)
+            .field("extended_dns_errors", &self.extended_dns_errors)
+            .finish()
+    }
 }
 
 impl Default for EdnsConfig {
     fn default() -> Self {
         Self {
             udp_payload_size: default_edns_udp_payload_size(),
+            cookies_enabled: true,
+            cookies_require_valid: false,
+            cookie_secret: None,
+            cookie_previous_secret: None,
+            nsid: None,
+            tcp_keepalive_enabled: true,
+            extended_dns_errors: true,
         }
+    }
+}
+
+impl EdnsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(ref nsid) = self.nsid {
+            if nsid.is_empty() {
+                anyhow::bail!("edns.nsid must not be empty when configured");
+            }
+            if nsid.len() > 255 {
+                anyhow::bail!("edns.nsid must be at most 255 bytes (got {})", nsid.len());
+            }
+        }
+        if let Some(ref raw) = self.cookie_secret
+            && !raw.starts_with("env:")
+        {
+            crate::protocol::cookie::CookieEngine::parse_hex_secret(raw)
+                .map_err(|e| anyhow::anyhow!("edns.cookie_secret: {e}"))?;
+        }
+        if let Some(ref raw) = self.cookie_previous_secret
+            && !raw.starts_with("env:")
+        {
+            crate::protocol::cookie::CookieEngine::parse_hex_secret(raw)
+                .map_err(|e| anyhow::anyhow!("edns.cookie_previous_secret: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn build_runtime(&self) -> anyhow::Result<crate::protocol::edns::EdnsRuntime> {
+        self.validate()?;
+        let resolve_secret = |configured: Option<&str>,
+                              env_fallback: &str,
+                              field: &str|
+         -> anyhow::Result<Option<[u8; 16]>> {
+            let raw = match configured {
+                Some(val) if val.starts_with("env:") => {
+                    let var = &val[4..];
+                    Some(std::env::var(var).map_err(|_| {
+                        anyhow::anyhow!("{field} references unset environment variable '{var}'")
+                    })?)
+                }
+                Some(val) => Some(val.to_string()),
+                None => std::env::var(env_fallback)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty()),
+            };
+            match raw {
+                Some(hex) => crate::protocol::cookie::CookieEngine::parse_hex_secret(&hex)
+                    .map(Some)
+                    .map_err(|e| anyhow::anyhow!("{field}: {e}")),
+                None => Ok(None),
+            }
+        };
+
+        let primary = resolve_secret(
+            self.cookie_secret.as_deref(),
+            "RDNS_COOKIE_SECRET",
+            "edns.cookie_secret",
+        )?;
+        let previous = resolve_secret(
+            self.cookie_previous_secret.as_deref(),
+            "RDNS_COOKIE_PREVIOUS_SECRET",
+            "edns.cookie_previous_secret",
+        )?;
+        let cookie_engine = match primary {
+            Some(secret) => crate::protocol::cookie::CookieEngine::new(secret, previous),
+            None => {
+                let mut engine = crate::protocol::cookie::CookieEngine::random();
+                if let Some(prev) = previous {
+                    let mut secret = [0u8; 16];
+                    getrandom::fill(&mut secret).expect("OS CSPRNG must supply DNS cookie secret");
+                    engine = crate::protocol::cookie::CookieEngine::new(secret, Some(prev));
+                }
+                engine
+            }
+        };
+
+        let mut rt = crate::protocol::edns::EdnsRuntime::from_config(self.udp_payload_size);
+        rt.cookies_enabled = self.cookies_enabled;
+        rt.cookies_require_valid = self.cookies_require_valid;
+        rt.cookie_engine = cookie_engine;
+        rt.nsid = self.nsid.as_ref().map(|s| s.as_bytes().to_vec());
+        rt.tcp_keepalive_enabled = self.tcp_keepalive_enabled;
+        rt.extended_dns_errors = self.extended_dns_errors;
+        Ok(rt)
     }
 }
 
@@ -854,6 +1006,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.edns.validate()?;
         self.cache.validate()?;
         self.limits.validate()?;
         self.security.validate()?;
@@ -1509,5 +1662,48 @@ mod resolver_config_tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o600, "query log file must be owner-only (0600)");
+    }
+
+    #[test]
+    fn edns_config_validates_nsid_cookie_secrets_and_redacts_debug() {
+        let defaults: super::EdnsConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults.udp_payload_size, 1232);
+        assert!(defaults.cookies_enabled);
+        assert!(!defaults.cookies_require_valid);
+        assert!(defaults.nsid.is_none());
+        assert!(defaults.tcp_keepalive_enabled);
+        assert!(defaults.extended_dns_errors);
+        assert!(defaults.validate().is_ok());
+
+        let valid_toml = format!(
+            "udp_payload_size = 1232\ncookies_enabled = true\ncookies_require_valid = true\ncookie_secret = \"{}\"\ncookie_previous_secret = \"{}\"\nnsid = \"rdns-edge-01\"\ntcp_keepalive_enabled = true\nextended_dns_errors = true\n",
+            "a".repeat(32),
+            "b".repeat(32),
+        );
+        let valid: super::EdnsConfig = toml::from_str(&valid_toml).unwrap();
+        assert!(valid.validate().is_ok());
+        let dbg = format!("{valid:?}");
+        assert!(!dbg.contains(&"a".repeat(16)));
+        assert!(!dbg.contains(&"b".repeat(16)));
+        assert!(dbg.contains("[REDACTED]"));
+        let rt = valid.build_runtime().unwrap();
+        assert!(rt.cookies_require_valid);
+        assert_eq!(rt.nsid.as_deref(), Some(b"rdns-edge-01".as_slice()));
+
+        for bad in [
+            r#"nsid = """#,
+            r#"cookie_secret = "deadbeef""#,
+            r#"cookie_secret = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz""#,
+            r#"cookie_previous_secret = "1234""#,
+        ] {
+            let parsed: super::EdnsConfig = toml::from_str(bad).unwrap();
+            assert!(
+                parsed.validate().is_err(),
+                "must reject invalid edns config: {bad}"
+            );
+        }
+        let oversized_nsid = format!("nsid = \"{}\"", "a".repeat(256));
+        let parsed: super::EdnsConfig = toml::from_str(&oversized_nsid).unwrap();
+        assert!(parsed.validate().is_err());
     }
 }

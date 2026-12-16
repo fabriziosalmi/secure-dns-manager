@@ -1,4 +1,5 @@
 pub mod character_string;
+pub mod cookie;
 pub mod edns;
 pub mod header;
 pub mod idna_profile;

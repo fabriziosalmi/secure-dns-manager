@@ -30,16 +30,37 @@ pub const DEFAULT_UDP_PAYLOAD_SIZE: u16 = 1232;
 
 /// Process-wide EDNS runtime settings. Single-sourced so every path —
 /// server responses, outbound recursive queries, truncation calculations —
-/// agrees on what "our UDP capacity" is.
-#[derive(Debug, Clone, Copy)]
+/// agrees on what "our UDP capacity" and EDNS option policies are.
+#[derive(Debug, Clone)]
 pub struct EdnsRuntime {
     pub udp_payload_size: u16,
+    /// Respond to RFC 7873 / RFC 9018 DNS Cookie options.
+    pub cookies_enabled: bool,
+    /// When true, UDP queries carrying a client-only or invalid server cookie
+    /// receive `BADCOOKIE` (extended RCODE 23) with a fresh server cookie.
+    /// TCP and DoT queries never receive `BADCOOKIE` per RFC 7873 §5.2.3.
+    pub cookies_require_valid: bool,
+    /// Stateless SipHash-2-4 RFC 9018 cookie generator and verifier.
+    pub cookie_engine: super::cookie::CookieEngine,
+    /// Optional RFC 5001 Name Server Identifier bytes returned when a client
+    /// sends an NSID option. `None` disables NSID replies.
+    pub nsid: Option<Vec<u8>>,
+    /// Respond to RFC 7828 `edns-tcp-keepalive` options over TCP and DoT.
+    pub tcp_keepalive_enabled: bool,
+    /// Emit RFC 8914 Extended DNS Error options on EDNS responses.
+    pub extended_dns_errors: bool,
 }
 
 impl Default for EdnsRuntime {
     fn default() -> Self {
         Self {
             udp_payload_size: DEFAULT_UDP_PAYLOAD_SIZE,
+            cookies_enabled: true,
+            cookies_require_valid: false,
+            cookie_engine: super::cookie::CookieEngine::random(),
+            nsid: None,
+            tcp_keepalive_enabled: true,
+            extended_dns_errors: true,
         }
     }
 }
@@ -50,46 +71,88 @@ impl EdnsRuntime {
     pub fn from_config(udp_payload_size: u16) -> Self {
         Self {
             udp_payload_size: udp_payload_size.max(MIN_UDP_PAYLOAD_SIZE),
+            ..Self::default()
         }
     }
 }
 
-static RUNTIME: std::sync::OnceLock<EdnsRuntime> = std::sync::OnceLock::new();
+static RUNTIME: std::sync::OnceLock<arc_swap::ArcSwap<EdnsRuntime>> = std::sync::OnceLock::new();
 
-/// Install the runtime once. Subsequent calls are ignored — the runtime is
-/// only expected to be set at startup by `server::run`, and tests use the
-/// default that `runtime()` lazily installs.
+fn runtime_slot() -> &'static arc_swap::ArcSwap<EdnsRuntime> {
+    RUNTIME.get_or_init(|| arc_swap::ArcSwap::from_pointee(EdnsRuntime::default()))
+}
+
+/// Install the runtime configuration. Called at startup by `server::run`.
 pub fn install_runtime(rt: EdnsRuntime) {
-    let _ = RUNTIME.set(rt);
+    runtime_slot().store(std::sync::Arc::new(rt));
 }
 
-/// Get the current runtime. Falls back to `EdnsRuntime::default()` if
-/// nothing has been installed — lets tests and CLI tools exercise the
-/// EDNS paths without having to stand up the full server.
-pub fn runtime() -> EdnsRuntime {
-    *RUNTIME.get_or_init(EdnsRuntime::default)
+/// Get a lock-free guard to the current EDNS runtime. Falls back to
+/// `EdnsRuntime::default()` if nothing has been installed — lets tests and
+/// CLI tools exercise the EDNS paths without standing up the full server.
+pub fn runtime() -> arc_swap::Guard<std::sync::Arc<EdnsRuntime>> {
+    runtime_slot().load()
 }
+
+/// Low 4 bits of RFC 7873 `BADCOOKIE` (extended RCODE 23 = `(1 << 4) | 7`).
+pub const BADCOOKIE_RCODE_LO: u8 = 7;
+/// Upper 8 bits of RFC 7873 `BADCOOKIE` carried in OPT `extended_rcode`.
+pub const BADCOOKIE_EXTENDED_RCODE_HI: u8 = 1;
 
 /// EDNS option codes referenced by protocol consumers and tests.
-///
-/// Defining a code here does not imply that this module parses or implements
-/// its option-specific semantics. Options remain opaque unless a protocol
-/// consumer explicitly handles them; currently the recursive DNSSEC path
-/// emits EDE for authenticated NSEC3 iteration-limit failures and for
-/// responses that exceed the validation work limit.
+#[allow(dead_code)]
 pub mod opt_code {
-    /// Opaque option fixtures for wire tests; no consumer implements them.
-    #[cfg(test)]
+    /// RFC 5001 Name Server Identifier (NSID).
     pub const NSID: u16 = 3;
-    #[cfg(test)]
+    /// RFC 7871 EDNS Client Subnet (parsed/preserved opaquely).
     pub const CLIENT_SUBNET: u16 = 8;
-    #[cfg(test)]
+    /// RFC 7873 / RFC 9018 DNS Cookie.
     pub const COOKIE: u16 = 10;
+    /// RFC 7828 edns-tcp-keepalive.
+    pub const TCP_KEEPALIVE: u16 = 11;
+    /// RFC 8914 Extended DNS Error (EDE).
     pub const EXTENDED_DNS_ERROR: u16 = 15;
     /// RFC 8914 info-code 6, DNSSEC Bogus; sent with an EXTRA-TEXT when
     /// validation stops at the per-response work limit.
     pub const EDE_DNSSEC_BOGUS: u16 = 6;
     pub const EDE_UNSUPPORTED_NSEC3_ITERATIONS: u16 = 27;
+}
+
+/// RFC 8914 Extended DNS Error (EDE) INFO-CODE values.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum EdeCode {
+    Other = 0,
+    UnsupportedDnskeyAlgorithm = 1,
+    UnsupportedDsDigestType = 2,
+    StaleAnswer = 3,
+    ForgedAnswer = 4,
+    DnssecIndeterminate = 5,
+    DnssecBogus = 6,
+    SignatureExpired = 7,
+    SignatureNotYetValid = 8,
+    DnskeyMissing = 9,
+    RrsigsMissing = 10,
+    NoZoneKeyBitSet = 11,
+    NsecMissing = 12,
+    CachedError = 13,
+    NotReady = 14,
+    Blocked = 15,
+    Prohibited = 18,
+    StaleNxdomainAnswer = 19,
+    NotAuthoritative = 20,
+    NotSupported = 21,
+    NoReachableAuthority = 22,
+    NetworkError = 23,
+    InvalidData = 24,
+    UnsupportedNsec3Iterations = 27,
+}
+
+impl EdeCode {
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
 /// A single EDNS option, kept opaque by the wire layer. Option-specific
@@ -98,6 +161,52 @@ pub mod opt_code {
 pub struct EdnsOption {
     pub code: u16,
     pub data: Vec<u8>,
+}
+
+impl EdnsOption {
+    /// Construct an RFC 8914 Extended DNS Error option (`info_code || extra_text`).
+    pub fn extended_dns_error(code: EdeCode, extra_text: &str) -> Self {
+        let mut data = Vec::with_capacity(2 + extra_text.len());
+        data.extend_from_slice(&code.as_u16().to_be_bytes());
+        data.extend_from_slice(extra_text.as_bytes());
+        Self {
+            code: opt_code::EXTENDED_DNS_ERROR,
+            data,
+        }
+    }
+
+    /// Construct an RFC 7828 `edns-tcp-keepalive` option with timeout in units of 100 ms.
+    pub fn tcp_keepalive(timeout_100ms: u16) -> Self {
+        Self {
+            code: opt_code::TCP_KEEPALIVE,
+            data: timeout_100ms.to_be_bytes().to_vec(),
+        }
+    }
+
+    /// Construct an RFC 5001 NSID option carrying the configured server identifier bytes.
+    pub fn nsid(id: &[u8]) -> Self {
+        Self {
+            code: opt_code::NSID,
+            data: id.to_vec(),
+        }
+    }
+
+    /// Construct an RFC 7873 / RFC 9018 COOKIE option carrying client + server cookies.
+    pub fn cookie(client_cookie: [u8; 8], server_cookie: [u8; 16]) -> Self {
+        Self {
+            code: opt_code::COOKIE,
+            data: super::cookie::CookieEngine::encode_option_data(client_cookie, server_cookie),
+        }
+    }
+
+    /// Extract the 16-bit RFC 8914 EDE INFO-CODE when this is a valid EDE option.
+    pub fn ede_info_code(&self) -> Option<u16> {
+        if self.code == opt_code::EXTENDED_DNS_ERROR && self.data.len() >= 2 {
+            Some(u16::from_be_bytes([self.data[0], self.data[1]]))
+        } else {
+            None
+        }
+    }
 }
 
 /// Parsed EDNS(0) pseudo-record.
@@ -233,6 +342,58 @@ impl EdnsOpt {
     /// listeners answer such queries with BADVERS (RFC 6891 §6.1.3).
     pub fn is_unsupported_version(&self) -> bool {
         self.version != 0
+    }
+
+    /// Append an RFC 8914 Extended DNS Error option if an EDE with the same
+    /// info-code is not already present.
+    pub fn push_ede(&mut self, code: EdeCode, extra_text: &str) {
+        let raw = code.as_u16();
+        if !self.options.iter().any(|o| o.ede_info_code() == Some(raw)) {
+            self.options
+                .push(EdnsOption::extended_dns_error(code, extra_text));
+        }
+    }
+
+    /// Return all RFC 8914 EDE info-codes present in this OPT record.
+    #[allow(dead_code)]
+    pub fn ede_codes(&self) -> Vec<u16> {
+        self.options
+            .iter()
+            .filter_map(EdnsOption::ede_info_code)
+            .collect()
+    }
+}
+
+/// Test-only RAII guard for overriding the global `EdnsRuntime` without
+/// racing across parallel unit tests.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) struct ScopedEdnsRuntime {
+    previous: std::sync::Arc<EdnsRuntime>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl ScopedEdnsRuntime {
+    pub(crate) fn install(rt: EdnsRuntime) -> Self {
+        static TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let lock = TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = runtime_slot().swap(std::sync::Arc::new(rt));
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedEdnsRuntime {
+    fn drop(&mut self) {
+        runtime_slot().store(self.previous.clone());
     }
 }
 

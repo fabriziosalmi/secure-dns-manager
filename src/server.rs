@@ -115,11 +115,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         );
     }
 
-    // Install EDNS runtime before any listener or resolver starts — they
-    // read it lazily and the first read wins forever.
-    crate::protocol::edns::install_runtime(crate::protocol::edns::EdnsRuntime::from_config(
-        cfg.edns.udp_payload_size,
-    ));
+    // Install EDNS runtime before any listener or resolver starts.
+    crate::protocol::edns::install_runtime(cfg.edns.build_runtime()?);
 
     // Initialize cache
     if cfg.cache.min_ttl != 0 {

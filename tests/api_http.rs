@@ -7253,6 +7253,10 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
         "zone_transfers",
         "async_jobs",
         "runtime_settings_api",
+        "dns_cookies",
+        "extended_dns_errors",
+        "tcp_keepalive",
+        "nsid",
     ] {
         let state = features
             .get(key)
@@ -7287,6 +7291,10 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert_eq!(features["audit_hash_chain"], "enabled");
     assert_eq!(features["async_jobs"], "enabled");
     assert_eq!(features["runtime_settings_api"], "enabled");
+    assert_eq!(features["dns_cookies"], "enabled");
+    assert_eq!(features["extended_dns_errors"], "enabled");
+    assert_eq!(features["tcp_keepalive"], "enabled");
+    assert_eq!(features["nsid"], "disabled");
 }
 
 #[tokio::test]

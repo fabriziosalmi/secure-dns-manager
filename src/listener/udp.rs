@@ -290,12 +290,19 @@ async fn recv_loop(
         let server_opt =
             super::server_edns_opt_for_query(client_edns_ref, client_edns.as_ref().err());
 
+        let req_meta = super::ClientRequestMeta {
+            client_ip: Some(src.ip()),
+            is_udp: true,
+            tcp_keepalive_100ms: None,
+        };
+
         // Sync fast path: cache hit, auth, RPZ — no task spawn
-        if let Some(mut response) = try_handle_sync(
+        if let Some(mut response) = try_handle_sync_with_meta(
             &buf[..len],
             &ctx,
             recursion_allowed,
             client_edns.as_ref().map(|opt| opt.as_ref()),
+            req_meta,
         ) {
             if !response.is_empty() {
                 super::truncate_udp_response(&mut response, effective_size, server_opt.as_ref());
@@ -329,7 +336,7 @@ async fn recv_loop(
             let _permit = permit;
             let mut resp = match tokio::time::timeout(
                 super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                super::handle_query_observed(
+                super::handle_query_with_meta(
                     &query_data,
                     &ctx.cache,
                     &ctx.resolver,
@@ -337,6 +344,7 @@ async fn recv_loop(
                     &ctx.rpz,
                     recursion_allowed,
                     Some(&ctx.telemetry),
+                    req_meta,
                 ),
             )
             .await
@@ -444,13 +452,20 @@ async fn recv_loop_batched(
             let server_opt =
                 super::server_edns_opt_for_query(client_edns_ref, client_edns.as_ref().err());
 
+            let req_meta = super::ClientRequestMeta {
+                client_ip: Some(src.ip()),
+                is_udp: true,
+                tcp_keepalive_100ms: None,
+            };
+
             // Sync fast path: cache hit, auth, RPZ — queue the reply for the
             // batched send instead of sending it inline.
-            if let Some(mut response) = try_handle_sync(
+            if let Some(mut response) = try_handle_sync_with_meta(
                 buf,
                 &ctx,
                 recursion_allowed,
                 client_edns.as_ref().map(|opt| opt.as_ref()),
+                req_meta,
             ) {
                 if !response.is_empty() {
                     super::truncate_udp_response(
@@ -490,7 +505,7 @@ async fn recv_loop_batched(
                 let _permit = permit;
                 let mut resp = match tokio::time::timeout(
                     super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                    super::handle_query_observed(
+                    super::handle_query_with_meta(
                         &query_data,
                         &ctx.cache,
                         &ctx.resolver,
@@ -498,6 +513,7 @@ async fn recv_loop_batched(
                         &ctx.rpz,
                         recursion_allowed,
                         Some(&ctx.telemetry),
+                        req_meta,
                     ),
                 )
                 .await
@@ -550,12 +566,29 @@ async fn recv_loop_batched(
 /// Synchronous fast path for cache hits, auth answers, RPZ blocks.
 /// BADVERS (unsupported EDNS version) is also handled here so we avoid the
 /// task-spawn cost on obviously-short responses.
-#[inline(always)]
+#[cfg(test)]
 fn try_handle_sync(
     buf: &[u8],
     ctx: &QueryContext,
     recursion_allowed: bool,
     client_edns: Result<Option<&crate::protocol::edns::EdnsOpt>, &super::EdnsQueryError>,
+) -> Option<Vec<u8>> {
+    try_handle_sync_with_meta(
+        buf,
+        ctx,
+        recursion_allowed,
+        client_edns,
+        super::ClientRequestMeta::default(),
+    )
+}
+
+#[inline(always)]
+fn try_handle_sync_with_meta(
+    buf: &[u8],
+    ctx: &QueryContext,
+    recursion_allowed: bool,
+    client_edns: Result<Option<&crate::protocol::edns::EdnsOpt>, &super::EdnsQueryError>,
+    meta: super::ClientRequestMeta,
 ) -> Option<Vec<u8>> {
     let (name, qtype, qclass, id, rd) = super::parse_query_fast(buf)?;
     let client_edns = match client_edns {
@@ -590,10 +623,40 @@ fn try_handle_sync(
         ));
     }
 
+    let response_options = match super::evaluate_client_edns(client_edns, meta) {
+        super::ClientEdnsAction::FormErr => {
+            ctx.telemetry.record_query_path(QueryPath::Malformed);
+            let query_header = crate::protocol::header::Header::decode(buf).ok()?;
+            return Some(super::build_formerr_fast(
+                &query_header,
+                &name,
+                qtype,
+                qclass,
+                true,
+                client_edns.is_some_and(|opt| opt.dnssec_ok),
+                recursion_allowed && ctx.resolver.is_some(),
+            ));
+        }
+        super::ClientEdnsAction::BadCookie { response_options } => {
+            let query_header = crate::protocol::header::Header::decode(buf).ok()?;
+            return Some(super::build_badcookie_fast(
+                &query_header,
+                &name,
+                qtype,
+                qclass,
+                client_edns.is_some_and(|opt| opt.dnssec_ok),
+                recursion_allowed && ctx.resolver.is_some(),
+                &response_options,
+            ));
+        }
+        super::ClientEdnsAction::Continue { response_options } => response_options,
+    };
+
     if let Some(response) = super::unsupported_operation_fast_response(
         buf,
         client_edns,
         recursion_allowed && ctx.resolver.is_some(),
+        &response_options,
     ) {
         return Some(response);
     }
@@ -625,7 +688,12 @@ fn try_handle_sync(
             && let Some(mut response) = ctx.rpz.apply_action(&action, &query)
         {
             response.header.ra = recursion_allowed && ctx.resolver.is_some();
-            super::set_client_response_edns(&mut response, client_edns);
+            super::set_client_response_edns_with_options(
+                &mut response,
+                client_edns,
+                &response_options,
+                super::rpz_ede_for_action(&action),
+            );
             return Some(response.encode());
         }
     }
@@ -660,11 +728,12 @@ fn try_handle_sync(
                 response.header.id = id;
                 response.header.rd = rd;
                 response.header.ra = recursion_allowed && ctx.resolver.is_some();
-                if let Some(client_opt) = client_edns {
-                    let mut server_opt = super::server_edns_opt();
-                    server_opt.dnssec_ok = client_opt.dnssec_ok;
-                    response.edns = Some(server_opt);
-                }
+                super::set_client_response_edns_with_options(
+                    &mut response,
+                    client_edns,
+                    &response_options,
+                    None,
+                );
                 return Some(response.encode());
             }
             AuthResult::NotAuthoritative => {}
@@ -676,12 +745,14 @@ fn try_handle_sync(
         ctx.telemetry.record_query_path(QueryPath::RefusedAcl);
         let query_header = crate::protocol::header::Header::decode(buf).ok()?;
         debug_assert_eq!(id, query_header.id);
-        return Some(super::build_refused_fast(
+        return Some(super::build_refused_fast_with_options(
             &query_header,
             &name,
             qtype,
             qclass,
             client_edns,
+            &response_options,
+            Some(crate::protocol::edns::EdeCode::Prohibited),
         ));
     }
 
@@ -702,7 +773,7 @@ fn try_handle_sync(
             .lookup_where(&key, |entry| !client_dnssec_ok || entry.dnssec_ok)
         {
             ctx.telemetry.record_query_path(QueryPath::CacheHit);
-            return Some(super::build_cached_response_fast(
+            return Some(super::build_cached_response_fast_with_options(
                 &entry,
                 super::CachedResponseContext {
                     id,
@@ -714,6 +785,7 @@ fn try_handle_sync(
                 qtype,
                 qclass,
                 client_edns,
+                &response_options,
             ));
         }
     }
@@ -722,12 +794,14 @@ fn try_handle_sync(
     // REFUSED (RFC 1035 §4.1.1 RCODE 5), the same as `handle_query`.
     if ctx.resolver.is_none() {
         let query_header = crate::protocol::header::Header::decode(buf).ok()?;
-        return Some(super::build_refused_fast(
+        return Some(super::build_refused_fast_with_options(
             &query_header,
             &name,
             qtype,
             qclass,
             client_edns,
+            &response_options,
+            Some(crate::protocol::edns::EdeCode::NotAuthoritative),
         ));
     }
 

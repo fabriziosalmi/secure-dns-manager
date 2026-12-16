@@ -738,13 +738,12 @@ impl Resolver {
                     ValidationStatus::Secure => {}
                     ValidationStatus::Insecure => validation_status = ValidationStatus::Insecure,
                     ValidationStatus::UnsupportedNsec3Iterations
-                    | ValidationStatus::ValidationLimitExceeded => {
+                    | ValidationStatus::ValidationLimitExceeded
+                    | ValidationStatus::Bogus
+                    | ValidationStatus::Indeterminate => {
                         let mut failure = self.build_servfail(name, RecordType::A, rclass);
-                        add_validation_ede(&mut failure, status);
+                        add_validation_failure_ede(&mut failure, status);
                         return Err(Box::new(failure));
-                    }
-                    ValidationStatus::Bogus | ValidationStatus::Indeterminate => {
-                        return Err(Box::new(self.build_servfail(name, RecordType::A, rclass)));
                     }
                 }
                 if let Some(signature_ttl) = dnssec_signature_ttl_ceiling(&a_resp) {
@@ -1589,7 +1588,13 @@ impl Resolver {
 
         if !dnssec_passthrough && !checking_disabled && self.lookup_failure_cache(&key) {
             tracing::debug!(name = %name, rtype = %rtype, "Returning cached SERVFAIL (RFC 2308 §7)");
-            return self.build_servfail(name, rtype, rclass);
+            let mut failure = self.build_servfail(name, rtype, rclass);
+            add_ede(
+                &mut failure,
+                crate::protocol::edns::EdeCode::CachedError,
+                "",
+            );
+            return failure;
         }
 
         self.resolve_upstream_and_cache(name, rtype, rclass, checking_disabled, client_dnssec_ok)
@@ -1844,7 +1849,7 @@ impl Resolver {
                         ValidationStatus::Secure | ValidationStatus::Insecure
                     ) {
                         let mut failure = self.build_servfail(name, rtype, rclass);
-                        add_validation_ede(&mut failure, status);
+                        add_validation_failure_ede(&mut failure, status);
                         return failure;
                     }
                     Some(status)
@@ -1938,7 +1943,7 @@ impl Resolver {
                     && !status.is_servable_after_validation()
                 {
                     let mut failure = self.build_servfail(name, rtype, rclass);
-                    add_validation_ede(&mut failure, status);
+                    add_validation_failure_ede(&mut failure, status);
                     return failure;
                 }
                 if validation_required
@@ -2013,7 +2018,15 @@ impl Resolver {
                 {
                     // RFC 6147 §5.1.3 maps timeout to SERVFAIL. Without an
                     // authenticated AAAA denial, do not query A or synthesize.
-                    return self.build_servfail(name, rtype, rclass);
+                    let mut failure = self.build_servfail(name, rtype, rclass);
+                    let ede = match kind {
+                        crate::telemetry::UpstreamError::Timeout => {
+                            crate::protocol::edns::EdeCode::NoReachableAuthority
+                        }
+                        _ => crate::protocol::edns::EdeCode::NetworkError,
+                    };
+                    add_ede(&mut failure, ede, "");
+                    return failure;
                 }
                 // RFC 6147 §5.1.3 maps an AAAA query timeout to SERVFAIL,
                 // then §5.1.2 requires DNS64 processing as for other errors.
@@ -2070,7 +2083,15 @@ impl Resolver {
                     self.record_failure_cache(&key);
                 }
                 tracing::warn!(name = %name, rtype = %rtype, error = %e, "Resolution failed");
-                self.build_servfail(name, rtype, rclass)
+                let mut failure = self.build_servfail(name, rtype, rclass);
+                let ede = match kind {
+                    crate::telemetry::UpstreamError::Timeout => {
+                        crate::protocol::edns::EdeCode::NoReachableAuthority
+                    }
+                    _ => crate::protocol::edns::EdeCode::NetworkError,
+                };
+                add_ede(&mut failure, ede, "");
+                failure
             }
         }
     }
@@ -3503,7 +3524,16 @@ impl Resolver {
                 Vec::new()
             },
             additional: Vec::new(),
-            edns: None,
+            edns: {
+                let mut opt = crate::protocol::edns::EdnsOpt::default();
+                let code = if entry.negative && entry.negative_rcode == Rcode::NxDomain {
+                    crate::protocol::edns::EdeCode::StaleNxdomainAnswer
+                } else {
+                    crate::protocol::edns::EdeCode::StaleAnswer
+                };
+                opt.push_ede(code, "");
+                Some(opt)
+            },
         }
     }
 
@@ -3681,34 +3711,36 @@ fn strip_authenticating_dnssec_rrs(response: &mut Message, requested_type: Recor
     response.header.ar_count = response.additional.len() as u16;
 }
 
-/// RFC 8914 Extended DNS Errors for validation outcomes: 27 (Unsupported
-/// NSEC3 Iterations Value, RFC 9276 section 3.2) and 6 (DNSSEC Bogus) with
-/// an EXTRA-TEXT when the per-response validation work limit was reached.
+/// Attach an RFC 8914 Extended DNS Error option onto a resolver response.
+fn add_ede(response: &mut Message, code: crate::protocol::edns::EdeCode, extra_text: &str) {
+    let edns = response.edns.get_or_insert_with(Default::default);
+    edns.push_ede(code, extra_text);
+}
+
+/// RFC 8914 Extended DNS Errors for servable validation outcomes (NSEC3
+/// iteration limit 27 and validation work-limit 6).
 fn add_validation_ede(response: &mut Message, status: ValidationStatus) {
-    let (info_code, extra_text): (u16, &str) = match status {
-        ValidationStatus::UnsupportedNsec3Iterations => (
-            crate::protocol::edns::opt_code::EDE_UNSUPPORTED_NSEC3_ITERATIONS,
-            "",
-        ),
-        ValidationStatus::ValidationLimitExceeded => (
-            crate::protocol::edns::opt_code::EDE_DNSSEC_BOGUS,
-            VALIDATION_LIMIT_EDE_TEXT,
-        ),
+    add_validation_ede_inner(response, status, false);
+}
+
+/// RFC 8914 Extended DNS Errors for SERVFAIL validation rejections (adds
+/// EDE 6 DNSSEC Bogus and EDE 5 DNSSEC Indeterminate in addition to 27 / work-limit).
+fn add_validation_failure_ede(response: &mut Message, status: ValidationStatus) {
+    add_validation_ede_inner(response, status, true);
+}
+
+fn add_validation_ede_inner(response: &mut Message, status: ValidationStatus, is_failure: bool) {
+    use crate::protocol::edns::EdeCode;
+    let (code, extra_text): (EdeCode, &str) = match status {
+        ValidationStatus::UnsupportedNsec3Iterations => (EdeCode::UnsupportedNsec3Iterations, ""),
+        ValidationStatus::ValidationLimitExceeded => {
+            (EdeCode::DnssecBogus, VALIDATION_LIMIT_EDE_TEXT)
+        }
+        ValidationStatus::Bogus if is_failure => (EdeCode::DnssecBogus, ""),
+        ValidationStatus::Indeterminate if is_failure => (EdeCode::DnssecIndeterminate, ""),
         _ => return,
     };
-    let option_code = crate::protocol::edns::opt_code::EXTENDED_DNS_ERROR;
-    let edns = response.edns.get_or_insert_with(Default::default);
-    if !edns.options.iter().any(|option| {
-        option.code == option_code
-            && option.data.get(..2) == Some(info_code.to_be_bytes().as_slice())
-    }) {
-        let mut data = info_code.to_be_bytes().to_vec();
-        data.extend_from_slice(extra_text.as_bytes());
-        edns.options.push(crate::protocol::edns::EdnsOption {
-            code: option_code,
-            data,
-        });
-    }
+    add_ede(response, code, extra_text);
 }
 
 /// EXTRA-TEXT of the EDE sent when validation stops at a work limit.

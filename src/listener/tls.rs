@@ -460,9 +460,14 @@ async fn handle_tls_connection(
         }
 
         let started = Instant::now();
+        let req_meta = super::ClientRequestMeta {
+            client_ip: Some(src.ip()),
+            is_udp: false,
+            tcp_keepalive_100ms: Some((DOT_IDLE_TIMEOUT.as_millis() / 100) as u16),
+        };
         let mut response = match tokio::time::timeout(
             super::effective_query_timeout(DOT_QUERY_TIMEOUT),
-            super::handle_query_observed(
+            super::handle_query_with_meta(
                 &buf,
                 &ctx.cache,
                 &ctx.resolver,
@@ -470,6 +475,7 @@ async fn handle_tls_connection(
                 &ctx.rpz,
                 recursion_allowed,
                 Some(&ctx.telemetry),
+                req_meta,
             ),
         )
         .await
