@@ -135,7 +135,7 @@ pub(crate) fn payload(
             "diagnostics": "enabled",
             "audit_hash_chain": "enabled",
             "zone_transfers": "unsupported",
-            "async_jobs": "unsupported",
+            "async_jobs": "enabled",
             "runtime_settings_api": "unsupported",
         },
         "transports": {
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(value["features"]["cache_flush"], "enabled");
         assert_eq!(value["features"]["diagnostics"], "enabled");
         assert_eq!(value["features"]["audit_hash_chain"], "enabled");
-        assert_eq!(value["features"]["async_jobs"], "unsupported");
+        assert_eq!(value["features"]["async_jobs"], "enabled");
         assert_eq!(value["features"]["runtime_settings_api"], "unsupported");
         assert_eq!(
             value["dns64"]["supported_prefix_lengths"],

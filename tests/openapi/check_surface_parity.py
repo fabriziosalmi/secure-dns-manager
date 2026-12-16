@@ -24,6 +24,9 @@ OPERATION_TO_MCP: dict[str, str] = {
     "runDiagnosticsQuery": "dns_query_diagnostics",
     "listAuditEvents": "dns_list_audit_events",
     "verifyAuditChain": "dns_verify_audit_chain",
+    "listJobs": "dns_list_jobs",
+    "getJob": "dns_get_job",
+    "cancelJob": "dns_cancel_job",
     "listZones": "dns_list_zones",
     "createZone": "dns_create_zone",
     "getZone": "dns_get_zone",
@@ -51,6 +54,7 @@ CLI_REQUIRED_SUBSTRINGS = (
     "/api/v1/diagnostics/query",
     "/api/v1/audit",
     "/api/v1/audit/verify",
+    "/api/v1/jobs",
     "/api/v1/zones",
     "/api/v1/imports/validate",
     "/api/v1/imports",
@@ -66,6 +70,7 @@ UI_REQUIRED_ENDPOINTS = (
     "/zones",
     "/imports",
     "/audit",
+    "/jobs",
     "/cache/flush",
     "/diagnostics/query",
 )
@@ -147,6 +152,8 @@ def main() -> int:
         if "/records" in path and "{zone}" in path:
             assert "zone" in required, f"{tool_name} ({path}) must require 'zone'"
         if "{record_id}" in path:
+            assert "id" in required, f"{tool_name} ({path}) must require 'id'"
+        if "{job_id}" in path:
             assert "id" in required, f"{tool_name} ({path}) must require 'id'"
 
     # 3. Verify MCP adapter stdlib-only, structuredContent support, and zero DB credentials.

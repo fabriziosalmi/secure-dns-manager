@@ -1105,8 +1105,17 @@ note = "POST /api/v1/imports atomic reviewed apply verified across REST, CLI, MC
 
 [[requirement]]
 id = "MGMT-015"
-state = "planned"
-note = "No REST route, CLI command, or MCP tool exists."
+state = "verified"
+tests = [
+  "api::jobs::tests::job_states_cover_all_six_mgmt027_states_and_active_terminal_partition",
+  "api::jobs::tests::job_id_validation_rejects_malformed_and_path_traversal_inputs",
+  "audit_cli_tests::mgmt015_cli_parses_jobs_commands_async_import_and_formats_jobs_table",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention" },
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+]
+note = "GET /api/v1/jobs, GET /api/v1/jobs/{job_id}, DELETE /api/v1/jobs/{job_id}, and POST /api/v1/imports?async=true exposed across REST, OpenAPI 3.1, CLI (rdns-admin jobs list/get/cancel and zones import apply --async), MCP (dns_list_jobs, dns_get_job, dns_cancel_job, dns_start_import async_mode), and Web UI Import jobs panel."
 
 [[requirement]]
 id = "MGMT-016"
@@ -1281,9 +1290,18 @@ note = "GET /api/v1/capabilities reports server/schema versions, mode, resolutio
 
 [[requirement]]
 id = "MGMT-027"
-state = "planned"
+state = "verified"
+tests = [
+  "api::jobs::tests::job_states_cover_all_six_mgmt027_states_and_active_terminal_partition",
+  "api::jobs::tests::progress_is_clamped_and_internal_errors_never_leak_sql_or_secrets",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention" },
+  { suite = "openapi", pass = "PASS API-001/MGMT-021 OpenAPI 3.1 contract" },
+]
+note = "Code: migrations/20261216000200_async_jobs.sql; src/api/jobs.rs; src/api/imports.rs; src/bin/rdns_admin.rs; mcp/rdns_mcp.py; ui/src/pages/Import.tsx."
 gaps = '''
-No job model, route, table, CLI/MCP command or UI view exists; src/api.rs:63-99 registers only synchronous routes, and imports run synchronously in one request transaction (src/api/imports.rs:168-259).'''
+Verified as written: persistent PostgreSQL jobs expose all six states (queued, running, succeeded, failed, cancellation_requested, cancelled), RFC 3339 timestamps, bounded 0..=100 progress, sanitized terminal errors, and explicit 7-day terminal retention that never prunes active jobs; workers lock the job row FOR UPDATE inside the mutation transaction at the commit boundary so committed operations remain succeeded and pre-commit cancellations roll back completely.'''
 
 [[requirement]]
 id = "MGMT-028"

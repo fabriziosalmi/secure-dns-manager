@@ -174,6 +174,51 @@ class MockApi {
       return reply(200, { schema_version: 1, sampled_at_unix_ms: Date.UTC(2026, 10, 6, 12), cache: { entries: 812, max_entries: 10000, estimated_bytes: 1_843_200, max_estimated_bytes: 67_108_864, hits: 120_442, misses: 8_311, insertions: 8_300, rejected_admissions: 11, evictions: 0 }, udp: { inflight_rejections: 0, resolution_timeouts: 3, inflight_limit: 1024 } });
     }
     if (method === 'POST' && path === '/imports/validate') return reply(200, importPreview());
+    if (method === 'GET' && path === '/jobs') {
+      return reply(200, {
+        items: [
+          {
+            id: 'job_0123456789abcdef0123456789abcdef',
+            kind: 'zone_import',
+            state: 'succeeded',
+            actor: 'admin',
+            target_zone: 'small.example.test.',
+            progress_percent: 100,
+            progress_message: 'zone import committed',
+            result: { changed: true, creates: 1, updates: 0, deletes: 0 },
+            error_code: null,
+            error_message: null,
+            retention_days: 7,
+            created_at: '2026-11-06T12:00:00.000000Z',
+            started_at: '2026-11-06T12:00:01.000000Z',
+            completed_at: '2026-11-06T12:00:02.000000Z',
+            updated_at: '2026-11-06T12:00:02.000000Z',
+          },
+        ],
+        retention_days: 7,
+      });
+    }
+    const jobMatch = path.match(/^\/jobs\/(job_[0-9a-f]{32})$/);
+    if (jobMatch) {
+      const job = {
+        id: jobMatch[1],
+        kind: 'zone_import',
+        state: method === 'DELETE' ? 'cancelled' : 'succeeded',
+        actor: 'admin',
+        target_zone: 'small.example.test.',
+        progress_percent: method === 'DELETE' ? 0 : 100,
+        progress_message: method === 'DELETE' ? 'cancelled before execution' : 'zone import committed',
+        result: null,
+        error_code: null,
+        error_message: null,
+        retention_days: 7,
+        created_at: '2026-11-06T12:00:00.000000Z',
+        started_at: '2026-11-06T12:00:01.000000Z',
+        completed_at: '2026-11-06T12:00:02.000000Z',
+        updated_at: '2026-11-06T12:00:02.000000Z',
+      };
+      return reply(200, job);
+    }
     if (path === '/zones') {
       if (method === 'GET') {
         const q = (url.searchParams.get('q') ?? '').toLowerCase();

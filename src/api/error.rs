@@ -128,6 +128,8 @@ error_codes! {
     ZoneNotFound => "zone_not_found",
     /// 404: the record does not exist in the zone.
     RecordNotFound => "record_not_found",
+    /// 404: the asynchronous job does not exist.
+    JobNotFound => "job_not_found",
     /// 409: a zone with this name already exists.
     ZoneExists => "zone_exists",
     /// 409: the zone already has a record with this owner, type and RDATA.
@@ -225,6 +227,9 @@ impl ApiError {
             params: Map::new(),
             headers: None,
         }
+    }
+    pub(super) fn safe_parts(&self) -> (ErrorCode, &str) {
+        (self.code, &self.message)
     }
     #[cfg(test)]
     pub(super) fn code(&self) -> ErrorCode {

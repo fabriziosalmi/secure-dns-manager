@@ -64,6 +64,11 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Inspect and cancel asynchronous management jobs
+    Jobs {
+        #[command(subcommand)]
+        command: JobCommand,
+    },
     /// List and manage authoritative zones
     Zones {
         #[command(subcommand)]
@@ -107,6 +112,23 @@ enum AuditCommand {
     List(AuditListArgs),
     /// Verify the cryptographic SHA-256 hash chain across all chained audit events
     Verify,
+}
+
+#[derive(Debug, Subcommand)]
+enum JobCommand {
+    /// List asynchronous management jobs
+    List {
+        /// Filter by job state (queued, running, succeeded, failed, cancellation_requested, cancelled)
+        #[arg(long)]
+        state: Option<String>,
+        /// Maximum number of jobs to return (1 to 1000)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: Option<u32>,
+    },
+    /// Inspect one asynchronous job by ID
+    Get { id: String },
+    /// Request cancellation of a queued or running asynchronous job
+    Cancel { id: String },
 }
 
 #[derive(Debug, Args)]
@@ -206,6 +228,9 @@ enum ImportCommand {
         /// Required for --mode replace; use base_etag from the preview
         #[arg(long)]
         if_match: Option<String>,
+        /// Enqueue the import as an asynchronous background job (returns HTTP 202 and job ID)
+        #[arg(long = "async")]
+        async_mode: bool,
     },
 }
 
@@ -700,6 +725,27 @@ fn format_human_value(value: &Value) -> String {
                 &["ID", "TIME", "ACTOR", "ACTION", "RESOURCE", "OUTCOME"],
                 &rows,
             )
+        } else if first.get("kind").is_some()
+            && first.get("state").is_some()
+            && first.get("progress_percent").is_some()
+        {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    vec![
+                        scalar_cell(item.get("id")),
+                        scalar_cell(item.get("kind")),
+                        scalar_cell(item.get("state")),
+                        format!("{}%", scalar_cell(item.get("progress_percent"))),
+                        scalar_cell(item.get("target_zone")),
+                        scalar_cell(item.get("updated_at")),
+                    ]
+                })
+                .collect();
+            format_table(
+                &["ID", "KIND", "STATE", "PROGRESS", "ZONE", "UPDATED"],
+                &rows,
+            )
         } else {
             let mut buf = String::new();
             for item in items {
@@ -943,6 +989,29 @@ async fn run() -> anyhow::Result<()> {
         } => {
             unreachable!("audit list is handled before generic request setup")
         }
+        Command::Jobs { command } => match command {
+            JobCommand::List { state, limit } => {
+                let mut params = Vec::new();
+                if let Some(state) = state {
+                    let encoded = percent_encoding::utf8_percent_encode(
+                        &state,
+                        percent_encoding::NON_ALPHANUMERIC,
+                    );
+                    params.push(format!("state={encoded}"));
+                }
+                if let Some(limit) = limit {
+                    params.push(format!("limit={limit}"));
+                }
+                let path = if params.is_empty() {
+                    "/api/v1/jobs".to_string()
+                } else {
+                    format!("/api/v1/jobs?{}", params.join("&"))
+                };
+                (Method::GET, path, None, None)
+            }
+            JobCommand::Get { id } => (Method::GET, job_path(&id), None, None),
+            JobCommand::Cancel { id } => (Method::DELETE, job_path(&id), None, None),
+        },
         Command::Zones { command } => match command {
             ZoneCommand::List { .. } => {
                 unreachable!("lists are handled before generic request setup")
@@ -1331,12 +1400,13 @@ async fn run_import_command(
     timeout: std::time::Duration,
     output_format: OutputFormat,
 ) -> anyhow::Result<()> {
-    let (file, mode, apply_headers, path) = match command {
+    let (file, mode, apply_headers, path, async_mode) = match command {
         ImportCommand::Validate { file, mode } => (
             file,
             mode,
             Vec::<(reqwest::header::HeaderName, String)>::new(),
             "validate",
+            false,
         ),
         ImportCommand::Apply {
             file,
@@ -1344,6 +1414,7 @@ async fn run_import_command(
             plan_hash,
             preview_id,
             if_match,
+            async_mode,
         } => {
             if preview_id.trim().is_empty() {
                 return Err(CliError::usage(
@@ -1371,7 +1442,7 @@ async fn run_import_command(
                     })?,
                 )),
             }
-            (file, mode, headers, "")
+            (file, mode, headers, "", async_mode)
         }
     };
     let bytes = tokio::fs::read(&file).await.map_err(|err| {
@@ -1389,6 +1460,8 @@ async fn run_import_command(
         .map_err(|error| CliError::usage(format!("import document is not valid JSON: {error}")))?;
     let endpoint = if path == "validate" {
         format!("{base}/api/v1/imports/validate?mode={}", mode.as_str())
+    } else if async_mode {
+        format!("{base}/api/v1/imports?mode={}&async=true", mode.as_str())
     } else {
         format!("{base}/api/v1/imports?mode={}", mode.as_str())
     };
@@ -1456,6 +1529,10 @@ fn zone_path(name: &str) -> String {
         ZONE_PATH_SEGMENT_ENCODE_SET,
     );
     format!("/api/v1/zones/{name}")
+}
+fn job_path(id: &str) -> String {
+    let encoded = percent_encoding::utf8_percent_encode(id, ZONE_PATH_SEGMENT_ENCODE_SET);
+    format!("/api/v1/jobs/{encoded}")
 }
 fn records_path(zone: &str) -> String {
     format!("{}/records", zone_path(zone))
@@ -2097,5 +2174,99 @@ mod audit_cli_tests {
             "mutating POST must NEVER be automatically retried"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn mgmt015_cli_parses_jobs_commands_async_import_and_formats_jobs_table() {
+        use super::{ImportCommand, JobCommand, ZoneCommand, format_human_value};
+        let list_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "jobs",
+            "list",
+            "--state",
+            "running",
+            "--limit",
+            "25",
+        ])
+        .expect("jobs list parses");
+        assert!(matches!(
+            list_cli.command,
+            Command::Jobs {
+                command: JobCommand::List {
+                    state: Some(ref s),
+                    limit: Some(25)
+                }
+            } if s == "running"
+        ));
+
+        let get_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "jobs",
+            "get",
+            "job_0123456789abcdef0123456789abcdef",
+        ])
+        .expect("jobs get parses");
+        assert!(matches!(
+            get_cli.command,
+            Command::Jobs {
+                command: JobCommand::Get { ref id }
+            } if id == "job_0123456789abcdef0123456789abcdef"
+        ));
+
+        let cancel_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "jobs",
+            "cancel",
+            "job_0123456789abcdef0123456789abcdef",
+        ])
+        .expect("jobs cancel parses");
+        assert!(matches!(
+            cancel_cli.command,
+            Command::Jobs {
+                command: JobCommand::Cancel { ref id }
+            } if id == "job_0123456789abcdef0123456789abcdef"
+        ));
+
+        let async_import = Cli::try_parse_from([
+            "rdns-admin",
+            "zones",
+            "import",
+            "apply",
+            "zone.json",
+            "--mode",
+            "create",
+            "--plan-hash",
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--preview-id",
+            "prev_0123456789abcdef0123456789abcdef",
+            "--async",
+        ])
+        .expect("zones import apply --async parses");
+        assert!(matches!(
+            async_import.command,
+            Command::Zones {
+                command: ZoneCommand::Import {
+                    command: ImportCommand::Apply {
+                        async_mode: true,
+                        ..
+                    }
+                }
+            }
+        ));
+
+        let human = format_human_value(&serde_json::json!({
+            "items": [{
+                "id": "job_0123456789abcdef0123456789abcdef",
+                "kind": "zone_import",
+                "state": "running",
+                "progress_percent": 50,
+                "target_zone": "example.test.",
+                "updated_at": "2026-12-16T10:00:00Z"
+            }],
+            "retention_days": 7
+        }));
+        assert!(human.contains("ID") && human.contains("PROGRESS"));
+        assert!(human.contains("50%"));
+        assert!(human.contains("example.test."));
     }
 }

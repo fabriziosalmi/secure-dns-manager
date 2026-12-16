@@ -14,6 +14,7 @@ mod extract;
 mod health;
 mod idempotency;
 mod imports;
+pub mod jobs;
 mod listener;
 mod models;
 mod pagination;
@@ -162,6 +163,11 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         )
         .route("/api/v1/audit", get(audit::list_audit_events))
         .route("/api/v1/audit/verify", get(audit::verify_audit_chain))
+        .route("/api/v1/jobs", get(jobs::list_jobs))
+        .route(
+            "/api/v1/jobs/{job_id}",
+            get(jobs::get_job).delete(jobs::cancel_job),
+        )
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
         // Inside read_body_within and authorize: mutating requests carrying

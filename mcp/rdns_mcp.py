@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 PREVIEW_ID_RE = re.compile(r"^prev_[0-9a-f]{32}\Z")
+JOB_ID_RE = re.compile(r"^job_[0-9a-f]{32}\Z")
 PLAN_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 HEADER_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,128}\Z")
 
@@ -97,6 +98,7 @@ PAGE = {
 # The API's sort values (docs/api.md, Pagination); a leading "-" reverses the order.
 ZONE_SORTS = ["name", "-name", "active", "-active"]
 RECORD_SORTS = ["name", "-name", "type", "-type", "ttl", "-ttl", "active", "-active"]
+JOB_STATES = ["queued", "running", "succeeded", "failed", "cancellation_requested", "cancelled"]
 
 TOOLS = [
     {"name": "dns_capabilities", "description": "Read the effective server mode and independently reported listener/upstream transport support, including unsupported protocols.", "inputSchema": schema({})},
@@ -108,11 +110,14 @@ TOOLS = [
     {"name": "dns_query_diagnostics", "description": "Run a controlled DNS diagnostic query against the local server engine (authoritative, RPZ, cache, and configured resolver). Never queries arbitrary caller-supplied targets.", "inputSchema": schema({"name": STRING, "rtype": STRING, "dnssec_ok": BOOLEAN}, ["name"])},
     {"name": "dns_list_audit_events", "description": "List one page of append-only management audit events in reverse chronological order: {items, next_cursor}. Pass next_cursor back as cursor to page older events. limit is 1-1000 (default 100); zone, actor and action filter exact matches.", "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 1000}, "cursor": STRING, "zone": STRING, "actor": STRING, "action": STRING})},
     {"name": "dns_verify_audit_chain", "description": "Verify the SHA-256 cryptographic hash chain across all chained management audit events.", "inputSchema": schema({})},
+    {"name": "dns_list_jobs", "description": "List asynchronous management jobs with optional state filter and limit, plus the server's explicit retention_days policy.", "inputSchema": schema({"state": {"type": "string", "enum": JOB_STATES}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}})},
+    {"name": "dns_get_job", "description": "Inspect one asynchronous management job by ID, including state, timestamps, bounded 0..100 progress, result, or safe terminal error.", "inputSchema": schema({"id": STRING}, ["id"])},
+    {"name": "dns_cancel_job", "description": "Request cancellation of a queued or running asynchronous management job. Requires an admin API token; already committed operations remain succeeded.", "inputSchema": schema({"id": STRING}, ["id"])},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_validate_import", "description": "Validate a canonical JSON zone export without side effects and return its complete diff, conflicts, warnings, canonicalization notices, base ETag, reviewed plan hash, and single-use preview_id. Modes: create or replace.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}}, ["document", "mode"])},
-    {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan_hash and single-use preview_id from dns_validate_import; replace also requires the preview base ETag. Create uses If-None-Match semantics.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "preview_id": STRING, "if_match": STRING}, ["document", "mode", "plan_hash", "preview_id"])},
+    {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan_hash and single-use preview_id from dns_validate_import; replace also requires the preview base ETag. Set async_mode=true to run as an asynchronous job (HTTP 202).", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "preview_id": STRING, "if_match": STRING, "async_mode": BOOLEAN}, ["document", "mode", "plan_hash", "preview_id"])},
     {"name": "dns_create_zone", "description": "Create an authoritative zone. SOA fields use DNS dotted names.", "inputSchema": schema({"name": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER}, ["name", "soa_mname", "soa_rname"])},
     {"name": "dns_update_zone", "description": "Update SOA settings or activate/deactivate a zone. Requires the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "if_match": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER, "active": BOOLEAN}, ["name", "if_match"])},
     {"name": "dns_delete_zone", "description": "Delete a zone and all its records. Requires exact-name confirmation (verified by the server) and the current etag from dns_get_zone.", "inputSchema": schema({"name": STRING, "confirm_name": STRING, "if_match": STRING}, ["name", "confirm_name", "if_match"])},
@@ -217,6 +222,8 @@ _READONLY_TOOLS = {
     "dns_query_diagnostics",
     "dns_list_audit_events",
     "dns_verify_audit_chain",
+    "dns_list_jobs",
+    "dns_get_job",
     "dns_list_zones",
     "dns_get_zone",
     "dns_export_zone",
@@ -229,6 +236,7 @@ _DESTRUCTIVE_TOOLS = {
     "dns_delete_record",
     "dns_flush_cache",
     "dns_start_import",
+    "dns_cancel_job",
 }
 for _tool in TOOLS:
     _is_ro = _tool["name"] in _READONLY_TOOLS
@@ -322,6 +330,20 @@ def call_tool(name: str, args: dict):
         return api("GET", "/api/v1/audit" + query)
     if name == "dns_verify_audit_chain":
         return api("GET", "/api/v1/audit/verify")
+    if name == "dns_list_jobs":
+        params = {}
+        if "state" in args:
+            params["state"] = args["state"]
+        if "limit" in args:
+            params["limit"] = str(args["limit"])
+        query = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return api("GET", "/api/v1/jobs" + query)
+    if name == "dns_get_job":
+        job_id = validate_header_value("id", args["id"], JOB_ID_RE)
+        return api("GET", f"/api/v1/jobs/{job_id}")
+    if name == "dns_cancel_job":
+        job_id = validate_header_value("id", args["id"], JOB_ID_RE)
+        return api("DELETE", f"/api/v1/jobs/{job_id}")
     if name == "dns_list_zones":
         return api("GET", "/api/v1/zones" + list_query(args, {}))
     if name == "dns_get_zone":
@@ -346,7 +368,10 @@ def call_tool(name: str, args: dict):
             if not raw_if_match:
                 raise ValueError("if_match from the reviewed preview is required for replace mode")
             headers["If-Match"] = validate_header_value("if_match", raw_if_match, HEADER_TOKEN_RE)
-        return api("POST", f"/api/v1/imports?{urllib.parse.urlencode({'mode': mode})}", args["document"], headers)
+        query_params = {"mode": mode}
+        if args.get("async_mode") is True:
+            query_params["async"] = "true"
+        return api("POST", f"/api/v1/imports?{urllib.parse.urlencode(query_params)}", args["document"], headers)
     if name == "dns_create_zone":
         data = {key: value for key, value in args.items() if key != "name"}
         data["name"] = args["name"]
