@@ -1,12 +1,15 @@
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
-use crate::telemetry::{QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport};
+use crate::telemetry::{
+    DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
+};
 use arc_swap::ArcSwap;
 use rustls::ServerConfig;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -30,8 +33,130 @@ const DOT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for overall query resolution.
 const DOT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Load TLS certificate and key, returning a configured TlsAcceptor.
-pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
+/// Parse a single DER TLV element, returning `(tag, value_slice, rest)`.
+fn der_read_tlv(input: &[u8]) -> anyhow::Result<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("truncated DER element"))?;
+    let (&first_len, rest) = rest
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("truncated DER length"))?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let num_bytes = usize::from(first_len & 0x7F);
+        if num_bytes == 0 || num_bytes > 4 || rest.len() < num_bytes {
+            anyhow::bail!("invalid DER length encoding");
+        }
+        let mut len = 0usize;
+        for &b in &rest[..num_bytes] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, &rest[num_bytes..])
+    };
+    if rest.len() < len {
+        anyhow::bail!("DER value length exceeds buffer");
+    }
+    Ok((tag, &rest[..len], &rest[len..]))
+}
+
+/// Convert a proleptic Gregorian UTC timestamp to seconds since 1970-01-01T00:00:00Z
+/// using Howard Hinnant's civil-from-days algorithm.
+fn civil_to_unix_secs(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+) -> anyhow::Result<u64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        anyhow::bail!("out-of-range X.509 timestamp component");
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let total = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    u64::try_from(total).map_err(|_| anyhow::anyhow!("X.509 timestamp predates Unix epoch"))
+}
+
+fn parse_asn1_time_unix(tag: u8, bytes: &[u8]) -> anyhow::Result<u64> {
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("non-ASCII X.509 validity timestamp"))?;
+    let (year, rest) = match tag {
+        // UTCTime (RFC 5280 §4.1.2.5.1): YYMMDDHHMMSSZ
+        0x17 => {
+            if s.len() != 13 || !s.ends_with('Z') {
+                anyhow::bail!("invalid UTCTime format '{s}'");
+            }
+            let yy: i64 = s[0..2].parse()?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &s[2..12])
+        }
+        // GeneralizedTime (RFC 5280 §4.1.2.5.2): YYYYMMDDHHMMSSZ
+        0x18 => {
+            if s.len() != 15 || !s.ends_with('Z') {
+                anyhow::bail!("invalid GeneralizedTime format '{s}'");
+            }
+            let year: i64 = s[0..4].parse()?;
+            (year, &s[4..14])
+        }
+        other => anyhow::bail!("unexpected X.509 time tag 0x{other:02x}"),
+    };
+    let month: u32 = rest[0..2].parse()?;
+    let day: u32 = rest[2..4].parse()?;
+    let hour: u32 = rest[4..6].parse()?;
+    let min: u32 = rest[6..8].parse()?;
+    let sec: u32 = rest[8..10].parse()?;
+    civil_to_unix_secs(year, month, day, hour, min, sec)
+}
+
+/// Extract `(not_before_unix, not_after_unix)` from a DER-encoded X.509 certificate.
+pub(crate) fn extract_cert_validity_unix(cert_der: &[u8]) -> anyhow::Result<(u64, u64)> {
+    let (tag, cert_seq, _) = der_read_tlv(cert_der)?;
+    if tag != 0x30 {
+        anyhow::bail!("X.509 certificate must start with SEQUENCE");
+    }
+    let (tbs_tag, mut tbs, _) = der_read_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        anyhow::bail!("X.509 TBSCertificate must be a SEQUENCE");
+    }
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, rest) = der_read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature AlgorithmIdentifier, issuer Name
+    for _ in 0..3 {
+        let (_, _, rest) = der_read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // validity SEQUENCE { notBefore, notAfter }
+    let (val_tag, validity, _) = der_read_tlv(tbs)?;
+    if val_tag != 0x30 {
+        anyhow::bail!("X.509 Validity must be a SEQUENCE");
+    }
+    let (nb_tag, nb_bytes, rest) = der_read_tlv(validity)?;
+    let (na_tag, na_bytes, _) = der_read_tlv(rest)?;
+    let not_before = parse_asn1_time_unix(nb_tag, nb_bytes)?;
+    let not_after = parse_asn1_time_unix(na_tag, na_bytes)?;
+    if not_after < not_before {
+        anyhow::bail!("X.509 certificate notAfter precedes notBefore");
+    }
+    Ok((not_before, not_after))
+}
+
+/// Load TLS certificate and key, enforce certificate validity bounds and RFC 7858 ALPN `"dot"`,
+/// returning `(TlsAcceptor, leaf_not_after_unix)`.
+fn build_tls_acceptor_with_metadata(
+    cert_path: &Path,
+    key_path: &Path,
+) -> anyhow::Result<(TlsAcceptor, u64)> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -44,6 +169,29 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<T
         anyhow::bail!("No certificates found in {}", cert_path.display());
     }
 
+    let (not_before, not_after) = extract_cert_validity_unix(certs[0].as_ref()).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to read leaf certificate validity in {}: {e}",
+            cert_path.display()
+        )
+    })?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if now_unix > not_after {
+        anyhow::bail!(
+            "DoT leaf certificate {} is expired (notAfter={not_after}, now={now_unix})",
+            cert_path.display()
+        );
+    }
+    if now_unix < not_before {
+        anyhow::bail!(
+            "DoT leaf certificate {} is not yet valid (notBefore={not_before}, now={now_unix})",
+            cert_path.display()
+        );
+    }
+
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| anyhow::anyhow!("Failed to read key {}: {}", key_path.display(), e))?;
 
@@ -51,12 +199,20 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<T
     // explicitly instead of relying on a process-global default (which can
     // panic when more than one provider is compiled in).
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
+    // RFC 7858 §3.1 / RFC 8310: advertise the DNS-over-TLS ALPN token "dot".
+    config.alpn_protocols = vec![b"dot".to_vec()];
 
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok((TlsAcceptor::from(Arc::new(config)), not_after))
+}
+
+/// Load TLS certificate and key, returning a configured TlsAcceptor.
+#[allow(dead_code)]
+pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
+    build_tls_acceptor_with_metadata(cert_path, key_path).map(|(acceptor, _)| acceptor)
 }
 
 /// Lock-free hot-reloadable TLS acceptor for DNS-over-TLS listeners.
@@ -73,15 +229,17 @@ pub struct ReloadableTlsAcceptor {
 struct ReloadableTlsAcceptorInner {
     current: ArcSwap<TlsAcceptor>,
     paths: Option<(PathBuf, PathBuf)>,
+    not_after_unix: AtomicU64,
 }
 
 impl ReloadableTlsAcceptor {
     pub fn from_files(cert_path: PathBuf, key_path: PathBuf) -> anyhow::Result<Self> {
-        let acceptor = build_tls_acceptor(&cert_path, &key_path)?;
+        let (acceptor, not_after) = build_tls_acceptor_with_metadata(&cert_path, &key_path)?;
         Ok(Self {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: Some((cert_path, key_path)),
+                not_after_unix: AtomicU64::new(not_after),
             }),
         })
     }
@@ -91,6 +249,7 @@ impl ReloadableTlsAcceptor {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: None,
+                not_after_unix: AtomicU64::new(0),
             }),
         }
     }
@@ -100,15 +259,24 @@ impl ReloadableTlsAcceptor {
         self.inner.current.load_full()
     }
 
+    /// Active leaf certificate `notAfter` Unix timestamp (`0` for static test acceptors).
+    pub fn cert_not_after_unix(&self) -> u64 {
+        self.inner.not_after_unix.load(Ordering::Relaxed)
+    }
+
     /// Re-read and validate cert/key from disk, swapping atomically on success.
     pub fn reload(&self) -> anyhow::Result<()> {
         let Some((cert_path, key_path)) = &self.inner.paths else {
             anyhow::bail!("TLS acceptor has no backing certificate files");
         };
-        let next = build_tls_acceptor(cert_path, key_path)?;
+        let (next, not_after) = build_tls_acceptor_with_metadata(cert_path, key_path)?;
         self.inner.current.store(Arc::new(next));
+        self.inner
+            .not_after_unix
+            .store(not_after, Ordering::Relaxed);
         tracing::info!(
             cert = %cert_path.display(),
+            not_after_unix = not_after,
             "DNS-over-TLS certificate reloaded"
         );
         Ok(())
@@ -234,12 +402,19 @@ pub async fn serve_listener(
             // Timeout the TLS handshake
             let tls_stream =
                 match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(s)) => s,
+                    Ok(Ok(s)) => {
+                        ctx.telemetry.record_dot_handshake(DotHandshakeOutcome::Ok);
+                        s
+                    }
                     Ok(Err(e)) => {
+                        ctx.telemetry
+                            .record_dot_handshake(DotHandshakeOutcome::Failed);
                         tracing::debug!(%src, error = %e, "TLS handshake failed");
                         return;
                     }
                     Err(_) => {
+                        ctx.telemetry
+                            .record_dot_handshake(DotHandshakeOutcome::Timeout);
                         tracing::debug!(%src, "TLS handshake timed out");
                         return;
                     }
@@ -514,5 +689,413 @@ mod shutdown_tests {
         assert!(static_acceptor.reload().is_err());
         let after = static_acceptor.current();
         assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + bytes.len());
+        body.push(0x00);
+        body.extend_from_slice(bytes);
+        der_tlv(0x03, &body)
+    }
+
+    fn to_pem(label: &str, der: &[u8]) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
+    /// Build a real ECDSA P-256 CA + signed X.509v3 leaf certificate (`CA:FALSE`,
+    /// DNS SAN, explicit UTCTime validity bounds) in pure Rust via `ring`.
+    fn generate_ca_and_leaf_dot_cert(
+        dns_san: &str,
+        serial: u8,
+        not_before_utc: &str,
+        not_after_utc: &str,
+    ) -> (Vec<u8>, String, String) {
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+
+        let sig_alg = der_seq(&[der_tlv(
+            0x06,
+            &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+        )]);
+        let spki_alg = der_seq(&[
+            der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]);
+        let cn_name = |cn: &str| {
+            let atv = der_seq(&[
+                der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                der_tlv(0x0C, cn.as_bytes()),
+            ]);
+            der_seq(&[der_tlv(0x31, &atv)])
+        };
+        let ca_name = cn_name("rdns-test-ca");
+        let leaf_name = cn_name(dns_san);
+
+        // 1. Self-signed CA certificate (CA:TRUE, valid 2020..2040).
+        let ca_validity = der_seq(&[
+            der_tlv(0x17, b"200101000000Z"),
+            der_tlv(0x17, b"400101000000Z"),
+        ]);
+        let ca_spki = der_seq(&[
+            spki_alg.clone(),
+            der_bit_string(ca_kp.public_key().as_ref()),
+        ]);
+        let bc_ca = der_seq(&[der_tlv(0x01, &[0xFF])]);
+        let ext_bc_ca = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            der_tlv(0x01, &[0xFF]),
+            der_tlv(0x04, &bc_ca),
+        ]);
+        let ca_tbs = der_seq(&[
+            der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+            der_tlv(0x02, &[0x7F]),
+            sig_alg.clone(),
+            ca_name.clone(),
+            ca_validity,
+            ca_name.clone(),
+            ca_spki,
+            der_tlv(0xA3, &der_seq(&[ext_bc_ca])),
+        ]);
+        let ca_sig = ca_kp.sign(&rng, &ca_tbs).unwrap();
+        let ca_der = der_seq(&[ca_tbs, sig_alg.clone(), der_bit_string(ca_sig.as_ref())]);
+
+        // 2. End-entity leaf certificate signed by CA (CA:FALSE + SAN dNSName).
+        let leaf_validity = der_seq(&[
+            der_tlv(0x17, not_before_utc.as_bytes()),
+            der_tlv(0x17, not_after_utc.as_bytes()),
+        ]);
+        let leaf_spki = der_seq(&[spki_alg, der_bit_string(leaf_kp.public_key().as_ref())]);
+        let bc_leaf = der_seq(&[]); // BasicConstraints cA defaults to FALSE
+        let ext_bc_leaf = der_seq(&[
+            der_tlv(0x06, &[0x55, 0x1D, 0x13]),
+            der_tlv(0x01, &[0xFF]),
+            der_tlv(0x04, &bc_leaf),
+        ]);
+        let san_val = der_seq(&[der_tlv(0x82, dns_san.as_bytes())]);
+        let ext_san = der_seq(&[der_tlv(0x06, &[0x55, 0x1D, 0x11]), der_tlv(0x04, &san_val)]);
+        let leaf_tbs = der_seq(&[
+            der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+            der_tlv(0x02, &[serial]),
+            sig_alg.clone(),
+            ca_name,
+            leaf_validity,
+            leaf_name,
+            leaf_spki,
+            der_tlv(0xA3, &der_seq(&[ext_bc_leaf, ext_san])),
+        ]);
+        let leaf_sig = ca_kp.sign(&rng, &leaf_tbs).unwrap();
+        let leaf_der = der_seq(&[leaf_tbs, sig_alg, der_bit_string(leaf_sig.as_ref())]);
+
+        let cert_pem = to_pem("CERTIFICATE", &leaf_der);
+        let key_pem = to_pem("PRIVATE KEY", leaf_pkcs8.as_ref());
+        (ca_der, cert_pem, key_pem)
+    }
+
+    fn write_temp_cert_pair(
+        tag: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rdns-wire004-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
+        (cert_path, key_path)
+    }
+
+    fn build_dot_client_config(trusted_root_der: Option<&[u8]>) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(der) = trusted_root_der {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
+                .unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"dot".to_vec()];
+        Arc::new(cfg)
+    }
+
+    async fn send_dot_query<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        id: u16,
+        qname: &str,
+    ) -> crate::protocol::message::Message {
+        use crate::protocol::header::Header;
+        use crate::protocol::message::Message;
+        use crate::protocol::name::DnsName;
+        use crate::protocol::record::{Question, RecordClass, RecordType};
+        use crate::protocol::{Opcode, Rcode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let query = Message {
+            header: Header {
+                id,
+                qr: false,
+                opcode: Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 0,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: DnsName::from_str(qname).unwrap(),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }],
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+            edns: None,
+        };
+        let wire = query.encode();
+        let len = (wire.len() as u16).to_be_bytes();
+        stream.write_all(&len).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut resp_len = [0u8; 2];
+        stream.read_exact(&mut resp_len).await.unwrap();
+        let mut resp_buf = vec![0u8; usize::from(u16::from_be_bytes(resp_len))];
+        stream.read_exact(&mut resp_buf).await.unwrap();
+        Message::decode(&resp_buf).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wire004_dot_e2e_strict_pkix_alpn_pipelining_trust_rejection_and_hot_reload() {
+        use crate::auth::{AuthEngine, ZoneCatalog};
+        use crate::protocol::Rcode;
+        use crate::protocol::name::DnsName;
+        use crate::protocol::rdata::RData;
+        use crate::telemetry::{DotHandshakeOutcome, RcodeClass, Transport};
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::TlsConnector;
+
+        // 1. Provision valid v1 cert for dns.example.test (2025..2035).
+        let (cert1_der, cert1_pem, key1_pem) =
+            generate_ca_and_leaf_dot_cert("dns.example.test", 1, "250101000000Z", "350101000000Z");
+        let (cert_path, key_path) = write_temp_cert_pair("e2e", &cert1_pem, &key1_pem);
+        let acceptor =
+            super::ReloadableTlsAcceptor::from_files(cert_path.clone(), key_path.clone())
+                .expect("valid v1 cert must load");
+        let v1_not_after = acceptor.cert_not_after_unix();
+        assert!(v1_not_after > 1_900_000_000, "notAfter should parse 2035");
+
+        // Build authoritative catalog serving example.test.
+        let catalog = ZoneCatalog::new();
+        let zone_text = "$ORIGIN example.test.\n\
+            @ 300 IN SOA ns1.example.test. hostmaster.example.test. 1 3600 900 604800 300\n\
+            @ 300 IN NS ns1.example.test.\n\
+            www 300 IN A 192.0.2.77\n";
+        let origin = DnsName::from_str("example.test.").unwrap();
+        let zone =
+            crate::auth::zone_parser::parse_zone_str(zone_text, &origin).expect("zone parses");
+        catalog.insert(zone);
+
+        let telemetry = Arc::new(crate::telemetry::MetricsRegistry::new());
+        telemetry.set_dot_cert_not_after(v1_not_after);
+        let listener =
+            super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = StreamContext {
+            cache: CacheStore::new(32, 60, 86400, 60),
+            resolver: None,
+            auth: Some(AuthEngine::new(catalog)),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+            )),
+            per_source_budget: Arc::new(crate::listener::PerSourceStreamLimiter::default()),
+            telemetry: telemetry.clone(),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(super::serve_listener(
+            listener,
+            acceptor.clone(),
+            ctx,
+            shutdown_rx,
+        ));
+
+        // 2. Strict PKIX client with matching SNI negotiates ALPN "dot" and runs 2 queries on 1 stream.
+        let connector_v1 = TlsConnector::from(build_dot_client_config(Some(&cert1_der)));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector_v1
+            .connect(ServerName::try_from("dns.example.test").unwrap(), tcp)
+            .await
+            .expect("strict PKIX handshake with matching SAN must succeed");
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"dot".as_slice()),
+            "DoT server must negotiate RFC 7858 ALPN 'dot'"
+        );
+
+        let resp1 = send_dot_query(&mut tls, 0x1111, "www.example.test.").await;
+        assert_eq!(resp1.header.id, 0x1111);
+        assert_eq!(resp1.header.rcode, Rcode::NoError);
+        assert!(matches!(
+            resp1.answers.first().map(|rr| &rr.rdata),
+            Some(RData::A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, 77)
+        ));
+
+        let resp2 = send_dot_query(&mut tls, 0x2222, "missing.example.test.").await;
+        assert_eq!(resp2.header.id, 0x2222);
+        assert_eq!(resp2.header.rcode, Rcode::NxDomain);
+        drop(tls);
+
+        // 3. Trust-boundary break-tests: wrong SNI hostname & untrusted CA must fail handshake.
+        let tcp_wrong_sni = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            connector_v1
+                .connect(
+                    ServerName::try_from("wrong.example.test").unwrap(),
+                    tcp_wrong_sni
+                )
+                .await
+                .is_err(),
+            "DoT client must reject server cert whose SAN does not match SNI"
+        );
+
+        let connector_untrusted = TlsConnector::from(build_dot_client_config(None));
+        let tcp_untrusted = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            connector_untrusted
+                .connect(
+                    ServerName::try_from("dns.example.test").unwrap(),
+                    tcp_untrusted
+                )
+                .await
+                .is_err(),
+            "DoT client without trusted CA must reject server certificate"
+        );
+
+        // 4. Hot-reload valid v2 cert (2025..2036) -> new connections serve v2 cert.
+        let (cert2_der, cert2_pem, key2_pem) =
+            generate_ca_and_leaf_dot_cert("dns.example.test", 2, "250101000000Z", "360101000000Z");
+        std::fs::write(&cert_path, &cert2_pem).unwrap();
+        std::fs::write(&key_path, &key2_pem).unwrap();
+        acceptor
+            .reload()
+            .expect("valid v2 cert reload must succeed");
+        let v2_not_after = acceptor.cert_not_after_unix();
+        assert!(v2_not_after > v1_not_after);
+        telemetry.set_dot_cert_not_after(v2_not_after);
+
+        let connector_v2 = TlsConnector::from(build_dot_client_config(Some(&cert2_der)));
+        let tcp_v2 = TcpStream::connect(addr).await.unwrap();
+        let mut tls_v2 = connector_v2
+            .connect(ServerName::try_from("dns.example.test").unwrap(), tcp_v2)
+            .await
+            .expect("reloaded v2 cert must authenticate new connections");
+        let resp3 = send_dot_query(&mut tls_v2, 0x3333, "www.example.test.").await;
+        assert_eq!(resp3.header.rcode, Rcode::NoError);
+        drop(tls_v2);
+
+        // 5. Expired cert break-test: reload rejects expired cert and preserves last-known-good v2.
+        let (_expired_der, expired_pem, expired_key_pem) =
+            generate_ca_and_leaf_dot_cert("dns.example.test", 3, "200101000000Z", "200102000000Z");
+        std::fs::write(&cert_path, &expired_pem).unwrap();
+        std::fs::write(&key_path, &expired_key_pem).unwrap();
+        let err = acceptor
+            .reload()
+            .expect_err("expired certificate reload must be rejected");
+        assert!(
+            err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(acceptor.cert_not_after_unix(), v2_not_after);
+
+        // Last-known-good v2 still serves queries after failed expired reload.
+        let tcp_still_v2 = TcpStream::connect(addr).await.unwrap();
+        let mut tls_still_v2 = connector_v2
+            .connect(
+                ServerName::try_from("dns.example.test").unwrap(),
+                tcp_still_v2,
+            )
+            .await
+            .expect("last-known-good v2 cert must remain active after failed reload");
+        let resp4 = send_dot_query(&mut tls_still_v2, 0x4444, "www.example.test.").await;
+        assert_eq!(resp4.header.rcode, Rcode::NoError);
+        drop(tls_still_v2);
+
+        // 6. Verify observable operational metrics (WIRE-004).
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(telemetry.dot_handshakes_count(DotHandshakeOutcome::Ok), 3);
+        assert!(telemetry.dot_handshakes_count(DotHandshakeOutcome::Failed) >= 1);
+        assert_eq!(
+            telemetry.queries_count(Transport::Dot, RcodeClass::NoError),
+            3
+        );
+        assert_eq!(
+            telemetry.queries_count(Transport::Dot, RcodeClass::NxDomain),
+            1
+        );
+        assert_eq!(telemetry.dot_cert_not_after(), v2_not_after);
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(cert_path.parent().unwrap());
     }
 }

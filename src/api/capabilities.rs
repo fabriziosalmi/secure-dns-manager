@@ -136,6 +136,19 @@ pub(crate) fn payload(
             "dot": {
                 "listener": dot_listener,
                 "upstream": upstream("unsupported", "disabled"),
+                "trust_profile": {
+                    "rfc": "RFC 7858",
+                    "tls_versions": ["TLSv1.2", "TLSv1.3"],
+                    "alpn": ["dot"],
+                    "authentication": "server_pkix",
+                    "client_auth": "none",
+                    "hot_reload": true,
+                    "rejects_expired_certs": true,
+                },
+                "limitations": [
+                    "listener_only_no_dot_upstream",
+                    "single_certificate_chain_no_sni_multihost",
+                ],
                 "limits": {
                     "listener_connections": 256,
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
@@ -149,10 +162,12 @@ pub(crate) fn payload(
             "doh": {
                 "listener": listener("unsupported", "disabled", &[]),
                 "upstream": upstream("unsupported", "disabled"),
+                "limitations": ["unsupported_in_this_release"],
             },
             "doq": {
                 "listener": listener("unsupported", "disabled", &[]),
                 "upstream": upstream("unsupported", "disabled"),
+                "limitations": ["unsupported_in_this_release"],
             },
         },
     })
@@ -337,6 +352,77 @@ mod tests {
             value["transports"]["dot"]["limits"]["query_timeout_ms"],
             12_500
         );
+    }
+
+    #[test]
+    fn wire003_transport_capability_matrix_isolates_dot_doh_doq_roles_and_limitations() {
+        let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
+        let enabled = payload(
+            "authoritative",
+            "none",
+            &[],
+            &[],
+            Some(&dot),
+            false,
+            false,
+            false,
+            false,
+            1024,
+            64,
+            0,
+        );
+        // Enabling DoT listener must never imply DoT upstream, DoH, or DoQ support (WIRE-003).
+        assert_eq!(enabled["transports"]["dot"]["listener"]["state"], "enabled");
+        assert_eq!(
+            enabled["transports"]["dot"]["upstream"]["implementation"],
+            "unsupported"
+        );
+        assert_eq!(
+            enabled["transports"]["dot"]["upstream"]["state"],
+            "disabled"
+        );
+        assert_eq!(
+            enabled["transports"]["dot"]["trust_profile"]["rfc"],
+            "RFC 7858"
+        );
+        assert_eq!(
+            enabled["transports"]["dot"]["trust_profile"]["alpn"],
+            serde_json::json!(["dot"])
+        );
+        assert_eq!(
+            enabled["transports"]["dot"]["trust_profile"]["rejects_expired_certs"],
+            true
+        );
+        assert!(
+            enabled["transports"]["dot"]["limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "listener_only_no_dot_upstream")
+        );
+        for unsupported in ["doh", "doq"] {
+            assert_eq!(
+                enabled["transports"][unsupported]["listener"]["implementation"],
+                "unsupported"
+            );
+            assert_eq!(
+                enabled["transports"][unsupported]["listener"]["state"],
+                "disabled"
+            );
+            assert_eq!(
+                enabled["transports"][unsupported]["upstream"]["implementation"],
+                "unsupported"
+            );
+            assert_eq!(
+                enabled["transports"][unsupported]["upstream"]["state"],
+                "disabled"
+            );
+            assert!(
+                enabled["transports"][unsupported]["limitations"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            );
+        }
     }
 
     #[test]

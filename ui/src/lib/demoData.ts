@@ -120,16 +120,58 @@ export function demoGet<T>(request: string): T {
   if (path === '/health') return structuredClone(DEMO_FIXTURE.health) as T;
   if (path === '/capabilities') return structuredClone(DEMO_FIXTURE.capabilities) as T;
   if (path === '/runtime/stats') return structuredClone(DEMO_FIXTURE.runtime_stats) as T;
+  if (path === '/stats') {
+    const activeZones = zones.filter(z => z.active).length;
+    const activeRecords = records.filter(r => r.active).length;
+    return {
+      ...structuredClone(DEMO_FIXTURE.runtime_stats),
+      zones: {
+        total_zones: zones.length,
+        active_zones: activeZones,
+        inactive_zones: zones.length - activeZones,
+        total_records: records.length,
+        active_records: activeRecords,
+      },
+      queries: {
+        total: 0,
+        by_transport: { udp: 0, tcp: 0, dot: 0 },
+        by_rcode: { NOERROR: 0, FORMERR: 0, SERVFAIL: 0, NXDOMAIN: 0, NOTIMP: 0, REFUSED: 0, BADVERS: 0, OTHER: 0 },
+        by_path: { authoritative: 0, cache_hit: 0, recursive: 0, rpz: 0, refused_acl: 0, rate_limited: 0, rrl_dropped: 0, rrl_slipped: 0, malformed: 0 },
+      },
+    } as T;
+  }
   if (path === '/audit') {
     rejectUnknown(query, ['limit', 'cursor', 'zone', 'actor', 'action']);
     pageSize(query.get('limit'));
     return { items: [], next_cursor: null } as T;
   }
   if (path === '/zones') return listZones(query) as T;
-  const match = path.match(/^\/zones\/([^/]+)(\/records)?$/);
+  const match = path.match(/^\/zones\/([^/]+)(\/records|\/stats)?$/);
   if (!match) throw new ApiError('no demo resource has this path', 404, undefined, undefined, { code: 'route_not_found' });
   const name = decodeURIComponent(match[1]).replace(/\.$/, '') + '.';
   const zone = zones.find(item => item.name.toLowerCase() === name.toLowerCase());
   if (!zone) throw new ApiError('zone not found', 404, undefined, undefined, { code: 'zone_not_found' });
-  return (match[2] ? listRecords(zone, query) : zone) as T;
+  if (match[2] === '/records') return listRecords(zone, query) as T;
+  if (match[2] === '/stats') {
+    const zoneRecords = records.filter(r => r.zone_id === zone.id);
+    const activeCount = zoneRecords.filter(r => r.active).length;
+    const recordsByType: Record<string, number> = {};
+    for (const r of zoneRecords) recordsByType[r.rtype] = (recordsByType[r.rtype] ?? 0) + 1;
+    return {
+      schema_version: 1,
+      zone: zone.name,
+      active: zone.active,
+      revision: zone.revision,
+      soa_serial: zone.soa_serial,
+      total_records: zoneRecords.length,
+      active_records: activeCount,
+      inactive_records: zoneRecords.length - activeCount,
+      records_by_type: recordsByType,
+      queries: { total: 0, noerror: 0, nxdomain: 0, nodata: 0 },
+      boot_id: DEMO_FIXTURE.runtime_stats.boot_id,
+      started_at_unix_ms: DEMO_FIXTURE.runtime_stats.started_at_unix_ms,
+      sampled_at_unix_ms: DEMO_FIXTURE.runtime_stats.sampled_at_unix_ms,
+    } as T;
+  }
+  return zone as T;
 }

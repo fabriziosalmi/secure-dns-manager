@@ -375,6 +375,27 @@ pub(crate) fn build_metrics(
         );
     }
 
+    out.push_str(
+        "\n# HELP rdns_dot_tls_handshakes_total DNS-over-TLS handshake attempts by outcome\n\
+         # TYPE rdns_dot_tls_handshakes_total counter\n",
+    );
+    for outcome in crate::telemetry::DotHandshakeOutcome::ALL {
+        let count = telemetry.dot_handshakes_count(outcome);
+        let label = outcome.as_label();
+        let _ = writeln!(
+            out,
+            "rdns_dot_tls_handshakes_total{{result=\"{label}\"}} {count}"
+        );
+    }
+
+    let dot_not_after = telemetry.dot_cert_not_after();
+    let _ = write!(
+        out,
+        "\n# HELP rdns_dot_cert_not_after_timestamp_seconds Unix timestamp when the active DoT leaf certificate expires (0 if DoT is disabled)\n\
+         # TYPE rdns_dot_cert_not_after_timestamp_seconds gauge\n\
+         rdns_dot_cert_not_after_timestamp_seconds {dot_not_after}\n",
+    );
+
     if let Some(rpz) = rpz {
         let zone_stats = rpz.zone_stats();
         if !zone_stats.is_empty() {

@@ -102,6 +102,8 @@ TOOLS = [
     {"name": "dns_capabilities", "description": "Read the effective server mode and independently reported listener/upstream transport support, including unsupported protocols.", "inputSchema": schema({})},
     {"name": "dns_api_health", "description": "Check whether the rDNS management API and PostgreSQL are reachable.", "inputSchema": schema({})},
     {"name": "dns_runtime_stats", "description": "Read a versioned point-in-time snapshot of bounded cache and UDP listener counters. Counters are process-lifetime values; fields are not an atomic cross-subsystem transaction.", "inputSchema": schema({})},
+    {"name": "dns_get_stats", "description": "Read global DNS management and runtime statistics: zone and record inventory totals, query breakdown by transport/RCODE/path, cache counters, and UDP limits.", "inputSchema": schema({})},
+    {"name": "dns_get_zone_stats", "description": "Read per-zone inventory, record counts by RRTYPE, and bounded authoritative query counters for one zone.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_flush_cache", "description": "Flush the entire recursive cache or every cached entry matching a single DNS name. Requires an admin API token and writes a transactional audit event.", "inputSchema": schema({"name": STRING})},
     {"name": "dns_query_diagnostics", "description": "Run a controlled DNS diagnostic query against the local server engine (authoritative, RPZ, cache, and configured resolver). Never queries arbitrary caller-supplied targets.", "inputSchema": schema({"name": STRING, "rtype": STRING, "dnssec_ok": BOOLEAN}, ["name"])},
     {"name": "dns_list_audit_events", "description": "List one page of append-only management audit events in reverse chronological order: {items, next_cursor}. Pass next_cursor back as cursor to page older events. limit is 1-1000 (default 100); zone, actor and action filter exact matches.", "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 1000}, "cursor": STRING, "zone": STRING, "actor": STRING, "action": STRING})},
@@ -210,6 +212,8 @@ _READONLY_TOOLS = {
     "dns_capabilities",
     "dns_api_health",
     "dns_runtime_stats",
+    "dns_get_stats",
+    "dns_get_zone_stats",
     "dns_query_diagnostics",
     "dns_list_audit_events",
     "dns_verify_audit_chain",
@@ -294,6 +298,10 @@ def call_tool(name: str, args: dict):
         return api("GET", "/api/v1/health")
     if name == "dns_runtime_stats":
         return api("GET", "/api/v1/runtime/stats")
+    if name == "dns_get_stats":
+        return api("GET", "/api/v1/stats")
+    if name == "dns_get_zone_stats":
+        return api("GET", f"/api/v1/zones/{zone}/stats")
     if name == "dns_flush_cache":
         payload = {"name": args["name"]} if "name" in args else {}
         return api("POST", "/api/v1/cache/flush", payload)

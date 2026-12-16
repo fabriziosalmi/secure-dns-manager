@@ -7680,3 +7680,302 @@ async fn api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalizati
     );
     assert_eq!(reused.body["code"], "import_preview_reused");
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn mgmt017_global_and_per_zone_stats_reconcile_inventory_and_authoritative_queries() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.stats.test.", unique("mgmt017"));
+    let zone_seg = zone.trim_end_matches('.');
+
+    // Auth break-test: both endpoints reject unauthenticated callers with 401.
+    for path in [
+        "/api/v1/stats".to_string(),
+        format!("/api/v1/zones/{zone_seg}/stats"),
+    ] {
+        let resp = api
+            .client
+            .get(format!("{}{path}", api.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // Not-found break-test: unknown zone returns 404 zone_not_found.
+    let missing = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}/stats"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text);
+    assert_eq!(missing.body["code"], "zone_not_found");
+
+    // Create zone with apex NS, active A, and inactive TXT, then activate.
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}"),
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let mut etag = created.etag.unwrap();
+
+    for payload in [
+        json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true}),
+        json!({"name": format!("www.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.55", "active": true}),
+        json!({"name": format!("note.{zone}"), "rtype": "TXT", "rclass": "IN", "ttl": 300, "rdata": "\"inactive\"", "active": false}),
+    ] {
+        let r = api
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{zone_seg}/records"),
+                Some(payload),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        etag = r.etag.unwrap();
+    }
+
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+
+    // Wait until the live authoritative DNS listener serves www.<zone> A (NOERROR).
+    let mut served = false;
+    for _ in 0..40 {
+        let (answers, rcode, aa) = dns_answers(dns_port, &format!("www.{zone}"), 1);
+        if rcode == 0 && aa && !answers.is_empty() {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(served, "zone {zone} did not become live on UDP listener");
+
+    // Issue one NODATA (AAAA on A-only name) and one NXDOMAIN on the live wire.
+    let (nodata_answers, nodata_rcode, _) = dns_answers(dns_port, &format!("www.{zone}"), 28);
+    assert_eq!(nodata_rcode, 0);
+    assert!(nodata_answers.is_empty());
+    let (nx_answers, nx_rcode, _) = dns_answers(dns_port, &format!("missing.{zone}"), 1);
+    assert_eq!(nx_rcode, 3);
+    assert!(nx_answers.is_empty());
+
+    // Readonly principal can read both global and per-zone stats.
+    let zstats_resp = api
+        .client
+        .get(format!("{}/api/v1/zones/{zone_seg}/stats", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zstats_resp.status(), StatusCode::OK);
+    let zstats: Value = zstats_resp.json().await.unwrap();
+    assert_eq!(zstats["schema_version"], 1);
+    assert_eq!(zstats["zone"], zone);
+    assert_eq!(zstats["active"], true);
+    assert_eq!(zstats["total_records"], 3);
+    assert_eq!(zstats["active_records"], 2);
+    assert_eq!(zstats["inactive_records"], 1);
+    assert_eq!(zstats["records_by_type"]["A"], 1);
+    assert_eq!(zstats["records_by_type"]["NS"], 1);
+    assert_eq!(zstats["records_by_type"]["TXT"], 1);
+    assert!(
+        zstats["queries"]["noerror"].as_u64().unwrap() >= 1,
+        "{zstats}"
+    );
+    assert!(
+        zstats["queries"]["nodata"].as_u64().unwrap() >= 1,
+        "{zstats}"
+    );
+    assert!(
+        zstats["queries"]["nxdomain"].as_u64().unwrap() >= 1,
+        "{zstats}"
+    );
+    assert_eq!(
+        zstats["queries"]["total"].as_u64().unwrap(),
+        zstats["queries"]["noerror"].as_u64().unwrap()
+            + zstats["queries"]["nodata"].as_u64().unwrap()
+            + zstats["queries"]["nxdomain"].as_u64().unwrap()
+    );
+
+    let gstats_resp = api
+        .client
+        .get(format!("{}/api/v1/stats", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gstats_resp.status(), StatusCode::OK);
+    let gstats: Value = gstats_resp.json().await.unwrap();
+    assert_eq!(gstats["schema_version"], 1);
+    assert!(gstats["zones"]["total_zones"].as_i64().unwrap() >= 1);
+    assert!(gstats["zones"]["active_zones"].as_i64().unwrap() >= 1);
+    assert!(gstats["zones"]["total_records"].as_i64().unwrap() >= 3);
+    assert!(gstats["queries"]["total"].as_u64().unwrap() >= 3);
+    assert!(gstats["queries"]["by_transport"]["udp"].as_u64().unwrap() >= 3);
+    assert!(
+        gstats["queries"]["by_path"]["authoritative"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire() {
+    let (api, dns_port) = start_with_dns().await;
+    let suffix = unique("idna");
+    let u_zone = format!("München-{suffix}.example.");
+    let expected_a_zone =
+        rdns_server::protocol::idna_profile::normalize_dns_name_idna(&u_zone).unwrap();
+    assert!(expected_a_zone.starts_with("xn--mnchen-"));
+    let a_zone_seg = expected_a_zone.trim_end_matches('.');
+
+    // Break-tests: malformed A-label, trailing hyphen, and non-ASCII dot separator must fail with 400.
+    for (bad, expected_code) in [
+        ("xn--abc.example.", "invalid_dns_label"),
+        ("evil\u{3002}example.", "invalid_dns_label"),
+        ("xn--invalid---.example.", "dns_label_hyphen"),
+    ] {
+        let rej = api
+            .call(
+                Method::POST,
+                "/api/v1/zones",
+                Some(json!({
+                    "name": bad,
+                    "soa_mname": "ns1.example.",
+                    "soa_rname": "hostmaster.example.",
+                    "active": false
+                })),
+                None,
+            )
+            .await;
+        assert_eq!(rej.status, StatusCode::BAD_REQUEST, "{bad}: {}", rej.text);
+        assert_eq!(rej.body["code"], expected_code, "{bad}: {}", rej.text);
+    }
+
+    // Create zone with U-label input; API stores canonical lowercase A-label.
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": u_zone,
+                "soa_mname": format!("ns1.{expected_a_zone}"),
+                "soa_rname": format!("hostmaster.{expected_a_zone}"),
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["name"], expected_a_zone);
+    let mut etag = created.etag.unwrap();
+
+    // Add apex NS, a Unicode U-label A record ("café.<zone>"), and a raw non-IDNA underscore TXT ("_dmarc.<zone>").
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{a_zone_seg}/records"),
+            Some(json!({
+                "name": expected_a_zone,
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("ns1.{expected_a_zone}"),
+                "active": true
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    etag = ns.etag.unwrap();
+
+    let cafe = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{a_zone_seg}/records"),
+            Some(json!({
+                "name": format!("café.{u_zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.88",
+                "active": true
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(cafe.status, StatusCode::CREATED, "{}", cafe.text);
+    assert_eq!(cafe.body["name"], format!("xn--caf-dma.{expected_a_zone}"));
+    etag = cafe.etag.unwrap();
+
+    let dmarc = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{a_zone_seg}/records"),
+            Some(json!({
+                "name": format!("_dmarc.{u_zone}"),
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "\"v=DMARC1; p=reject\"",
+                "active": true
+            })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(dmarc.status, StatusCode::CREATED, "{}", dmarc.text);
+    assert_eq!(dmarc.body["name"], format!("_dmarc.{expected_a_zone}"));
+    etag = dmarc.etag.unwrap();
+
+    // Activate and verify live DNS wire serves the A-label owner xn--caf-dma.<a_zone>.
+    let act = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{a_zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK, "{}", act.text);
+
+    let a_qname = format!("xn--caf-dma.{expected_a_zone}");
+    let mut answered = false;
+    for _ in 0..40 {
+        let (answers, rcode, aa) = dns_answers(dns_port, &a_qname, 1);
+        if rcode == 0
+            && aa
+            && answers
+                .iter()
+                .any(|(_, rtype, rdata)| *rtype == 1 && rdata == &[192, 0, 2, 88])
+        {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        answered,
+        "IDNA A-label {a_qname} was not answered on live DNS wire"
+    );
+}

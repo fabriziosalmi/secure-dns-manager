@@ -4,8 +4,14 @@
 //! `AtomicU64` updated with `Ordering::Relaxed`: zero heap allocations, zero
 //! locks, and zero per-client or per-QNAME labels.
 
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Hard ceiling on tracked authoritative zones in per-zone runtime stats (`OPS-001`, `MGMT-017`).
+const MAX_TRACKED_ZONE_STATS: usize = 4_096;
 
 /// DNS listener transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +328,28 @@ impl StreamRejectScope {
     }
 }
 
+/// DoT TLS handshake outcome (`WIRE-004`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DotHandshakeOutcome {
+    Ok = 0,
+    Failed = 1,
+    Timeout = 2,
+}
+
+impl DotHandshakeOutcome {
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Ok, Self::Failed, Self::Timeout];
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
 /// Hot-reloadable subsystem identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -418,6 +446,23 @@ pub struct UdpCountersSnapshot {
     pub inflight_limit: usize,
 }
 
+/// Point-in-time per-zone authoritative query counter snapshot (`MGMT-017`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoneQueryCountersSnapshot {
+    pub queries_total: u64,
+    pub noerror_total: u64,
+    pub nxdomain_total: u64,
+    pub nodata_total: u64,
+}
+
+#[derive(Default)]
+struct ZoneQueryCounters {
+    queries_total: AtomicU64,
+    noerror_total: AtomicU64,
+    nxdomain_total: AtomicU64,
+    nodata_total: AtomicU64,
+}
+
 /// Process-wide, lock-free DNS telemetry registry injected across all runtime components.
 pub struct MetricsRegistry {
     queries: [[AtomicU64; RcodeClass::COUNT]; Transport::COUNT],
@@ -433,6 +478,9 @@ pub struct MetricsRegistry {
     reloads_ok: [AtomicU64; ReloadComponent::COUNT],
     reloads_err: [AtomicU64; ReloadComponent::COUNT],
     last_reload_unix_secs: [AtomicU64; ReloadComponent::COUNT],
+    dot_handshakes: [AtomicU64; DotHandshakeOutcome::COUNT],
+    dot_cert_not_after_unix_secs: AtomicU64,
+    zone_queries: RwLock<HashMap<String, Arc<ZoneQueryCounters>>>,
 }
 
 impl Default for MetricsRegistry {
@@ -462,6 +510,9 @@ impl MetricsRegistry {
             reloads_ok: [const { AtomicU64::new(0) }; ReloadComponent::COUNT],
             reloads_err: [const { AtomicU64::new(0) }; ReloadComponent::COUNT],
             last_reload_unix_secs: [const { AtomicU64::new(0) }; ReloadComponent::COUNT],
+            dot_handshakes: [const { AtomicU64::new(0) }; DotHandshakeOutcome::COUNT],
+            dot_cert_not_after_unix_secs: AtomicU64::new(0),
+            zone_queries: RwLock::new(HashMap::new()),
         }
     }
 
@@ -564,6 +615,77 @@ impl MetricsRegistry {
 
     pub fn stream_rejections(&self, transport: StreamTransport, scope: StreamRejectScope) -> u64 {
         self.stream_rejections[transport as usize][scope as usize].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn record_dot_handshake(&self, outcome: DotHandshakeOutcome) {
+        self.dot_handshakes[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dot_handshakes_count(&self, outcome: DotHandshakeOutcome) -> u64 {
+        self.dot_handshakes[outcome as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn set_dot_cert_not_after(&self, unix_secs: u64) {
+        self.dot_cert_not_after_unix_secs
+            .store(unix_secs, Ordering::Relaxed);
+    }
+
+    pub fn dot_cert_not_after(&self) -> u64 {
+        self.dot_cert_not_after_unix_secs.load(Ordering::Relaxed)
+    }
+
+    /// Record an authoritative query against a known served zone (`MGMT-017`).
+    ///
+    /// Bounded to `MAX_TRACKED_ZONE_STATS` unique authoritative zone origins so
+    /// arbitrary internet QNAMEs can never cause unbounded memory growth.
+    pub fn record_zone_query(&self, zone_origin: &str, rcode: RcodeClass, is_nodata: bool) {
+        let counters = {
+            let guard = self.zone_queries.read();
+            guard.get(zone_origin).cloned()
+        };
+        let counters = match counters {
+            Some(c) => c,
+            None => {
+                let mut guard = self.zone_queries.write();
+                if let Some(existing) = guard.get(zone_origin) {
+                    existing.clone()
+                } else if guard.len() < MAX_TRACKED_ZONE_STATS {
+                    let created = Arc::new(ZoneQueryCounters::default());
+                    guard.insert(zone_origin.to_ascii_lowercase(), created.clone());
+                    created
+                } else {
+                    return;
+                }
+            }
+        };
+        counters.queries_total.fetch_add(1, Ordering::Relaxed);
+        match rcode {
+            RcodeClass::NoError if is_nodata => {
+                counters.nodata_total.fetch_add(1, Ordering::Relaxed);
+            }
+            RcodeClass::NoError => {
+                counters.noerror_total.fetch_add(1, Ordering::Relaxed);
+            }
+            RcodeClass::NxDomain => {
+                counters.nxdomain_total.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn zone_query_counters(&self, zone_origin: &str) -> ZoneQueryCountersSnapshot {
+        let key = zone_origin.to_ascii_lowercase();
+        let guard = self.zone_queries.read();
+        let Some(c) = guard.get(&key) else {
+            return ZoneQueryCountersSnapshot::default();
+        };
+        ZoneQueryCountersSnapshot {
+            queries_total: c.queries_total.load(Ordering::Relaxed),
+            noerror_total: c.noerror_total.load(Ordering::Relaxed),
+            nxdomain_total: c.nxdomain_total.load(Ordering::Relaxed),
+            nodata_total: c.nodata_total.load(Ordering::Relaxed),
+        }
     }
 
     pub fn reloads(&self, component: ReloadComponent) -> (u64, u64, u64) {

@@ -665,6 +665,59 @@
         }
       }
     },
+    "/api/v1/stats": {
+      "get": {
+        "operationId": "getStats",
+        "summary": "Get global zone inventory, query breakdown, cache, and UDP statistics",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-017",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
+        "x-resource-limit": "Bounded point-in-time snapshot; at most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Global statistics returned.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/GlobalStats" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
+    "/api/v1/zones/{zone}/stats": {
+      "get": {
+        "operationId": "getZoneStats",
+        "summary": "Get per-zone inventory, record-type breakdown, and authoritative query statistics",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-017",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
+        "x-resource-limit": "Bounded per-zone snapshot; tracked runtime zone counters capped at 4096 authoritative zones.",
+        "parameters": [
+          { "$ref": "#/components/parameters/ZonePath" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Zone statistics returned.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ZoneStats" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
     "/api/v1/cache/flush": {
       "post": {
         "operationId": "flushCache",
@@ -1277,6 +1330,89 @@
           "sampled_at_unix_ms": { "type": "integer", "minimum": 0 },
           "cache": { "$ref": "#/components/schemas/CacheStats" },
           "udp": { "$ref": "#/components/schemas/UdpStats" }
+        }
+      },
+      "ZoneInventorySummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["total_zones", "active_zones", "inactive_zones", "total_records", "active_records"],
+        "properties": {
+          "total_zones": { "type": "integer", "minimum": 0 },
+          "active_zones": { "type": "integer", "minimum": 0 },
+          "inactive_zones": { "type": "integer", "minimum": 0 },
+          "total_records": { "type": "integer", "minimum": 0 },
+          "active_records": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "QueryStatsSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["total", "by_transport", "by_rcode", "by_path"],
+        "properties": {
+          "total": { "type": "integer", "minimum": 0 },
+          "by_transport": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+          "by_rcode": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+          "by_path": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+        }
+      },
+      "GlobalStats": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "boot_id", "started_at_unix_ms", "sampled_at_unix_ms", "zones", "queries", "cache", "udp"],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "boot_id": { "type": "string", "minLength": 1 },
+          "started_at_unix_ms": { "type": "integer", "minimum": 0 },
+          "sampled_at_unix_ms": { "type": "integer", "minimum": 0 },
+          "zones": { "$ref": "#/components/schemas/ZoneInventorySummary" },
+          "queries": { "$ref": "#/components/schemas/QueryStatsSummary" },
+          "cache": { "$ref": "#/components/schemas/CacheStats" },
+          "udp": { "$ref": "#/components/schemas/UdpStats" }
+        }
+      },
+      "ZoneRuntimeStats": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["total", "noerror", "nxdomain", "nodata"],
+        "properties": {
+          "total": { "type": "integer", "minimum": 0 },
+          "noerror": { "type": "integer", "minimum": 0 },
+          "nxdomain": { "type": "integer", "minimum": 0 },
+          "nodata": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "ZoneStats": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "zone",
+          "active",
+          "revision",
+          "soa_serial",
+          "total_records",
+          "active_records",
+          "inactive_records",
+          "records_by_type",
+          "queries",
+          "boot_id",
+          "started_at_unix_ms",
+          "sampled_at_unix_ms"
+        ],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "zone": { "type": "string", "minLength": 1 },
+          "active": { "type": "boolean" },
+          "revision": { "type": "integer", "minimum": 0 },
+          "soa_serial": { "type": "integer", "minimum": 0 },
+          "total_records": { "type": "integer", "minimum": 0 },
+          "active_records": { "type": "integer", "minimum": 0 },
+          "inactive_records": { "type": "integer", "minimum": 0 },
+          "records_by_type": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+          "queries": { "$ref": "#/components/schemas/ZoneRuntimeStats" },
+          "boot_id": { "type": "string", "minLength": 1 },
+          "started_at_unix_ms": { "type": "integer", "minimum": 0 },
+          "sampled_at_unix_ms": { "type": "integer", "minimum": 0 }
         }
       },
       "CacheFlushRequest": {
