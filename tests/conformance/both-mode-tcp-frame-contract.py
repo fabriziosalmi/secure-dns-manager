@@ -233,7 +233,8 @@ def test_short_udp_datagrams():
         ident, flags, qd, an, _ns, _ar = struct.unpack_from("!6H", response)
         assert ident == 0x7401 and flags & 0x8000 and not flags & 0x000F
         assert bool(flags & 0x0400) == EXPECTED_AA and bool(flags & 0x0080) == EXPECTED_RA
-        assert qd == 1 and an > 0, (qd, an, ROLE, QNAME)
+        # RFC 2181 §9 / WIRE-A-7: an oversized RRset on 512-byte UDP sets TC=1 with ANCOUNT=0.
+        assert qd == 1 and (an > 0 or bool(flags & 0x0200)), (qd, an, flags, ROLE, QNAME)
     print(f"PASS {ROLE} UDP datagrams 0..11 return FORMERR; valid query recovers")
 
 
@@ -415,7 +416,10 @@ def test_concurrent_client_resets_recover_both_transports():
         assert flags & 0x000F == 0, (transport, flags)
         assert bool(flags & 0x0400) == EXPECTED_AA, (transport, flags, ROLE)
         assert bool(flags & 0x0080) == EXPECTED_RA, (transport, flags, ROLE)
-        assert qd == 1 and answers > 0, (transport, qd, answers, QNAME, QTYPE)
+        if transport == "udp":
+            assert qd == 1 and (answers > 0 or bool(flags & 0x0200)), (transport, qd, answers, flags, QNAME, QTYPE)
+        else:
+            assert qd == 1 and answers > 0, (transport, qd, answers, QNAME, QTYPE)
     print(f"PASS {ROLE} TCP client resets at cuts {cuts} on concurrent connections; TCP and UDP queries recover")
 
 

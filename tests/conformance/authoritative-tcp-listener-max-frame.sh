@@ -119,7 +119,7 @@ for name in auth-a.test auth-b.test; do
     --server 127.0.0.1 --port "$UDP_PORT" --name "$name" --transport udp --expect-aa set
   python3 "$ROOT_DIR/tests/conformance/recursive-tcp-listener-max-frame-probe.py" \
     --server 127.0.0.1 --port "$TCP_PORT" --name "$name" --transport tcp \
-    --expect-aa set --expect-tc set --allow-short-tcp-frame
+    --expect-aa set --expect-tc clear --allow-short-tcp-frame
 done
 echo "PASS authoritative-only listeners return AA, UDP TC within EDNS 1232, and bounded TCP messages with the complete answer RRset"
 if [[ "${RDNS_LISTENER_LOG_LEVEL:-info}" == debug ]]; then
