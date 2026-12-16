@@ -1725,3 +1725,210 @@ async fn non_in_forwarder_does_not_set_cd_or_evict_in_cache() {
         "CH NXDOMAIN must not flush cached IN records for the same owner"
     );
 }
+
+/// REC-006 (RFC 9156 + RFC 8020): verify
+/// 1. Minimized-query fallback to the full client question on FORMERR, REFUSED,
+///    and NOTIMP from an intermediate authority (RFC 9156 §3 step 6 & §4).
+/// 2. Parent-side query types (`A`, `NS`, `DS`, `SOA`) preserve original client
+///    question semantics while minimizing intermediate labels.
+/// 3. Forwarding mode with `qname_minimization = true` sends the FULL original
+///    question to the configured forwarder without silently claiming minimization.
+/// 4. Nested CNAME resolution under QNAME minimization stays strictly bounded.
+#[tokio::test]
+async fn rec006_qname_minimization_fallback_parent_types_forwarding_and_cname_bound() {
+    // 1. Fallback to full question when a server answers minimized probes with
+    //    FORMERR, REFUSED, or NOTIMP.
+    for error_rcode in [Rcode::FormErr, Rcode::Refused, Rcode::NotImp] {
+        let root_v = virtual_address(198, 41, 0, 50);
+        let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+            let asked = qname(query).to_dotted();
+            if asked == "deep.sub.fallback.test." {
+                let mut ok = response(query, true, Rcode::NoError);
+                ok.answers.push(a_record(
+                    "deep.sub.fallback.test.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 77),
+                ));
+                return Some(finish(ok));
+            }
+            Some(finish(response(query, true, error_rcode)))
+        }))
+        .await;
+
+        let routes = HashMap::from([(root_v, root.address)]);
+        let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+        let ans = with_test_network(
+            routes,
+            resolver.resolve(
+                &name("deep.sub.fallback.test."),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(
+            ans.header.rcode,
+            Rcode::NoError,
+            "minimized {error_rcode:?} must fall back to full question"
+        );
+        assert_eq!(ans.answers.len(), 1);
+        assert!(
+            root.questions()
+                .iter()
+                .any(|(asked, _)| asked == "deep.sub.fallback.test."),
+            "fallback must ask full question after {error_rcode:?}"
+        );
+    }
+
+    // 2. Parent-side query types (A, NS, DS, SOA) preserve exact client question semantics.
+    for qtype in [
+        RecordType::A,
+        RecordType::NS,
+        RecordType::DS,
+        RecordType::SOA,
+    ] {
+        let root_v = virtual_address(198, 41, 0, 51);
+        let child_v = virtual_address(198, 51, 100, 51);
+        let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+            let asked = qname(query).to_dotted();
+            let asked_type = query.questions[0].qtype;
+            if asked == "child.parent.test." && asked_type == RecordType::DS {
+                let mut ok = response(query, true, Rcode::NoError);
+                ok.authority.push(soa_record("test."));
+                return Some(finish(ok));
+            }
+            Some(referral(
+                query,
+                "child.parent.test.",
+                &["ns.child.parent.test."],
+                vec![a_record(
+                    "ns.child.parent.test.",
+                    300,
+                    Ipv4Addr::new(198, 51, 100, 51),
+                )],
+            ))
+        }))
+        .await;
+        let child = FakeServer::spawn(Arc::new(move |query: &Message| {
+            let mut ok = response(query, true, Rcode::NoError);
+            match query.questions[0].qtype {
+                RecordType::A => ok.answers.push(a_record(
+                    "child.parent.test.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 88),
+                )),
+                RecordType::NS => ok
+                    .answers
+                    .push(ns_record("child.parent.test.", "ns.child.parent.test.")),
+                RecordType::SOA => ok.answers.push(soa_record("child.parent.test.")),
+                _ => ok.authority.push(soa_record("child.parent.test.")),
+            }
+            Some(finish(ok))
+        }))
+        .await;
+
+        let routes = HashMap::from([(root_v, root.address), (child_v, child.address)]);
+        let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+        let ans = with_test_network(
+            routes,
+            resolver.resolve(&name("child.parent.test."), qtype, RecordClass::IN, false),
+        )
+        .await;
+        assert_eq!(ans.header.rcode, Rcode::NoError, "qtype={qtype:?}");
+        assert_eq!(ans.questions[0].name, name("child.parent.test."));
+        assert_eq!(ans.questions[0].qtype, qtype);
+        if qtype == RecordType::DS {
+            assert_eq!(
+                child.count(),
+                0,
+                "DS query must be answered by parent zone without querying child"
+            );
+        }
+    }
+
+    // 3. Forwarding mode with qname_minimization = true sends the FULL original question.
+    let forwarder = FakeServer::spawn(Arc::new(|query: &Message| {
+        let mut ok = response(query, false, Rcode::NoError);
+        ok.header.ra = true;
+        ok.answers.push(a_record(
+            &query.questions[0].name.to_dotted(),
+            300,
+            Ipv4Addr::new(192, 0, 2, 99),
+        ));
+        Some(finish(ok))
+    }))
+    .await;
+    let fwd_resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![forwarder.address],
+        16,
+        DnssecValidator::new(false),
+        true,
+        30,
+    );
+    let fwd_ans = fwd_resolver
+        .resolve(
+            &name("a.b.c.forwarded.test."),
+            RecordType::TXT,
+            RecordClass::IN,
+            false,
+        )
+        .await;
+    assert_eq!(fwd_ans.header.rcode, Rcode::NoError);
+    assert_eq!(
+        forwarder.questions(),
+        vec![("a.b.c.forwarded.test.".to_string(), RecordType::TXT)],
+        "forwarding mode must send the full original client question without claiming minimization"
+    );
+
+    // 4. Nested CNAME chain under QNAME minimization stays bounded (stops at CNAME limit).
+    let loop_root_v = virtual_address(198, 41, 0, 52);
+    let loop_root = FakeServer::spawn(Arc::new(|query: &Message| {
+        let asked = qname(query).to_dotted();
+        if asked.starts_with("hop") && asked.ends_with(".chain.test.") {
+            let n: u32 = asked
+                .trim_start_matches("hop")
+                .split('.')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut ok = response(query, true, Rcode::NoError);
+            ok.answers.push(ResourceRecord {
+                name: query.questions[0].name.clone(),
+                rtype: RecordType::CNAME,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::CNAME(name(&format!("hop{}.chain.test.", n + 1))),
+            });
+            return Some(finish(ok));
+        }
+        let mut nodata = response(query, true, Rcode::NoError);
+        nodata.authority.push(soa_record("test."));
+        Some(finish(nodata))
+    }))
+    .await;
+    let loop_routes = HashMap::from([(loop_root_v, loop_root.address)]);
+    let loop_resolver = iterative_resolver(loop_root_v, CacheStore::new(1000, 0, 86400, 300));
+    let loop_ans = with_test_network(
+        loop_routes,
+        loop_resolver.resolve(
+            &name("hop0.chain.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ),
+    )
+    .await;
+    assert!(
+        loop_ans.header.rcode == Rcode::ServFail || loop_ans.answers.len() <= 16,
+        "CNAME chain under QNAME minimization must stop at the bounded hop limit, got rcode={:?} answers={}",
+        loop_ans.header.rcode,
+        loop_ans.answers.len()
+    );
+    assert!(
+        loop_root.count() <= 100,
+        "nested CNAME work under minimization must stay within the 100-query bound, saw {}",
+        loop_root.count()
+    );
+}

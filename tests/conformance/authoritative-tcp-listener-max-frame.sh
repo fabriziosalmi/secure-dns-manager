@@ -97,7 +97,11 @@ done
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
 echo "working_tree_dirty=$(git -C "$ROOT_DIR" status --porcelain | wc -l | tr -d ' ')"
-echo "rdns_binary_sha256=$(shasum -a 256 "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+if command -v sha256sum >/dev/null 2>&1; then
+  echo "rdns_binary_sha256=$(sha256sum "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+else
+  echo "rdns_binary_sha256=$(shasum -a 256 "$ROOT_DIR/target/release/rdns" | awk '{print $1}')"
+fi
 python3 "$ROOT_DIR/tests/conformance/both-mode-tcp-frame-contract.py" \
   "$TCP_PORT" authoritative auth-a.test 16
 python3 "$ROOT_DIR/tests/conformance/both-mode-tcp-frame-contract.py" \

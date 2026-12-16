@@ -6,6 +6,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UNBOUND_IMAGE="${RDNS_RFC5011_UNBOUND_IMAGE:-madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb}"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 UNBOUND_VERSION="${RDNS_RFC5011_UNBOUND_VERSION:-1.26.2}"
 OLD_ALGORITHM="${RDNS_RFC5011_BIND_OLD_ALGORITHM:-ED25519}"
 NEW_ALGORITHM="${RDNS_RFC5011_BIND_NEW_ALGORITHM:-ECDSAP256SHA256}"
@@ -421,10 +422,10 @@ if n != 1: raise SystemExit(f'expected one last_queried metadata line, found {n}
 p.write_text(s)
 PY
   write_probe_config "$stage"
-  docker run --platform linux/arm64 -d --name "$UNBOUND_NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --name "$UNBOUND_NAME" --network "$NETWORK" \
     -v "$WORK_DIR/unbound-state:/state" -v "$WORK_DIR/unbound.conf:/work/unbound.conf:ro" \
     --entrypoint unbound "$UNBOUND_IMAGE" -d -c /work/unbound.conf >/dev/null
-  docker run --platform linux/arm64 --rm --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" --rm --network "$NETWORK" \
     -v "$WORK_DIR/unbound-state:/state" -v "$WORK_DIR/unbound.conf:/work/unbound.conf:ro" --entrypoint unbound-checkconf \
     "$UNBOUND_IMAGE" /work/unbound.conf >/dev/null
   unbound_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$UNBOUND_NAME")"

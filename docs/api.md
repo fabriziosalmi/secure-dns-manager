@@ -292,4 +292,10 @@ The web UI pins each write to the ETag of the version the operator was shown: th
 - **Last-known-good serving (`ARCH-004`)**: failed zone-file reloads (syntax errors, broken `$INCLUDE`), invalid PostgreSQL snapshots breaking serving invariants, and rejected imports never unload or corrupt the active catalog; the previous valid zone snapshot continues answering until repaired.
 - **Dynamic update disabled fail-closed (`AUTH-007`)**: RFC 2136 `Opcode::Update` is rejected with `NOTIMP` across UDP, TCP, and DoT without mutating zone state or SOA serials, and unrecognized dynamic-update config keys are rejected at startup.
 
+## Resolver DNSSEC validation and QNAME minimization capabilities (`REC-005`, `REC-006`)
+
+- **DNSSEC validation (`REC-005`)**: `GET /api/v1/capabilities` reports `features.dnssec` as `enabled` when resolver and DNSSEC validation are active, and `disabled` otherwise. Automated root trust-anchor rollover (RFC 5011, durable atomic state with fsync/locking), NSEC/NSEC3/Opt-Out authenticated denial proofs, adversarial Bogus/Indeterminate fail-closed rejection (with `CD=1` bypass discipline), and pinned BIND 9 + Unbound + Knot conformance tests run continuously in CI.
+- **QNAME minimization (`REC-006`, RFC 9156 / RFC 8020)**: `GET /api/v1/capabilities` reports both `features.qname_minimization` (`enabled` or `disabled`) and a structured `qname_minimization` object (`configured`, `effective`, `reason`). In forwarding mode (`resolution_mode = "forwarder"`), the server emits a startup warning if `qname_minimization = true` is configured, sends the original client question to configured forwarders, and reports `effective: false` with `reason: "forwarding_mode_sends_original_question"` and `features.qname_minimization: "disabled"`.
+
+
 

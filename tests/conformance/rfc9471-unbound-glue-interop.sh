@@ -7,7 +7,8 @@ BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99
 UNBOUND_IMAGE="madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb"
 RUN_ID="rdns-rfc9471-unbound-$$"
 NETWORK="$RUN_ID-net"
-RDNS_IMAGE="$RUN_ID-rdns:local"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+RDNS_IMAGE="${RDNS_PREBUILT_IMAGE:-$RUN_ID-rdns:local}"
 ROOT_CONTAINER="$RUN_ID-root"
 TEST_CONTAINER="$RUN_ID-test"
 RDNS_CONTAINER="$RUN_ID-rdns"
@@ -22,7 +23,9 @@ cleanup() {
   fi
   docker rm -f "$UNBOUND_CONTAINER" "${CHILD_CONTAINERS[@]}" "$RDNS_CONTAINER" "$TEST_CONTAINER" "$ROOT_CONTAINER" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$rc"
 }
@@ -102,7 +105,7 @@ server:
   verbosity: 4
   log-queries: yes
 CONF
-docker run --rm --platform linux/arm64 -v "$WORK_DIR/unbound:/work:ro" --entrypoint unbound-checkconf "$UNBOUND_IMAGE" /work/unbound.conf
+docker run --rm --platform "$HOST_PLATFORM" -v "$WORK_DIR/unbound:/work:ro" --entrypoint unbound-checkconf "$UNBOUND_IMAGE" /work/unbound.conf
 cat > "$WORK_DIR/rdns.toml" <<'CONF'
 [server]
 mode = "authoritative"
@@ -133,9 +136,11 @@ for address in $(seq 7 22); do
   CHILD_CONTAINERS+=("$container")
   docker run --platform linux/amd64 -d --rm --name "$container" --network "$NETWORK" --ip "198.41.0.$address" -v "$WORK_DIR/child:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 done
-docker build --platform linux/arm64 -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR"
-docker run --platform linux/arm64 -d --rm --name "$RDNS_CONTAINER" --network "$NETWORK" --ip 198.41.0.6 -v "$WORK_DIR/rdns.toml:/work/rdns.toml:ro" -v "$WORK_DIR/zones:/work/zones:ro" -e RDNS_LOCK_PATH=/tmp/rdns.lock "$RDNS_IMAGE" -c /work/rdns.toml >/dev/null
-docker run --platform linux/arm64 -d --rm --name "$UNBOUND_CONTAINER" --network "$NETWORK" --ip 198.41.0.23 -v "$WORK_DIR/unbound:/work:ro" --entrypoint unbound "$UNBOUND_IMAGE" -d -c /work/unbound.conf >/dev/null
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR"
+fi
+docker run --platform "$HOST_PLATFORM" -d --rm --name "$RDNS_CONTAINER" --network "$NETWORK" --ip 198.41.0.6 -v "$WORK_DIR/rdns.toml:/work/rdns.toml:ro" -v "$WORK_DIR/zones:/work/zones:ro" -e RDNS_LOCK_PATH=/tmp/rdns.lock "$RDNS_IMAGE" -c /work/rdns.toml >/dev/null
+docker run --platform "$HOST_PLATFORM" -d --rm --name "$UNBOUND_CONTAINER" --network "$NETWORK" --ip 198.41.0.23 -v "$WORK_DIR/unbound:/work:ro" --entrypoint unbound "$UNBOUND_IMAGE" -d -c /work/unbound.conf >/dev/null
 
 ready=0
 for _ in $(seq 1 60); do

@@ -7243,6 +7243,7 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
         .expect("capabilities.features must be an object");
     for key in [
         "dnssec",
+        "qname_minimization",
         "rpz",
         "dns64",
         "import_export",
@@ -7261,6 +7262,9 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
             "unexpected feature state for {key}: {state}"
         );
     }
+    assert!(caps.body["qname_minimization"]["configured"].is_boolean());
+    assert!(caps.body["qname_minimization"]["effective"].is_boolean());
+    assert!(caps.body["qname_minimization"]["reason"].is_string());
     assert_eq!(features["import_export"], "enabled");
     assert_eq!(features["audit_hash_chain"], "enabled");
     assert_eq!(features["async_jobs"], "unsupported");

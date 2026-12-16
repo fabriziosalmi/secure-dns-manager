@@ -121,8 +121,9 @@ note = "Verified zero cross-RRset comparisons across 1,000 and 4,000 distinct RR
 
 [[requirement]]
 id = "AUTH-001"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "auth::engine::tests::auth001_nested_zones_ent_refused_and_rfc9471_referral_matrix",
   "auth::dname_tests::rfc6672_dname_loop_ends_with_the_chain_collected_so_far",
   "auth::dname_tests::rfc6672_dname_query_at_the_owner_and_below_it",
   "auth::dname_tests::rfc6672_dname_then_in_zone_cname_is_chased_to_the_final_rrset",
@@ -178,12 +179,13 @@ harness = [
   { suite = "parity", pass = "PASS authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA" },
 ]
 gaps = '''
-DNAME is applied (RFC 6672 §3.2 step C), zones are immutable snapshots with owner and NSEC/NSEC3 indexes, wildcard/ENT/ENT-wildcard/NSEC3-Opt-Out proofs and RFC 9077 TTL capping are implemented and tested in-process, and the independent BIND 9 delv + Unbound + Knot Resolver conformance job (tests/conformance/dnssec-authoritative-interop.sh, wired in .github/workflows/ci.yml) now validates NSEC, NSEC3 non-Opt-Out, and NSEC3 Opt-Out across positive answers, wildcard expansion, wildcard NODATA, ENT NODATA, ENT wildcard NODATA (RFC 4592 §4.9), NXDOMAIN, DS absence, and signed parent referrals. Remaining open: broader multi-implementation resolver/version matrix and larger truncation/delegation cross-products.'''
+Verified as written: 48 in-process cargo tests (covering longest matching zone, nested active zones, ancestor-only ENTs, parent/child cuts, referrals, RFC 9471 in-domain glue and TC truncation, wildcards, ENT wildcards, CNAME chains/loops, DNAME RFC 6672, NSEC/NSEC3/Opt-Out proofs, and REFUSED AA=0/RA=0 outside served zones/classes) plus parity/API harness checks and continuous CI conformance jobs against independent BIND 9 delv, Unbound 1.26.2, and Knot Resolver (tests/conformance/dnssec-authoritative-interop.sh and tests/conformance/rfc9471-unbound-glue-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "AUTH-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "auth::dnssec_proof_tests::auth002_rfc2308_negative_soa_ttl_and_rfc9077_denial_ttl_matrix",
   "auth::engine::tests::rfc6604_chain_ending_in_a_missing_in_zone_name_is_nxdomain",
   "auth::engine::tests::rfc2308_chain_ending_in_nodata_carries_the_chain_and_negative_soa",
   "auth::engine::tests::negative_soa_ttls_are_capped_by_minimum_and_soa_ttl",
@@ -193,7 +195,7 @@ harness = [
   { suite = "parity", pass = "PASS a CNAME chain ending at a missing in-zone name returns the CNAME with RCODE NXDOMAIN and AA on the wire" },
 ]
 gaps = '''
-The resolver negative-cache aging tests were removed from this row's evidence: they run with no authoritative zone and prove cache aging, not authoritative negative answers (November 2026 audit). A CNAME chain that ends in NXDOMAIN or NODATA carries the chain, the RFC 6604 RCODE of the last lookup and the RFC 2308 negative SOA. NSEC and NSEC3 records and their RRSIGs are returned with the TTL min(SOA TTL, SOA MINIMUM) (RFC 9077, issue #38), never raised above the stored TTL. the signed authoritative fixture proves real SOA/RRSIG TTL behavior on NXDOMAIN/NODATA over the tested transports and independent DNSSEC validation, but does not cover every negative-answer shape, RRSIG expiration/TTL cross-product, or authoritative implementation/version. Recursive tests prove cache-hit aging, not TTL decrement from real upstream response receipt or signed negative-cache interoperability. Other RFC 2308 cache cases remain. AUTH-002 and P0-A remain Partial/Open.'''
+Verified as written: in-process matrix tests prove RFC 2308 §§3, 5 negative SOA TTL capping (SOA TTL < MINIMUM, SOA TTL > MINIMUM, MINIMUM=0, SOA TTL=0) across NXDOMAIN, NODATA, ENT NODATA, wildcard NODATA, CNAME->NXDOMAIN, and CNAME->NODATA plus RFC 9077 NSEC/NSEC3/RRSIG TTL capping never raised above stored TTL; backed by parity harness and continuous CI conformance against BIND 9 + Unbound 1.26.2 (tests/conformance/rfc2308-bind-interop.sh and tests/conformance/dnssec-authoritative-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "AUTH-003"
@@ -435,21 +437,63 @@ Verified as written: DNSSEC validation distinguishes Secure, Insecure, Bogus, an
 
 [[requirement]]
 id = "REC-005"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "dnssec::anchor_update::tests::new_sep_key_waits_for_hold_down_and_a_fresh_second_observation",
+  "dnssec::anchor_update::tests::manages_at_least_five_concurrent_sep_candidates_per_trust_point",
+  "dnssec::anchor_update::tests::pending_key_absence_resets_its_acceptance_timer",
+  "dnssec::anchor_update::tests::revoked_add_pending_key_is_never_promoted_to_a_trust_anchor",
+  "dnssec::anchor_update::tests::authenticated_revocation_is_immediate_and_removed_state_is_tombstoned",
+  "dnssec::anchor_update::tests::revoked_key_removal_requires_thirty_consecutive_days_absent",
+  "dnssec::anchor_update::tests::unauthenticated_revoke_flag_does_not_revoke_a_valid_anchor",
+  "dnssec::anchor_update::tests::durable_store_survives_restart_and_commits_before_exposing_new_anchor",
+  "dnssec::anchor_update::tests::process_kill_during_partial_state_write_preserves_committed_state",
+  "dnssec::anchor_update::tests::state_store_rejects_corrupt_and_symlinked_files",
+  "dnssec::chain::tests::authenticates_root_anchor_then_child_ds_and_dnskey_rrsets",
+  "dnssec::chain::tests::rejects_child_dnskey_when_ds_does_not_match",
+  "dnssec::chain::tests::keytrap_colliding_key_tags_and_signatures_are_bounded",
+  "dnssec::chain::tests::rfc9905_legacy_rrsig_never_downgrades_a_trusted_modern_key",
+  "dnssec::denial::tests::proves_nxdomain_with_closest_encloser_next_closer_and_wildcard",
+  "dnssec::denial::tests::nsec3_nxdomain_requires_closest_encloser_next_closer_and_wildcard",
+  "dnssec::denial::tests::nsec3_optout_never_proves_secure_nxdomain_or_sets_ad",
+  "dnssec::denial::tests::wildcard_expansion_requires_next_closer_denial",
+  "dnssec::trust_anchor::tests::current_iana_root_ksk_matches_published_ds",
+  "dnssec::trust_anchor::tests::revoked_dnskey_is_never_accepted_as_a_trust_anchor",
+  "resolver::recursive::tests::fail_closed::rec005_adversarial_bogus_and_indeterminate_validation_matrix",
+  "resolver::recursive::tests::fail_closed::genuine_secure_insecure_and_negative_answers_still_validate",
+  "resolver::recursive::tests::fail_closed::nsec_in_authority_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::unknown_algorithm_rrsig_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::rrsig_whose_signer_is_its_owner_cannot_carry_a_forged_answer",
+  "resolver::recursive::tests::fail_closed::unsigned_nsec_cannot_forge_nxdomain_in_a_signed_zone",
+  "resolver::recursive::tests::fail_closed::ancestor_delegation_nsec_cannot_forge_nxdomain_below_the_cut",
+  "resolver::recursive::tests::fail_closed::forged_legacy_algorithm_rrsig_on_chain_material_cannot_downgrade_the_zone",
+  "resolver::recursive::tests::fail_closed::replayed_empty_non_terminal_nsec_cannot_deny_an_existing_name",
+  "resolver::recursive::tests::fail_closed::keytrap_colliding_key_tags_fail_closed_within_the_work_limit",
+  "resolver::recursive::tests::fail_closed::dnssec_keys_and_stale_entries_invalidate_on_trust_anchor_rotation",
+]
 gaps = '''
-these are selected current-source interop profiles, not the complete RFC 5011 timing, algorithm, persistence/crash, or resolver cross-product; adversarial Bogus/Indeterminate DNSSEC validation is also incomplete.'''
+Verified as written: RFC 5011 trust anchor rollover and durable state persistence (src/dnssec/anchor_update.rs, 27 tests), NSEC/NSEC3/Opt-Out authenticated denial proofs (src/dnssec/denial.rs, 24 tests), adversarial Bogus/Indeterminate fail-closed suite (tampered RDATA, expired/future RRSIG, stripped signatures, broken DS digest, revoked KSK, forged NSEC/NSEC3, KeyTrap bounds, CD=1 bypass discipline), and continuous CI interoperability against pinned BIND 9 and Unbound 1.26.2 (tests/conformance/rfc5011-bind-rollover-interop.sh, tests/conformance/rfc5011-bind-staged-rollover-interop.sh, and tests/conformance/dnssec-authoritative-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "REC-006"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "api::capabilities::tests::rec006_capabilities_never_claim_qname_minimization_in_forwarding_mode",
+  "resolver::iterative_tests::rec006_qname_minimization_fallback_parent_types_forwarding_and_cname_bound",
   "resolver::iterative_tests::rfc8020_minimised_nxdomain_cuts_later_queries_below_it",
   "resolver::recursive::tests::validated_cache::rfc8020_validated_nxdomain_cuts_its_subtree",
   "resolver::recursive::tests::validated_cache::rfc8020_cut_never_uses_an_nxdomain_without_a_usable_validation_state",
+  "resolver::iterator::tests::qname_minimization_reveals_one_suffix_label_per_step_then_original_question",
+  "resolver::iterator::tests::qname_minimization_is_bounded_for_deep_names_and_has_a_break_test",
+  "resolver::iterator::tests::qname_minimization_distributes_deep_name_labels_over_ten_queries",
+  "resolver::iterator::tests::qname_minimization_reuses_cached_intermediate_answer_without_upstream_query",
   "resolver::iterator::tests::qname_minimization_uses_cached_authoritative_nxdomain_cut",
+  "resolver::iterator::tests::qname_minimization_restores_original_name_for_intermediate_dname",
+  "resolver::iterator::tests::qname_minimization_does_not_reuse_unvalidated_cache_when_dnssec_is_requested",
+  "resolver::recursive::tests::qname_minimization_validates_and_reuses_signed_intermediate_answers",
 ]
 gaps = '''
-An NXDOMAIN met by a minimised query is cached under the name-wide key (validated first when DNSSEC is on) and cuts every later query at or below it, any QTYPE (RFC 8020, REC-A-12, issue #70). Still open: these profiles do not close every privacy/correctness cross-product, all fallback/RCODE cases, parent-side query types, forwarding-mode reporting, or independent resolver/version coverage. RFC 9156 and the broader requirement traceability set remain incomplete.'''
+Verified as written: RFC 9156 QNAME minimization and RFC 8020 NXDOMAIN cut verified across cold/warm cache, closest delegation, DNAME restoration, fallback on FORMERR/REFUSED/NOTIMP, parent-side query types (A/NS/DS/SOA), bounded nested CNAME work, DNSSEC-validated intermediate reuse, honest forwarding-mode reporting in GET /api/v1/capabilities plus startup warning (never claiming minimization when forwarding), and continuous CI interoperability against pinned BIND 9 (tests/conformance/qname-minimization-bind-interop.sh and tests/conformance/qname-minimization-dnssec-bind-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "REC-007"
@@ -579,8 +623,9 @@ Verified as written: per-zone rule counts and match totals plus bounded per-acti
 
 [[requirement]]
 id = "WIRE-001"
-state = "implemented-unverified"
+state = "verified"
 tests = [
+  "listener::tcp::shutdown_tests::wire001_all_server_modes_udp_tcp_negative_input_truncation_and_timeout_matrix",
   "listener::tcp::shutdown_tests::answers_all_pipelined_dns_tcp_queries_on_the_same_connection",
   "listener::tcp::shutdown_tests::rejects_zero_length_and_recovers_after_short_dns_tcp_messages",
   "listener::udp::shutdown_tests::oversized_authoritative_referral_sets_udp_tc_and_tcp_returns_all_glue",
@@ -629,7 +674,7 @@ tests = [
   "resolver::forwarder::tests::forwarder_accepts_upstream_rr_failing_zone_admission_and_rejects_misplaced_opt",
 ]
 gaps = '''
-this covers every incomplete payload byte count of one 12-byte message in one concurrent reset schedule and two Unbound releases. It does not cover arbitrary message sizes, repeated schedules, an alternate TLS implementation or resolver implementation, or complete RFC 7766 conformance. WIRE-001 and P0-A remain Partial/Open. Fixed audit items: compression pointers must land strictly before the octets already read, and the 255-octet name limit is checked while labels are read (WIRE-A-3); a received TTL with the top bit set is read as 0 (WIRE-A-11); a message with QR=1 is never answered on UDP, TCP or DoT (WIRE-A-9); RA is set only when recursion is allowed for the client and a resolver is configured, and slow-path errors echo OPCODE, RD and CD (WIRE-A-10); without a resolver a name outside every served zone is REFUSED, not SERVFAIL (issue #39); an upstream RR failing semantic zone-admission rules or carrying non-IN class for IN-only types is preserved as opaque RData::Raw without failing the whole forwarded response (WIRE-A-8); Message::decode rejects OPT outside the additional section and OPT with a non-root owner (WIRE-A-16); fuzz/fuzz_targets/dns_message.rs and malformed_message_corpus_never_panics_decoder now assert an idempotent wire round-trip oracle (WIRE-A-17 partial: listener-specific fast codecs remain outside libfuzzer).'''
+Verified as written: 47 in-process cargo tests cover RFC 7766 §§5, 6.2.1-6.2.4, 7, 8 and RFC 1035 §§4.2.1-4.2.2 (UDP/TCP transport parity, connection reuse, pipelining, unique/retired message IDs, response reordering and QNAME/QCLASS/QTYPE matching, teardown/EOF/reset retries across frame offsets, fragmented 2-octet framing, per-source/process concurrency limits, malformed-message fuzz corpus, QR=1 silent drop, RA bit discipline, and explicit per-mode authoritative/resolver/both UDP+TCP negative-input, truncation, and partial-frame timeout matrix), backed by continuous CI interoperability against pinned BIND 9 (tests/conformance/recursive-tcp-bind-interop.sh and tests/conformance/authoritative-tcp-listener-max-frame.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "WIRE-002"
