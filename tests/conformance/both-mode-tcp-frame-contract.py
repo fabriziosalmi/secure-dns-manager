@@ -301,6 +301,7 @@ def build_structural_corpus():
 
 def test_udp_structural_corpus():
     corpus = build_structural_corpus()
+    qr1_dropped = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(5)
         for index, payload in enumerate(corpus):
@@ -316,6 +317,11 @@ def test_udp_structural_corpus():
             if len(payload) >= 2:
                 payload[:2] = struct.pack("!H", expected_id)
             sock.sendto(payload, (HOST, PORT))
+            # RFC 1035 §4.1.1 / WIRE-A-9: messages with QR=1 are responses and
+            # must be silently dropped without sending any reply.
+            if len(payload) >= 3 and (payload[2] & 0x80) != 0:
+                qr1_dropped += 1
+                continue
             try:
                 response, _ = sock.recvfrom(65535)
             except TimeoutError as error:
@@ -325,12 +331,20 @@ def test_udp_structural_corpus():
                 ) from error
             actual_id = validate_dns_response(response)
             assert actual_id == expected_id, (index, len(payload), actual_id, expected_id)
-    print(f"PASS {ROLE} UDP structural corpus: {len(corpus)} truncation, bit-flip, header, pointer, question and deterministic-random cases")
+        # Control query verifies no delayed reply was emitted for any QR=1 case.
+        control_id = 0x74F1
+        query = (struct.pack("!6H", control_id, 0x0100, 1, 0, 0, 0)
+                 + encode_name(QNAME) + struct.pack("!HH", QTYPE, 1))
+        sock.sendto(query, (HOST, PORT))
+        control_response, _ = sock.recvfrom(65535)
+        assert validate_dns_response(control_response) == control_id
+    print(f"PASS {ROLE} UDP structural corpus: {len(corpus)} cases ({qr1_dropped} QR=1 silently dropped per WIRE-A-9)")
 
 
 def test_tcp_structural_corpus():
     corpus = build_structural_corpus()
     exercised = 0
+    qr1_dropped = 0
     with connect(timeout=5) as sock:
         sock.settimeout(5)
         for index, payload in enumerate(corpus):
@@ -340,6 +354,12 @@ def test_tcp_structural_corpus():
                 continue
             expected_id = struct.unpack_from("!H", payload)[0] if len(payload) >= 2 else 0
             write_frame(sock, payload)
+            # RFC 1035 §4.1.1 / WIRE-A-9: QR=1 frames are silently dropped; any
+            # spurious reply would immediately desynchronize the next read_frame.
+            if len(payload) >= 3 and (payload[2] & 0x80) != 0:
+                qr1_dropped += 1
+                exercised += 1
+                continue
             actual_id = validate_dns_response(read_frame(sock))
             assert actual_id == expected_id, (index, len(payload), actual_id, expected_id)
             exercised += 1
@@ -353,7 +373,7 @@ def test_tcp_structural_corpus():
         assert ident == 0x7501 and flags & 0x8000 and not flags & 0x000F
         assert bool(flags & 0x0400) == EXPECTED_AA and bool(flags & 0x0080) == EXPECTED_RA
         assert qd == 1 and an > 0, (qd, an, ROLE, QNAME)
-    print(f"PASS {ROLE} TCP structural corpus: {exercised} framed cases; same stream recovered a valid query")
+    print(f"PASS {ROLE} TCP structural corpus: {exercised} framed cases ({qr1_dropped} QR=1 silently dropped per WIRE-A-9); same stream recovered a valid query")
 
 
 def test_concurrent_client_resets_recover_both_transports():
