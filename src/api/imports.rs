@@ -807,7 +807,8 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
             "must be an RFC 3339 timestamp",
         ));
     }
-    if document.records.len() > MAX_IMPORT_RECORDS {
+    let record_count = document.records.len();
+    if record_count > MAX_IMPORT_RECORDS {
         return Err(ApiError::payload_too_large(
             ErrorCode::ImportTooManyRecords,
             format!("import exceeds the {MAX_IMPORT_RECORDS} record limit"),
@@ -861,7 +862,7 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
         &zone.soa.ttl,
     )?;
 
-    let mut records = Vec::with_capacity(document.records.len().min(MAX_IMPORT_RECORDS));
+    let mut records = Vec::with_capacity(record_count);
     let mut identities = BTreeSet::new();
     for (index, record) in document.records.into_iter().enumerate() {
         let raw_name = record.name.clone();
