@@ -861,7 +861,7 @@ fn prepare_document(document: ImportDocument) -> Result<PreparedDocument, ApiErr
         &zone.soa.ttl,
     )?;
 
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(document.records.len());
     let mut identities = BTreeSet::new();
     for (index, record) in document.records.into_iter().enumerate() {
         let raw_name = record.name.clone();

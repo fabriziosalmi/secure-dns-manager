@@ -26,6 +26,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
+const API_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const API_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ConnectionLimits {
     pub(super) header_read_timeout: Duration,
@@ -75,20 +78,26 @@ pub(super) async fn serve(
             builder
                 .timer(TokioTimer::new())
                 .header_read_timeout(limits.header_read_timeout);
-            let connection =
-                builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
+            let io = TokioIo::new(crate::listener::WriteTimeoutIo::new(
+                stream,
+                API_WRITE_TIMEOUT,
+            ));
+            let connection = builder.serve_connection(io, TowerToHyperService::new(app));
             tokio::pin!(connection);
             tokio::select! {
                 _ = connection.as_mut() => return,
                 _ = stopped.changed() => {}
             }
             connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            let _ = tokio::time::timeout(API_SHUTDOWN_DRAIN_TIMEOUT, connection).await;
         });
     }
     drop(listener);
     drop(stop);
-    while connections.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(API_SHUTDOWN_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 

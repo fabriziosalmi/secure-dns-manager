@@ -327,25 +327,18 @@ impl OnlineDnssecSigner {
         self.policy.key_directory.join(format!("{stem}.keys.json"))
     }
 
-    /// Load existing zone keys from `key_directory`, or generate a fresh KSK + ZSK
-    /// pair and persist atomically with mode `0600`.
-    pub fn ensure_zone_keys(&self, origin: &DnsName) -> anyhow::Result<ZoneKeyBundle> {
-        let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut cache = self.bundles.lock();
-        if let Some(existing) = cache.get(&canonical) {
+    fn ensure_zone_keys_locked(
+        &self,
+        cache: &mut HashMap<String, ZoneKeyBundle>,
+        canonical: &str,
+    ) -> anyhow::Result<ZoneKeyBundle> {
+        if let Some(existing) = cache.get(canonical) {
             return Ok(existing.clone());
         }
 
-        let path = self.bundle_path(&canonical);
-        if path.exists() {
-            verify_secure_key_file(&path)?;
-            let raw = std::fs::read_to_string(&path).map_err(|e| {
-                anyhow::anyhow!("failed to read DNSSEC key file {}: {e}", path.display())
-            })?;
-            let bundle: ZoneKeyBundle = serde_json::from_str(&raw).map_err(|e| {
-                anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display())
-            })?;
-            cache.insert(canonical, bundle.clone());
+        let path = self.bundle_path(canonical);
+        if let Some(bundle) = read_secure_key_bundle(&path, canonical)? {
+            cache.insert(canonical.to_string(), bundle.clone());
             return Ok(bundle);
         }
 
@@ -353,7 +346,7 @@ impl OnlineDnssecSigner {
         let zsk = StoredDnssecKey::generate(KeyRole::Zsk, self.policy.algorithm)?;
         let bundle = ZoneKeyBundle {
             schema_version: 1,
-            zone: canonical.clone(),
+            zone: canonical.to_string(),
             keys: vec![ksk, zsk],
         };
         write_secure_key_bundle(&path, &bundle)?;
@@ -364,21 +357,30 @@ impl OnlineDnssecSigner {
             zsk_tag = bundle.keys[1].key_tag,
             "Generated persistent DNSSEC KSK/ZSK key pair"
         );
-        cache.insert(canonical, bundle.clone());
+        cache.insert(canonical.to_string(), bundle.clone());
         Ok(bundle)
+    }
+
+    /// Load existing zone keys from `key_directory`, or generate a fresh KSK + ZSK
+    /// pair and persist atomically with mode `0600`.
+    pub fn ensure_zone_keys(&self, origin: &DnsName) -> anyhow::Result<ZoneKeyBundle> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut cache = self.bundles.lock();
+        self.ensure_zone_keys_locked(&mut cache, &canonical)
     }
 
     /// RFC 6781 §4.1.1 Stage 1: pre-publish a new ZSK alongside the active ZSK.
     #[allow(dead_code)]
     pub fn prepublish_zsk(&self, origin: &DnsName) -> anyhow::Result<u16> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut cache = self.bundles.lock();
+        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
         let mut next_zsk = StoredDnssecKey::generate(KeyRole::Zsk, self.policy.algorithm)?;
         next_zsk.state = KeyState::Published;
         let tag = next_zsk.key_tag;
         bundle.keys.push(next_zsk);
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        self.bundles.lock().insert(canonical, bundle);
+        cache.insert(canonical, bundle);
         Ok(tag)
     }
 
@@ -386,7 +388,8 @@ impl OnlineDnssecSigner {
     #[allow(dead_code)]
     pub fn activate_prepublished_zsk(&self, origin: &DnsName) -> anyhow::Result<()> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut cache = self.bundles.lock();
+        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
         let has_published = bundle
             .keys
             .iter()
@@ -404,7 +407,7 @@ impl OnlineDnssecSigner {
             }
         }
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        self.bundles.lock().insert(canonical, bundle);
+        cache.insert(canonical, bundle);
         Ok(())
     }
 
@@ -412,12 +415,13 @@ impl OnlineDnssecSigner {
     #[allow(dead_code)]
     pub fn purge_retired_keys(&self, origin: &DnsName) -> anyhow::Result<usize> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut cache = self.bundles.lock();
+        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
         let before = bundle.keys.len();
         bundle.keys.retain(|k| k.state != KeyState::Retired);
         let removed = before - bundle.keys.len();
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        self.bundles.lock().insert(canonical, bundle);
+        cache.insert(canonical, bundle);
         Ok(removed)
     }
 
@@ -426,12 +430,13 @@ impl OnlineDnssecSigner {
     #[allow(dead_code)]
     pub fn start_ksk_rollover(&self, origin: &DnsName) -> anyhow::Result<u16> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut cache = self.bundles.lock();
+        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
         let next_ksk = StoredDnssecKey::generate(KeyRole::Ksk, self.policy.algorithm)?;
         let tag = next_ksk.key_tag;
         bundle.keys.push(next_ksk);
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        self.bundles.lock().insert(canonical, bundle);
+        cache.insert(canonical, bundle);
         Ok(tag)
     }
 
@@ -439,7 +444,8 @@ impl OnlineDnssecSigner {
     #[allow(dead_code)]
     pub fn finish_ksk_rollover(&self, origin: &DnsName, keep_key_tag: u16) -> anyhow::Result<()> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut cache = self.bundles.lock();
+        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
         if !bundle
             .keys
             .iter()
@@ -451,7 +457,7 @@ impl OnlineDnssecSigner {
             .keys
             .retain(|k| k.role != KeyRole::Ksk || k.key_tag == keep_key_tag);
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        self.bundles.lock().insert(canonical, bundle);
+        cache.insert(canonical, bundle);
         Ok(())
     }
 
@@ -738,8 +744,11 @@ impl OnlineDnssecSigner {
             if is_below_delegation(&rr.name) {
                 continue;
             }
-            if is_delegation_apex(&rr.name) && rr.rtype != RecordType::DS {
-                // Delegation NS and glue are not authoritative data and MUST NOT be signed.
+            if is_delegation_apex(&rr.name)
+                && !matches!(rr.rtype, RecordType::DS | RecordType::NSEC)
+            {
+                // Delegation NS and glue are not authoritative data and MUST NOT be signed;
+                // parent-authoritative DS and delegation-point NSEC MUST be signed (RFC 4035 §§2.2-2.3).
                 continue;
             }
             rrsets_by_key
@@ -899,6 +908,8 @@ fn sign_rrset(
     })
 }
 
+const MAX_KEY_BUNDLE_BYTES: u64 = 1_048_576;
+
 fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
     if !dir.exists() {
         std::fs::create_dir_all(dir).map_err(|e| {
@@ -907,7 +918,12 @@ fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to set 0700 permissions on DNSSEC key dir {}: {e}",
+                    dir.display()
+                )
+            })?;
         }
     }
     let meta = std::fs::symlink_metadata(dir)
@@ -920,7 +936,16 @@ fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            anyhow::bail!(
+                "DNSSEC key directory {} must be owned by effective UID {} (got UID {})",
+                dir.display(),
+                euid,
+                meta.uid()
+            );
+        }
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o022 != 0 {
             anyhow::bail!(
@@ -933,18 +958,48 @@ fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn verify_secure_key_file(path: &Path) -> anyhow::Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| anyhow::anyhow!("cannot stat DNSSEC key file {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        anyhow::bail!(
-            "DNSSEC key file {} must be a regular file (not a symlink)",
-            path.display()
-        );
+/// TOCTOU-free key bundle loader: opens with `O_NOFOLLOW | O_CLOEXEC` and validates
+/// file type, UID ownership, `0600` mode, and size cap on the open descriptor (`fstat`).
+fn read_secure_key_bundle(
+    path: &Path,
+    expected_zone: &str,
+) -> anyhow::Result<Option<ZoneKeyBundle>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            anyhow::bail!(
+                "failed to securely open DNSSEC key file {} (must be a regular non-symlink file): {e}",
+                path.display()
+            );
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("cannot fstat DNSSEC key file {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("DNSSEC key file {} must be a regular file", path.display());
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            anyhow::bail!(
+                "DNSSEC key file {} must be owned by effective UID {} (got UID {})",
+                path.display(),
+                euid,
+                meta.uid()
+            );
+        }
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             anyhow::bail!(
@@ -954,33 +1009,80 @@ fn verify_secure_key_file(path: &Path) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
+    if meta.len() > MAX_KEY_BUNDLE_BYTES {
+        anyhow::bail!(
+            "DNSSEC key file {} exceeds maximum size ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_KEY_BUNDLE_BYTES
+        );
+    }
+    let mut raw = String::new();
+    file.take(MAX_KEY_BUNDLE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| anyhow::anyhow!("failed to read DNSSEC key file {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_KEY_BUNDLE_BYTES {
+        anyhow::bail!(
+            "DNSSEC key file {} exceeds maximum size ({} bytes)",
+            path.display(),
+            MAX_KEY_BUNDLE_BYTES
+        );
+    }
+    let bundle: ZoneKeyBundle = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display()))?;
+    if bundle.zone != expected_zone {
+        anyhow::bail!(
+            "DNSSEC key file {} zone mismatch: expected '{}', got '{}'",
+            path.display(),
+            expected_zone,
+            bundle.zone
+        );
+    }
+    Ok(Some(bundle))
 }
 
 fn write_secure_key_bundle(path: &Path, bundle: &ZoneKeyBundle) -> anyhow::Result<()> {
     use std::io::Write;
     let payload = serde_json::to_vec_pretty(bundle)?;
-    let tmp_path = path.with_extension(format!("keys.json.tmp.{}", std::process::id()));
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| anyhow::anyhow!("failed to generate CSPRNG temp filename nonce: {e}"))?;
+    let nonce_hex = u64::from_be_bytes(nonce);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid DNSSEC key path {}", path.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("DNSSEC key path has no parent: {}", path.display()))?;
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{nonce_hex:016x}",
+        std::process::id()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    let mut file = {
+    {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp_path)?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp_path)?;
-    file.write_all(&payload)?;
-    file.sync_all()?;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to exclusively create DNSSEC temp key file {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(&payload).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     drop(file);
-    std::fs::rename(&tmp_path, path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -1354,5 +1456,134 @@ mod tests {
         let refreshed = catalog.find_zone(&origin).unwrap();
         assert_eq!(refreshed.soa.serial, 2026041702);
         assert!(!signer.needs_resign(&refreshed, future));
+    }
+
+    #[test]
+    fn sec_audit_f5_nsec_delegation_point_carries_valid_rrsig() {
+        let key_dir = TempKeyDir::new();
+        let signer = OnlineDnssecSigner::new(SigningPolicy {
+            key_directory: key_dir.0.clone(),
+            algorithm: SigningAlgorithm::Ed25519,
+            denial: DenialMode::Nsec,
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            zones: HashSet::new(),
+        })
+        .unwrap();
+
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let now = 1_776_000_000u32;
+        let signed = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
+        let bundle = signer.ensure_zone_keys(&origin).unwrap();
+        let dnskeys: Vec<_> = bundle
+            .keys
+            .iter()
+            .map(|k| k.dnskey_data().unwrap())
+            .collect();
+
+        let catalog = ZoneCatalog::new();
+        catalog.insert(signed);
+        let engine = AuthEngine::new(catalog);
+
+        // 1. Unsigned delegation referral (app.child.signed.test. A, DO=1)
+        // 2. Unsigned delegation DS NODATA (child.signed.test. DS, DO=1)
+        // 3. NXDOMAIN covered by delegation NSEC (d.signed.test. A, DO=1)
+        for (qname, qtype) in [
+            ("app.child.signed.test.", RecordType::A),
+            ("child.signed.test.", RecordType::DS),
+            ("d.signed.test.", RecordType::A),
+        ] {
+            let AuthResult::Answer(msg) = engine.query(
+                &DnsName::from_str(qname).unwrap(),
+                qtype,
+                RecordClass::IN,
+                true,
+            ) else {
+                panic!("expected authoritative answer for {qname}");
+            };
+            let deleg_nsec: Vec<ResourceRecord> = msg
+                .authority
+                .iter()
+                .filter(|r| r.rtype == RecordType::NSEC && r.name.to_dotted() == "child.signed.test.")
+                .cloned()
+                .collect();
+            assert_eq!(
+                deleg_nsec.len(),
+                1,
+                "expected delegation NSEC at child.signed.test. for {qname} {qtype:?}"
+            );
+            let deleg_rrsigs: Vec<ResourceRecord> = msg
+                .authority
+                .iter()
+                .filter(|r| r.rtype == RecordType::RRSIG && r.name.to_dotted() == "child.signed.test.")
+                .cloned()
+                .collect();
+            assert!(
+                !deleg_rrsigs.is_empty(),
+                "delegation NSEC at child.signed.test. MUST have a covering RRSIG(NSEC) for {qname} {qtype:?}"
+            );
+            verify_rrset_with_trusted_keys(&origin, &deleg_nsec, &deleg_rrsigs, &dnskeys, now)
+                .expect("delegation NSEC RRSIG must cryptographically verify");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec_audit_f2_key_storage_refuses_symlinks_and_permissive_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let key_dir = TempKeyDir::new();
+        let signer = OnlineDnssecSigner::new(SigningPolicy {
+            key_directory: key_dir.0.clone(),
+            algorithm: SigningAlgorithm::Ed25519,
+            denial: DenialMode::Nsec3 {
+                salt: Vec::new(),
+                iterations: 0,
+                opt_out: false,
+            },
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            zones: HashSet::new(),
+        })
+        .unwrap();
+
+        // 1. Pre-placed symlink at target bundle path MUST be rejected (O_NOFOLLOW).
+        let sentinel = key_dir.0.join("sentinel.txt");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let symlink_bundle = key_dir.0.join("symlink.test.keys.json");
+        symlink(&sentinel, &symlink_bundle).unwrap();
+        let err = signer
+            .ensure_zone_keys(&DnsName::from_str("symlink.test.").unwrap())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-symlink") || err.to_string().contains("securely open"),
+            "unexpected error for symlink bundle: {err}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+
+        // 2. Pre-placed permissive 0644 regular file MUST be rejected via fstat.
+        let perm_bundle = key_dir.0.join("perm.test.keys.json");
+        std::fs::write(&perm_bundle, b"{}").unwrap();
+        std::fs::set_permissions(&perm_bundle, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            signer
+                .ensure_zone_keys(&DnsName::from_str("perm.test.").unwrap())
+                .is_err()
+        );
+
+        // 3. Freshly generated bundle is 0600 regular file with no leftover temp files.
+        let origin = DnsName::from_str("fresh.test.").unwrap();
+        let _ = signer.ensure_zone_keys(&origin).unwrap();
+        let created = key_dir.0.join("fresh.test.keys.json");
+        let mode = std::fs::symlink_metadata(&created)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

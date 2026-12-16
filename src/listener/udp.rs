@@ -590,18 +590,6 @@ fn try_handle_sync_with_meta(
     client_edns: Result<Option<&crate::protocol::edns::EdnsOpt>, &super::EdnsQueryError>,
     meta: super::ClientRequestMeta,
 ) -> Option<Vec<u8>> {
-    if let Some(auth) = ctx.auth.as_ref()
-        && auth.transfer_policy().is_enabled()
-        && let Some(client_ip) = meta.client_ip
-        && let Some(resp) = crate::auth::transfer::handle_udp_transfer_or_notify(
-            buf,
-            client_ip,
-            Some(auth),
-            auth.transfer_policy(),
-        )
-    {
-        return Some(resp);
-    }
     let (name, qtype, qclass, id, rd) = super::parse_query_fast(buf)?;
     let client_edns = match client_edns {
         Ok(opt) => opt,
@@ -663,6 +651,19 @@ fn try_handle_sync_with_meta(
         }
         super::ClientEdnsAction::Continue { response_options } => response_options,
     };
+
+    if let Some(auth) = ctx.auth.as_ref()
+        && auth.transfer_policy().is_enabled()
+        && let Some(client_ip) = meta.client_ip
+        && let Some(resp) = crate::auth::transfer::handle_udp_transfer_or_notify(
+            buf,
+            client_ip,
+            Some(auth),
+            auth.transfer_policy(),
+        )
+    {
+        return Some(resp);
+    }
 
     if let Some(response) = super::unsupported_operation_fast_response(
         buf,

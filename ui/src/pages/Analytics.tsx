@@ -82,7 +82,7 @@ export function Analytics() {
     retry: false,
   });
   const flushMutation = useMutation({
-    mutationFn: async (name: string) => {
+    mutationFn: (name: string) => {
       const trimmed = name.trim();
       return api<CacheFlushResponse>('/cache/flush', {
         method: 'POST',
@@ -94,7 +94,7 @@ export function Analytics() {
     },
   });
   const diagMutation = useMutation({
-    mutationFn: async (params: { name: string; rtype: string; dnssec_ok: boolean }) => (
+    mutationFn: (params: { name: string; rtype: string; dnssec_ok: boolean }) => (
       api<DiagnosticsQueryResponse>('/diagnostics/query', {
         method: 'POST',
         body: JSON.stringify(params),

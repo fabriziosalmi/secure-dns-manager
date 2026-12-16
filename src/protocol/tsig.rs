@@ -563,9 +563,11 @@ pub fn verify_request_at(
         });
     }
 
-    // RFC 8945 §5.2.3: verify |now - time_signed| <= fudge.
+    // RFC 8945 §5.2.3: verify |now - time_signed| <= min(client_fudge, MAX_SERVER_TSIG_FUDGE_SECS)
+    // so an attacker cannot widen replay acceptance to 18.2 hours via u16::MAX fudge.
     let diff = now_unix.abs_diff(rec.time_signed);
-    if diff > u64::from(rec.fudge) {
+    let effective_fudge = u64::from(rec.fudge.min(DEFAULT_TSIG_FUDGE_SECS));
+    if diff > effective_fudge {
         return Err(TsigError::BadTime {
             key_name: rec.key_name.clone(),
             client_time_signed: rec.time_signed,
@@ -974,6 +976,16 @@ mod tests {
         assert!(matches!(
             verify_request_at(&ex_unknown, &ring, now),
             Err(TsigError::BadKey { .. })
+        ));
+
+        // 4. H4 break-test: server caps client-requested fudge to DEFAULT_TSIG_FUDGE_SECS (300s),
+        // rejecting a 600s-old replayed request even if the client set fudge=65535.
+        let mut wide_fudge = sample_query_wire(0x7777);
+        sign_request_at(&mut wide_fudge, &key, now - 600, u16::MAX).unwrap();
+        let ex_wide = extract_tsig(&wide_fudge).unwrap().unwrap();
+        assert!(matches!(
+            verify_request_at(&ex_wide, &ring, now),
+            Err(TsigError::BadTime { .. })
         ));
     }
 }
