@@ -16,7 +16,7 @@ cleanup() {
   trap - EXIT
   if (( exit_code != 0 )); then docker logs "$NAME" 2>/dev/null || true; fi
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  rm -rf "$WORK_DIR"
+  rm -rf "$WORK_DIR" 2>/dev/null || true
   exit "$exit_code"
 }
 trap cleanup EXIT

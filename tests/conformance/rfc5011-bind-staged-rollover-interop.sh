@@ -42,7 +42,7 @@ cleanup() {
     for name in "${NAMES[@]}"; do docker logs "$name" >>"$WORK_DIR/bind-logs.txt" 2>&1 || true; done
     echo "rfc5011_staged_artifacts=$WORK_DIR" >&2
   else
-    rm -rf "$WORK_DIR"
+    rm -rf "$WORK_DIR" 2>/dev/null || true
   fi
   exit "$exit_code"
 }
@@ -405,9 +405,15 @@ start_unbound() {
   local stage="$1" seed="${2:-}"
   docker stop -t 10 "$UNBOUND_NAME" >/dev/null 2>&1 || true
   docker rm "$UNBOUND_NAME" >/dev/null 2>&1 || true
-  if [[ -n "$seed" ]]; then cp "$seed" "$WORK_DIR/unbound-state/root.key"; fi
-  if [[ ! -f "$WORK_DIR/unbound-state/root.key" ]]; then
+  if [[ -n "$seed" ]]; then
+    rm -f "$WORK_DIR/unbound-state/root.key"
+    cp "$seed" "$WORK_DIR/unbound-state/root.key"
+  elif [[ ! -f "$WORK_DIR/unbound-state/root.key" ]]; then
     cp "$WORK_DIR/unbound-state/root.seed" "$WORK_DIR/unbound-state/root.key"
+  else
+    cp "$WORK_DIR/unbound-state/root.key" "$WORK_DIR/unbound-state/root.key.tmp"
+    rm -f "$WORK_DIR/unbound-state/root.key"
+    mv "$WORK_DIR/unbound-state/root.key.tmp" "$WORK_DIR/unbound-state/root.key"
   fi
   chmod 666 "$WORK_DIR/unbound-state/root.key"
   python3 - "$WORK_DIR/unbound-state/root.key" <<'PY'
