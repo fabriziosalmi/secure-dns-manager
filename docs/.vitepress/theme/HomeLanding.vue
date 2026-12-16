@@ -47,9 +47,9 @@ import { withBase } from 'vitepress'
             <div class="sdm-stat-meta">12.9 MiB cgroup · 18/18 lossless</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">135 / 141</div>
+            <div class="sdm-stat-value">141 / 141</div>
             <div class="sdm-stat-label">Verified specifications</div>
-            <div class="sdm-stat-meta">95.7% verified · 6 of 9 layers at 100%</div>
+            <div class="sdm-stat-meta">100% verified · all 9 layers at 100%</div>
           </div>
           <div class="sdm-stat">
             <div class="sdm-stat-value">4 Surfaces</div>
@@ -65,40 +65,42 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v1.22.0</span>
+              <span class="sdm-badge">LATEST · v2.0.0</span>
               <span class="sdm-release-title">
-                Architecture 100%, DoT Trust Lifecycle, IDNA Profile, and Per-Zone Stats
+                100% Verified (141/141): Async Jobs, Runtime Settings &amp; Secret Management
               </span>
             </div>
             <a
               class="sdm-release-link"
-              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.22.0"
+              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.0.0"
             >
               Release notes &amp; artifacts
             </a>
           </div>
           <ul class="sdm-release-list">
             <li>
-              <strong>Architecture 8/8 Verified &amp; Protocol Matrix:</strong> live DB-lock
-              in-memory serving proof, measured propagation bound (<code>&lt;= 2,000 ms</code>),
-              fail-closed RFC 2136 Dynamic Update, EDNS(0) + EDE 27 corpus, and all 31
-              <code>RR-005</code> codecs verified.
+              <strong>Persistent Async Jobs (<code>MGMT-015</code>, <code>MGMT-027</code>):</strong>
+              <code>GET/DELETE /api/v1/jobs</code> and opt-in <code>POST /api/v1/imports?async=true</code>
+              with six explicit states, bounded <code>0..=100</code> progress, <code>FOR UPDATE</code>
+              commit-boundary cancellation, and terminal-only retention across all 4 surfaces.
             </li>
             <li>
-              <strong>DoT RFC 7858 Trust &amp; IDNA RFC 5890/5891:</strong> ALPN <code>dot</code>,
-              startup/hot-reload X.509 expiry validation, Prometheus handshake/expiry metrics, and
-              UTS #46 NonTransitional A-label storage preserving raw non-IDNA labels.
+              <strong>Schema-Driven Runtime Settings &amp; Secrets (<code>MGMT-018</code>, <code>MGMT-028</code>, <code>SEC-011</code>):</strong>
+              <code>GET/PATCH /api/v1/settings</code> with deterministic
+              <code>env &gt; database &gt; config_file &gt; default</code> precedence, live UDP
+              rate-limit and cache TTL mutation, explicit secret rotation/clearing, and audit/log
+              redaction that preserves DNS zone export RDATA.
             </li>
             <li>
-              <strong>Global &amp; Per-Zone Stats (4 Surfaces):</strong> authenticated
-              <code>GET /api/v1/stats</code> and <code>GET /api/v1/zones/{zone}/stats</code> with
-              bounded authoritative query counters across OpenAPI 3.1, CLI, MCP, and React UI.
+              <strong>Full Interop &amp; Release Evidence:</strong> BIND 9, Unbound 1.26.2, and
+              Knot Resolver CI conformance, WCAG 2.2 AA zero-violation UI audit, and candidate-scoped
+              <code>release-evidence.json</code> bundled in every Linux archive.
             </li>
             <li>
-              <strong>Pre-Release Security Hardening:</strong> principal-bound single-use import
-              previews with read-only isolation, extended <code>Idempotency-Key</code>
-              fingerprinting, terminal escape sanitization in <code>rdns-admin</code>, and zero
-              open CodeQL/Dependabot alerts.
+              <strong>All 9 Specification Layers at 100%:</strong> <code>141 / 141</code> verified
+              in <code>spec/requirements.toml</code> including the recorded live
+              <code>VAL-001</code> product-owner acceptance walkthrough and zero open CodeQL or
+              Dependabot alerts.
             </li>
           </ul>
         </div>
@@ -473,7 +475,7 @@ import { withBase } from 'vitepress'
 
         <div class="sdm-scope-grid">
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v1.22.0</span>
+            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v2.0.0</span>
             <ul class="sdm-scope-list">
               <li>
                 <strong>Authoritative &amp; Recursive DNS:</strong> UDP, TCP, DoT
@@ -494,7 +496,7 @@ import { withBase } from 'vitepress'
           </div>
 
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-out">INTENTIONALLY OUT OF SCOPE (v1.x)</span>
+            <span class="sdm-scope-pill sdm-scope-pill-out">INTENTIONALLY OUT OF SCOPE (v2.0)</span>
             <ul class="sdm-scope-list">
               <li>
                 <strong>Legacy Zone Transfers &amp; Dynamic Updates:</strong> AXFR/IXFR, DNS NOTIFY,

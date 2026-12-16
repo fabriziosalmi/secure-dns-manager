@@ -50,7 +50,7 @@
 | **Security & Audit** | Constant-time `>=32`-byte multi-token RBAC (`admin` / `readonly`), strong `ETag` concurrency, admin-only `Idempotency-Key` retries (24h), append-only SHA-256 hash-chained PostgreSQL audit trail, sharded RRL, IPv6 `/64` TCP/DoT stream caps |
 | **Measured Baseline** | `0.043 ms` auth-TCP p50 (`0.077 ms` p99), `15.8 MiB` authority peak `VmHWM`, `18/18` lossless samples at `3,000 QPS` offered cap on dedicated Linux `ubuntu-24.04` |
 | **Distribution** | SHA-pinned release pipeline: Linux `x86_64`/`aarch64` tarballs, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance, hardened Helm chart (`deploy/helm/rdns/`) |
-| **Verification Ledger** | `135 / 141` verified (`95.7%`; 0 `implemented-unverified`) in [`spec/requirements.toml`](spec/requirements.toml), 6 of 9 layers at `100%` (Architecture, L1 Wire, L2 Authoritative, L3 Resolver, Operations, Performance), BIND 9 / Unbound / Knot CI interop, four-surface live parity suite (`tests/parity/run.sh`) |
+| **Verification Ledger** | `141 / 141` verified (`100%`; 0 `implemented-unverified`, 0 `planned`, 0 waivers) in [`spec/requirements.toml`](spec/requirements.toml), all 9 layers at `100%` (Architecture, L1 Wire, L2 Authoritative, L3 Resolver, L4 Management, Security, Operations, Performance, Release & Process), BIND 9 / Unbound / Knot CI interop, four-surface live parity suite (`tests/parity/run.sh`), live `VAL-001` walkthrough ([`docs/val-001-walkthrough.md`](docs/val-001-walkthrough.md)) |
 
 ---
 
@@ -133,14 +133,15 @@ Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`
 
 ---
 
-## Capabilities and Explicit Scope (v1.x)
+## Capabilities and Explicit Scope (v2.0)
 
 Every capability is documented alongside its measured limits. Unsupported features return explicit protocol or API status codes and are surfaced transparently by `GET /api/v1/capabilities`.
 
-| Area | Verified in v1.22.0 | Current Caveats / Explicitly Out of Scope (v1.x) |
+| Area | Verified in v2.0.0 | Current Caveats / Intentionally Out of Scope |
 | --- | --- | --- |
 | **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, DNAME substitution, RFC 9471 glue truncation, RFC 2308/9077 negative SOA/NSEC/NSEC3 TTLs | No AXFR/IXFR secondary transfers, DNS NOTIFY, or RFC 2136 DNS UPDATE (`features.zone_transfers = "unsupported"`, fail-closed `NOTIMP`). |
-| **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (honestly reported disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64 | Async jobs (`MGMT-015/027`) and runtime settings/secrets API (`MGMT-018/028`, `SEC-011`) are explicitly `unsupported` in v1.x. |
+| **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (honestly reported disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64 | Forwarding mode disables QNAME minimization and surfaces the effective state explicitly in `GET /api/v1/capabilities`. |
+| **Management & Operations** | Four-surface parity across REST (`28` OpenAPI 3.1 operations), CLI (`rdns-admin`), MCP (`27` stdlib-only tools), and React UI (WCAG 2.2 AA): zones, records, export/import, persistent async jobs with commit-boundary cancellation (`MGMT-015/027`), schema-driven runtime settings & redacted secret management (`MGMT-018/028`, `SEC-011`), cache flush, diagnostics, and SHA-256 hash-chained audit | Single-tenant RBAC (`admin` / `readonly` bearer tokens); multi-tenant SSO/delegation is outside the v2.0 baseline. |
 | **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS (`rustls`, port 853, ALPN `"dot"`, strict leaf expiry validation & hot-reload, handshake/expiry Prometheus metrics) | DNS-over-HTTPS (RFC 8484), DNS-over-QUIC (RFC 9250), and DoT upstream are not implemented (`unsupported` in `/api/v1/capabilities`). |
 | **DNSSEC Authoritative** | Storage and serving of pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` records | Online zone signing and automated KSK/ZSK key rollover are not implemented. |
 | **Policy & Sandboxing** | Fail-closed RPZ (exact + wildcard, precedence, per-zone overrides), sharded UDP RRL with `TC=1` slip, IPv6 `/64` stream caps, FreeBSD Capsicum, Linux `PR_SET_NO_NEW_PRIVS` + non-dumpable | Linux does not apply seccomp or Landlock; macOS implements no OS sandbox. |
@@ -203,8 +204,8 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 Or pull signed multi-arch OCI images directly from GHCR:
 
 ```sh
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:1.22.0
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:1.22.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.0.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.0.0
 ```
 
 ### 3. Build from Source (Rust)

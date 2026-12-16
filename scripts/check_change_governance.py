@@ -66,6 +66,31 @@ def main() -> int:
         if required_step not in ci_yml:
             errors.append(f".github/workflows/ci.yml missing required governance check: {required_step}")
 
+    # Verify VAL-001 product-owner live acceptance walkthrough record tied to a
+    # 40-hex candidate build hash.
+    val001_path = ROOT / "docs/val-001-walkthrough.md"
+    if not val001_path.is_file():
+        errors.append("missing docs/val-001-walkthrough.md (VAL-001)")
+    else:
+        val001_text = val001_path.read_text(encoding="utf-8")
+        if not re.search(r"`[0-9a-f]{40}`", val001_text):
+            errors.append("docs/val-001-walkthrough.md must record a 40-hex candidate build hash (VAL-001)")
+        for required_marker in (
+            "Product Owner",
+            "Token entry and authentication",
+            "Inactive zone creation",
+            "Apex NS setup and activation",
+            "Record editing and search",
+            "Invalid-input recovery",
+            "Export and Import",
+            "Logout",
+            "Accepted Usability Defects",
+        ):
+            if required_marker not in val001_text:
+                errors.append(
+                    f"docs/val-001-walkthrough.md missing required VAL-001 section/marker: {required_marker!r}"
+                )
+
     if errors:
         for err in errors:
             print(f"FAIL change governance: {err}", file=sys.stderr)
@@ -78,6 +103,9 @@ def main() -> int:
     print("PASS VER-006 structured waiver gate enforces reason, risk, compensating_control, approver, expires_at, and release")
     print(
         "PASS VER-004 security break-test gate enforces negative test mapping on all verified SEC-* requirements"
+    )
+    print(
+        "PASS VAL-001 product-owner live acceptance walkthrough recorded against candidate build hash"
     )
     return 0
 
