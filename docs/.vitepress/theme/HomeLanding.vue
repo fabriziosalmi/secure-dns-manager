@@ -9,10 +9,10 @@ import { withBase } from 'vitepress'
         <div class="sdm-hero-inner">
           <a
             class="sdm-eyebrow"
-            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.20.0"
+            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.21.0"
           >
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v1.20.0 · Rust · MIT · 106/141 Specs Verified</span>
+            <span>v1.21.0 · Rust · MIT · 124/141 Specs Verified</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
@@ -47,9 +47,9 @@ import { withBase } from 'vitepress'
             <div class="sdm-stat-meta">12.9 MiB cgroup · 18/18 lossless</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">106 / 141</div>
+            <div class="sdm-stat-value">124 / 141</div>
             <div class="sdm-stat-label">Verified specifications</div>
-            <div class="sdm-stat-meta">118/141 with CI evidence</div>
+            <div class="sdm-stat-meta">87.9% verified · 129/141 with CI evidence</div>
           </div>
           <div class="sdm-stat">
             <div class="sdm-stat-value">4 Surfaces</div>
@@ -65,38 +65,40 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v1.20.0</span>
+              <span class="sdm-badge">LATEST · v1.21.0</span>
               <span class="sdm-release-title">
-                Control-Plane Completeness, Live OpenAPI, and Fail-Closed Ops
+                Architecture 100%, DoT Trust Lifecycle, IDNA Profile, and Per-Zone Stats
               </span>
             </div>
             <a
               class="sdm-release-link"
-              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.20.0"
+              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.21.0"
             >
               Release notes &amp; artifacts
             </a>
           </div>
           <ul class="sdm-release-list">
             <li>
-              <strong>Live OpenAPI &amp; Capability States:</strong> authenticated
-              <code>GET /api/v1/openapi.json</code> and explicit 9-feature status reporting in
-              <code>GET /api/v1/capabilities</code>.
+              <strong>Architecture 8/8 Verified &amp; Protocol Matrix:</strong> live DB-lock
+              in-memory serving proof, measured propagation bound (<code>&lt;= 2,000 ms</code>),
+              fail-closed RFC 2136 Dynamic Update, EDNS(0) + EDE 27 corpus, and all 31
+              <code>RR-005</code> codecs verified.
             </li>
             <li>
-              <strong>MCP 2025-03-26 Parity:</strong> strict tool annotations
-              (<code>readOnlyHint</code>, <code>destructiveHint</code>,
-              <code>idempotentHint</code>) and typed <code>structuredContent</code> enforced by CI
-              anti-drift checks.
+              <strong>DoT RFC 7858 Trust &amp; IDNA RFC 5890/5891:</strong> ALPN <code>dot</code>,
+              startup/hot-reload X.509 expiry validation, Prometheus handshake/expiry metrics, and
+              UTS #46 NonTransitional A-label storage preserving raw non-IDNA labels.
             </li>
             <li>
-              <strong>RPZ Precedence &amp; Overrides:</strong> explicit
-              <code>exact_first</code> or <code>first_zone</code> evaluation plus per-zone
-              <code>action_override</code> preserved across reloads.
+              <strong>Global &amp; Per-Zone Stats (4 Surfaces):</strong> authenticated
+              <code>GET /api/v1/stats</code> and <code>GET /api/v1/zones/{zone}/stats</code> with
+              bounded authoritative query counters across OpenAPI 3.1, CLI, MCP, and React UI.
             </li>
             <li>
-              <strong>Shipped Backup &amp; Architecture Gates:</strong> hardened PostgreSQL
-              backup/restore scripts and a CI-enforced 10-domain module boundary checker.
+              <strong>Pre-Release Security Hardening:</strong> principal-bound single-use import
+              previews with read-only isolation, extended <code>Idempotency-Key</code>
+              fingerprinting, terminal escape sanitization in <code>rdns-admin</code>, and zero
+              open CodeQL/Dependabot alerts.
             </li>
           </ul>
         </div>
@@ -471,7 +473,7 @@ import { withBase } from 'vitepress'
 
         <div class="sdm-scope-grid">
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v1.20.0</span>
+            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v1.21.0</span>
             <ul class="sdm-scope-list">
               <li>
                 <strong>Authoritative &amp; Recursive DNS:</strong> UDP, TCP, DoT

@@ -6,6 +6,27 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-16
+
+### Added
+- **Single-use import preview lifecycle, canonicalization notices, and RFC 3597 numeric round-trip (`API-003`, `IO-004`, `IO-006`, `#46`)**: persisted single-use, TTL-bounded (`15 min`) `preview_id` tokens in PostgreSQL (`import_previews`), emitted structured `canonicalization_notices` during import validation, exposed numeric `rtype_code` on exports, and verified RFC 9460 Appendix D `SVCB`/`HTTPS` and CAA tag-case preservation (`RR-002`, `RR-012`).
+- **CLI semantic exit codes, human table formatter, and safe read retries (`CLI-001`, `#46`)**: added `--format json|human`, `--retries 0..=5` (strictly for `GET`/`HEAD` on transient `503`/`502`/`504`, never mutating writes), and stable semantic exit codes (`2` usage, `3` auth, `4` conflict/precondition, `5` not found, `6` network/503).
+- **DoT RFC 7858 trust lifecycle, ALPN `"dot"`, expiry validation, and telemetry (`WIRE-003`, `WIRE-004`, `#48`)**: advertised ALPN `"dot"`, validated leaf X.509 `notBefore`/`notAfter` on startup and hot-reload (rejecting expired certificates while preserving the last-known-good acceptor), exported `rdns_dot_tls_handshakes_total{result}` and `rdns_dot_cert_not_after_timestamp_seconds`, exposed `trust_profile` and `limitations` per transport in `GET /api/v1/capabilities`, and verified end-to-end strict PKIX CA->Leaf interop.
+- **Documented IDNA RFC 5890 / RFC 5891 profile (`RR-010`, `#48`)**: added UTS #46 NonTransitional normalization (`src/protocol/idna_profile.rs`) storing canonical lowercase A-labels for DB/wire while preserving raw non-IDNA DNS labels (`_dmarc`, `_443._tcp`, `*`) and rejecting malformed A-labels, BiDi violations, non-ASCII dot separators, and >63-octet Punycode labels.
+- **Global and per-zone statistics across all 4 surfaces (`MGMT-017`, `#48`)**: added authenticated `GET /api/v1/stats` and `GET /api/v1/zones/{zone}/stats` with bounded authoritative runtime counters (capped at 4,096 served zone origins across both UDP fast path and general query path), OpenAPI 3.1 DTOs (`23` operations, `24` DTOs), CLI (`rdns-admin stats [--zone <zone>] [--runtime]`), MCP (`dns_get_stats`, `dns_get_zone_stats`, `22` tools), and Web UI Analytics.
+- **Core Architecture 100% and Protocol Verification (`ARCH-001..004`, `AUTH-007`, `WIRE-002`, `RR-005`, `#49`)**: verified bounded in-memory query serving under live PostgreSQL `ACCESS EXCLUSIVE LOCK`, documented and measured catalog propagation bound (`max <= 2,000 ms`, `p95 <= 1,000 ms`), verified concurrent ETag writer serialization and failed zone-file reload recovery, proved RFC 2136 Dynamic Update disabled fail-closed across UDP/TCP/config, verified complete EDNS(0) + EDE 27 + 192-case malformed-OPT corpus, and verified all 31 mandated `RR-005` structured RR codecs.
+- **Documentation & GitHub Pages redesign (`#45`)**: redesigned the VitePress documentation site with self-hosted Inter & JetBrains Mono fonts, custom SVG branding/OG card, per-page structured metadata, and a reorganized `README.md` with Mermaid diagrams and verified benchmark tables.
+- **Requirement verification milestone**: ledger advanced from `106/141` (`v1.20.0`) to **`124/141 verified` (`87.9%`)**, `129/141` with evidence (**Architecture `8/8` = 100%**, **Operations `6/6` = 100%**, **Performance `6/6` = 100%**, L1 Wire & Records `17/18`, Security `13/14`, L4 Management `48/54`, L3 Resolver `11/13`, L2 Authoritative `7/11`, Release `8/11`).
+
+### Security
+- **Pre-release security hardening (`#47`)**:
+  - Kept `POST /api/v1/imports/validate` strictly side-effect free for `readonly` principals (zero DB writes, `preview_id: null`), checked plan size before token issuance, and bounded `import_previews` growth (64 per actor, fail-closed `503 overloaded` at 4,096 active rows).
+  - Bound `import_previews` tokens to the issuing principal (`actor` column + index) and recorded `preview_id` in `audit_events.detail`.
+  - Extended `Idempotency-Key` request fingerprinting to hash `If-Match`, `If-None-Match`, `X-Import-Plan`, and `X-Import-Preview-Id`.
+  - Escaped C0/DEL/C1 control sequences and Unicode bidi overrides in `rdns-admin --format human` output and API error diagnostics.
+  - Added strict client-side regex guards on `preview_id`, `plan_hash`, and `if_match` in `mcp/rdns_mcp.py`.
+  - Mapped stored DB `rtype` parse errors during zone export to `500 internal` instead of `400` with raw DB value reflection, and eliminated CodeQL alert `#1` in `src/api/imports.rs`.
+
 ## [1.20.0] - 2026-12-15
 
 ### Added

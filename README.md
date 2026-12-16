@@ -10,7 +10,7 @@
     <a href="https://fabriziosalmi.github.io/secure-dns-manager/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-2563eb?style=flat-square" alt="Documentation" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20edition-0f172a?style=flat-square&logo=rust" alt="Rust 2024 edition" /></a>
-    <a href="spec/requirements.toml"><img src="https://img.shields.io/badge/specs%20verified-106%2F141-2563eb?style=flat-square" alt="Verified specs" /></a>
+    <a href="spec/requirements.toml"><img src="https://img.shields.io/badge/specs%20verified-124%2F141-2563eb?style=flat-square" alt="Verified specs" /></a>
   </p>
 
   <p>
@@ -50,7 +50,7 @@
 | **Security & Audit** | Constant-time `>=32`-byte multi-token RBAC (`admin` / `readonly`), strong `ETag` concurrency, admin-only `Idempotency-Key` retries (24h), append-only SHA-256 hash-chained PostgreSQL audit trail, sharded RRL, IPv6 `/64` TCP/DoT stream caps |
 | **Measured Baseline** | `0.043 ms` auth-TCP p50 (`0.077 ms` p99), `15.8 MiB` authority peak `VmHWM`, `18/18` lossless samples at `3,000 QPS` offered cap on dedicated Linux `ubuntu-24.04` |
 | **Distribution** | SHA-pinned release pipeline: Linux `x86_64`/`aarch64` tarballs, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance, hardened Helm chart (`deploy/helm/rdns/`) |
-| **Verification Ledger** | `106 / 141` verified (`118 / 141` with CI evidence) in [`spec/requirements.toml`](spec/requirements.toml), 10-domain boundary enforcement in CI, four-surface live parity suite (`tests/parity/run.sh`) |
+| **Verification Ledger** | `124 / 141` verified (`87.9%`; `129 / 141` with CI evidence) in [`spec/requirements.toml`](spec/requirements.toml), Architecture/Operations/Performance at `100%`, 10-domain boundary enforcement in CI, four-surface live parity suite (`tests/parity/run.sh`) |
 
 ---
 
@@ -137,11 +137,11 @@ Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`
 
 Every capability is documented alongside its measured limits. Unsupported features return explicit protocol or API status codes and are surfaced transparently by `GET /api/v1/capabilities`.
 
-| Area | Verified in v1.20.0 | Current Caveats / Explicitly Out of Scope (v1.x) |
+| Area | Verified in v1.21.0 | Current Caveats / Explicitly Out of Scope (v1.x) |
 | --- | --- | --- |
-| **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload, 43 UI-managed RR types + RFC 3597 generic path, DNAME substitution | No AXFR/IXFR secondary transfers, DNS NOTIFY, or RFC 2136 DNS UPDATE (return `NOTIMP`). Five-second revision reconciliation cadence is configured, not an end-to-end SLA bound. |
+| **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, DNAME substitution | No AXFR/IXFR secondary transfers, DNS NOTIFY, or RFC 2136 DNS UPDATE (disabled fail-closed, return `NOTIMP`). |
 | **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or upstream forwarders, RFC 9156 QNAME minimization, 256-shard serve-stale cache, DNS64 | DNSSEC validation covers a defined subset of positive, negative, wildcard, and CNAME-linked answers; broader interop and adversarial coverage remain incomplete (not a complete validating-resolver claim). |
-| **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS (`rustls`, port 853) | DNS-over-HTTPS (RFC 8484) and DNS-over-QUIC (RFC 9250) are not implemented (`unsupported` in `/api/v1/capabilities`). |
+| **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS (`rustls`, port 853, ALPN `"dot"`, strict leaf expiry validation & hot-reload, handshake/expiry Prometheus metrics) | DNS-over-HTTPS (RFC 8484), DNS-over-QUIC (RFC 9250), and DoT upstream are not implemented (`unsupported` in `/api/v1/capabilities`). |
 | **DNSSEC Authoritative** | Storage and serving of pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` records | Online zone signing and automated KSK/ZSK key rollover are not implemented. |
 | **Policy & Sandboxing** | Fail-closed RPZ (exact + wildcard, precedence, per-zone overrides), sharded UDP RRL with `TC=1` slip, IPv6 `/64` stream caps, FreeBSD Capsicum, Linux `PR_SET_NO_NEW_PRIVS` + non-dumpable | Linux does not apply seccomp or Landlock; macOS implements no OS sandbox. |
 
@@ -203,8 +203,8 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 Or pull signed multi-arch OCI images directly from GHCR:
 
 ```sh
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:1.20.0
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:1.20.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:1.21.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:1.21.0
 ```
 
 ### 3. Build from Source (Rust)
@@ -231,7 +231,7 @@ All four surfaces share the same server-validated `/api/v1` contract. Run [`test
 | Readiness health check | `GET /api/v1/health` |
 | Capabilities, resolution mode, feature states | `GET /api/v1/capabilities` |
 | Live OpenAPI 3.1 contract | `GET /api/v1/openapi.json` |
-| Runtime metrics and cache stats | `GET /api/v1/runtime/stats` |
+| Global, per-zone, and runtime statistics | `GET /api/v1/stats` &middot; `GET /api/v1/zones/{zone}/stats` &middot; `GET /api/v1/runtime/stats` |
 | Zones CRUD | `GET` / `POST /api/v1/zones` &middot; `GET` / `PATCH` / `DELETE /api/v1/zones/{zone}` |
 | Records CRUD | `GET` / `POST /api/v1/zones/{zone}/records` &middot; `PUT` / `DELETE /api/v1/zones/{zone}/records/{id}` |
 | Zone snapshot export | `GET /api/v1/zones/{zone}/export` |
