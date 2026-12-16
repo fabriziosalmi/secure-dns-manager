@@ -381,6 +381,9 @@ pub struct ListenersConfig {
 
     #[serde(default)]
     pub tls: Option<TlsListenerConfig>,
+
+    #[serde(default)]
+    pub doh: Option<DohListenerConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -388,6 +391,47 @@ pub struct TlsListenerConfig {
     pub addresses: Vec<SocketAddr>,
     pub cert: PathBuf,
     pub key: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DohListenerConfig {
+    pub addresses: Vec<SocketAddr>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    #[serde(default = "default_doh_path")]
+    pub path: String,
+}
+
+fn default_doh_path() -> String {
+    crate::listener::doh::DEFAULT_DOH_PATH.to_string()
+}
+
+impl ListenersConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(ref doh) = self.doh {
+            doh.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl DohListenerConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.path.starts_with('/')
+            || self.path.len() > 256
+            || self
+                .path
+                .chars()
+                .any(|c| c.is_whitespace() || c == '?' || c == '#')
+        {
+            anyhow::bail!(
+                "listeners.doh.path {:?} must start with '/', be <= 256 bytes, and contain no whitespace, '?' or '#'",
+                self.path
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -467,6 +511,11 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
 
+    /// RFC 7858 DNS-over-TLS upstream forwarders with strict PKIX hostname
+    /// verification. When non-empty, global forwarding uses TLS exclusively.
+    #[serde(default)]
+    pub dot_forwarders: Vec<DotForwarderConfig>,
+
     /// Enables iterative DNSSEC validation. Validation is enabled by default;
     /// disabling this opts out of cryptographic validation.
     #[serde(default = "default_true")]
@@ -517,6 +566,60 @@ pub struct ResolverConfig {
     /// the client retry to win over the server's slow answer.
     #[serde(default)]
     pub query_timeout_ms: u64,
+}
+
+/// RFC 7858 DNS-over-TLS upstream forwarder target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DotForwarderConfig {
+    /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 853).
+    pub address: String,
+    /// Required TLS SNI and PKIX certificate SAN hostname.
+    pub server_name: String,
+    /// Optional custom PEM CA bundle (uses system trust store when omitted).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl DotForwarderConfig {
+    /// Parse `address` into a `SocketAddr`, defaulting bare IPv4/IPv6 literals to port 853.
+    pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
+        let trimmed = self.address.trim();
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, 853));
+        }
+        anyhow::bail!(
+            "resolver.dot_forwarders address {:?} is not a valid IP or IP:port",
+            self.address
+        );
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let _ = self.socket_addr()?;
+        let name = self.server_name.trim();
+        if name.is_empty() {
+            anyhow::bail!("resolver.dot_forwarders server_name must not be empty");
+        }
+        rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|_| {
+            anyhow::anyhow!(
+                "resolver.dot_forwarders server_name {:?} is not a valid TLS server name",
+                self.server_name
+            )
+        })?;
+        Ok(())
+    }
+}
+
+impl ResolverConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for target in &self.dot_forwarders {
+            target.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-domain forwarding configuration.
@@ -814,6 +917,7 @@ impl Default for ListenersConfig {
             udp: default_udp_addrs(),
             tcp: default_tcp_addrs(),
             tls: None,
+            doh: None,
         }
     }
 }
@@ -837,6 +941,7 @@ impl Default for ResolverConfig {
     fn default() -> Self {
         Self {
             forwarders: Vec::new(),
+            dot_forwarders: Vec::new(),
             dnssec: true,
             dnssec_trust_anchor_state_file: None,
             qname_minimization: true,
@@ -1006,6 +1111,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.listeners.validate()?;
+        self.resolver.validate()?;
         self.edns.validate()?;
         self.cache.validate()?;
         self.limits.validate()?;
@@ -1705,5 +1812,62 @@ mod resolver_config_tests {
         let oversized_nsid = format!("nsid = \"{}\"", "a".repeat(256));
         let parsed: super::EdnsConfig = toml::from_str(&oversized_nsid).unwrap();
         assert!(parsed.validate().is_err());
+    }
+
+    #[test]
+    fn doh_listener_and_dot_forwarder_configs_validate_strictly() {
+        let raw = r#"
+[server]
+mode = "both"
+
+[listeners.doh]
+addresses = ["127.0.0.1:443"]
+cert = "/etc/rdns/cert.pem"
+key = "/etc/rdns/key.pem"
+path = "/dns-query"
+
+[[resolver.dot_forwarders]]
+address = "1.1.1.1"
+server_name = "cloudflare-dns.com"
+
+[[resolver.dot_forwarders]]
+address = "[2606:4700:4700::1111]:853"
+server_name = "cloudflare-dns.com"
+"#;
+        let cfg: super::Config = toml::from_str(raw).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.listeners.doh.as_ref().unwrap().path, "/dns-query");
+        assert_eq!(
+            cfg.resolver.dot_forwarders[0].socket_addr().unwrap(),
+            "1.1.1.1:853".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg.resolver.dot_forwarders[1].socket_addr().unwrap(),
+            "[2606:4700:4700::1111]:853"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+        );
+
+        let bad_doh_path = r#"
+[server]
+mode = "resolver"
+[listeners.doh]
+addresses = ["127.0.0.1:443"]
+cert = "/etc/rdns/cert.pem"
+key = "/etc/rdns/key.pem"
+path = "dns-query?bad=1"
+"#;
+        let cfg_bad_doh: super::Config = toml::from_str(bad_doh_path).unwrap();
+        assert!(cfg_bad_doh.validate().is_err());
+
+        let bad_dot_sni = r#"
+[server]
+mode = "resolver"
+[[resolver.dot_forwarders]]
+address = "1.1.1.1:853"
+server_name = ""
+"#;
+        let cfg_bad_dot: super::Config = toml::from_str(bad_dot_sni).unwrap();
+        assert!(cfg_bad_dot.validate().is_err());
     }
 }

@@ -47,7 +47,7 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `PUT` | `/api/v1/zones/{zone}/records/{id}` | Replace the supplied record fields |
 | `DELETE` | `/api/v1/zones/{zone}/records/{id}?confirm={id}` | Delete a record (requires exact-target confirmation) |
 
-`GET /api/v1/capabilities` requires the bearer token. Each listener and upstream direction reports implementation status (`implemented`, `partially_supported`, or `unsupported`) separately from runtime state (`enabled` or `disabled`). This keeps an enabled DoT listener distinct from an unsupported DoT upstream and unsupported DoH/DoQ. Configured listener addresses and effective resource limits are returned; certificate paths and credentials are never returned. See the reviewed [MGMT-001 OpenAPI fragment](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-001-capabilities.openapi.json).
+`GET /api/v1/capabilities` requires the bearer token. Each listener and upstream direction reports implementation status (`implemented`, `partially_supported`, or `unsupported`) separately from runtime state (`enabled` or `disabled`). This keeps listener and upstream roles explicit across UDP, TCP, DoT, DoH, and DoQ. Configured listener addresses and effective resource limits are returned; certificate paths and credentials are never returned. See the reviewed [MGMT-001 OpenAPI fragment](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-001-capabilities.openapi.json).
 
 Zone names in paths may omit the trailing dot. Names and domain-valued RDATA are normalized to lowercase DNS dotted form. Record owners must be within the selected zone. `SOA` values are stored on the zone, not as ordinary records. Each zone object, including every item listed by `GET /zones`, includes a monotonic `revision` and its strong opaque `etag`; individual zone responses also send the same value in the `ETag` header. `GET /zones/{zone}/records` sends the parent zone ETag in its response header.
 
@@ -281,8 +281,9 @@ The web UI pins each write to the ETag of the version the operator was shown: th
 
 `GET /api/v1/capabilities` reports each transport independently for listener and upstream roles:
 
-- **DoT (RFC 7858)**: listener supported (`partially_supported`, single certificate chain without multi-host SNI; upstream `unsupported`). Enforces TLS 1.2/1.3 via `rustls`, advertises ALPN `"dot"`, validates leaf certificate `notBefore`/`notAfter` on startup and hot-reload (rejecting expired certificates while preserving the last-known-good acceptor), enforces listener (256), process, and per-source connection limits plus handshake/idle/read/write/query timeouts, and exports `rdns_dot_tls_handshakes_total{result}` and `rdns_dot_cert_not_after_timestamp_seconds`.
-- **DoH (RFC 8484)** and **DoQ (RFC 9250)**: explicitly reported as `unsupported` and `disabled` for both listener and upstream roles.
+- **DoT (RFC 7858)**: listener supported (`partially_supported`, single certificate chain without multi-host SNI) and upstream forwarding `implemented` (`[[resolver.dot_forwarders]]`, strict PKIX CA + SNI/SAN verification, ALPN `"dot"`, optional `ca_file`, hedged failover, no silent plaintext fallback). The listener enforces TLS 1.2/1.3 via `rustls`, advertises ALPN `"dot"`, validates leaf certificate `notBefore`/`notAfter` on startup and hot-reload (rejecting expired certificates while preserving the last-known-good acceptor), enforces listener (256), process, and per-source connection limits plus handshake/idle/read/write/query timeouts, and exports `rdns_dot_tls_handshakes_total{result}` and `rdns_dot_cert_not_after_timestamp_seconds`.
+- **DoH (RFC 8484)**: listener supported (`partially_supported`, HTTP/1.1 over TLS with single certificate chain, `GET`/`POST` `application/dns-message` on configurable `/dns-query`, `Cache-Control: max-age=<min_ttl>`, hot certificate reload, shared stream/per-source caps; upstream `unsupported`).
+- **DoQ (RFC 9250)**: explicitly reported as `unsupported` and `disabled` for both listener and upstream roles.
 
 ## IDNA DNS name profile (`RR-010`, RFC 5890 / RFC 5891)
 

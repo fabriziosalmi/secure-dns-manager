@@ -27,6 +27,9 @@ pub(crate) fn payload(
     udp_addresses: &[std::net::SocketAddr],
     tcp_addresses: &[std::net::SocketAddr],
     dot_addresses: Option<&[std::net::SocketAddr]>,
+    doh_addresses: Option<&[std::net::SocketAddr]>,
+    doh_path: Option<&str>,
+    dot_upstream_configured: bool,
     resolver_enabled: bool,
     dnssec_enabled: bool,
     qname_minimization_configured: bool,
@@ -58,6 +61,18 @@ pub(crate) fn payload(
         }
         _ => listener("partially_supported", "disabled", &[]),
     };
+    let dot_upstream_state = if resolver_enabled && dot_upstream_configured {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let doh_listener = match doh_addresses {
+        Some(addresses) if !addresses.is_empty() => {
+            listener("partially_supported", "enabled", addresses)
+        }
+        _ => listener("partially_supported", "disabled", &[]),
+    };
+    let effective_doh_path = doh_path.unwrap_or(crate::listener::doh::DEFAULT_DOH_PATH);
     let udp_listener = listener(
         "implemented",
         if udp_addresses.is_empty() {
@@ -166,18 +181,18 @@ pub(crate) fn payload(
             },
             "dot": {
                 "listener": dot_listener,
-                "upstream": upstream("unsupported", "disabled"),
+                "upstream": upstream("implemented", dot_upstream_state),
                 "trust_profile": {
                     "rfc": "RFC 7858",
                     "tls_versions": ["TLSv1.2", "TLSv1.3"],
                     "alpn": ["dot"],
                     "authentication": "server_pkix",
+                    "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
                     "rejects_expired_certs": true,
                 },
                 "limitations": [
-                    "listener_only_no_dot_upstream",
                     "single_certificate_chain_no_sni_multihost",
                 ],
                 "limits": {
@@ -191,9 +206,35 @@ pub(crate) fn payload(
                 },
             },
             "doh": {
-                "listener": listener("unsupported", "disabled", &[]),
+                "listener": doh_listener,
                 "upstream": upstream("unsupported", "disabled"),
-                "limitations": ["unsupported_in_this_release"],
+                "path": effective_doh_path,
+                "trust_profile": {
+                    "rfc": "RFC 8484",
+                    "tls_versions": ["TLSv1.2", "TLSv1.3"],
+                    "alpn": ["http/1.1"],
+                    "methods": ["GET", "POST"],
+                    "content_type": "application/dns-message",
+                    "authentication": "server_pkix",
+                    "client_auth": "none",
+                    "hot_reload": true,
+                    "rejects_expired_certs": true,
+                },
+                "limitations": [
+                    "listener_only_no_doh_upstream",
+                    "http1_only_no_http2",
+                    "single_certificate_chain_no_sni_multihost",
+                ],
+                "limits": {
+                    "listener_connections": crate::listener::doh::MAX_DOH_CONNECTIONS,
+                    "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+                    "per_source_connections": tcp_per_source_limit,
+                    "handshake_timeout_seconds": 5,
+                    "header_read_timeout_seconds": 10,
+                    "body_read_timeout_seconds": 5,
+                    "max_wire_bytes": crate::listener::doh::MAX_DNS_WIRE_SIZE,
+                    "query_timeout_ms": effective_query_timeout_ms,
+                },
             },
             "doq": {
                 "listener": listener("unsupported", "disabled", &[]),
@@ -214,12 +255,16 @@ mod tests {
         let udp = ["127.0.0.1:53".parse::<SocketAddr>().unwrap()];
         let tcp = ["127.0.0.1:53".parse::<SocketAddr>().unwrap()];
         let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
+        let doh = ["127.0.0.1:443".parse::<SocketAddr>().unwrap()];
         let value = payload(
             "both",
             "iterative",
             &udp,
             &tcp,
             Some(&dot),
+            Some(&doh),
+            Some("/dns-query"),
+            true,
             true,
             true,
             true,
@@ -277,10 +322,17 @@ mod tests {
         );
         assert_eq!(
             value["transports"]["dot"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
+        assert_eq!(value["transports"]["dot"]["upstream"]["state"], "enabled");
         assert_eq!(
             value["transports"]["doh"]["listener"]["implementation"],
+            "partially_supported"
+        );
+        assert_eq!(value["transports"]["doh"]["listener"]["state"], "enabled");
+        assert_eq!(value["transports"]["doh"]["path"], "/dns-query");
+        assert_eq!(
+            value["transports"]["doh"]["upstream"]["implementation"],
             "unsupported"
         );
         assert_eq!(
@@ -302,6 +354,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             false,
             true,
             true,
@@ -342,6 +397,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             false,
             false,
             true,
@@ -369,6 +427,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             true,
             true,
             true,
@@ -409,6 +470,9 @@ mod tests {
             &[],
             &[],
             Some(&dot),
+            None,
+            None,
+            false,
             false,
             false,
             false,
@@ -418,11 +482,11 @@ mod tests {
             64,
             0,
         );
-        // Enabling DoT listener must never imply DoT upstream, DoH, or DoQ support (WIRE-003).
+        // Enabling DoT listener must never enable DoT upstream, DoH listener/upstream, or DoQ (WIRE-003).
         assert_eq!(enabled["transports"]["dot"]["listener"]["state"], "enabled");
         assert_eq!(
             enabled["transports"]["dot"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
         assert_eq!(
             enabled["transports"]["dot"]["upstream"]["state"],
@@ -440,32 +504,41 @@ mod tests {
             enabled["transports"]["dot"]["trust_profile"]["rejects_expired_certs"],
             true
         );
-        assert!(
-            enabled["transports"]["dot"]["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v == "listener_only_no_dot_upstream")
+        assert_eq!(
+            enabled["transports"]["doh"]["listener"]["implementation"],
+            "partially_supported"
         );
-        for unsupported in ["doh", "doq"] {
-            assert_eq!(
-                enabled["transports"][unsupported]["listener"]["implementation"],
-                "unsupported"
-            );
-            assert_eq!(
-                enabled["transports"][unsupported]["listener"]["state"],
-                "disabled"
-            );
-            assert_eq!(
-                enabled["transports"][unsupported]["upstream"]["implementation"],
-                "unsupported"
-            );
-            assert_eq!(
-                enabled["transports"][unsupported]["upstream"]["state"],
-                "disabled"
-            );
+        assert_eq!(
+            enabled["transports"]["doh"]["listener"]["state"],
+            "disabled"
+        );
+        assert_eq!(
+            enabled["transports"]["doh"]["upstream"]["implementation"],
+            "unsupported"
+        );
+        assert_eq!(
+            enabled["transports"]["doh"]["upstream"]["state"],
+            "disabled"
+        );
+        assert_eq!(
+            enabled["transports"]["doq"]["listener"]["implementation"],
+            "unsupported"
+        );
+        assert_eq!(
+            enabled["transports"]["doq"]["listener"]["state"],
+            "disabled"
+        );
+        assert_eq!(
+            enabled["transports"]["doq"]["upstream"]["implementation"],
+            "unsupported"
+        );
+        assert_eq!(
+            enabled["transports"]["doq"]["upstream"]["state"],
+            "disabled"
+        );
+        for limited in ["dot", "doh", "doq"] {
             assert!(
-                enabled["transports"][unsupported]["limitations"]
+                enabled["transports"][limited]["limitations"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty())
             );
@@ -480,6 +553,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             true,
             true,
             true,
@@ -512,6 +588,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             true,
             true,
             false,
@@ -541,6 +620,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             true,
             true,
             true,
@@ -570,6 +652,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             false,
             false,
             false,
@@ -600,6 +685,9 @@ mod tests {
             &[],
             &[],
             None,
+            None,
+            None,
+            false,
             true,
             true,
             true,

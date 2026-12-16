@@ -251,12 +251,13 @@ pub struct ReloadReport {
     pub components: Vec<ComponentReloadStatus>,
 }
 
-/// Coordinates atomic hot-reloads across RPZ, DoT TLS certificates, and
+/// Coordinates atomic hot-reloads across RPZ, DoT/DoH TLS certificates, and
 /// file-backed authoritative zones from both `SIGHUP` and `rdns-control`.
 #[derive(Clone, Default)]
 pub struct ReloadCoordinator {
     rpz: Option<Arc<RpzEngine>>,
     tls: Option<ReloadableTlsAcceptor>,
+    doh_tls: Option<ReloadableTlsAcceptor>,
     zone_files: Option<(ZoneCatalog, PathBuf)>,
     telemetry: Option<Arc<MetricsRegistry>>,
     component_health: Option<ComponentHealth>,
@@ -274,6 +275,11 @@ impl ReloadCoordinator {
 
     pub fn with_tls(mut self, tls: ReloadableTlsAcceptor) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    pub fn with_doh_tls(mut self, doh_tls: ReloadableTlsAcceptor) -> Self {
+        self.doh_tls = Some(doh_tls);
         self
     }
 
@@ -314,15 +320,30 @@ impl ReloadCoordinator {
     }
 
     pub fn reload_tls(&self) -> anyhow::Result<()> {
-        let Some(tls) = &self.tls else {
+        if self.tls.is_none() && self.doh_tls.is_none() {
             anyhow::bail!("tls not configured");
-        };
-        let res = tls.reload();
-        if res.is_ok()
-            && let Some(telemetry) = &self.telemetry
-        {
-            telemetry.set_dot_cert_not_after(tls.cert_not_after_unix());
         }
+        let mut errors = Vec::new();
+        if let Some(tls) = &self.tls {
+            match tls.reload() {
+                Ok(()) => {
+                    if let Some(telemetry) = &self.telemetry {
+                        telemetry.set_dot_cert_not_after(tls.cert_not_after_unix());
+                    }
+                }
+                Err(err) => errors.push(format!("dot: {err}")),
+            }
+        }
+        if let Some(doh_tls) = &self.doh_tls
+            && let Err(err) = doh_tls.reload()
+        {
+            errors.push(format!("doh: {err}"));
+        }
+        let res = if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("{}", errors.join("; ")))
+        };
         self.record(ReloadComponent::Tls, res.is_ok());
         res
     }
@@ -364,7 +385,7 @@ impl ReloadCoordinator {
             }
         }
 
-        if self.tls.is_some() {
+        if self.tls.is_some() || self.doh_tls.is_some() {
             match self.reload_tls() {
                 Ok(()) => components.push(ComponentReloadStatus {
                     component: "tls",

@@ -151,11 +151,12 @@ pub(crate) fn extract_cert_validity_unix(cert_der: &[u8]) -> anyhow::Result<(u64
     Ok((not_before, not_after))
 }
 
-/// Load TLS certificate and key, enforce certificate validity bounds and RFC 7858 ALPN `"dot"`,
-/// returning `(TlsAcceptor, leaf_not_after_unix)`.
+/// Load TLS certificate and key, enforce certificate validity bounds and the
+/// configured ALPN protocol list, returning `(TlsAcceptor, leaf_not_after_unix)`.
 fn build_tls_acceptor_with_metadata(
     cert_path: &Path,
     key_path: &Path,
+    alpn_protocols: &[Vec<u8>],
 ) -> anyhow::Result<(TlsAcceptor, u64)> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -203,19 +204,20 @@ fn build_tls_acceptor_with_metadata(
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    // RFC 7858 §3.1 / RFC 8310: advertise the DNS-over-TLS ALPN token "dot".
-    config.alpn_protocols = vec![b"dot".to_vec()];
+    // Advertise configured ALPN tokens (RFC 7858 "dot" for DoT, "http/1.1" for DoH).
+    config.alpn_protocols = alpn_protocols.to_vec();
 
     Ok((TlsAcceptor::from(Arc::new(config)), not_after))
 }
 
-/// Load TLS certificate and key, returning a configured TlsAcceptor.
+/// Load TLS certificate and key, returning a configured TlsAcceptor for DoT.
 #[allow(dead_code)]
 pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
-    build_tls_acceptor_with_metadata(cert_path, key_path).map(|(acceptor, _)| acceptor)
+    build_tls_acceptor_with_metadata(cert_path, key_path, &[b"dot".to_vec()])
+        .map(|(acceptor, _)| acceptor)
 }
 
-/// Lock-free hot-reloadable TLS acceptor for DNS-over-TLS listeners.
+/// Lock-free hot-reloadable TLS acceptor for DNS-over-TLS and DNS-over-HTTPS listeners.
 ///
 /// Cheap to clone (`Arc` internally). New accepted connections load the current
 /// `Arc<TlsAcceptor>` via `ArcSwap`; established connections finish cleanly on
@@ -229,16 +231,27 @@ pub struct ReloadableTlsAcceptor {
 struct ReloadableTlsAcceptorInner {
     current: ArcSwap<TlsAcceptor>,
     paths: Option<(PathBuf, PathBuf)>,
+    alpn_protocols: Vec<Vec<u8>>,
     not_after_unix: AtomicU64,
 }
 
 impl ReloadableTlsAcceptor {
     pub fn from_files(cert_path: PathBuf, key_path: PathBuf) -> anyhow::Result<Self> {
-        let (acceptor, not_after) = build_tls_acceptor_with_metadata(&cert_path, &key_path)?;
+        Self::from_files_with_alpn(cert_path, key_path, vec![b"dot".to_vec()])
+    }
+
+    pub fn from_files_with_alpn(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let (acceptor, not_after) =
+            build_tls_acceptor_with_metadata(&cert_path, &key_path, &alpn_protocols)?;
         Ok(Self {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: Some((cert_path, key_path)),
+                alpn_protocols,
                 not_after_unix: AtomicU64::new(not_after),
             }),
         })
@@ -249,6 +262,7 @@ impl ReloadableTlsAcceptor {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: None,
+                alpn_protocols: Vec::new(),
                 not_after_unix: AtomicU64::new(0),
             }),
         }
@@ -269,7 +283,8 @@ impl ReloadableTlsAcceptor {
         let Some((cert_path, key_path)) = &self.inner.paths else {
             anyhow::bail!("TLS acceptor has no backing certificate files");
         };
-        let (next, not_after) = build_tls_acceptor_with_metadata(cert_path, key_path)?;
+        let (next, not_after) =
+            build_tls_acceptor_with_metadata(cert_path, key_path, &self.inner.alpn_protocols)?;
         self.inner.current.store(Arc::new(next));
         self.inner
             .not_after_unix
@@ -277,7 +292,7 @@ impl ReloadableTlsAcceptor {
         tracing::info!(
             cert = %cert_path.display(),
             not_after_unix = not_after,
-            "DNS-over-TLS certificate reloaded"
+            "TLS certificate reloaded"
         );
         Ok(())
     }

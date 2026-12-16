@@ -20,17 +20,19 @@ pub enum Transport {
     Udp = 0,
     Tcp = 1,
     Dot = 2,
+    Doh = 3,
 }
 
 impl Transport {
-    pub const COUNT: usize = 3;
-    pub const ALL: [Self; Self::COUNT] = [Self::Udp, Self::Tcp, Self::Dot];
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] = [Self::Udp, Self::Tcp, Self::Dot, Self::Doh];
 
     pub const fn as_label(self) -> &'static str {
         match self {
             Self::Udp => "udp",
             Self::Tcp => "tcp",
             Self::Dot => "dot",
+            Self::Doh => "doh",
         }
     }
 }
@@ -286,22 +288,24 @@ impl UpstreamError {
     }
 }
 
-/// Stream-oriented DNS transport (TCP or DoT).
+/// Stream-oriented DNS transport (TCP, DoT, or DoH).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum StreamTransport {
     Tcp = 0,
     Dot = 1,
+    Doh = 2,
 }
 
 impl StreamTransport {
-    pub const COUNT: usize = 2;
-    pub const ALL: [Self; Self::COUNT] = [Self::Tcp, Self::Dot];
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Tcp, Self::Dot, Self::Doh];
 
     pub const fn as_label(self) -> &'static str {
         match self {
             Self::Tcp => "tcp",
             Self::Dot => "dot",
+            Self::Doh => "doh",
         }
     }
 }
