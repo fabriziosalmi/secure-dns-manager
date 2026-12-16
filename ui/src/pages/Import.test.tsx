@@ -80,7 +80,10 @@ describe('zone import review and apply', () => {
       conflict_codes: ['zone_exists', 'some_future_conflict'],
       warnings: ['source SOA serial 10 is informational; the effective serial will be 43'],
       warning_codes: ['source_serial_informational'] };
-    const fetchMock = vi.fn(async () => json(conflicted));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (input.toString().includes('/jobs')) return json({ items: [], retention_days: 7 });
+      return json(conflicted);
+    });
     await renderImport(fetchMock, 'it');
     await act(async () => container?.querySelector<HTMLButtonElement>('button')?.click());
     await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('[data-import-conflict]'))); });
@@ -93,8 +96,11 @@ describe('zone import review and apply', () => {
   });
 
   it('in Italian, shows a refused import by its code with the request ID, and a file that is not JSON in its own words', async () => {
-    const fetchMock = vi.fn(async () => json({ error: 'record 2: invalid RDATA: bad address', code: 'invalid_rdata', field: 'records',
-      params: { detail: 'bad address', record: 2, record_field: 'rdata' }, request_id: 'req-import-7' }, 400));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (input.toString().includes('/jobs')) return json({ items: [], retention_days: 7 });
+      return json({ error: 'record 2: invalid RDATA: bad address', code: 'invalid_rdata', field: 'records',
+        params: { detail: 'bad address', record: 2, record_field: 'rdata' }, request_id: 'req-import-7' }, 400);
+    });
     const toast = (await import('react-hot-toast')).default;
     const error = vi.spyOn(toast, 'error').mockImplementation(() => 'toast-id');
     await renderImport(fetchMock, 'it');
@@ -117,6 +123,7 @@ describe('zone import review and apply', () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
+      if (url.includes('/jobs')) return json({ items: [], retention_days: 7 });
       calls.push({ url, init });
       if (url.endsWith('/imports/validate?mode=create')) return json(preview);
       if (url.endsWith('/imports?mode=create')) return json({ zone: { name: 'example.test.' }, changed: true, creates: 1, updates: 0, deletes: 0 });
@@ -147,6 +154,7 @@ describe('zone import review and apply', () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
+      if (url.includes('/jobs')) return json({ items: [], retention_days: 7 });
       calls.push({ url, init });
       if (url.endsWith('/imports/validate?mode=replace')) return json(replacePreview);
       if (url.endsWith('/imports?mode=replace')) return json({ zone: { name: 'example.test.' }, changed: true, creates: 0, updates: 1, deletes: 1 });
@@ -186,10 +194,91 @@ describe('zone import review and apply', () => {
         { scope: 'record', owner: 'www.example.test.', field: 'rdata', before: 'v=spf1', after: '"v=spf1"' },
       ],
     };
-    const fetchMock = vi.fn(async () => json(rewritten));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (input.toString().includes('/jobs')) return json({ items: [], retention_days: 7 });
+      return json(rewritten);
+    });
     await renderImport(fetchMock);
     await act(async () => container?.querySelector<HTMLButtonElement>('button')?.click());
     await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('[data-canonicalization-notices]'))); });
     expect(container!.querySelector('[data-canonicalization-notices]')?.textContent).toContain('v=spf1 → "v=spf1"');
+  });
+
+  it('queues an async import job, displays progress and terminal states, and cancels an active job (MGMT-015, MGMT-027)', async () => {
+    const runningJob = {
+      id: 'job_0123456789abcdef0123456789abcdef',
+      kind: 'zone_import',
+      state: 'running',
+      actor: 'admin',
+      target_zone: 'example.test.',
+      progress_percent: 50,
+      progress_message: 'applying zone changes',
+      result: null,
+      error_code: null,
+      error_message: null,
+      retention_days: 7,
+      created_at: '2026-12-16T10:00:00.000000Z',
+      started_at: '2026-12-16T10:00:01.000000Z',
+      completed_at: null,
+      updated_at: '2026-12-16T10:00:02.000000Z',
+    };
+    const failedJob = {
+      ...runningJob,
+      id: 'job_fedcba9876543210fedcba9876543210',
+      state: 'failed',
+      progress_percent: 25,
+      progress_message: 'job failed',
+      error_code: 'zone_exists',
+      error_message: 'zone already exists',
+      completed_at: '2026-12-16T10:00:03.000000Z',
+    };
+    let jobsState = [runningJob, failedJob];
+    const mutationCalls: Array<{ method: string; url: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/jobs')) return json({ items: jobsState, retention_days: 7 });
+      if (method === 'POST' && url.endsWith('/imports/validate?mode=create')) return json(preview);
+      if (method === 'POST' && url.endsWith('/imports?mode=create&async=true')) {
+        mutationCalls.push({ method, url });
+        const queued = { ...runningJob, id: 'job_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', state: 'queued', progress_percent: 0, progress_message: 'queued for asynchronous zone import' };
+        jobsState = [queued, ...jobsState];
+        return json(queued, 202);
+      }
+      if (method === 'DELETE' && url.endsWith(`/jobs/${runningJob.id}`)) {
+        mutationCalls.push({ method, url });
+        const cancelling = { ...runningJob, state: 'cancellation_requested', progress_message: 'cancellation requested' };
+        jobsState = jobsState.map(item => (item.id === runningJob.id ? cancelling : item));
+        return json(cancelling, 200);
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    await renderImport(fetchMock);
+    await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector(`[data-job-row="${runningJob.id}"]`))); });
+
+    const progress = container!.querySelector<HTMLElement>(`[data-job-row="${runningJob.id}"] [role="progressbar"]`);
+    expect(progress?.getAttribute('aria-valuenow')).toBe('50');
+    expect(progress?.getAttribute('aria-valuemin')).toBe('0');
+    expect(progress?.getAttribute('aria-valuemax')).toBe('100');
+    expect(container!.querySelector('[data-job-error="zone_exists"]')?.textContent).toContain('zone already exists');
+
+    // Preview and submit asynchronously via "Run in background".
+    await act(async () => container?.querySelector<HTMLButtonElement>('button')?.click());
+    await act(async () => { await waitFor(container!, () => container!.textContent?.includes('Run in background') ?? false); });
+    const asyncBtn = [...container!.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes('Run in background'));
+    expect(asyncBtn).toBeDefined();
+    await act(async () => asyncBtn?.click());
+    await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('[data-job-row="job_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]'))); });
+
+    // Cancel the running job and verify state transitions to cancellation_requested.
+    const cancelBtn = container!.querySelector<HTMLButtonElement>(`[data-job-row="${runningJob.id}"] button`);
+    expect(cancelBtn?.textContent).toContain('Cancel');
+    await act(async () => cancelBtn?.click());
+    await act(async () => { await waitFor(container!, () => container!.querySelector(`[data-job-row="${runningJob.id}"]`)?.getAttribute('data-job-state') === 'cancellation_requested'); });
+    expect(mutationCalls).toEqual([
+      { method: 'POST', url: '/api/v1/imports?mode=create&async=true' },
+      { method: 'DELETE', url: `/api/v1/jobs/${runningJob.id}` },
+    ]);
   });
 });

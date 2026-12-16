@@ -359,6 +359,13 @@
         "parameters": [
           { "$ref": "#/components/parameters/ImportMode" },
           {
+            "name": "async",
+            "in": "query",
+            "required": false,
+            "description": "When true, enqueue an asynchronous import job and return HTTP 202 Accepted with the Job descriptor (MGMT-015, MGMT-027).",
+            "schema": { "type": "boolean", "default": false }
+          },
+          {
             "name": "X-Import-Plan",
             "in": "header",
             "required": true,
@@ -405,6 +412,17 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ImportResult" }
+              }
+            }
+          },
+          "202": {
+            "description": "Asynchronous import job enqueued (when async=true).",
+            "headers": {
+              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Job" }
               }
             }
           },
@@ -858,6 +876,119 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
+    "/api/v1/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "summary": "List asynchronous management jobs with optional state filter and explicit retention window",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
+        "x-resource-limit": "Maximum 1000 items per request; at most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "Filter by exact job state.",
+            "schema": {
+              "type": "string",
+              "enum": ["queued", "running", "succeeded", "failed", "cancellation_requested", "cancelled"]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of jobs to return (1..1000, default 100).",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Normalized asynchronous job list returned.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/JobList" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      }
+    },
+    "/api/v1/jobs/{job_id}": {
+      "get": {
+        "operationId": "getJob",
+        "summary": "Inspect one asynchronous job by identifier",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "description": "Server-issued job identifier (job_<32 lowercase hex chars>).",
+            "schema": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Normalized job state, timestamps, progress, result, or safe terminal error.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Job" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/Overloaded" }
+        }
+      },
+      "delete": {
+        "operationId": "cancelJob",
+        "summary": "Cancel a queued or running asynchronous job with commit-boundary guarantees",
+        "security": [{ "bearerAuth": [] }],
+        "x-catalog-id": "MGMT-015",
+        "x-idempotency": "idempotent-state-transition",
+        "x-auth-policy": "Requires a valid Bearer token with role admin. Audited in the hash-chained audit trail.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "description": "Server-issued job identifier (job_<32 lowercase hex chars>).",
+            "schema": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Actual post-cancellation job state returned. Already committed operations remain succeeded.",
+            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Job" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "503": { "$ref": "#/components/responses/Overloaded" }
         }
       }
@@ -1558,6 +1689,56 @@
         "properties": {
           "items": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEvent" } },
           "next_cursor": { "type": ["string", "null"] }
+        }
+      },
+      "Job": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "actor",
+          "target_zone",
+          "progress_percent",
+          "progress_message",
+          "result",
+          "error_code",
+          "error_message",
+          "retention_days",
+          "created_at",
+          "started_at",
+          "completed_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" },
+          "kind": { "type": "string" },
+          "state": {
+            "type": "string",
+            "enum": ["queued", "running", "succeeded", "failed", "cancellation_requested", "cancelled"]
+          },
+          "actor": { "type": "string" },
+          "target_zone": { "type": ["string", "null"] },
+          "progress_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "progress_message": { "type": "string" },
+          "result": { "type": ["object", "null"] },
+          "error_code": { "type": ["string", "null"] },
+          "error_message": { "type": ["string", "null"] },
+          "retention_days": { "type": "integer", "minimum": 1 },
+          "created_at": { "type": "string", "format": "date-time" },
+          "started_at": { "type": ["string", "null"], "format": "date-time" },
+          "completed_at": { "type": ["string", "null"], "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "JobList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "retention_days"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Job" } },
+          "retention_days": { "type": "integer", "minimum": 1 }
         }
       },
       "Error": {

@@ -64,6 +64,34 @@ export interface AuditEvent {
   prev_hash?: string;
   event_hash?: string;
 }
+export type JobState =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancellation_requested'
+  | 'cancelled';
+export interface Job {
+  id: string;
+  kind: string;
+  state: JobState;
+  actor: string;
+  target_zone: string | null;
+  progress_percent: number;
+  progress_message: string;
+  result: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+  retention_days: number;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+}
+export interface JobList {
+  items: Job[];
+  retention_days: number;
+}
 /** One read of the health endpoint: its body and the HTTP status it came with. */
 export interface HealthReading { health: ApiHealth; httpStatus: number }
 export interface TransportDirectionCapability {

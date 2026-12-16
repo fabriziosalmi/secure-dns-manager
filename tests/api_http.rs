@@ -7285,7 +7285,7 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     );
     assert_eq!(features["import_export"], "enabled");
     assert_eq!(features["audit_hash_chain"], "enabled");
-    assert_eq!(features["async_jobs"], "unsupported");
+    assert_eq!(features["async_jobs"], "enabled");
     assert_eq!(features["runtime_settings_api"], "unsupported");
 }
 
@@ -8419,4 +8419,512 @@ async fn arch003_concurrent_writers_and_failed_multi_record_import_leave_no_part
     );
     assert_eq!(dns_answers(dns_port, &loser_qname, 1).1, 3);
     assert_eq!(dns_answers(dns_port, &format!("good1.{zone}"), 1).1, 3);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention() {
+    let api = start().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url())
+        .await
+        .expect("connect test PostgreSQL pool");
+    let zone = format!("{}.example.test.", unique("mgmt015"));
+    let zone_seg = zone.trim_end_matches('.');
+
+    let create_doc = json!({
+        "format": "secure-dns-manager.zone-export",
+        "version": 1,
+        "exported_at": "2026-12-16T10:00:00.000000Z",
+        "zone": {
+            "name": zone,
+            "active": false,
+            "soa": {
+                "mname": format!("ns1.{zone}"),
+                "rname": format!("hostmaster.{zone}"),
+                "serial": 1,
+                "refresh": 3600,
+                "retry": 900,
+                "expire": 604800,
+                "minimum": 300,
+                "ttl": 300
+            }
+        },
+        "records": [
+            {"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true},
+            {"name": format!("app.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.10", "active": true}
+        ]
+    });
+
+    // 1. Validate then enqueue async import (`POST /api/v1/imports?mode=create&async=true` -> 202).
+    let preview = api
+        .call(
+            Method::POST,
+            "/api/v1/imports/validate?mode=create",
+            Some(create_doc.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    let plan_hash = preview.body["plan_hash"].as_str().unwrap().to_string();
+    let preview_id = preview.body["preview_id"].as_str().unwrap().to_string();
+
+    let enqueue = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create&async=true",
+            Some(&create_doc),
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", &plan_hash),
+                ("X-Import-Preview-Id", &preview_id),
+            ],
+        )
+        .await;
+    assert_eq!(enqueue.status, StatusCode::ACCEPTED, "{}", enqueue.text);
+    let job_id = enqueue.body["id"].as_str().unwrap().to_string();
+    assert!(job_id.starts_with("job_"), "{job_id}");
+    assert_eq!(enqueue.body["kind"], "zone_import");
+    assert_eq!(enqueue.body["state"], "queued");
+    assert_eq!(enqueue.body["progress_percent"], 0);
+    assert_eq!(enqueue.body["retention_days"], 7);
+    assert!(enqueue.body["created_at"].as_str().is_some());
+
+    // Poll until succeeded.
+    let mut final_job = Value::Null;
+    for _ in 0..80 {
+        let poll = api
+            .call(Method::GET, &format!("/api/v1/jobs/{job_id}"), None, None)
+            .await;
+        assert_eq!(poll.status, StatusCode::OK, "{}", poll.text);
+        if poll.body["state"] == "succeeded" {
+            final_job = poll.body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        final_job["state"], "succeeded",
+        "async create job did not succeed: {final_job}"
+    );
+    assert_eq!(final_job["progress_percent"], 100);
+    assert!(final_job["started_at"].as_str().is_some());
+    assert!(final_job["completed_at"].as_str().is_some());
+    assert!(final_job["error_code"].is_null());
+    assert!(final_job["result"]["zone"]["name"] == zone);
+
+    // 2. Commit-boundary guarantee: cancelling an already committed job MUST
+    // preserve `succeeded` and NEVER report `cancelled` (MGMT-027).
+    let cancel_after_commit = api
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/jobs/{job_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        cancel_after_commit.status,
+        StatusCode::OK,
+        "{}",
+        cancel_after_commit.text
+    );
+    assert_eq!(cancel_after_commit.body["state"], "succeeded");
+    assert_eq!(cancel_after_commit.body["progress_percent"], 100);
+
+    // 3. RBAC & input validation parity across GET/DELETE /api/v1/jobs.
+    let anon = api
+        .client
+        .get(format!("{}/api/v1/jobs/{job_id}", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+    let ro_get = api
+        .client
+        .get(format!("{}/api/v1/jobs/{job_id}", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_get.status(), StatusCode::OK);
+    let ro_get_body: Value = ro_get.json().await.unwrap();
+    assert_eq!(ro_get_body["state"], "succeeded");
+
+    let ro_list = api
+        .client
+        .get(format!("{}/api/v1/jobs?state=succeeded", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_list.status(), StatusCode::OK);
+    let ro_list_body: Value = ro_list.json().await.unwrap();
+    assert_eq!(ro_list_body["retention_days"], 7);
+
+    let ro_cancel = api
+        .client
+        .delete(format!("{}/api/v1/jobs/{job_id}", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_cancel.status(), StatusCode::FORBIDDEN);
+
+    let bad_id = api
+        .call(Method::GET, "/api/v1/jobs/not-a-job-id", None, None)
+        .await;
+    assert_eq!(bad_id.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_id.body["code"], "invalid_path_parameter");
+
+    let missing_id = api
+        .call(
+            Method::GET,
+            "/api/v1/jobs/job_00000000000000000000000000000000",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(missing_id.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_id.body["code"], "job_not_found");
+
+    let bad_state = api
+        .call(Method::GET, "/api/v1/jobs?state=bogus", None, None)
+        .await;
+    assert_eq!(bad_state.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_state.body["code"], "invalid_query");
+
+    // 4. Deterministic in-flight cancellation at commit boundary:
+    // Lock the existing zone's A record row in PostgreSQL so the async replace
+    // worker blocks in `running` state (50% progress) right inside apply_record_diff.
+    // Issue DELETE -> `cancellation_requested`, release the row lock -> worker
+    // rolls back at commit boundary and marks `cancelled` leaving the zone untouched.
+    let zone_before = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(zone_before.status, StatusCode::OK);
+    let zone_id = zone_before.body["id"].as_i64().unwrap();
+    let rev_before = zone_before.body["revision"].as_i64().unwrap();
+    let serial_before = zone_before.body["soa_serial"].as_i64().unwrap();
+
+    let replace_doc = json!({
+        "format": "secure-dns-manager.zone-export",
+        "version": 1,
+        "exported_at": "2026-12-16T10:05:00.000000Z",
+        "zone": {
+            "name": zone,
+            "active": false,
+            "soa": {
+                "mname": format!("ns1.{zone}"),
+                "rname": format!("hostmaster.{zone}"),
+                "serial": serial_before + 1,
+                "refresh": 3600,
+                "retry": 900,
+                "expire": 604800,
+                "minimum": 300,
+                "ttl": 300
+            }
+        },
+        "records": [
+            {"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone}"), "active": true},
+            {"name": format!("app.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.99", "active": true}
+        ]
+    });
+    let replace_preview = api
+        .call(
+            Method::POST,
+            "/api/v1/imports/validate?mode=replace",
+            Some(replace_doc.clone()),
+            None,
+        )
+        .await;
+    assert_eq!(replace_preview.status, StatusCode::OK);
+    let replace_plan = replace_preview.body["plan_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let replace_preview_id = replace_preview.body["preview_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base_etag = replace_preview.body["base_etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Hold a row lock ONLY on `records` so enqueue succeeds immediately while
+    // the background worker blocks inside `apply_record_diff`.
+    let mut blocker_tx = pool.begin().await.unwrap();
+    let _locked: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM records WHERE zone_id = $1 FOR UPDATE")
+            .bind(zone_id)
+            .fetch_all(&mut *blocker_tx)
+            .await
+            .unwrap();
+
+    let cancel_enqueue = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace&async=true",
+            Some(&replace_doc),
+            &[
+                ("If-Match", &base_etag),
+                ("X-Import-Plan", &replace_plan),
+                ("X-Import-Preview-Id", &replace_preview_id),
+            ],
+        )
+        .await;
+    assert_eq!(
+        cancel_enqueue.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        cancel_enqueue.text
+    );
+    let cancel_job_id = cancel_enqueue.body["id"].as_str().unwrap().to_string();
+
+    // Wait for worker to reach `running` at 50% (blocked on the `records` row lock).
+    let mut saw_running = false;
+    for _ in 0..80 {
+        let poll = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/jobs/{cancel_job_id}"),
+                None,
+                None,
+            )
+            .await;
+        if poll.body["state"] == "running" && poll.body["progress_percent"] == 50 {
+            saw_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_running,
+        "worker never reached running state while record row was locked"
+    );
+
+    // Request cancellation while running -> MUST transition to `cancellation_requested`.
+    let req_cancel = api
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/jobs/{cancel_job_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(req_cancel.status, StatusCode::OK, "{}", req_cancel.text);
+    assert_eq!(req_cancel.body["state"], "cancellation_requested");
+
+    // Release row lock -> worker reaches commit boundary, rolls back zone mutation,
+    // and marks the job `cancelled`.
+    blocker_tx.rollback().await.unwrap();
+
+    let mut cancelled_job = Value::Null;
+    for _ in 0..80 {
+        let poll = api
+            .call(
+                Method::GET,
+                &format!("/api/v1/jobs/{cancel_job_id}"),
+                None,
+                None,
+            )
+            .await;
+        if poll.body["state"] == "cancelled" {
+            cancelled_job = poll.body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        cancelled_job["state"], "cancelled",
+        "job must roll back to cancelled at commit boundary: {cancelled_job}"
+    );
+    assert!(cancelled_job["completed_at"].as_str().is_some());
+
+    // Prove the cancelled replace committed ZERO changes to the zone or records.
+    let zone_after = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(zone_after.body["revision"].as_i64().unwrap(), rev_before);
+    assert_eq!(
+        zone_after.body["soa_serial"].as_i64().unwrap(),
+        serial_before
+    );
+    let recs_after = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}/records?type=A"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(recs_after.body["items"][0]["rdata"], "192.0.2.10");
+
+    // 5. Explicit retention break-test (MGMT-027): expired terminal jobs (> 7 days)
+    // are pruned while expired-looking active jobs (`queued`, `running`,
+    // `cancellation_requested`) are NEVER removed.
+    let old_terminal_ids = [
+        ("job_11111111111111111111111111111111", "succeeded"),
+        ("job_22222222222222222222222222222222", "failed"),
+        ("job_33333333333333333333333333333333", "cancelled"),
+    ];
+    let old_active_ids = [
+        ("job_44444444444444444444444444444444", "queued"),
+        ("job_55555555555555555555555555555555", "running"),
+        (
+            "job_66666666666666666666666666666666",
+            "cancellation_requested",
+        ),
+    ];
+    for (id, state) in old_terminal_ids {
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, state, actor, progress_percent, progress_message, retention_days, created_at, completed_at, updated_at) \
+             VALUES ($1, 'zone_import', $2, 'primary-admin', 100, 'expired terminal', 7, NOW() - interval '30 days', NOW() - interval '30 days', NOW() - interval '30 days')",
+        )
+        .bind(id)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (id, state) in old_active_ids {
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, state, actor, progress_percent, progress_message, retention_days, created_at, completed_at, updated_at) \
+             VALUES ($1, 'zone_import', $2, 'primary-admin', 10, 'still active', 7, NOW() - interval '30 days', NULL, NOW() - interval '30 days')",
+        )
+        .bind(id)
+        .bind(state)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Also prove queued -> cancelled directly via DELETE /api/v1/jobs/{id} on the
+    // queued row AFTER checking retention: first trigger retention prune via a
+    // second valid async import job.
+    let zone2 = format!("{}.example.test.", unique("mgmt015-prune"));
+    let doc2 = json!({
+        "format": "secure-dns-manager.zone-export",
+        "version": 1,
+        "exported_at": "2026-12-16T10:10:00.000000Z",
+        "zone": {
+            "name": zone2,
+            "active": false,
+            "soa": {
+                "mname": format!("ns1.{zone2}"),
+                "rname": format!("hostmaster.{zone2}"),
+                "serial": 1,
+                "refresh": 3600,
+                "retry": 900,
+                "expire": 604800,
+                "minimum": 300,
+                "ttl": 300
+            }
+        },
+        "records": [
+            {"name": zone2, "rtype": "NS", "rclass": "IN", "ttl": 300, "rdata": format!("ns1.{zone2}"), "active": true}
+        ]
+    });
+    let p2 = api
+        .call(
+            Method::POST,
+            "/api/v1/imports/validate?mode=create",
+            Some(doc2.clone()),
+            None,
+        )
+        .await;
+    let e2 = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create&async=true",
+            Some(&doc2),
+            &[
+                ("If-None-Match", "*"),
+                ("X-Import-Plan", p2.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    p2.body["preview_id"].as_str().unwrap(),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(e2.status, StatusCode::ACCEPTED);
+    let j2 = e2.body["id"].as_str().unwrap().to_string();
+    for _ in 0..80 {
+        let poll = api
+            .call(Method::GET, &format!("/api/v1/jobs/{j2}"), None, None)
+            .await;
+        if poll.body["state"] == "succeeded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Expired terminal jobs MUST be pruned (404).
+    for (id, _) in old_terminal_ids {
+        let resp = api
+            .call(Method::GET, &format!("/api/v1/jobs/{id}"), None, None)
+            .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_FOUND,
+            "expired terminal job {id} should have been pruned"
+        );
+    }
+    // Active jobs MUST NEVER be pruned (200).
+    for (id, expected_state) in old_active_ids {
+        let resp = api
+            .call(Method::GET, &format!("/api/v1/jobs/{id}"), None, None)
+            .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "active job {id} ({expected_state}) MUST NOT be pruned"
+        );
+        assert_eq!(resp.body["state"], expected_state);
+    }
+
+    // Cancel the queued job -> immediate transition to `cancelled`.
+    let cancel_queued = api
+        .call(
+            Method::DELETE,
+            "/api/v1/jobs/job_44444444444444444444444444444444",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(cancel_queued.status, StatusCode::OK);
+    assert_eq!(cancel_queued.body["state"], "cancelled");
+
+    // Verify hash-chained audit trail remained 100% valid across all job cancellations.
+    let audit_verify = api
+        .call(Method::GET, "/api/v1/audit/verify", None, None)
+        .await;
+    assert_eq!(audit_verify.status, StatusCode::OK);
+    assert_eq!(audit_verify.body["valid"], true);
+
+    // Clean up our synthetic active rows so the shared disposable DB stays tidy.
+    for (id, _) in old_active_ids {
+        let _ = sqlx::query("DELETE FROM jobs WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    }
+
+    println!(
+        "PASS cargo-test mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention"
+    );
 }

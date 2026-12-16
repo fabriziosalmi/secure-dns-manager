@@ -2,6 +2,7 @@
 
 use super::ApiState;
 use super::audit::{self, AuditEventRecord};
+use super::jobs;
 use crate::config::ApiRole;
 
 use super::auth::RequestContext;
@@ -14,9 +15,9 @@ use super::validation::{
 };
 use axum::Json;
 use axum::extract::{Extension, State};
-use axum::http::header::{CONTENT_TYPE, IF_NONE_MATCH};
+use axum::http::header::{CONTENT_TYPE, IF_NONE_MATCH, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
@@ -103,8 +104,16 @@ struct CanonicalizationNotice {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ImportValidateQuery {
+    mode: ImportMode,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ImportModeQuery {
     mode: ImportMode,
+    #[serde(default, rename = "async")]
+    async_mode: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -358,7 +367,7 @@ async fn consume_preview_token(
 pub(super) async fn validate_import(
     State(state): State<ApiState>,
     Extension(ctx): Extension<RequestContext>,
-    ApiQuery(query): ApiQuery<ImportModeQuery>,
+    ApiQuery(query): ApiQuery<ImportValidateQuery>,
     ApiJson(document): ApiJson<ImportDocument>,
 ) -> Result<Json<ImportPreview>, ApiError> {
     let prepared = prepare_document(document)?;
@@ -435,6 +444,49 @@ pub(super) async fn apply_import(
         ctx.principal_id.as_ref(),
     )
     .await?;
+
+    if query.async_mode {
+        let job = jobs::enqueue_job_tx(
+            &mut tx,
+            "zone_import",
+            ctx.principal_id.as_ref(),
+            Some(&prepared.zone.name),
+            "queued for asynchronous zone import",
+        )
+        .await?;
+        tx.commit().await.map_err(ApiError::internal)?;
+
+        let job_id = job.id.clone();
+        let pool = state.pool.clone();
+        let worker_ctx = ctx.clone();
+        let worker_headers = headers.clone();
+        let expected_plan_hash = preview.plan_hash.clone();
+        let preview_id_owned = supplied_preview_id.to_string();
+        let mode = query.mode;
+        tokio::spawn(async move {
+            run_async_import_job(
+                pool,
+                worker_ctx,
+                job_id,
+                mode,
+                worker_headers,
+                prepared,
+                expected_plan_hash,
+                preview_id_owned,
+            )
+            .await;
+        });
+
+        let mut response = (StatusCode::ACCEPTED, Json(&job)).into_response();
+        if let Ok(location) = HeaderValue::from_str(&format!("/api/v1/jobs/{}", job.id)) {
+            response.headers_mut().insert(LOCATION, location);
+        }
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        return Ok(response);
+    }
 
     let (zone, changed) = match query.mode {
         ImportMode::Create => {
@@ -534,6 +586,174 @@ pub(super) async fn apply_import(
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_async_import_job(
+    pool: sqlx::PgPool,
+    ctx: RequestContext,
+    job_id: String,
+    mode: ImportMode,
+    headers: HeaderMap,
+    prepared: PreparedDocument,
+    expected_plan_hash: String,
+    preview_id: String,
+) {
+    let _ = jobs::prune_expired_terminal_jobs(&pool).await;
+    match jobs::mark_running(&pool, &job_id, 10, "starting asynchronous zone import").await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::error!(job_id = %job_id, error = %err, "failed to claim queued import job");
+            return;
+        }
+    }
+
+    match execute_async_import_tx(
+        &pool,
+        &ctx,
+        &job_id,
+        mode,
+        &headers,
+        &prepared,
+        &expected_plan_hash,
+        &preview_id,
+    )
+    .await
+    {
+        Ok(AsyncImportOutcome::Committed) => {}
+        Ok(AsyncImportOutcome::CancelledBeforeCommit) => {
+            let _ = jobs::finalize_cancelled(&pool, &job_id, "cancelled before commit").await;
+        }
+        Err(err) => {
+            let (code, message) = jobs::safe_terminal_error(&err);
+            let _ = jobs::finalize_failed(&pool, &job_id, &code, &message).await;
+        }
+    }
+}
+
+enum AsyncImportOutcome {
+    Committed,
+    CancelledBeforeCommit,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_async_import_tx(
+    pool: &sqlx::PgPool,
+    ctx: &RequestContext,
+    job_id: &str,
+    mode: ImportMode,
+    headers: &HeaderMap,
+    prepared: &PreparedDocument,
+    expected_plan_hash: &str,
+    preview_id: &str,
+) -> Result<AsyncImportOutcome, ApiError> {
+    let mut tx = pool.begin().await.map_err(ApiError::internal)?;
+    let snapshot = load_snapshot(&mut tx, &prepared.zone.name, true).await?;
+    let _ = jobs::update_progress(pool, job_id, 50, "validating and applying zone import").await;
+
+    check_precondition(headers, mode, snapshot.zone.as_ref())?;
+    let preview = make_preview(mode, prepared, &snapshot)?;
+    if !preview.core.conflicts.is_empty() {
+        return Err(ApiError::conflict(
+            ErrorCode::ImportConflict,
+            preview.core.conflicts.join("; "),
+        ));
+    }
+    if preview.plan_hash != expected_plan_hash {
+        return Err(ApiError::precondition_failed(
+            ErrorCode::ImportPlanStale,
+            "the import plan changed before asynchronous execution could commit",
+        ));
+    }
+
+    let (zone, changed) = match mode {
+        ImportMode::Create => {
+            let zone = insert_zone(&mut tx, &prepared.zone).await?;
+            insert_records(&mut tx, zone.id, &prepared.records).await?;
+            (zone, true)
+        }
+        ImportMode::Replace => {
+            let current = snapshot
+                .zone
+                .as_ref()
+                .expect("replace conflicts are rejected before apply");
+            if preview.core.creates + preview.core.updates + preview.core.deletes == 0
+                && preview.core.soa_changes.is_empty()
+            {
+                (current.clone(), false)
+            } else {
+                let serial = next_serial(current.soa_serial)?;
+                apply_record_diff(&mut tx, current.id, &snapshot.records, &prepared.records)
+                    .await?;
+                let revision = current.revision.checked_add(1).ok_or_else(|| {
+                    ApiError::conflict(
+                        ErrorCode::ZoneRevisionExhausted,
+                        "zone management revision is exhausted",
+                    )
+                })?;
+                let zone =
+                    update_zone(&mut tx, current.id, revision, serial, &prepared.zone).await?;
+                (zone, true)
+            }
+        }
+    };
+
+    if changed {
+        audit::record(
+            &mut tx,
+            ctx,
+            AuditEventRecord {
+                action: match mode {
+                    ImportMode::Create => "import.create",
+                    ImportMode::Replace => "import.replace",
+                },
+                resource_type: "import",
+                resource_name: &zone.name,
+                zone_name: &zone.name,
+                zone_revision: Some(zone.revision),
+                detail: serde_json::json!({
+                    "zone_id": zone.id,
+                    "job_id": job_id,
+                    "preview_id": preview_id,
+                    "creates": preview.core.creates,
+                    "updates": preview.core.updates,
+                    "deletes": preview.core.deletes,
+                    "effective_serial": zone.soa_serial,
+                }),
+            },
+        )
+        .await?;
+    }
+
+    let result = ImportResult {
+        schema_version: 1,
+        mode,
+        zone: zone.clone(),
+        changed,
+        creates: preview.core.creates,
+        updates: preview.core.updates,
+        deletes: preview.core.deletes,
+        source_serial: prepared.zone.soa.serial,
+        effective_serial: zone.soa_serial,
+    };
+    let result_json = serde_json::to_value(&result).map_err(ApiError::internal)?;
+
+    // Commit-boundary atomicity (MGMT-027): inspect jobs.state FOR UPDATE inside
+    // the exact same transaction as the zone mutation. If cancellation was
+    // requested before we reached the commit boundary, roll back the zone
+    // mutation and report `cancelled`; otherwise commit both atomically as
+    // `succeeded`.
+    let should_commit =
+        jobs::commit_or_detect_cancel_tx(&mut tx, job_id, &result_json, "zone import committed")
+            .await?;
+    if !should_commit {
+        let _ = tx.rollback().await;
+        return Ok(AsyncImportOutcome::CancelledBeforeCommit);
+    }
+
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(AsyncImportOutcome::Committed)
 }
 
 fn check_precondition(

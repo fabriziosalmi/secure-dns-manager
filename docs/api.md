@@ -34,7 +34,10 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `GET` | `/api/v1/zones/{zone}` | Read a zone |
 | `GET` | `/api/v1/zones/{zone}/export` | Export one consistent, versioned JSON zone snapshot |
 | `POST` | `/api/v1/imports/validate?mode=create\|replace` | Side-effect-free canonical JSON import validation and diff |
-| `POST` | `/api/v1/imports?mode=create\|replace` | Apply a previously reviewed, revision-bound import plan |
+| `POST` | `/api/v1/imports?mode=create\|replace[&async=true]` | Apply a previously reviewed, revision-bound import plan synchronously (`200`/`201`) or as an asynchronous job (`202 Accepted`) |
+| `GET` | `/api/v1/jobs` | List asynchronous jobs (optional `state` filter and `limit`), with explicit retention window (`retention_days`) |
+| `GET` | `/api/v1/jobs/{job_id}` | Inspect one asynchronous job's state, timestamps, bounded `0..=100` progress, result, or safe terminal error |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Request cancellation of an asynchronous job (`admin` only, audited); preserves `succeeded` if already committed |
 | `PATCH` | `/api/v1/zones/{zone}` | Change SOA fields or active state |
 | `DELETE` | `/api/v1/zones/{zone}?confirm={zone}` | Delete zone and its records (requires exact-target confirmation) |
 | `GET` | `/api/v1/zones/{zone}/records` | One page of a zone's records (see Pagination) |
@@ -226,6 +229,7 @@ Status is the HTTP status the code is returned with.
 | `import_rrset_too_large` | 400 | An RRset of an import document exceeds the import limit. `params.max`. |
 | `zone_not_found` | 404 | The zone does not exist. |
 | `record_not_found` | 404 | The record does not exist in the zone. |
+| `job_not_found` | 404 | The asynchronous job does not exist. |
 | `zone_exists` | 409 | A zone with this name already exists. |
 | `record_exists` | 409 | The zone already has a record with the same owner, type, class, state and canonical RDATA. |
 | `zone_created_inactive` | 409 | A new zone must be created inactive, then activated. |

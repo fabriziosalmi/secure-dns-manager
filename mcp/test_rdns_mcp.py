@@ -338,6 +338,18 @@ VALID_CALLS = {
         ("GET", "/api/v1/audit?limit=10&cursor=42&zone=example.test.&actor=primary-admin&action=zone.create"),
     ),
     "dns_verify_audit_chain": ({}, ("GET", "/api/v1/audit/verify")),
+    "dns_list_jobs": (
+        {"state": "running", "limit": 25},
+        ("GET", "/api/v1/jobs?state=running&limit=25"),
+    ),
+    "dns_get_job": (
+        {"id": "job_0123456789abcdef0123456789abcdef"},
+        ("GET", "/api/v1/jobs/job_0123456789abcdef0123456789abcdef"),
+    ),
+    "dns_cancel_job": (
+        {"id": "job_0123456789abcdef0123456789abcdef"},
+        ("DELETE", "/api/v1/jobs/job_0123456789abcdef0123456789abcdef"),
+    ),
     "dns_list_zones": (
         {"limit": 2, "cursor": "c1", "q": "ex", "active": True, "sort": "-name"},
         ("GET", "/api/v1/zones?limit=2&cursor=c1&q=ex&active=true&sort=-name"),
@@ -448,6 +460,32 @@ class McpSchemaEnforcementTests(unittest.TestCase):
             {"zone": "example.test.", "id": 7, "if_match": ETAG},
             "at least one record field",
         )
+
+    def test_job_tools_reject_malformed_job_id_and_start_import_supports_async_mode(self):
+        for tool in ("dns_get_job", "dns_cancel_job"):
+            self.assert_rejected_without_request(tool, {"id": "../etc/passwd"}, "invalid format")
+            self.assert_rejected_without_request(tool, {"id": "job_nothex"}, "invalid format")
+        with patch.object(rdns_mcp, "api", return_value={"id": "job_0123456789abcdef0123456789abcdef", "state": "queued"}) as api:
+            rdns_mcp.call_tool(
+                "dns_start_import",
+                {
+                    "document": IMPORT_DOCUMENT,
+                    "mode": "create",
+                    "plan_hash": "sha256:" + ("a" * 64),
+                    "preview_id": "prev_0123456789abcdef0123456789abcdef",
+                    "async_mode": True,
+                },
+            )
+            api.assert_called_once_with(
+                "POST",
+                "/api/v1/imports?mode=create&async=true",
+                IMPORT_DOCUMENT,
+                {
+                    "X-Import-Plan": "sha256:" + ("a" * 64),
+                    "X-Import-Preview-Id": "prev_0123456789abcdef0123456789abcdef",
+                    "If-None-Match": "*",
+                },
+            )
 
     def test_api_errors_name_the_code_field_and_request_id(self):
         error = rdns_mcp.ApiCallError(

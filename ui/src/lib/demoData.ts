@@ -145,6 +145,14 @@ export function demoGet<T>(request: string): T {
     pageSize(query.get('limit'));
     return { items: [], next_cursor: null } as T;
   }
+  if (path === '/jobs') {
+    rejectUnknown(query, ['state', 'limit']);
+    pageSize(query.get('limit'));
+    return { items: [], retention_days: 7 } as T;
+  }
+  if (/^\/jobs\/job_[0-9a-f]{32}$/.test(path)) {
+    throw new ApiError('job not found', 404, undefined, undefined, { code: 'job_not_found' });
+  }
   if (path === '/zones') return listZones(query) as T;
   const match = path.match(/^\/zones\/([^/]+)(\/records|\/stats)?$/);
   if (!match) throw new ApiError('no demo resource has this path', 404, undefined, undefined, { code: 'route_not_found' });
