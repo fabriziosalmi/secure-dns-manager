@@ -1144,8 +1144,16 @@ Verified as written: authenticated global statistics (GET /api/v1/stats) and per
 
 [[requirement]]
 id = "MGMT-018"
-state = "planned"
-note = "No REST route, CLI command, or MCP tool exists."
+state = "verified"
+tests = [
+  "api::settings::tests::mgmt028_schema_declares_complete_metadata_and_rejects_invalid_or_readonly_updates",
+  "audit_cli_tests::mgmt018_cli_parses_settings_get_set_and_redacts_secrets_in_human_table",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction" },
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+]
+note = "GET /api/v1/settings and PATCH /api/v1/settings exposed across REST, OpenAPI 3.1, CLI (rdns-admin settings get/set), MCP (dns_get_settings, dns_update_settings), and Web UI Settings page."
 
 [[requirement]]
 id = "MGMT-019"
@@ -1305,9 +1313,18 @@ Verified as written: persistent PostgreSQL jobs expose all six states (queued, r
 
 [[requirement]]
 id = "MGMT-028"
-state = "planned"
+state = "verified"
+tests = [
+  "api::settings::tests::mgmt028_precedence_is_deterministic_env_gt_database_gt_config_gt_default",
+  "api::settings::tests::mgmt028_schema_declares_complete_metadata_and_rejects_invalid_or_readonly_updates",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction" },
+  { suite = "openapi", pass = "PASS API-001/MGMT-021 OpenAPI 3.1 contract" },
+]
+note = "Code: migrations/20261216000300_runtime_settings.sql; src/api/settings.rs; src/cache/fast_store.rs; src/security/rate_limit.rs; src/bin/rdns_admin.rs; mcp/rdns_mcp.py; ui/src/pages/Settings.tsx."
 gaps = '''
-No settings API or schema declares type, units, range, default, effective value and source, mutability and reload behavior. Configuration comes only from the TOML file with serde defaults (src/config.rs) plus environment variables for the API token and database URL (src/config.rs:75, 535); there is no precedence model, and the UI Settings page holds browser-local preferences and a read-only capabilities table.'''
+Verified as written: every setting declares value_type, units, min/max validation range, default_value, effective_value, effective_source, mutability, and reload_behavior in the shared schema with deterministic env > database > config_file > default precedence; PATCH /api/v1/settings applies runtime updates immediately to live subsystems (proven end-to-end on live UDP rate_limit and jobs.retention_days) and returns effective post-update state with revision ETag.'''
 
 [[requirement]]
 id = "MGMT-029"
@@ -1870,9 +1887,21 @@ Verified as written: operator principal identity (`[api].operator_id` in single-
 
 [[requirement]]
 id = "SEC-011"
-state = "planned"
+state = "verified"
+tests = [
+  "api::settings::tests::sec011_secret_updates_require_explicit_rotate_or_clear_and_never_return_raw_values",
+  "api::jobs::tests::sec011_redact_job_result_masks_config_secrets_without_altering_dns_rdata",
+]
+break_tests = [
+  "api::settings::tests::sec011_secret_updates_require_explicit_rotate_or_clear_and_never_return_raw_values",
+  "api::jobs::tests::sec011_redact_job_result_masks_config_secrets_without_altering_dns_rdata",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction" },
+]
+note = "Code: src/api/settings.rs; src/api/jobs.rs; src/api/audit.rs; src/api/error.rs; ui/src/pages/Settings.tsx."
 gaps = '''
-The management API has no configuration read or update endpoints (src/api.rs:63-95), so secret status/source metadata, preserve-on-omit updates, explicit rotation/clear and redaction in logs, exports and job results are not implemented. The database URL and API token come from environment variables (src/config.rs:532, src/server.rs:260).'''
+Verified as written: configuration secrets never return raw values after submission (effective_value is always null; only configured status, effective_source, and updated_at are exposed); omitted secret fields preserve their stored value; rotation and clearing require explicit audited action objects without recording values in audit events or logs; job results, errors, and logs redact configuration secrets while zone export DNS RDATA remains unaltered.'''
 
 [[requirement]]
 id = "SEC-012"

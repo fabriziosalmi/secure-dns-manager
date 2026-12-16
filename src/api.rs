@@ -21,6 +21,7 @@ mod pagination;
 mod records;
 mod request_id;
 mod runtime;
+pub(crate) mod settings;
 mod validation;
 mod zones;
 
@@ -33,6 +34,7 @@ use axum::{Router, middleware};
 use error::{ApiError, ErrorCode};
 use sqlx::postgres::PgPool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 
@@ -68,6 +70,9 @@ pub(super) struct ApiState {
     pub(super) identity: crate::runtime::RuntimeIdentity,
     pub(super) telemetry: Arc<crate::telemetry::MetricsRegistry>,
     pub(super) capabilities: Arc<serde_json::Value>,
+    pub(super) rate_limiter: crate::security::rate_limit::RateLimiter,
+    pub(super) settings_snapshot: Arc<settings::SettingsSnapshot>,
+    pub(super) job_retention_days: Arc<AtomicI32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -85,6 +90,8 @@ pub async fn serve(
     identity: crate::runtime::RuntimeIdentity,
     telemetry: Arc<crate::telemetry::MetricsRegistry>,
     capabilities: serde_json::Value,
+    rate_limiter: crate::security::rate_limit::RateLimiter,
+    settings_snapshot: settings::SettingsSnapshot,
     shutdown: watch::Receiver<bool>,
     started: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
@@ -104,7 +111,11 @@ pub async fn serve(
         identity,
         telemetry,
         capabilities: Arc::new(capabilities),
+        rate_limiter,
+        settings_snapshot: Arc::new(settings_snapshot),
+        job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
     };
+    settings::load_persisted_runtime_settings(&state).await;
     let app = router(state, MAX_API_INFLIGHT_REQUESTS, API_BODY_READ_TIMEOUT);
     if let Some(started) = started {
         let _ = started.send(());
@@ -167,6 +178,10 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         .route(
             "/api/v1/jobs/{job_id}",
             get(jobs::get_job).delete(jobs::cancel_job),
+        )
+        .route(
+            "/api/v1/settings",
+            get(settings::get_settings).patch(settings::update_settings),
         )
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -497,6 +512,9 @@ mod error_contract_tests {
                 identity: crate::runtime::RuntimeIdentity::new(),
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
                 capabilities: Arc::new(json!({})),
+                rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+                settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
+                job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
             },
             slots,
             body_read_timeout,
@@ -784,6 +802,9 @@ mod error_contract_tests {
                 identity: crate::runtime::RuntimeIdentity::new(),
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
                 capabilities: Arc::new(json!({})),
+                rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+                settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
+                job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
             },
             8,
             API_BODY_READ_TIMEOUT,

@@ -69,6 +69,11 @@ enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    /// Read and update global server settings and secrets
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
     /// List and manage authoritative zones
     Zones {
         #[command(subcommand)]
@@ -129,6 +134,28 @@ enum JobCommand {
     Get { id: String },
     /// Request cancellation of a queued or running asynchronous job
     Cancel { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SettingsCommand {
+    /// Show the effective server settings schema, values, sources, and secret metadata
+    Get,
+    /// Update a runtime-mutable setting or explicitly rotate/clear a mutable secret
+    Set {
+        /// Setting key (for example cache.max_ttl, security.rate_limit, jobs.retention_days, notifications.webhook_secret)
+        key: String,
+        /// New integer/boolean/string value for non-secret settings
+        value: Option<String>,
+        /// Rotate a secret setting by reading the new secret from this environment variable (never pass secrets as argv)
+        #[arg(long, conflicts_with_all = ["value", "clear"])]
+        rotate_env: Option<String>,
+        /// Explicitly clear a mutable secret setting
+        #[arg(long, conflicts_with_all = ["value", "rotate_env"])]
+        clear: bool,
+        /// Optional settings revision ETag from `settings get`
+        #[arg(long)]
+        if_match: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -746,6 +773,41 @@ fn format_human_value(value: &Value) -> String {
                 &["ID", "KIND", "STATE", "PROGRESS", "ZONE", "UPDATED"],
                 &rows,
             )
+        } else if first.get("effective_source").is_some() && first.get("mutability").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    let is_secret = item
+                        .get("is_secret")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let display_val = if is_secret {
+                        if item
+                            .get("configured")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "[CONFIGURED]".to_string()
+                        } else {
+                            "[UNSET]".to_string()
+                        }
+                    } else {
+                        scalar_cell(item.get("effective_value"))
+                    };
+                    vec![
+                        scalar_cell(item.get("key")),
+                        display_val,
+                        scalar_cell(item.get("effective_source")),
+                        scalar_cell(item.get("mutability")),
+                        scalar_cell(item.get("reload_behavior")),
+                        scalar_cell(item.get("units")),
+                    ]
+                })
+                .collect();
+            format_table(
+                &["KEY", "VALUE", "SOURCE", "MUTABILITY", "RELOAD", "UNITS"],
+                &rows,
+            )
         } else {
             let mut buf = String::new();
             for item in items {
@@ -1011,6 +1073,47 @@ async fn run() -> anyhow::Result<()> {
             }
             JobCommand::Get { id } => (Method::GET, job_path(&id), None, None),
             JobCommand::Cancel { id } => (Method::DELETE, job_path(&id), None, None),
+        },
+        Command::Settings { command } => match command {
+            SettingsCommand::Get => (Method::GET, "/api/v1/settings".to_string(), None, None),
+            SettingsCommand::Set {
+                key,
+                value,
+                rotate_env,
+                clear,
+                if_match,
+            } => {
+                let setting_value = if clear {
+                    serde_json::json!({ "action": "clear" })
+                } else if let Some(env_var) = rotate_env {
+                    let secret = std::env::var(&env_var).map_err(|_| {
+                        CliError::usage(format!(
+                            "environment variable '{env_var}' is not set for --rotate-env"
+                        ))
+                    })?;
+                    serde_json::json!({ "action": "rotate", "value": secret })
+                } else if let Some(raw) = value {
+                    parse_setting_cli_value(&raw)
+                } else {
+                    return Err(CliError::usage(
+                        "provide a <value>, --rotate-env <ENV_VAR>, or --clear",
+                    ));
+                };
+                let pinned = match if_match {
+                    Some(etag) => Some(reqwest::header::HeaderValue::from_str(&etag)?),
+                    None => None,
+                };
+                (
+                    Method::PATCH,
+                    "/api/v1/settings".to_string(),
+                    Some(serde_json::json!({
+                        "settings": {
+                            key: setting_value
+                        }
+                    })),
+                    pinned,
+                )
+            }
         },
         Command::Zones { command } => match command {
             ZoneCommand::List { .. } => {
@@ -1533,6 +1636,18 @@ fn zone_path(name: &str) -> String {
 fn job_path(id: &str) -> String {
     let encoded = percent_encoding::utf8_percent_encode(id, ZONE_PATH_SEGMENT_ENCODE_SET);
     format!("/api/v1/jobs/{encoded}")
+}
+fn parse_setting_cli_value(raw: &str) -> Value {
+    if let Ok(int_val) = raw.parse::<i64>() {
+        return Value::Number(int_val.into());
+    }
+    if raw == "true" {
+        return Value::Bool(true);
+    }
+    if raw == "false" {
+        return Value::Bool(false);
+    }
+    Value::String(raw.to_string())
 }
 fn records_path(zone: &str) -> String {
     format!("{}/records", zone_path(zone))
@@ -2268,5 +2383,100 @@ mod audit_cli_tests {
         assert!(human.contains("ID") && human.contains("PROGRESS"));
         assert!(human.contains("50%"));
         assert!(human.contains("example.test."));
+    }
+
+    #[test]
+    fn mgmt018_cli_parses_settings_get_set_and_redacts_secrets_in_human_table() {
+        use super::{SettingsCommand, format_human_value, parse_setting_cli_value};
+
+        let get_cli = Cli::try_parse_from(["rdns-admin", "settings", "get"]).expect("settings get");
+        assert!(matches!(
+            get_cli.command,
+            Command::Settings {
+                command: SettingsCommand::Get
+            }
+        ));
+
+        let set_cli =
+            Cli::try_parse_from(["rdns-admin", "settings", "set", "cache.max_ttl", "3600"])
+                .expect("settings set integer");
+        assert!(matches!(
+            set_cli.command,
+            Command::Settings {
+                command: SettingsCommand::Set {
+                    ref key,
+                    value: Some(ref val),
+                    rotate_env: None,
+                    clear: false,
+                    ..
+                }
+            } if key == "cache.max_ttl" && val == "3600"
+        ));
+
+        let rotate_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "settings",
+            "set",
+            "notifications.webhook_secret",
+            "--rotate-env",
+            "NEW_WEBHOOK_SECRET",
+        ])
+        .expect("settings set --rotate-env");
+        assert!(matches!(
+            rotate_cli.command,
+            Command::Settings {
+                command: SettingsCommand::Set {
+                    rotate_env: Some(ref env_var),
+                    clear: false,
+                    ..
+                }
+            } if env_var == "NEW_WEBHOOK_SECRET"
+        ));
+
+        let clear_cli = Cli::try_parse_from([
+            "rdns-admin",
+            "settings",
+            "set",
+            "notifications.webhook_secret",
+            "--clear",
+        ])
+        .expect("settings set --clear");
+        assert!(matches!(
+            clear_cli.command,
+            Command::Settings {
+                command: SettingsCommand::Set { clear: true, .. }
+            }
+        ));
+
+        assert_eq!(parse_setting_cli_value("3600"), serde_json::json!(3600));
+        assert_eq!(parse_setting_cli_value("true"), serde_json::json!(true));
+        assert_eq!(parse_setting_cli_value("both"), serde_json::json!("both"));
+
+        let table = format_human_value(&serde_json::json!({
+            "items": [
+                {
+                    "key": "cache.max_ttl",
+                    "effective_value": 3600,
+                    "effective_source": "database",
+                    "mutability": "runtime",
+                    "reload_behavior": "immediate",
+                    "units": "seconds",
+                    "is_secret": false,
+                    "configured": true
+                },
+                {
+                    "key": "notifications.webhook_secret",
+                    "effective_value": null,
+                    "effective_source": "database",
+                    "mutability": "runtime",
+                    "reload_behavior": "immediate",
+                    "units": null,
+                    "is_secret": true,
+                    "configured": true
+                }
+            ]
+        }));
+        assert!(table.contains("cache.max_ttl"));
+        assert!(table.contains("[CONFIGURED]"));
     }
 }

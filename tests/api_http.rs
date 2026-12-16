@@ -7286,7 +7286,7 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert_eq!(features["import_export"], "enabled");
     assert_eq!(features["audit_hash_chain"], "enabled");
     assert_eq!(features["async_jobs"], "enabled");
-    assert_eq!(features["runtime_settings_api"], "unsupported");
+    assert_eq!(features["runtime_settings_api"], "enabled");
 }
 
 #[tokio::test]
@@ -8926,5 +8926,414 @@ async fn mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention
 
     println!(
         "PASS cargo-test mgmt015_mgmt027_async_jobs_lifecycle_commit_boundary_rbac_and_retention"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction() {
+    let (api, dns_port) = start_with_dns().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&database_url())
+        .await
+        .expect("connect test PostgreSQL pool");
+
+    // 1. Auth & RBAC parity on GET/PATCH /api/v1/settings (MGMT-018).
+    let anon = api
+        .client
+        .get(format!("{}/api/v1/settings", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+    let ro_get = api
+        .client
+        .get(format!("{}/api/v1/settings", api.base))
+        .bearer_auth(RO_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_get.status(), StatusCode::OK);
+    let ro_doc: Value = ro_get.json().await.unwrap();
+    assert_eq!(
+        ro_doc["precedence"],
+        json!(["env", "database", "config_file", "default"])
+    );
+
+    let ro_patch = api
+        .client
+        .patch(format!("{}/api/v1/settings", api.base))
+        .bearer_auth(RO_TOKEN)
+        .json(&json!({ "settings": { "cache.max_ttl": 3600 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_patch.status(), StatusCode::FORBIDDEN);
+
+    // 2. Schema completeness & negative validation (MGMT-028).
+    let initial = api.call(Method::GET, "/api/v1/settings", None, None).await;
+    assert_eq!(initial.status, StatusCode::OK, "{}", initial.text);
+    let initial_etag = initial.etag.clone().expect("settings GET must emit ETag");
+    let initial_rev = initial.body["revision"].as_i64().unwrap();
+    // Raw bearer token and DB credentials must NEVER appear in GET /api/v1/settings (SEC-011).
+    assert!(!initial.text.contains(TOKEN));
+    assert!(!initial.text.contains(RO_TOKEN));
+    assert!(!initial.text.contains(&database_url()));
+
+    let unknown = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "unknown.knob": 1 } })),
+            None,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST);
+    assert_eq!(unknown.body["code"], "unknown_setting");
+
+    let readonly_err = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "server.mode": "resolver" } })),
+            None,
+        )
+        .await;
+    assert_eq!(readonly_err.status, StatusCode::CONFLICT);
+    assert_eq!(readonly_err.body["code"], "setting_read_only");
+
+    let oob_err = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "cache.max_ttl": 5 } })),
+            None,
+        )
+        .await;
+    assert_eq!(oob_err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(oob_err.body["code"], "value_out_of_range");
+
+    let stale = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "cache.max_ttl": 7200 } })),
+            Some("\"settings-revision-999999\""),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
+
+    // 3. Live runtime behavior proof (MGMT-028):
+    // Create an active zone with an A record and TXT record containing a literal
+    // "secret=..." payload (for SEC-011 zone export non-alteration verification).
+    let zone = format!("{}.example.test.", unique("mgmt028"));
+    let zone_seg = zone.trim_end_matches('.');
+    let created = api.create_zone(&zone).await;
+    let mut zetag = created.etag.unwrap();
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({
+                "name": zone,
+                "rtype": "NS",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": format!("ns1.{zone}"),
+                "active": true
+            })),
+            Some(&zetag),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    zetag = ns.etag.unwrap();
+    let arec = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({
+                "name": format!("www.{zone}"),
+                "rtype": "A",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": "192.0.2.42",
+                "active": true
+            })),
+            Some(&zetag),
+        )
+        .await;
+    assert_eq!(arec.status, StatusCode::CREATED, "{}", arec.text);
+    zetag = arec.etag.unwrap();
+    let txt_payload = "\"secret=public-dns-txt-verification-token\"";
+    let txtrec = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_seg}/records"),
+            Some(json!({
+                "name": format!("txt.{zone}"),
+                "rtype": "TXT",
+                "rclass": "IN",
+                "ttl": 300,
+                "rdata": txt_payload,
+                "active": true
+            })),
+            Some(&zetag),
+        )
+        .await;
+    assert_eq!(txtrec.status, StatusCode::CREATED, "{}", txtrec.text);
+    zetag = txtrec.etag.unwrap();
+    let act = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_seg}"),
+            Some(json!({ "active": true })),
+            Some(&zetag),
+        )
+        .await;
+    assert_eq!(act.status, StatusCode::OK, "{}", act.text);
+
+    // Wait for authoritative catalog sync to serve www.<zone> on live UDP.
+    let qname = format!("www.{zone}");
+    let mut synced = false;
+    for _ in 0..60 {
+        let (ans, rcode, aa) = dns_answers(dns_port, &qname, 1);
+        if rcode == 0 && aa && !ans.is_empty() {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(synced, "authoritative zone {qname} not synced to live UDP");
+
+    // Apply live runtime settings: rate_limit = 1 QPS, jobs.retention_days = 14, cache.max_ttl = 7200.
+    let updated = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({
+                "settings": {
+                    "security.rate_limit": 1,
+                    "jobs.retention_days": 14,
+                    "cache.max_ttl": 7200
+                }
+            })),
+            Some(&initial_etag),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    let rev_after = updated.body["revision"].as_i64().unwrap();
+    assert_eq!(rev_after, initial_rev + 1);
+    let updated_etag = updated.etag.clone().unwrap();
+    assert_ne!(updated_etag, initial_etag);
+
+    // Behavior proof A: GET /api/v1/jobs immediately reflects updated retention_days = 14.
+    let jobs_after = api.call(Method::GET, "/api/v1/jobs", None, None).await;
+    assert_eq!(jobs_after.status, StatusCode::OK);
+    assert_eq!(jobs_after.body["retention_days"], 14);
+
+    // Behavior proof B: live UDP listener IMMEDIATELY enforces security.rate_limit = 1 QPS.
+    let mut query_wire = vec![
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    for label in qname.trim_end_matches('.').split('.') {
+        query_wire.push(label.len() as u8);
+        query_wire.extend_from_slice(label.as_bytes());
+    }
+    query_wire.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    let burst_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    burst_sock
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    for _ in 0..15 {
+        let _ = burst_sock.send_to(&query_wire, ("127.0.0.1", dns_port));
+    }
+    let mut replies = 0usize;
+    let mut buf = [0u8; 512];
+    while burst_sock.recv_from(&mut buf).is_ok() {
+        replies += 1;
+    }
+    assert!(
+        replies < 15,
+        "live UDP rate limit=1 must drop burst packets, got {replies}/15 replies"
+    );
+    let stats = api.call(Method::GET, "/api/v1/stats", None, None).await;
+    assert_eq!(stats.status, StatusCode::OK);
+    assert!(
+        stats.body["queries"]["by_path"]["rate_limited"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "stats must record live rate_limited drops: {}",
+        stats.text
+    );
+
+    // Restore rate_limit = 0 and verify true no-op does not bump revision.
+    let restore = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "security.rate_limit": 0, "jobs.retention_days": 7 } })),
+            Some(&updated_etag),
+        )
+        .await;
+    assert_eq!(restore.status, StatusCode::OK, "{}", restore.text);
+    let rev_restored = restore.body["revision"].as_i64().unwrap();
+    let noop = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "cache.max_ttl": 7200 } })),
+            None,
+        )
+        .await;
+    assert_eq!(noop.status, StatusCode::OK);
+    assert_eq!(
+        noop.body["revision"].as_i64().unwrap(),
+        rev_restored,
+        "true no-op setting update must not advance revision"
+    );
+
+    // 4. SEC-011 secret management: reject raw string, explicit rotate, preserve-on-omit,
+    // explicit clear, audit/log redaction, and unaltered DNS RDATA in zone exports.
+    let raw_secret_reject = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(
+                json!({ "settings": { "notifications.webhook_secret": "raw-not-allowed-123456" } }),
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(raw_secret_reject.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let rotated_secret = "x".repeat(32);
+    let rotated = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({
+                "settings": {
+                    "notifications.webhook_secret": {
+                        "action": "rotate",
+                        "value": rotated_secret
+                    }
+                }
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.text);
+    assert!(
+        !rotated.text.contains(&rotated_secret),
+        "PATCH response leaked raw secret"
+    );
+    let sec_item = rotated.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "notifications.webhook_secret")
+        .unwrap();
+    assert_eq!(sec_item["configured"], true);
+    assert_eq!(sec_item["effective_source"], "database");
+    assert!(sec_item["effective_value"].is_null());
+
+    // Preserve-on-omit: updating another setting keeps the secret intact.
+    let omit_update = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({ "settings": { "cache.max_ttl": 3600 } })),
+            None,
+        )
+        .await;
+    assert_eq!(omit_update.status, StatusCode::OK);
+    let after_omit_item = omit_update.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "notifications.webhook_secret")
+        .unwrap();
+    assert_eq!(after_omit_item["configured"], true);
+    let persisted_secret: Option<String> = sqlx::query_scalar(
+        "SELECT secret_value FROM runtime_settings WHERE key = 'notifications.webhook_secret'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted_secret.as_deref(), Some(rotated_secret.as_str()));
+
+    // Audit events & server logs MUST NOT contain the raw secret value.
+    let audit = api
+        .call(Method::GET, "/api/v1/audit?limit=50", None, None)
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert!(
+        !audit.text.contains(&rotated_secret),
+        "audit events leaked raw secret"
+    );
+    assert!(audit.text.contains("settings.secret.rotate"));
+    let log_text = std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+    assert!(
+        !log_text.contains(&rotated_secret),
+        "server log leaked raw secret"
+    );
+
+    // Explicit clear resets configured=false and writes settings.secret.clear audit.
+    let cleared = api
+        .call(
+            Method::PATCH,
+            "/api/v1/settings",
+            Some(json!({
+                "settings": {
+                    "notifications.webhook_secret": { "action": "clear" }
+                }
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.text);
+    let cleared_item = cleared.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["key"] == "notifications.webhook_secret")
+        .unwrap();
+    assert_eq!(cleared_item["configured"], false);
+    assert_eq!(cleared_item["effective_source"], "default");
+
+    let audit_verify = api
+        .call(Method::GET, "/api/v1/audit/verify", None, None)
+        .await;
+    assert_eq!(audit_verify.status, StatusCode::OK);
+    assert_eq!(audit_verify.body["valid"], true);
+
+    // Zone export MUST NOT alter DNS record RDATA even when it contains words like "secret" or "token" (SEC-011).
+    let export = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{zone_seg}/export"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text);
+    let exported_txt = export.body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rtype"] == "TXT")
+        .unwrap();
+    assert_eq!(exported_txt["rdata"], txt_payload);
+
+    // Restore default cache.max_ttl for tidy shared DB state.
+    let _ = sqlx::query("DELETE FROM runtime_settings")
+        .execute(&pool)
+        .await;
+
+    println!(
+        "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction"
     );
 }

@@ -247,6 +247,11 @@ mod tests {
             identity: crate::runtime::RuntimeIdentity::new(),
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
             capabilities: Arc::new(serde_json::json!({})),
+            rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+            settings_snapshot: Arc::new(super::super::settings::SettingsSnapshot::default()),
+            job_retention_days: Arc::new(std::sync::atomic::AtomicI32::new(
+                super::super::jobs::DEFAULT_JOB_RETENTION_DAYS,
+            )),
         };
         let app = super::super::router(state, 8, Duration::from_secs(5));
 

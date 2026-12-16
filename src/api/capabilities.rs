@@ -136,7 +136,7 @@ pub(crate) fn payload(
             "audit_hash_chain": "enabled",
             "zone_transfers": "unsupported",
             "async_jobs": "enabled",
-            "runtime_settings_api": "unsupported",
+            "runtime_settings_api": "enabled",
         },
         "transports": {
             "udp": {
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(value["features"]["diagnostics"], "enabled");
         assert_eq!(value["features"]["audit_hash_chain"], "enabled");
         assert_eq!(value["features"]["async_jobs"], "enabled");
-        assert_eq!(value["features"]["runtime_settings_api"], "unsupported");
+        assert_eq!(value["features"]["runtime_settings_api"], "enabled");
         assert_eq!(
             value["dns64"]["supported_prefix_lengths"],
             serde_json::json!([32, 40, 48, 56, 64, 96])

@@ -153,6 +153,67 @@ export function demoGet<T>(request: string): T {
   if (/^\/jobs\/job_[0-9a-f]{32}$/.test(path)) {
     throw new ApiError('job not found', 404, undefined, undefined, { code: 'job_not_found' });
   }
+  if (path === '/settings') {
+    return {
+      schema_version: 1,
+      revision: 1,
+      etag: '"settings-revision-1"',
+      precedence: ['env', 'database', 'config_file', 'default'],
+      items: [
+        {
+          key: 'cache.max_ttl',
+          category: 'cache',
+          value_type: 'integer',
+          units: 'seconds',
+          min: 60,
+          max: 604800,
+          default_value: 86400,
+          effective_value: 86400,
+          effective_source: 'default',
+          mutability: 'runtime',
+          reload_behavior: 'immediate',
+          is_secret: false,
+          configured: true,
+          updated_at: null,
+          description: 'Upper TTL ceiling applied to cached positive DNS answers.',
+        },
+        {
+          key: 'security.rate_limit',
+          category: 'security',
+          value_type: 'integer',
+          units: 'queries_per_second',
+          min: 0,
+          max: 1000000,
+          default_value: 0,
+          effective_value: 0,
+          effective_source: 'default',
+          mutability: 'runtime',
+          reload_behavior: 'immediate',
+          is_secret: false,
+          configured: true,
+          updated_at: null,
+          description: 'Per-source token-bucket query rate limit; 0 disables rate limiting.',
+        },
+        {
+          key: 'notifications.webhook_secret',
+          category: 'secrets',
+          value_type: 'secret',
+          units: null,
+          min: null,
+          max: null,
+          default_value: null,
+          effective_value: null,
+          effective_source: 'default',
+          mutability: 'runtime',
+          reload_behavior: 'immediate',
+          is_secret: true,
+          configured: false,
+          updated_at: null,
+          description: 'HMAC signing secret for outbound operator webhook notifications.',
+        },
+      ],
+    } as T;
+  }
   if (path === '/zones') return listZones(query) as T;
   const match = path.match(/^\/zones\/([^/]+)(\/records|\/stats)?$/);
   if (!match) throw new ApiError('no demo resource has this path', 404, undefined, undefined, { code: 'route_not_found' });

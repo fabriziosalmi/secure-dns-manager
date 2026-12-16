@@ -446,12 +446,16 @@ pub(super) async fn apply_import(
     .await?;
 
     if query.async_mode {
+        let retention_days = state
+            .job_retention_days
+            .load(std::sync::atomic::Ordering::Relaxed);
         let job = jobs::enqueue_job_tx(
             &mut tx,
             "zone_import",
             ctx.principal_id.as_ref(),
             Some(&prepared.zone.name),
             "queued for asynchronous zone import",
+            retention_days,
         )
         .await?;
         tx.commit().await.map_err(ApiError::internal)?;
