@@ -123,7 +123,6 @@ tcp = ["0.0.0.0:53"]
 [cache]
 max_entries = 10000
 max_ttl = 86400
-min_ttl = 1
 negative_ttl = 300
 serve_stale = false
 stale_max_ttl = 86400
@@ -156,6 +155,7 @@ format = "text"
 [security]
 sandbox = false
 rate_limit = 0
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
 [edns]
 udp_payload_size = 1232
