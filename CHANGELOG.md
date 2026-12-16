@@ -6,6 +6,24 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-16
+
+### Added
+- **EDNS & Security Conformance Pack (Wave 1, `#57`)**:
+  - **RFC 7873 / RFC 9018 Interoperable DNS Cookies**: zero-dependency SipHash-2-4 server cookies verified byte-for-byte against RFC 9018 Appendix A.1, constant-time validation, IPv4/IPv6 binding, RFC 1982 timestamp window, `cookie_previous_secret` rollover, optional UDP `BADCOOKIE (23)` enforcement (`[edns].cookies_require_valid`), and TCP/DoT/DoH exemption.
+  - **RFC 8914 Extended DNS Errors (EDE)**: emits structured EDE info-codes (`3`, `4`, `5`, `6`, `13`, `15`, `18`, `19`, `20`, `21`, `22`, `23`, `27`) across RPZ, ACL, authoritative refusal, serve-stale, failure cache, upstream errors, and DNSSEC rejections.
+  - **RFC 7828 `edns-tcp-keepalive`** (emitted on TCP and DoT only, `FORMERR` on non-empty query payloads) and opt-in **RFC 5001 NSID** (`[edns].nsid`).
+- **Protocol Edge Cases, CI Interop Promotion & Fuzz Gate (Wave 2, `#58`)**:
+  - Enforced **RFC 6672 DNAME §2.3 and §3.3** (forbidding non-apex NS coexistence and wildcard DNAME owners) and **RFC 8659 CAA §4.2 and §4.3** (`issue`/`issuewild` and `iodef` property-value validation) across zone files, API CRUD, and imports.
+  - Promoted five pinned offline BIND 9.20.30 / Unbound 1.26.2 conformance suites (`dot-interop`, `dns64`, `rfc9460`, `rfc2782`, `rfc1035-wks`) and all three `fuzz/` targets into continuous CI.
+- **Encrypted Transports Completeness (Wave 3, `#59`)**:
+  - **RFC 7858 DNS-over-TLS (DoT) Upstream Forwarding (`[[resolver.dot_forwarders]]`)**: strict PKIX CA + SNI/SAN hostname verification (`rustls`), ALPN `"dot"`, optional `ca_file`, coalesced RFC 7766 framing, hedged failover, and RFC 5452 response validation with no silent plaintext fallback.
+  - **RFC 8484 DNS-over-HTTPS (DoH) Listener (`[listeners.doh]`)**: `POST` (`application/dns-message`, 65,535-byte streaming cap) and `GET` (`?dns=<base64url-no-pad>`) on configurable `/dns-query`, TLS 1.2/1.3 (HTTP/1.1) with header/idle and body timeouts, RFC 8484 §5.1 `Cache-Control: max-age=<min_ttl>`, hot certificate reload, shared stream/per-source caps, rate limiting, recursion ACL, and `Transport::Doh` telemetry.
+- **Authoritative Zone Transfers, NOTIFY, and TSIG (Wave 4A, `#60`, `AUTH-006`)**:
+  - Opt-in `[authoritative.transfer]` (disabled fail-closed by default with `NOTIMP`), supporting **RFC 5936** multi-message TCP/DoT AXFR, **RFC 1995** incremental IXFR via bounded per-zone `ZoneJournal` with RFC 1982 serial arithmetic, automatic full-AXFR fallback, and UDP single-SOA hint, **RFC 1996** inbound/outbound NOTIFY, and **RFC 8945** TSIG (`HMAC-SHA256`, `HMAC-SHA384`, `HMAC-SHA512`) with constant-time validation, `BADKEY`/`BADSIG`/`BADTIME` (48-bit server time) responses, and §5.3.1 chained multi-message signing.
+- **Online Authoritative DNSSEC Signing & Key Rollover (Wave 4B, `#61`, `AUTH-008`)**:
+  - Opt-in `[authoritative.dnssec]` supporting **Ed25519 (Algorithm 15)** and **ECDSA P-256/SHA-256 (Algorithm 13)**, persistent owner-only (`0600`) KSK/ZSK key bundles, automatic **NSEC** and **NSEC3 / NSEC3 Opt-Out** chain synthesis with delegation-cut awareness and RFC 9077 TTLs, **DS export** (SHA-256 / SHA-384), **RFC 6781** pre-publish ZSK rollover and double-signature KSK rollover, transparent signing on catalog load/reload/PostgreSQL updates, and scheduled periodic re-signing.
+
 ## [2.0.0] - 2026-12-16
 
 ### Added
