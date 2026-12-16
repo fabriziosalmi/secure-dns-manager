@@ -52,6 +52,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
         !cfg.resolver.dot_forwarders.is_empty(),
         cfg.authoritative.transfer.enabled,
+        cfg.authoritative.dnssec.enabled,
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
         cfg.resolver.dnssec,
         cfg.resolver.qname_minimization,
@@ -323,6 +324,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let auth_engine = match cfg.server.mode {
         ServerMode::Authoritative | ServerMode::Both => {
             let catalog = ZoneCatalog::new();
+            let online_signer = cfg.authoritative.dnssec.build_signer()?;
+            if let Some(ref signer) = online_signer {
+                catalog.set_signer(signer.clone());
+                info!(
+                    algorithm = ?signer.policy().algorithm,
+                    key_dir = %signer.policy().key_directory.display(),
+                    "Online authoritative DNSSEC signing enabled"
+                );
+            }
 
             #[cfg(feature = "postgres")]
             let mut database_backend = None;
@@ -469,6 +479,43 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     }
                 }));
                 info!("Authoritative zone transfers (AXFR/IXFR/NOTIFY/TSIG) enabled");
+            }
+            if let Some(ref signer) = online_signer {
+                for origin in catalog.zone_names() {
+                    if signer.should_sign(&origin)
+                        && let Ok(ds_list) = signer.export_ds_records(&origin)
+                    {
+                        for ds in ds_list {
+                            info!(zone = %origin, ds = %ds.presentation(), "Active DNSSEC DS record");
+                        }
+                    }
+                }
+                let resign_catalog = catalog.clone();
+                let mut resign_shutdown = shutdown_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(3_600));
+                    tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = resign_shutdown.changed() => {
+                                if *resign_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tick.tick() => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs() as u32;
+                                let count = resign_catalog.resign_expiring_zones(now);
+                                if count > 0 {
+                                    info!(zones = count, "Refreshed expiring DNSSEC zone signatures");
+                                }
+                            }
+                        }
+                    }
+                }));
             }
             Some(AuthEngine::new(catalog).with_transfer_policy(transfer_policy))
         }

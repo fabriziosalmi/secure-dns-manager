@@ -3154,6 +3154,7 @@ mod ra_header_tests {
                 None,
                 false,
                 false,
+                false,
                 true,
                 true,
                 true,

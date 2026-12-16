@@ -8,6 +8,7 @@ pub(crate) mod dnssec_proof_tests;
 pub mod engine;
 #[cfg(test)]
 mod engine_scale_tests;
+pub mod signer;
 pub mod transfer;
 pub mod zone;
 pub mod zone_parser;

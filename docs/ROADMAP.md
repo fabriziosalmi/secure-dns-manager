@@ -66,8 +66,8 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **RFC 1996 NOTIFY**: authenticated inbound NOTIFY across UDP/TCP/DoT and asynchronous outbound `also_notify` worker triggered on zone serial updates.
 - **RFC 8945 TSIG**: `HMAC-SHA256`, `HMAC-SHA384`, and `HMAC-SHA512` with constant-time MAC validation, strict clock-fudge enforcement (`BADTIME` with 48-bit server time), `BADKEY`/`BADSIG` responses, `env:VAR` secret loading, and §5.3.1 chained multi-message response signing.
 
-### Wave 4B: Online Authoritative DNSSEC Signing (Next)
-- **Online Authoritative DNSSEC Signing**: automated zone signing, NSEC/NSEC3 chain maintenance, and ZSK/KSK rollover (RFC 4035, RFC 6781).
+### Wave 4B: Online Authoritative DNSSEC Signing (Completed)
+- **Online Authoritative DNSSEC Signing (RFC 4035 / RFC 5155 / RFC 6781 / RFC 9077 / RFC 9276)**: opt-in `[authoritative.dnssec]` supporting Ed25519 (Algorithm 15) and ECDSA P-256/SHA-256 (Algorithm 13), persistent owner-only (`0600`) KSK/ZSK key bundles, automatic NSEC / NSEC3 / NSEC3 Opt-Out chain synthesis with delegation-cut awareness, DS export (SHA-256 / SHA-384), pre-publish ZSK rollover, double-signature KSK rollover, transparent signing on catalog load/reload/PostgreSQL updates, and scheduled periodic signature refresh.
 
 ## Deployment profile parameters
 

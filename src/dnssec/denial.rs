@@ -940,7 +940,6 @@ fn base32hex_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(output)
 }
 
-#[cfg(test)]
 pub(crate) fn base32hex_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
     let mut output = String::new();

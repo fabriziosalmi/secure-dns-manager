@@ -7287,11 +7287,11 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     );
     assert_eq!(
         caps.body["authoritative_dnssec"]["online_zone_signing"],
-        "unsupported"
+        "disabled"
     );
     assert_eq!(
         caps.body["authoritative_dnssec"]["key_rollover"],
-        "unsupported"
+        "disabled"
     );
     assert_eq!(
         caps.body["authoritative_dnssec"]["authenticated_responses_require_pre_signed_records"],

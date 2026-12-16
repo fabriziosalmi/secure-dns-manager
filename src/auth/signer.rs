@@ -1,0 +1,1358 @@
+//! Online authoritative DNSSEC zone signing, denial-of-existence chain
+//! synthesis, and RFC 6781 key-rollover management (RFC 4034, RFC 4035,
+//! RFC 5155, RFC 6781, RFC 9077, RFC 9276).
+//!
+//! Supports Ed25519 (Algorithm 15) and ECDSA P-256/SHA-256 (Algorithm 13) via
+//! `ring`, persistent owner-only (`0600`) atomic key storage, automatic KSK/ZSK
+//! generation, pre-publish ZSK rollover, double-signature KSK rollover, DS
+//! export (SHA-256 / SHA-384), and automatic NSEC / NSEC3 / NSEC3 Opt-Out chain
+//! generation with delegation-cut awareness.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use parking_lot::Mutex;
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha384};
+
+use crate::auth::zone::Zone;
+use crate::dnssec::algorithms::{
+    Algorithm, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL, DigestType, DnskeyData,
+    DsData, RrsigData,
+};
+use crate::dnssec::denial::{base32hex_encode, nsec3_hash};
+use crate::dnssec::rrsig::canonical_signed_data;
+use crate::protocol::name::DnsName;
+use crate::protocol::rdata::RData;
+use crate::protocol::record::{RecordType, ResourceRecord};
+
+const NSEC3PARAM_TYPE: RecordType = RecordType::Unknown(51);
+
+/// Default signature validity (14 days, RFC 6781 operational norm).
+pub const DEFAULT_SIGNATURE_VALIDITY_SECS: u32 = 1_209_600;
+/// Default signature inception backdate (1 hour for clock-skew tolerance).
+pub const DEFAULT_INCEPTION_OFFSET_SECS: u32 = 3_600;
+/// Default re-sign lead time before signature expiration (3 days).
+pub const DEFAULT_RESIGN_BEFORE_EXPIRY_SECS: u32 = 259_200;
+/// Default DNSKEY RRset TTL (1 hour).
+pub const DEFAULT_DNSKEY_TTL: u32 = 3_600;
+/// Hard ceiling on NSEC3 additional iterations (RFC 9276 / KeyTrap defense).
+pub const MAX_NSEC3_ITERATIONS: u16 = 150;
+
+/// Supported modern RFC 8624 signing algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SigningAlgorithm {
+    Ed25519,
+    EcdsaP256Sha256,
+}
+
+impl SigningAlgorithm {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ed25519" | "15" => Some(Self::Ed25519),
+            "ecdsa-p256-sha256" | "ecdsap256sha256" | "p256" | "13" => Some(Self::EcdsaP256Sha256),
+            _ => None,
+        }
+    }
+
+    pub const fn dnssec_algorithm(self) -> Algorithm {
+        match self {
+            Self::Ed25519 => Algorithm::Ed25519,
+            Self::EcdsaP256Sha256 => Algorithm::EcdsaP256Sha256,
+        }
+    }
+}
+
+/// Authenticated denial-of-existence chain mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenialMode {
+    Nsec,
+    Nsec3 {
+        salt: Vec<u8>,
+        iterations: u16,
+        opt_out: bool,
+    },
+}
+
+/// Role of a managed DNSSEC key (RFC 6781 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyRole {
+    Ksk,
+    Zsk,
+}
+
+/// Lifecycle state of a managed DNSSEC key (RFC 6781 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyState {
+    /// Published in DNSKEY RRset for pre-publication rollover; does not sign.
+    Published,
+    /// Published in DNSKEY RRset and actively signing RRsets for its role.
+    Active,
+    /// Still published in DNSKEY RRset during rollover drain; no new signatures.
+    Retired,
+}
+
+/// Persisted private + public DNSSEC key entry. Private PKCS#8 bytes are
+/// redacted in `Debug` output.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredDnssecKey {
+    pub role: KeyRole,
+    pub state: KeyState,
+    pub algorithm: SigningAlgorithm,
+    pub flags: u16,
+    pub key_tag: u16,
+    pub created_at_unix: u64,
+    pub public_key_b64: String,
+    pkcs8_b64: String,
+}
+
+impl std::fmt::Debug for StoredDnssecKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredDnssecKey")
+            .field("role", &self.role)
+            .field("state", &self.state)
+            .field("algorithm", &self.algorithm)
+            .field("flags", &self.flags)
+            .field("key_tag", &self.key_tag)
+            .field("created_at_unix", &self.created_at_unix)
+            .field("pkcs8_b64", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl StoredDnssecKey {
+    pub fn generate(role: KeyRole, algorithm: SigningAlgorithm) -> anyhow::Result<Self> {
+        let rng = SystemRandom::new();
+        let flags = match role {
+            KeyRole::Ksk => DNSKEY_FLAG_ZONE_KEY | DNSKEY_FLAG_SEP,
+            KeyRole::Zsk => DNSKEY_FLAG_ZONE_KEY,
+        };
+        let (pkcs8_bytes, public_key) = match algorithm {
+            SigningAlgorithm::Ed25519 => {
+                let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+                    .map_err(|_| anyhow::anyhow!("Ed25519 key generation failed"))?;
+                let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref())
+                    .map_err(|_| anyhow::anyhow!("Ed25519 PKCS#8 parse failed"))?;
+                (doc.as_ref().to_vec(), pair.public_key().as_ref().to_vec())
+            }
+            SigningAlgorithm::EcdsaP256Sha256 => {
+                let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                    .map_err(|_| anyhow::anyhow!("ECDSA P-256 key generation failed"))?;
+                let pair =
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), &rng)
+                        .map_err(|_| anyhow::anyhow!("ECDSA P-256 PKCS#8 parse failed"))?;
+                // SEC1 uncompressed EC point is 0x04 || X(32) || Y(32); RFC 6605
+                // DNSKEY stores raw 64-byte X || Y without the 0x04 prefix.
+                let pub_raw = pair.public_key().as_ref();
+                if pub_raw.len() != 65 || pub_raw[0] != 0x04 {
+                    anyhow::bail!(
+                        "unexpected ECDSA P-256 public key encoding (len={})",
+                        pub_raw.len()
+                    );
+                }
+                (doc.as_ref().to_vec(), pub_raw[1..].to_vec())
+            }
+        };
+
+        let dnskey = DnskeyData {
+            flags,
+            protocol: DNSKEY_PROTOCOL,
+            algorithm: algorithm.dnssec_algorithm(),
+            public_key: public_key.clone(),
+        };
+        let key_tag = dnskey.key_tag();
+        Ok(Self {
+            role,
+            state: KeyState::Active,
+            algorithm,
+            flags,
+            key_tag,
+            created_at_unix: current_unix_secs(),
+            public_key_b64: BASE64_STANDARD.encode(&public_key),
+            pkcs8_b64: BASE64_STANDARD.encode(&pkcs8_bytes),
+        })
+    }
+
+    pub fn dnskey_data(&self) -> anyhow::Result<DnskeyData> {
+        let public_key = BASE64_STANDARD
+            .decode(self.public_key_b64.as_bytes())
+            .map_err(|e| anyhow::anyhow!("invalid stored DNSKEY public_key_b64: {e}"))?;
+        Ok(DnskeyData {
+            flags: self.flags,
+            protocol: DNSKEY_PROTOCOL,
+            algorithm: self.algorithm.dnssec_algorithm(),
+            public_key,
+        })
+    }
+
+    /// Sign canonical RFC 4034 §6.2 RRset bytes with this private key.
+    fn sign_bytes(&self, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let pkcs8 = BASE64_STANDARD
+            .decode(self.pkcs8_b64.as_bytes())
+            .map_err(|e| anyhow::anyhow!("invalid stored PKCS#8 key material: {e}"))?;
+        match self.algorithm {
+            SigningAlgorithm::Ed25519 => {
+                let pair = Ed25519KeyPair::from_pkcs8(&pkcs8)
+                    .map_err(|_| anyhow::anyhow!("failed to load Ed25519 signing key"))?;
+                Ok(pair.sign(payload).as_ref().to_vec())
+            }
+            SigningAlgorithm::EcdsaP256Sha256 => {
+                let rng = SystemRandom::new();
+                let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+                    .map_err(|_| anyhow::anyhow!("failed to load ECDSA P-256 signing key"))?;
+                let sig = pair
+                    .sign(&rng, payload)
+                    .map_err(|_| anyhow::anyhow!("ECDSA P-256 signature failed"))?;
+                Ok(sig.as_ref().to_vec())
+            }
+        }
+    }
+}
+
+/// On-disk key bundle for one authoritative zone origin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoneKeyBundle {
+    pub schema_version: u32,
+    pub zone: String,
+    pub keys: Vec<StoredDnssecKey>,
+}
+
+/// Exported Delegation Signer (DS) record ready for publication in a parent zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedDsRecord {
+    pub zone: DnsName,
+    pub key_tag: u16,
+    pub algorithm: Algorithm,
+    pub digest_type: DigestType,
+    pub digest: Vec<u8>,
+}
+
+impl ExportedDsRecord {
+    pub fn digest_hex(&self) -> String {
+        let mut out = String::with_capacity(self.digest.len() * 2);
+        for b in &self.digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02X}");
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn to_ds_data(&self) -> DsData {
+        DsData {
+            key_tag: self.key_tag,
+            algorithm: self.algorithm,
+            digest_type: self.digest_type,
+            digest: self.digest.clone(),
+        }
+    }
+
+    pub fn presentation(&self) -> String {
+        let dt: u8 = match self.digest_type {
+            DigestType::Sha1 => 1,
+            DigestType::Sha256 => 2,
+            DigestType::Sha384 => 4,
+            DigestType::Unknown(v) => v,
+        };
+        format!(
+            "{} IN DS {} {} {} {}",
+            self.zone,
+            self.key_tag,
+            u8::from(self.algorithm),
+            dt,
+            self.digest_hex()
+        )
+    }
+}
+
+/// Policy driving online authoritative DNSSEC signing.
+#[derive(Debug, Clone)]
+pub struct SigningPolicy {
+    pub key_directory: PathBuf,
+    pub algorithm: SigningAlgorithm,
+    pub denial: DenialMode,
+    pub signature_validity_secs: u32,
+    pub inception_offset_secs: u32,
+    pub resign_before_expiry_secs: u32,
+    pub dnskey_ttl: u32,
+    /// Lowercase canonical origins to sign. Empty means sign every authoritative zone.
+    pub zones: HashSet<String>,
+}
+
+/// Thread-safe online DNSSEC signer + persistent key store (`0600` files).
+pub struct OnlineDnssecSigner {
+    policy: SigningPolicy,
+    bundles: Mutex<HashMap<String, ZoneKeyBundle>>,
+}
+
+impl OnlineDnssecSigner {
+    pub fn new(policy: SigningPolicy) -> anyhow::Result<Self> {
+        ensure_secure_key_directory(&policy.key_directory)?;
+        Ok(Self {
+            policy,
+            bundles: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn policy(&self) -> &SigningPolicy {
+        &self.policy
+    }
+
+    pub fn should_sign(&self, origin: &DnsName) -> bool {
+        if self.policy.zones.is_empty() {
+            return true;
+        }
+        let key = origin.to_dotted().to_ascii_lowercase();
+        self.policy.zones.contains(&key)
+    }
+
+    fn bundle_path(&self, canonical_origin: &str) -> PathBuf {
+        let safe_name = canonical_origin.trim_end_matches('.').replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.',
+            "_",
+        );
+        let stem = if safe_name.is_empty() {
+            "root".to_string()
+        } else {
+            safe_name
+        };
+        self.policy.key_directory.join(format!("{stem}.keys.json"))
+    }
+
+    /// Load existing zone keys from `key_directory`, or generate a fresh KSK + ZSK
+    /// pair and persist atomically with mode `0600`.
+    pub fn ensure_zone_keys(&self, origin: &DnsName) -> anyhow::Result<ZoneKeyBundle> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut cache = self.bundles.lock();
+        if let Some(existing) = cache.get(&canonical) {
+            return Ok(existing.clone());
+        }
+
+        let path = self.bundle_path(&canonical);
+        if path.exists() {
+            verify_secure_key_file(&path)?;
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                anyhow::anyhow!("failed to read DNSSEC key file {}: {e}", path.display())
+            })?;
+            let bundle: ZoneKeyBundle = serde_json::from_str(&raw).map_err(|e| {
+                anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display())
+            })?;
+            cache.insert(canonical, bundle.clone());
+            return Ok(bundle);
+        }
+
+        let ksk = StoredDnssecKey::generate(KeyRole::Ksk, self.policy.algorithm)?;
+        let zsk = StoredDnssecKey::generate(KeyRole::Zsk, self.policy.algorithm)?;
+        let bundle = ZoneKeyBundle {
+            schema_version: 1,
+            zone: canonical.clone(),
+            keys: vec![ksk, zsk],
+        };
+        write_secure_key_bundle(&path, &bundle)?;
+        tracing::info!(
+            zone = %canonical,
+            algorithm = ?self.policy.algorithm,
+            ksk_tag = bundle.keys[0].key_tag,
+            zsk_tag = bundle.keys[1].key_tag,
+            "Generated persistent DNSSEC KSK/ZSK key pair"
+        );
+        cache.insert(canonical, bundle.clone());
+        Ok(bundle)
+    }
+
+    /// RFC 6781 §4.1.1 Stage 1: pre-publish a new ZSK alongside the active ZSK.
+    #[allow(dead_code)]
+    pub fn prepublish_zsk(&self, origin: &DnsName) -> anyhow::Result<u16> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut bundle = self.ensure_zone_keys(origin)?;
+        let mut next_zsk = StoredDnssecKey::generate(KeyRole::Zsk, self.policy.algorithm)?;
+        next_zsk.state = KeyState::Published;
+        let tag = next_zsk.key_tag;
+        bundle.keys.push(next_zsk);
+        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        self.bundles.lock().insert(canonical, bundle);
+        Ok(tag)
+    }
+
+    /// RFC 6781 §4.1.1 Stage 2: promote Published ZSK(s) to Active and retire previous Active ZSK(s).
+    #[allow(dead_code)]
+    pub fn activate_prepublished_zsk(&self, origin: &DnsName) -> anyhow::Result<()> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut bundle = self.ensure_zone_keys(origin)?;
+        let has_published = bundle
+            .keys
+            .iter()
+            .any(|k| k.role == KeyRole::Zsk && k.state == KeyState::Published);
+        if !has_published {
+            anyhow::bail!("no pre-published ZSK found for zone '{canonical}'");
+        }
+        for key in &mut bundle.keys {
+            if key.role == KeyRole::Zsk {
+                match key.state {
+                    KeyState::Active => key.state = KeyState::Retired,
+                    KeyState::Published => key.state = KeyState::Active,
+                    KeyState::Retired => {}
+                }
+            }
+        }
+        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        self.bundles.lock().insert(canonical, bundle);
+        Ok(())
+    }
+
+    /// RFC 6781 §4.1.1 Stage 3: remove Retired ZSKs after TTL/RRSIG drain.
+    #[allow(dead_code)]
+    pub fn purge_retired_keys(&self, origin: &DnsName) -> anyhow::Result<usize> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut bundle = self.ensure_zone_keys(origin)?;
+        let before = bundle.keys.len();
+        bundle.keys.retain(|k| k.state != KeyState::Retired);
+        let removed = before - bundle.keys.len();
+        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        self.bundles.lock().insert(canonical, bundle);
+        Ok(removed)
+    }
+
+    /// RFC 6781 §4.1.2 Stage 1: double-signature KSK rollover — add a second Active KSK
+    /// so both old and new KSKs sign the DNSKEY RRset while the parent DS transitions.
+    #[allow(dead_code)]
+    pub fn start_ksk_rollover(&self, origin: &DnsName) -> anyhow::Result<u16> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut bundle = self.ensure_zone_keys(origin)?;
+        let next_ksk = StoredDnssecKey::generate(KeyRole::Ksk, self.policy.algorithm)?;
+        let tag = next_ksk.key_tag;
+        bundle.keys.push(next_ksk);
+        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        self.bundles.lock().insert(canonical, bundle);
+        Ok(tag)
+    }
+
+    /// RFC 6781 §4.1.2 Stage 2: finish KSK rollover by keeping only `keep_key_tag` as Active KSK.
+    #[allow(dead_code)]
+    pub fn finish_ksk_rollover(&self, origin: &DnsName, keep_key_tag: u16) -> anyhow::Result<()> {
+        let canonical = origin.to_dotted().to_ascii_lowercase();
+        let mut bundle = self.ensure_zone_keys(origin)?;
+        if !bundle
+            .keys
+            .iter()
+            .any(|k| k.role == KeyRole::Ksk && k.key_tag == keep_key_tag)
+        {
+            anyhow::bail!("KSK key tag {keep_key_tag} not found for zone '{canonical}'");
+        }
+        bundle
+            .keys
+            .retain(|k| k.role != KeyRole::Ksk || k.key_tag == keep_key_tag);
+        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        self.bundles.lock().insert(canonical, bundle);
+        Ok(())
+    }
+
+    /// Export SHA-256 (digest type 2) and SHA-384 (digest type 4) DS records for
+    /// every active KSK of `origin`.
+    #[allow(dead_code)]
+    pub fn export_ds_records(&self, origin: &DnsName) -> anyhow::Result<Vec<ExportedDsRecord>> {
+        let bundle = self.ensure_zone_keys(origin)?;
+        let mut out = Vec::with_capacity(bundle.keys.len() * 2);
+        for key in bundle
+            .keys
+            .iter()
+            .filter(|k| k.role == KeyRole::Ksk && k.state == KeyState::Active)
+        {
+            let dnskey = key.dnskey_data()?;
+            let mut input = Vec::with_capacity(128);
+            origin.encode_canonical(&mut input);
+            input.extend_from_slice(&dnskey.to_rdata());
+
+            out.push(ExportedDsRecord {
+                zone: origin.clone(),
+                key_tag: dnskey.key_tag(),
+                algorithm: dnskey.algorithm,
+                digest_type: DigestType::Sha256,
+                digest: Sha256::digest(&input).to_vec(),
+            });
+            out.push(ExportedDsRecord {
+                zone: origin.clone(),
+                key_tag: dnskey.key_tag(),
+                algorithm: dnskey.algorithm,
+                digest_type: DigestType::Sha384,
+                digest: Sha384::digest(&input).to_vec(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Sign `zone` at the current wall-clock timestamp.
+    pub fn sign_zone(&self, zone: &Zone) -> anyhow::Result<Zone> {
+        self.sign_zone_at(zone, current_unix_secs() as u32)
+    }
+
+    /// Sign `zone` at explicit Unix timestamp `now_unix` (deterministic for tests).
+    pub fn sign_zone_at(&self, zone: &Zone, now_unix: u32) -> anyhow::Result<Zone> {
+        let bundle = self.ensure_zone_keys(&zone.origin)?;
+        let active_ksks: Vec<&StoredDnssecKey> = bundle
+            .keys
+            .iter()
+            .filter(|k| k.role == KeyRole::Ksk && k.state == KeyState::Active)
+            .collect();
+        let active_zsks: Vec<&StoredDnssecKey> = bundle
+            .keys
+            .iter()
+            .filter(|k| k.role == KeyRole::Zsk && k.state == KeyState::Active)
+            .collect();
+        if active_ksks.is_empty() || active_zsks.is_empty() {
+            anyhow::bail!(
+                "zone '{}' must have at least one active KSK and one active ZSK",
+                zone.origin
+            );
+        }
+
+        let origin = zone.origin.clone();
+        let inception = now_unix.saturating_sub(self.policy.inception_offset_secs);
+        let expiration = now_unix.wrapping_add(self.policy.signature_validity_secs);
+        // RFC 9077: NSEC/NSEC3 TTL is min(SOA TTL, SOA MINIMUM).
+        let denial_ttl = zone.soa_ttl.min(zone.soa.minimum);
+
+        // 1. Collect base (non-auto-DNSSEC) records from `zone`.
+        let mut base_records: Vec<ResourceRecord> = Vec::new();
+        for rrset in zone.rrsets.values() {
+            if matches!(
+                rrset.rtype,
+                RecordType::SOA
+                    | RecordType::DNSKEY
+                    | RecordType::RRSIG
+                    | RecordType::NSEC
+                    | RecordType::NSEC3
+            ) || rrset.rtype == NSEC3PARAM_TYPE
+            {
+                continue;
+            }
+            base_records.extend(rrset.records.iter().cloned());
+        }
+
+        // Identify zone cuts (non-apex NS owners) so glue below cuts is never
+        // signed or included in NSEC/NSEC3 chains (RFC 4035 §2.2).
+        let delegation_cuts: Vec<DnsName> = base_records
+            .iter()
+            .filter(|rr| rr.rtype == RecordType::NS && rr.name != origin)
+            .map(|rr| rr.name.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let is_below_delegation = |name: &DnsName| -> bool {
+            delegation_cuts
+                .iter()
+                .any(|cut| name != cut && name.is_subdomain_of(cut))
+        };
+        let is_delegation_apex =
+            |name: &DnsName| -> bool { delegation_cuts.iter().any(|cut| cut == name) };
+
+        // 2. Emit published DNSKEY records (Active + Published + Retired).
+        let mut dnskey_records: Vec<ResourceRecord> = Vec::with_capacity(bundle.keys.len());
+        for key in &bundle.keys {
+            let dk = key.dnskey_data()?;
+            dnskey_records.push(ResourceRecord {
+                name: origin.clone(),
+                rtype: RecordType::DNSKEY,
+                rclass: zone.rclass,
+                ttl: self.policy.dnskey_ttl,
+                rdata: RData::Raw {
+                    type_code: u16::from(RecordType::DNSKEY),
+                    data: dk.to_rdata(),
+                },
+            });
+        }
+
+        // 3. Emit NSEC3PARAM when using NSEC3 (RFC 5155 §4.1.2: flags=0, TTL=0).
+        let mut nsec3param_records: Vec<ResourceRecord> = Vec::new();
+        if let DenialMode::Nsec3 {
+            ref salt,
+            iterations,
+            ..
+        } = self.policy.denial
+        {
+            let mut rdata = Vec::with_capacity(5 + salt.len());
+            rdata.push(1); // SHA-1
+            rdata.push(0); // Flags MUST be 0 in NSEC3PARAM
+            rdata.extend_from_slice(&iterations.to_be_bytes());
+            rdata.push(salt.len() as u8);
+            rdata.extend_from_slice(salt);
+            nsec3param_records.push(ResourceRecord {
+                name: origin.clone(),
+                rtype: NSEC3PARAM_TYPE,
+                rclass: zone.rclass,
+                ttl: 0,
+                rdata: RData::Raw {
+                    type_code: u16::from(NSEC3PARAM_TYPE),
+                    data: rdata,
+                },
+            });
+        }
+
+        // 4. Build authoritative owner -> type-set map (excluding occluded glue below cuts).
+        let mut owner_types: BTreeMap<Vec<Vec<u8>>, (DnsName, BTreeSet<u16>)> = BTreeMap::new();
+        // Always include zone apex with SOA.
+        owner_types
+            .entry(canonical_key(&origin))
+            .or_insert_with(|| (origin.clone(), BTreeSet::new()))
+            .1
+            .insert(u16::from(RecordType::SOA));
+
+        for rr in base_records
+            .iter()
+            .chain(dnskey_records.iter())
+            .chain(nsec3param_records.iter())
+        {
+            if is_below_delegation(&rr.name) {
+                continue;
+            }
+            if is_delegation_apex(&rr.name) && !matches!(rr.rtype, RecordType::NS | RecordType::DS)
+            {
+                // Non-NS/DS records at a delegation point are occluded glue.
+                continue;
+            }
+            owner_types
+                .entry(canonical_key(&rr.name))
+                .or_insert_with(|| (rr.name.clone(), BTreeSet::new()))
+                .1
+                .insert(u16::from(rr.rtype));
+        }
+
+        // 5. Synthesize NSEC or NSEC3 denial chain.
+        let rrsig_code = u16::from(RecordType::RRSIG);
+        let ds_code = u16::from(RecordType::DS);
+        let mut denial_records: Vec<ResourceRecord> = Vec::new();
+        match &self.policy.denial {
+            DenialMode::Nsec => {
+                let owners: Vec<&(DnsName, BTreeSet<u16>)> = owner_types.values().collect();
+                for (idx, (owner, types)) in owners.iter().enumerate() {
+                    let next_owner = &owners[(idx + 1) % owners.len()].0;
+                    let mut bitmap = types.clone();
+                    bitmap.insert(u16::from(RecordType::NSEC));
+                    // RRSIG is present at every authoritative owner (including signed delegations with DS).
+                    bitmap.insert(rrsig_code);
+                    let mut data = Vec::new();
+                    next_owner.encode(&mut data);
+                    data.extend_from_slice(&encode_type_bitmap(&bitmap));
+                    denial_records.push(ResourceRecord {
+                        name: owner.clone(),
+                        rtype: RecordType::NSEC,
+                        rclass: zone.rclass,
+                        ttl: denial_ttl,
+                        rdata: RData::Raw {
+                            type_code: u16::from(RecordType::NSEC),
+                            data,
+                        },
+                    });
+                }
+            }
+            DenialMode::Nsec3 {
+                salt,
+                iterations,
+                opt_out,
+            } => {
+                let mut hashed: BTreeMap<Vec<u8>, BTreeSet<u16>> = BTreeMap::new();
+                for (owner, types) in owner_types.values() {
+                    let is_unsigned_delegation =
+                        is_delegation_apex(owner) && !types.contains(&ds_code);
+                    if *opt_out && is_unsigned_delegation {
+                        continue;
+                    }
+                    // Include every empty non-terminal ancestor between owner and origin (RFC 5155 §7.1).
+                    let labels = owner.labels();
+                    let origin_len = origin.labels().len();
+                    if labels.len() >= origin_len {
+                        for start in 0..=(labels.len() - origin_len) {
+                            let ancestor = DnsName::from_labels(&labels[start..])
+                                .map_err(|e| anyhow::anyhow!("ancestor name error: {e}"))?;
+                            hashed
+                                .entry(nsec3_hash(&ancestor, salt, *iterations))
+                                .or_default();
+                        }
+                    }
+                    let mut bitmap = types.clone();
+                    if !is_unsigned_delegation {
+                        bitmap.insert(rrsig_code);
+                    }
+                    hashed.insert(nsec3_hash(owner, salt, *iterations), bitmap);
+                }
+
+                let hashes: Vec<Vec<u8>> = hashed.keys().cloned().collect();
+                for (idx, (hash, bitmap)) in hashed.iter().enumerate() {
+                    let next_hash = &hashes[(idx + 1) % hashes.len()];
+                    let mut data = Vec::with_capacity(6 + salt.len() + next_hash.len() + 32);
+                    data.push(1); // SHA-1
+                    data.push(u8::from(*opt_out));
+                    data.extend_from_slice(&iterations.to_be_bytes());
+                    data.push(salt.len() as u8);
+                    data.extend_from_slice(salt);
+                    data.push(next_hash.len() as u8);
+                    data.extend_from_slice(next_hash);
+                    data.extend_from_slice(&encode_type_bitmap(bitmap));
+
+                    let hashed_owner_str = if origin.labels().is_empty() {
+                        format!("{}.", base32hex_encode(hash))
+                    } else {
+                        format!("{}.{}", base32hex_encode(hash), origin)
+                    };
+                    let owner = DnsName::from_str(&hashed_owner_str)?;
+                    denial_records.push(ResourceRecord {
+                        name: owner,
+                        rtype: RecordType::NSEC3,
+                        rclass: zone.rclass,
+                        ttl: denial_ttl,
+                        rdata: RData::Raw {
+                            type_code: u16::from(RecordType::NSEC3),
+                            data,
+                        },
+                    });
+                }
+            }
+        }
+
+        // 6. Group signable RRsets (SOA + authoritative base + DNSKEY + NSEC3PARAM + NSEC/NSEC3).
+        let soa_rr = ResourceRecord {
+            name: origin.clone(),
+            rtype: RecordType::SOA,
+            rclass: zone.rclass,
+            ttl: zone.soa_ttl,
+            rdata: RData::SOA(zone.soa.clone()),
+        };
+
+        let mut rrsets_by_key: BTreeMap<(Vec<Vec<u8>>, u16), Vec<ResourceRecord>> = BTreeMap::new();
+        for rr in base_records
+            .iter()
+            .chain(dnskey_records.iter())
+            .chain(nsec3param_records.iter())
+            .chain(denial_records.iter())
+            .chain(std::iter::once(&soa_rr))
+        {
+            if is_below_delegation(&rr.name) {
+                continue;
+            }
+            if is_delegation_apex(&rr.name) && rr.rtype != RecordType::DS {
+                // Delegation NS and glue are not authoritative data and MUST NOT be signed.
+                continue;
+            }
+            rrsets_by_key
+                .entry((canonical_key(&rr.name), u16::from(rr.rtype)))
+                .or_default()
+                .push(rr.clone());
+        }
+
+        // 7. Produce RRSIGs: Active KSKs sign DNSKEY RRset; Active ZSKs sign all other RRsets.
+        let mut rrsigs: Vec<ResourceRecord> = Vec::with_capacity(rrsets_by_key.len());
+        for rrset in rrsets_by_key.values() {
+            let is_dnskey_rrset = rrset[0].rtype == RecordType::DNSKEY && rrset[0].name == origin;
+            let signers: &[&StoredDnssecKey] = if is_dnskey_rrset {
+                &active_ksks
+            } else {
+                &active_zsks
+            };
+            for key in signers {
+                rrsigs.push(sign_rrset(&origin, rrset, key, inception, expiration)?);
+            }
+        }
+
+        // 8. Assemble signed Zone snapshot and verify serving invariants.
+        let mut signed = Zone::new(origin, zone.soa.clone(), zone.soa_ttl);
+        signed.rclass = zone.rclass;
+        signed.source_zone_id = zone.source_zone_id;
+        signed.source_revision = zone.source_revision;
+        for rr in base_records
+            .into_iter()
+            .chain(dnskey_records)
+            .chain(nsec3param_records)
+            .chain(denial_records)
+            .chain(rrsigs)
+        {
+            signed
+                .add_record(rr)
+                .map_err(|e| anyhow::anyhow!("failed to insert signed zone record: {e}"))?;
+        }
+        signed
+            .validate_for_serving()
+            .map_err(|e| anyhow::anyhow!("signed zone failed serving invariants: {e}"))?;
+        Ok(signed)
+    }
+
+    /// Return `true` when `zone` has no RRSIGs or its earliest RRSIG expiration
+    /// lies within `resign_before_expiry_secs` of `now_unix`.
+    pub fn needs_resign(&self, zone: &Zone, now_unix: u32) -> bool {
+        let mut earliest_expiry: Option<u32> = None;
+        for rrset in zone.rrsets.values() {
+            if rrset.rtype != RecordType::RRSIG {
+                continue;
+            }
+            for rr in &rrset.records {
+                if let RData::Raw { data, .. } = &rr.rdata
+                    && let Some(sig) = RrsigData::from_rdata(data)
+                {
+                    earliest_expiry = Some(match earliest_expiry {
+                        Some(cur) if cur.wrapping_sub(sig.sig_expiration) < 0x8000_0000 => {
+                            sig.sig_expiration
+                        }
+                        Some(cur) => cur,
+                        None => sig.sig_expiration,
+                    });
+                }
+            }
+        }
+        let Some(expiry) = earliest_expiry else {
+            return true;
+        };
+        let threshold = now_unix.wrapping_add(self.policy.resign_before_expiry_secs);
+        // True if expiry <= threshold in RFC 1982 serial arithmetic.
+        expiry == threshold || threshold.wrapping_sub(expiry) < 0x8000_0000
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn canonical_key(owner: &DnsName) -> Vec<Vec<u8>> {
+    owner
+        .wire_labels()
+        .iter()
+        .rev()
+        .map(|label| label.to_ascii_lowercase())
+        .collect()
+}
+
+fn encode_type_bitmap(types: &BTreeSet<u16>) -> Vec<u8> {
+    let mut windows: BTreeMap<u8, [u8; 32]> = BTreeMap::new();
+    for &rtype in types {
+        let bit = usize::from(rtype & 0xff);
+        windows.entry((rtype >> 8) as u8).or_insert([0; 32])[bit / 8] |= 0x80 >> (bit % 8);
+    }
+    let mut bitmap = Vec::with_capacity(windows.len() * 6);
+    for (window, octets) in windows {
+        let len = octets.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        bitmap.push(window);
+        bitmap.push(len as u8);
+        bitmap.extend_from_slice(&octets[..len]);
+    }
+    bitmap
+}
+
+fn sign_rrset(
+    signer_origin: &DnsName,
+    rrset: &[ResourceRecord],
+    key: &StoredDnssecKey,
+    inception: u32,
+    expiration: u32,
+) -> anyhow::Result<ResourceRecord> {
+    let first = &rrset[0];
+    let mut signer_wire = Vec::new();
+    signer_origin.encode_canonical(&mut signer_wire);
+
+    let wildcard_offset = usize::from(first.name.labels().first().is_some_and(|l| l == "*"));
+    let labels = (first.name.labels().len() - wildcard_offset) as u8;
+
+    let mut rrsig = RrsigData {
+        type_covered: u16::from(first.rtype),
+        algorithm: key.algorithm.dnssec_algorithm(),
+        labels,
+        original_ttl: first.ttl,
+        sig_expiration: expiration,
+        sig_inception: inception,
+        key_tag: key.key_tag,
+        signer_name: signer_wire,
+        signature: Vec::new(),
+    };
+    let signed_data = canonical_signed_data(first.rclass, rrset, &rrsig)
+        .map_err(|e| anyhow::anyhow!("failed to build canonical RRSIG input: {e}"))?;
+    rrsig.signature = key.sign_bytes(&signed_data)?;
+
+    let mut rdata = Vec::with_capacity(18 + rrsig.signer_name.len() + rrsig.signature.len());
+    rdata.extend_from_slice(&rrsig.type_covered.to_be_bytes());
+    rdata.push(u8::from(rrsig.algorithm));
+    rdata.push(rrsig.labels);
+    rdata.extend_from_slice(&rrsig.original_ttl.to_be_bytes());
+    rdata.extend_from_slice(&rrsig.sig_expiration.to_be_bytes());
+    rdata.extend_from_slice(&rrsig.sig_inception.to_be_bytes());
+    rdata.extend_from_slice(&rrsig.key_tag.to_be_bytes());
+    rdata.extend_from_slice(&rrsig.signer_name);
+    rdata.extend_from_slice(&rrsig.signature);
+
+    Ok(ResourceRecord {
+        name: first.name.clone(),
+        rtype: RecordType::RRSIG,
+        rclass: first.rclass,
+        ttl: first.ttl,
+        rdata: RData::Raw {
+            type_code: u16::from(RecordType::RRSIG),
+            data: rdata,
+        },
+    })
+}
+
+fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            anyhow::anyhow!("failed to create DNSSEC key dir {}: {e}", dir.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| anyhow::anyhow!("cannot stat DNSSEC key dir {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        anyhow::bail!(
+            "DNSSEC key directory {} must be a real directory (not a symlink)",
+            dir.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o022 != 0 {
+            anyhow::bail!(
+                "DNSSEC key directory {} must not be group/world-writable (mode {:04o})",
+                dir.display(),
+                mode
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_secure_key_file(path: &Path) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow::anyhow!("cannot stat DNSSEC key file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        anyhow::bail!(
+            "DNSSEC key file {} must be a regular file (not a symlink)",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "DNSSEC key file {} must be owner-only (0600), got mode {:04o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_secure_key_bundle(path: &Path, bundle: &ZoneKeyBundle) -> anyhow::Result<()> {
+    use std::io::Write;
+    let payload = serde_json::to_vec_pretty(bundle)?;
+    let tmp_path = path.with_extension(format!("keys.json.tmp.{}", std::process::id()));
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp_path)?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::engine::AuthResult;
+    use crate::auth::{AuthEngine, ZoneCatalog, zone_parser};
+    use crate::dnssec::chain::verify_rrset_with_trusted_keys;
+    use crate::dnssec::denial::{DenialProof, prove_denial};
+    use crate::protocol::record::RecordClass;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempKeyDir(PathBuf);
+    impl TempKeyDir {
+        fn new() -> Self {
+            let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rdns-dnssec-signer-test-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Self(dir)
+        }
+    }
+    impl Drop for TempKeyDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unsigned_sample_zone() -> Zone {
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        zone_parser::parse_zone_str(
+            "$ORIGIN signed.test.\n\
+             @ 3600 IN SOA ns1.signed.test. hostmaster.signed.test. 2026041701 3600 900 604800 300\n\
+             @ 3600 IN NS ns1.signed.test.\n\
+             ns1 3600 IN A 198.51.100.1\n\
+             www 300 IN A 198.51.100.10\n\
+             *.wild 300 IN A 198.51.100.20\n\
+             deep.ent 300 IN A 198.51.100.30\n\
+             child 3600 IN NS ns1.child.signed.test.\n\
+             ns1.child 3600 IN A 198.51.100.99\n",
+            &origin,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn online_signer_validates_ed25519_nsec_and_ecdsa_p256_nsec3_with_production_validator() {
+        let now = 1_800_000_000u32;
+        let origin = DnsName::from_str("signed.test.").unwrap();
+
+        for (alg, denial) in [
+            (SigningAlgorithm::Ed25519, DenialMode::Nsec),
+            (
+                SigningAlgorithm::EcdsaP256Sha256,
+                DenialMode::Nsec3 {
+                    salt: Vec::new(),
+                    iterations: 0,
+                    opt_out: false,
+                },
+            ),
+            (
+                SigningAlgorithm::Ed25519,
+                DenialMode::Nsec3 {
+                    salt: vec![0xAB, 0xCD],
+                    iterations: 1,
+                    opt_out: true,
+                },
+            ),
+        ] {
+            let key_dir = TempKeyDir::new();
+            let signer = Arc::new(
+                OnlineDnssecSigner::new(SigningPolicy {
+                    key_directory: key_dir.0.clone(),
+                    algorithm: alg,
+                    denial: denial.clone(),
+                    signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+                    inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+                    resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+                    dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                    zones: HashSet::new(),
+                })
+                .unwrap(),
+            );
+
+            // Export DS records and prove they match the generated KSK via DsData::matches_key.
+            let ds_records = signer.export_ds_records(&origin).unwrap();
+            assert_eq!(ds_records.len(), 2); // SHA-256 + SHA-384
+            let bundle = signer.ensure_zone_keys(&origin).unwrap();
+            let ksk = bundle
+                .keys
+                .iter()
+                .find(|k| k.role == KeyRole::Ksk)
+                .unwrap()
+                .dnskey_data()
+                .unwrap();
+            let zsk = bundle
+                .keys
+                .iter()
+                .find(|k| k.role == KeyRole::Zsk)
+                .unwrap()
+                .dnskey_data()
+                .unwrap();
+            for ds in &ds_records {
+                assert_eq!(ds.to_ds_data().matches_key(&origin, &ksk), Some(true));
+                assert!(ds.presentation().contains("IN DS"));
+            }
+
+            // Sign zone and verify through live AuthEngine + production validator!
+            let signed = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
+            assert!(!signer.needs_resign(&signed, now));
+            assert!(signer.needs_resign(
+                &signed,
+                now + DEFAULT_SIGNATURE_VALIDITY_SECS - DEFAULT_RESIGN_BEFORE_EXPIRY_SECS + 1
+            ));
+
+            let catalog = ZoneCatalog::new();
+            catalog.insert(signed);
+            let engine = AuthEngine::new(catalog);
+
+            // 1. Positive A answer carries valid ZSK RRSIG.
+            let AuthResult::Answer(a_resp) = engine.query(
+                &DnsName::from_str("www.signed.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                true,
+            ) else {
+                panic!("expected authoritative A answer");
+            };
+            let a_rrset: Vec<_> = a_resp
+                .answers
+                .iter()
+                .filter(|r| r.rtype == RecordType::A)
+                .cloned()
+                .collect();
+            let a_sigs: Vec<_> = a_resp
+                .answers
+                .iter()
+                .filter(|r| r.rtype == RecordType::RRSIG)
+                .cloned()
+                .collect();
+            assert_eq!(a_sigs.len(), 1);
+            verify_rrset_with_trusted_keys(
+                &origin,
+                &a_rrset,
+                &a_sigs,
+                &[ksk.clone(), zsk.clone()],
+                now,
+            )
+            .expect("A RRset RRSIG must verify");
+
+            // 2. Apex DNSKEY answer carries valid KSK RRSIG.
+            let AuthResult::Answer(dk_resp) =
+                engine.query(&origin, RecordType::DNSKEY, RecordClass::IN, true)
+            else {
+                panic!("expected DNSKEY answer");
+            };
+            let dk_rrset: Vec<_> = dk_resp
+                .answers
+                .iter()
+                .filter(|r| r.rtype == RecordType::DNSKEY)
+                .cloned()
+                .collect();
+            let dk_sigs: Vec<_> = dk_resp
+                .answers
+                .iter()
+                .filter(|r| r.rtype == RecordType::RRSIG)
+                .cloned()
+                .collect();
+            assert_eq!(dk_rrset.len(), 2);
+            assert_eq!(dk_sigs.len(), 1);
+            verify_rrset_with_trusted_keys(
+                &origin,
+                &dk_rrset,
+                &dk_sigs,
+                std::slice::from_ref(&ksk),
+                now,
+            )
+            .expect("DNSKEY RRset must verify with KSK");
+
+            // 3. NXDOMAIN carries cryptographically valid NSEC/NSEC3 proof accepted by prove_denial!
+            let missing = DnsName::from_str("missing.signed.test.").unwrap();
+            let AuthResult::Answer(nxd_resp) =
+                engine.query(&missing, RecordType::A, RecordClass::IN, true)
+            else {
+                panic!("expected NXDOMAIN");
+            };
+            assert_eq!(
+                nxd_resp.header.rcode,
+                crate::protocol::rcode::Rcode::NxDomain
+            );
+            let proof = prove_denial(&missing, RecordType::A, true, &nxd_resp.authority);
+            assert!(
+                matches!(proof, DenialProof::Proven | DenialProof::InsecureDelegation),
+                "expected valid NXDOMAIN proof for {alg:?}/{denial:?}, got {proof:?}"
+            );
+
+            // 4. Delegation referral carries NS + glue without signing delegation NS.
+            let AuthResult::Answer(ref_resp) = engine.query(
+                &DnsName::from_str("app.child.signed.test.").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                true,
+            ) else {
+                panic!("expected referral");
+            };
+            assert!(!ref_resp.header.aa);
+            assert!(ref_resp.authority.iter().any(|r| r.rtype == RecordType::NS));
+            assert!(
+                !ref_resp.authority.iter().any(|r| {
+                    r.rtype == RecordType::RRSIG
+                        && matches!(&r.rdata, RData::Raw { data, .. } if RrsigData::from_rdata(data).is_some_and(|s| s.type_covered == u16::from(RecordType::NS)))
+                }),
+                "delegation NS MUST NOT be signed"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc6781_zsk_prepublish_and_ksk_double_signature_rollovers_preserve_validation() {
+        let now = 1_800_000_000u32;
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let key_dir = TempKeyDir::new();
+        let signer = OnlineDnssecSigner::new(SigningPolicy {
+            key_directory: key_dir.0.clone(),
+            algorithm: SigningAlgorithm::Ed25519,
+            denial: DenialMode::Nsec,
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            zones: HashSet::new(),
+        })
+        .unwrap();
+
+        let initial = signer.ensure_zone_keys(&origin).unwrap();
+        let zsk1_tag = initial
+            .keys
+            .iter()
+            .find(|k| k.role == KeyRole::Zsk)
+            .unwrap()
+            .key_tag;
+
+        // ZSK pre-publish stage: 3 DNSKEYs published, still signed by ZSK1.
+        let zsk2_tag = signer.prepublish_zsk(&origin).unwrap();
+        let zone_stage1 = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
+        assert_eq!(
+            zone_stage1
+                .lookup(&origin, RecordType::DNSKEY)
+                .unwrap()
+                .records
+                .len(),
+            3
+        );
+        let a_sig1 = zone_stage1
+            .lookup(
+                &DnsName::from_str("www.signed.test.").unwrap(),
+                RecordType::RRSIG,
+            )
+            .unwrap()
+            .records[0]
+            .clone();
+        let RData::Raw { data, .. } = a_sig1.rdata else {
+            panic!("raw rrsig")
+        };
+        assert_eq!(RrsigData::from_rdata(&data).unwrap().key_tag, zsk1_tag);
+
+        // ZSK activation stage: ZSK2 signs, ZSK1 still published (Retired).
+        signer.activate_prepublished_zsk(&origin).unwrap();
+        let zone_stage2 = signer.sign_zone_at(&zone_stage1, now).unwrap();
+        let a_sig2 = zone_stage2
+            .lookup(
+                &DnsName::from_str("www.signed.test.").unwrap(),
+                RecordType::RRSIG,
+            )
+            .unwrap()
+            .records[0]
+            .clone();
+        let RData::Raw { data, .. } = a_sig2.rdata else {
+            panic!("raw rrsig")
+        };
+        assert_eq!(RrsigData::from_rdata(&data).unwrap().key_tag, zsk2_tag);
+
+        // Purge retired ZSK1 -> back to 2 DNSKEYs.
+        assert_eq!(signer.purge_retired_keys(&origin).unwrap(), 1);
+
+        // KSK double-signature rollover: 2 KSKs both sign DNSKEY RRset.
+        let ksk2_tag = signer.start_ksk_rollover(&origin).unwrap();
+        let zone_ksk = signer.sign_zone_at(&zone_stage2, now).unwrap();
+        let apex_sigs = zone_ksk.lookup(&origin, RecordType::RRSIG).unwrap();
+        let dnskey_sig_count = apex_sigs
+            .records
+            .iter()
+            .filter(|r| match &r.rdata {
+                RData::Raw { data, .. } => RrsigData::from_rdata(data)
+                    .is_some_and(|s| s.type_covered == u16::from(RecordType::DNSKEY)),
+                _ => false,
+            })
+            .count();
+        assert_eq!(dnskey_sig_count, 2);
+
+        signer.finish_ksk_rollover(&origin, ksk2_tag).unwrap();
+        let final_bundle = signer.ensure_zone_keys(&origin).unwrap();
+        assert_eq!(final_bundle.keys.len(), 2);
+
+        // Verify persisted key file has owner-only 0600 permissions and survives reload.
+        let key_path = signer.bundle_path("signed.test.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reloaded_signer = OnlineDnssecSigner::new(signer.policy().clone()).unwrap();
+        let reloaded_bundle = reloaded_signer.ensure_zone_keys(&origin).unwrap();
+        assert_eq!(reloaded_bundle.keys.len(), 2);
+        assert!(
+            reloaded_bundle
+                .keys
+                .iter()
+                .any(|k| k.role == KeyRole::Ksk && k.key_tag == ksk2_tag)
+        );
+    }
+
+    #[test]
+    fn catalog_auto_signs_on_insert_and_refreshes_expiring_signatures() {
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let key_dir = TempKeyDir::new();
+        let signer = Arc::new(
+            OnlineDnssecSigner::new(SigningPolicy {
+                key_directory: key_dir.0.clone(),
+                algorithm: SigningAlgorithm::Ed25519,
+                denial: DenialMode::Nsec3 {
+                    salt: Vec::new(),
+                    iterations: 0,
+                    opt_out: false,
+                },
+                signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+                inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+                resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+                dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                zones: HashSet::new(),
+            })
+            .unwrap(),
+        );
+        let catalog = ZoneCatalog::new();
+        catalog.set_signer(signer.clone());
+        catalog.insert(unsigned_sample_zone());
+
+        let served = catalog.find_zone(&origin).unwrap();
+        assert_eq!(served.soa.serial, 2026041701);
+        assert!(served.lookup(&origin, RecordType::DNSKEY).is_some());
+        assert!(served.lookup(&origin, RecordType::RRSIG).is_some());
+
+        // Fast-forward clock into the resign window -> catalog re-signs and bumps SOA serial!
+        let future = current_unix_secs() as u32 + DEFAULT_SIGNATURE_VALIDITY_SECS
+            - DEFAULT_RESIGN_BEFORE_EXPIRY_SECS
+            + 60;
+        assert_eq!(catalog.resign_expiring_zones(future), 1);
+        let refreshed = catalog.find_zone(&origin).unwrap();
+        assert_eq!(refreshed.soa.serial, 2026041702);
+        assert!(!signer.needs_resign(&refreshed, future));
+    }
+}

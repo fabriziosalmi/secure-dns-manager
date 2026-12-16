@@ -104,6 +104,22 @@ directory = "/etc/rdns/zones"
 # tsig_keys = ["xfr-primary.example.com."]
 # require_tsig = true
 
+# Opt-in online authoritative DNSSEC signing (RFC 4035 / RFC 5155 / RFC 6781).
+# Disabled by default; when enabled, KSK/ZSK keys are generated automatically
+# and persisted in key_directory with owner-only (0600) permissions.
+# [authoritative.dnssec]
+# enabled = true
+# key_directory = "/var/lib/rdns/keys"
+# algorithm = "ed25519"           # ed25519 (alg 15) | ecdsa-p256-sha256 (alg 13)
+# denial = "nsec3"                # nsec3 | nsec
+# nsec3_iterations = 0            # 0..=150 (RFC 9276 recommends 0)
+# nsec3_opt_out = false
+# nsec3_salt_hex = ""             # empty recommended by RFC 9276
+# signature_validity_secs = 1209600
+# resign_before_expiry_secs = 259200
+# dnskey_ttl = 3600
+# zones = []                      # empty = sign all authoritative zones
+
 # Management API: enable only for PostgreSQL-backed authoritative zones.
 # Keep the API on loopback unless it is protected by a trusted TLS proxy.
 # The token must be at least 32 bytes and is read from the named environment
