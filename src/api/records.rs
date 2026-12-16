@@ -980,10 +980,9 @@ fn is_nsec3_chain_record(rtype: &str, rdata: &str) -> bool {
             }))
 }
 
-/// RFC 6672 §2.4: "Resource records MUST NOT exist at any subdomain of the
-/// owner of a DNAME RR", and DNAME is a singleton type. An active write is
-/// refused when its owner is below an active DNAME, when it is a DNAME above
-/// active data, or when its owner already holds another active DNAME.
+/// RFC 6672 §2.3/§2.4/§3.3: no DNAME beside non-apex NS, no wildcard DNAME
+/// owners, no resource records below a DNAME owner, and DNAME is a singleton
+/// type.
 async fn enforce_dname_rules(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     zone_id: i64,
@@ -994,12 +993,12 @@ async fn enforce_dname_rules(
     let conflict = |message: &str| {
         ApiError::conflict_field(ErrorCode::DnameConflict, "name", message.to_string())
     };
+    let owner = DnsName::from_str(&input.name).map_err(|error| {
+        ApiError::internal(format!("validated record name became invalid: {error}"))
+    })?;
+    let origin = DnsName::from_str(zone_name)
+        .map_err(|error| ApiError::internal(format!("stored zone name is invalid: {error}")))?;
     if !is_nsec3_chain_record(&input.rtype, &input.rdata) {
-        let owner = DnsName::from_str(&input.name).map_err(|error| {
-            ApiError::internal(format!("validated record name became invalid: {error}"))
-        })?;
-        let origin = DnsName::from_str(zone_name)
-            .map_err(|error| ApiError::internal(format!("stored zone name is invalid: {error}")))?;
         let labels = owner.labels();
         let ancestors = (1..=labels.len().saturating_sub(origin.labels().len()))
             .map(|start| DnsName::from_labels(&labels[start..]).map(|name| name.to_dotted()))
@@ -1022,8 +1021,45 @@ async fn enforce_dname_rules(
             }
         }
     }
+    if input.rtype == "NS" && owner != origin {
+        let same_owner_dname = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE zone_id=$1 AND active=TRUE AND rtype='DNAME' AND name=$2 AND ($3::BIGINT IS NULL OR id<>$3))",
+        )
+        .bind(zone_id)
+        .bind(&input.name)
+        .bind(exclude_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if same_owner_dname {
+            return Err(conflict(
+                "a non-apex NS record cannot coexist with an active DNAME (RFC 6672 section 2.3)",
+            ));
+        }
+    }
     if input.rtype != "DNAME" {
         return Ok(());
+    }
+    if owner.labels().first().is_some_and(|l| l == "*") {
+        return Err(conflict(
+            "a wildcard owner cannot hold a DNAME record (RFC 6672 section 3.3)",
+        ));
+    }
+    if owner != origin {
+        let same_owner_ns = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE zone_id=$1 AND active=TRUE AND rtype='NS' AND name=$2 AND ($3::BIGINT IS NULL OR id<>$3))",
+        )
+        .bind(zone_id)
+        .bind(&input.name)
+        .bind(exclude_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(ApiError::internal)?;
+        if same_owner_ns {
+            return Err(conflict(
+                "a DNAME cannot coexist with a non-apex NS record (RFC 6672 section 2.3)",
+            ));
+        }
     }
     let second_dname = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM records WHERE zone_id=$1 AND active=TRUE AND rtype='DNAME' AND name=$2 AND ($3::BIGINT IS NULL OR id<>$3))",

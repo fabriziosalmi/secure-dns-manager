@@ -6,6 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-svcb-bind-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-svcb-bind.XXXXXX")"
+chmod 755 "$WORK_DIR"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 
 cleanup() {

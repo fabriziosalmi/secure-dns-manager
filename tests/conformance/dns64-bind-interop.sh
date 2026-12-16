@@ -9,12 +9,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 DNS64_PREFIX="${DNS64_PREFIX:-64:ff9b::/96}"
 DNS64_EXPECTED_AAAA="${DNS64_EXPECTED_AAAA:-64:ff9b::c000:222}"
-RDNS_IMAGE="rdns-dns64-interop:$$"
+RDNS_IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-dns64-interop:$$}"
 NETWORK="rdns-dns64-interop-$$"
 AUTH_NAME="rdns-dns64-authority-$$"
 BIND64_NAME="rdns-dns64-bind64-$$"
 RDNS_NAME="rdns-dns64-rdns-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dns64-interop.XXXXXX")"
+chmod 755 "$WORK_DIR"
 AUTH_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 BIND64_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 RDNS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -29,7 +30,9 @@ cleanup() {
   fi
   docker rm -f "$RDNS_NAME" "$BIND64_NAME" "$AUTH_NAME" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$exit_code"
 }
@@ -115,13 +118,12 @@ group = "rdns"
 pidfile = "/var/run/rdns/rdns.pid"
 
 [listeners]
-udp = ["0.0.0.0:53"]
-tcp = ["0.0.0.0:53"]
+udp = ["0.0.0.0:1053"]
+tcp = ["0.0.0.0:1053"]
 
 [cache]
 max_entries = 10000
 max_ttl = 86400
-min_ttl = 1
 negative_ttl = 300
 serve_stale = false
 stale_max_ttl = 86400
@@ -154,13 +156,15 @@ format = "text"
 [security]
 sandbox = false
 rate_limit = 0
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
 [edns]
 udp_payload_size = 1232
 CONF
 
+chmod -R a+rX "$WORK_DIR"
 docker network create "$NETWORK" >/dev/null
-docker run --platform linux/amd64 -d --rm --name "$AUTH_NAME" \
+docker run --platform linux/amd64 -d --name "$AUTH_NAME" \
   --network "$NETWORK" --network-alias authority \
   -p "127.0.0.1:${AUTH_PORT}:53/udp" -p "127.0.0.1:${AUTH_PORT}:53/tcp" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/authority.conf >/dev/null
@@ -205,16 +209,19 @@ zone "0.192.in-addr.arpa" {
 };
 CONF
 
-docker run --platform linux/amd64 -d --rm --name "$BIND64_NAME" \
+chmod -R a+rX "$WORK_DIR"
+docker run --platform linux/amd64 -d --name "$BIND64_NAME" \
   --network "$NETWORK" \
   -p "127.0.0.1:${BIND64_PORT}:53/udp" -p "127.0.0.1:${BIND64_PORT}:53/tcp" \
   -v "$WORK_DIR/bind64.conf:/work/bind64.conf:ro" \
   "$BIND_IMAGE" -g -c /work/bind64.conf >/dev/null
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null
-docker run --platform linux/arm64 -d --rm --name "$RDNS_NAME" \
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null
+fi
+docker run -d --name "$RDNS_NAME" \
   --network "$NETWORK" \
-  -p "127.0.0.1:${RDNS_PORT}:53/udp" -p "127.0.0.1:${RDNS_PORT}:53/tcp" \
+  -p "127.0.0.1:${RDNS_PORT}:1053/udp" -p "127.0.0.1:${RDNS_PORT}:1053/tcp" \
   -v "$WORK_DIR/rdns.toml:/etc/rdns/rdns.toml:ro" "$RDNS_IMAGE" >/dev/null
 
 wait_dns() {

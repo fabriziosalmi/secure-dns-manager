@@ -811,13 +811,22 @@ mod inner {
                 panic!("expected CAA RDATA");
             };
             assert_eq!(caa.tag, "ISSUE");
-            let RData::CAA(escaped) =
-                parse_rdata_str(RecordType::CAA, "0 issue \"ca.example authority\\032team\"")
-                    .expect("CAA escaped value")
-            else {
+            let RData::CAA(escaped) = parse_rdata_str(
+                RecordType::CAA,
+                "0 xcustom \"ca.example authority\\032team\"",
+            )
+            .expect("CAA escaped value") else {
                 panic!("expected CAA RDATA");
             };
             assert_eq!(escaped.value, b"ca.example authority team");
+            let RData::CAA(issue_escaped) = parse_rdata_str(
+                RecordType::CAA,
+                "0 issue \"ca.example;\\032validationmethods=dns-01\"",
+            )
+            .expect("RFC 8659 §4.2 escaped space before parameter") else {
+                panic!("expected CAA RDATA");
+            };
+            assert_eq!(issue_escaped.value, b"ca.example; validationmethods=dns-01");
             for invalid in [
                 "0 \"\" \"ca.example\"",
                 "0 issue- \"ca.example\"",

@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # identity plus DNS-over-TCP framing and response semantics with Python stdlib.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE="rdns-dot-conformance:$$"
+IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-dot-conformance:$$}"
 UNBOUND_VERSION="${RDNS_UNBOUND_VERSION:-1.26.2}"
 case "$UNBOUND_VERSION" in
   1.26.1)
@@ -44,7 +44,9 @@ cleanup() {
   fi
   docker rm -f "$UNBOUND_BAD_CA_CONTAINER" "$UNBOUND_CONTAINER" "$CONTAINER" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$exit_code"
 }
@@ -138,7 +140,9 @@ echo "unbound_version=$UNBOUND_VERSION"
 echo "unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST"
 echo "dot_tls_profile=$DOT_TLS_VERSION"
 
-docker build -t "$IMAGE" "$ROOT_DIR"
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build -t "$IMAGE" "$ROOT_DIR"
+fi
 docker network create "$NETWORK" >/dev/null
 HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 docker run -d --name "$CONTAINER" --network "$NETWORK" \
@@ -333,8 +337,10 @@ with stream:
         stream, "auth-a.test", 16, with_opt=True
     )
     assert len(response) <= 0xffff, f"oversized DoT answer exceeded 65535 bytes: {len(response)}"
-    assert flags & 0x000f == 0 and flags & 0x0400 and flags & 0x0200, (
-        "oversized DoT answer must be authoritative and set TC"
+    # RFC 2181 §9: dropping only optional authority/additional while retaining
+    # all 245 required Answer TXT records leaves TC=0.
+    assert flags & 0x000f == 0 and flags & 0x0400 and (flags & 0x0200) == 0, (
+        "oversized DoT answer with complete 245-TXT RRset must be authoritative with TC=0"
     )
     assert answers == 245, f"expected all 245 complete TXT answers, got {answers}"
     assert additional >= 1, "EDNS response OPT must survive DoT answer truncation"
@@ -345,7 +351,7 @@ with stream:
     assert set(answer_txt_records(response)) == expected_txt, (
         "oversized DoT answer did not preserve every TXT RDATA value"
     )
-    print(f"dot_oversized_authoritative_response={len(response)} bytes/{answers} TXT/TC")
+    print(f"dot_oversized_authoritative_response={len(response)} bytes/{answers} TXT/TC=0")
 
     # Send every incomplete DNS header size through a real TLS handshake.
     # The listener must return FORMERR and preserve the next DNS/TCP frame

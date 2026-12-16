@@ -302,6 +302,14 @@ fn rfc6672_zone_file_load_refuses_data_below_a_dname_owner() {
             "d DNAME t.example.net.\nd DNAME u.example.net.\n",
             "an owner can hold only one DNAME record",
         ),
+        (
+            "sub NS ns1.sub.example.net.\nsub DNAME t.example.net.\n",
+            "a DNAME cannot coexist with a non-apex NS record (RFC 6672 section 2.3)",
+        ),
+        (
+            "*.wild DNAME t.example.net.\n",
+            "a wildcard owner cannot hold a DNAME record (RFC 6672 section 3.3)",
+        ),
     ] {
         let error = parse_zone_str(&format!("{head}{body}"), &origin)
             .expect_err(body)
