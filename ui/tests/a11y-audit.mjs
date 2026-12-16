@@ -170,7 +170,7 @@ class MockApi {
       }]));
       return reply(200, { schema_version: 1, server_version: '1.0.0', api_schema_version: 'v1', mode: 'both', transports });
     }
-    if (method === 'GET' && path === '/runtime/stats') {
+    if (method === 'GET' && (path === '/runtime/stats' || path === '/stats')) {
       return reply(200, { schema_version: 1, sampled_at_unix_ms: Date.UTC(2026, 10, 6, 12), cache: { entries: 812, max_entries: 10000, estimated_bytes: 1_843_200, max_estimated_bytes: 67_108_864, hits: 120_442, misses: 8_311, insertions: 8_300, rejected_admissions: 11, evictions: 0 }, udp: { inflight_rejections: 0, resolution_timeouts: 3, inflight_limit: 1024 } });
     }
     if (method === 'POST' && path === '/imports/validate') return reply(200, importPreview());

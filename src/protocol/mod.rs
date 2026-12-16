@@ -1,6 +1,7 @@
 pub mod character_string;
 pub mod edns;
 pub mod header;
+pub mod idna_profile;
 pub mod message;
 pub mod name;
 pub mod opcode;

@@ -40,8 +40,15 @@ enum Command {
     Capabilities,
     /// Check whether the management API can reach its database
     Health,
-    /// Show bounded runtime cache and UDP listener statistics
-    Stats,
+    /// Show global, per-zone (`--zone`), or raw runtime (`--runtime`) statistics
+    Stats {
+        /// Show per-zone inventory and authoritative query statistics
+        #[arg(long)]
+        zone: Option<String>,
+        /// Show raw runtime cache/UDP snapshot (`/api/v1/runtime/stats`)
+        #[arg(long)]
+        runtime: bool,
+    },
     /// Manage the server's recursive DNS cache
     Cache {
         #[command(subcommand)]
@@ -894,7 +901,16 @@ async fn run() -> anyhow::Result<()> {
     let (method, path, body, explicit_if_match) = match command {
         Command::Capabilities => (Method::GET, "/api/v1/capabilities".to_string(), None, None),
         Command::Health => (Method::GET, "/api/v1/health".to_string(), None, None),
-        Command::Stats => (Method::GET, "/api/v1/runtime/stats".to_string(), None, None),
+        Command::Stats { zone, runtime } => {
+            let path = if let Some(zone_name) = zone {
+                format!("{}/stats", zone_path(&zone_name))
+            } else if runtime {
+                "/api/v1/runtime/stats".to_string()
+            } else {
+                "/api/v1/stats".to_string()
+            };
+            (Method::GET, path, None, None)
+        }
         Command::Cache { command } => match command {
             CacheCommand::Flush { name } => (
                 Method::POST,
@@ -1771,7 +1787,30 @@ mod tests {
     #[test]
     fn runtime_stats_command_is_authenticated_management_api_operation() {
         let parsed = Cli::try_parse_from(["rdns-admin", "stats"]).unwrap();
-        assert!(matches!(parsed.command, Command::Stats));
+        assert!(matches!(
+            parsed.command,
+            Command::Stats {
+                zone: None,
+                runtime: false
+            }
+        ));
+        let per_zone =
+            Cli::try_parse_from(["rdns-admin", "stats", "--zone", "example.test."]).unwrap();
+        assert!(matches!(
+            per_zone.command,
+            Command::Stats {
+                zone: Some(ref z),
+                runtime: false
+            } if z == "example.test."
+        ));
+        let raw_runtime = Cli::try_parse_from(["rdns-admin", "stats", "--runtime"]).unwrap();
+        assert!(matches!(
+            raw_runtime.command,
+            Command::Stats {
+                zone: None,
+                runtime: true
+            }
+        ));
     }
 
     #[test]

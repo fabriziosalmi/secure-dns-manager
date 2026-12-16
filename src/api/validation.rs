@@ -197,9 +197,8 @@ fn has_unescaped_trailing_dot(name: &str) -> bool {
 
 pub(super) fn canonical_dns_name(value: &str, allow_root: bool) -> Result<String, ApiError> {
     let value = value.trim();
-    let name = DnsName::from_str(value).map_err(name_error)?;
-    if name.labels().is_empty() {
-        if allow_root && (value.is_empty() || value == ".") {
+    if value.is_empty() || value == "." {
+        if allow_root {
             return Ok(".".into());
         }
         return Err(ApiError::bad_request(
@@ -207,29 +206,40 @@ pub(super) fn canonical_dns_name(value: &str, allow_root: bool) -> Result<String
             "root name is not allowed here",
         ));
     }
-    for label in name.labels() {
-        let bytes = label.as_bytes();
-        if bytes.is_empty()
-            || bytes.len() > 63
-            || (*label != "*"
-                && !bytes
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'))
-        {
-            return Err(ApiError::bad_request(
-                ErrorCode::InvalidDnsLabel,
-                format!("invalid DNS label '{label}'"),
-            )
-            .with_param("label", label.to_string()));
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return Err(ApiError::bad_request(
-                ErrorCode::DnsLabelHyphen,
-                format!("DNS label '{label}' cannot begin or end with a hyphen"),
-            )
-            .with_param("label", label.to_string()));
-        }
-    }
+    let normalized =
+        crate::protocol::idna_profile::normalize_dns_name_idna(value).map_err(|err| match err {
+            crate::protocol::idna_profile::IdnaError::EmptyLabel => ApiError::bad_request(
+                ErrorCode::DnsNameEmptyLabel,
+                "domain name contains an empty label",
+            ),
+            crate::protocol::idna_profile::IdnaError::LabelTooLong { label, .. } => {
+                ApiError::bad_request(
+                    ErrorCode::DnsLabelTooLong,
+                    format!("DNS label '{label}' exceeds 63 octets"),
+                )
+                .with_param("label", label)
+                .with_param("max", 63)
+            }
+            crate::protocol::idna_profile::IdnaError::NameTooLong { .. } => {
+                ApiError::bad_request(ErrorCode::DnsNameTooLong, "DNS name exceeds 255 octets")
+                    .with_param("max", 255)
+            }
+            crate::protocol::idna_profile::IdnaError::LeadingOrTrailingHyphen { label } => {
+                ApiError::bad_request(
+                    ErrorCode::DnsLabelHyphen,
+                    format!("DNS label '{label}' cannot begin or end with a hyphen"),
+                )
+                .with_param("label", label)
+            }
+            crate::protocol::idna_profile::IdnaError::InvalidLabel { label, reason } => {
+                ApiError::bad_request(
+                    ErrorCode::InvalidDnsLabel,
+                    format!("invalid DNS label '{label}': {reason}"),
+                )
+                .with_param("label", label)
+            }
+        })?;
+    let name = DnsName::from_str(&normalized).map_err(name_error)?;
     Ok(name.to_dotted())
 }
 

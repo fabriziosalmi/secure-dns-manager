@@ -606,13 +606,36 @@ these are Rust unit/regression tests, not independent-client/server interoperabi
 
 [[requirement]]
 id = "WIRE-003"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::capabilities::tests::capability_contract_reports_effective_roles_without_claiming_unsupported_transports",
+  "api::capabilities::tests::capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode",
+  "api::capabilities::tests::wire003_transport_capability_matrix_isolates_dot_doh_doq_roles_and_limitations",
+]
+harness = [
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+]
+note = "Code: src/api/capabilities.rs (transports.dot/doh/doq roles, trust_profile, limitations); docs/api.md."
 gaps = '''
-WIRE-003 needs an approved transport/role capability matrix and candidate-bound tests for every supported transport and operating mode. DoH and DoQ are absent in this source snapshot; DoT has only historical interop evidence. WIRE-003 and P0-A remain Partial/Open.'''
+Verified as written: DoT (RFC 7858 listener-only), DoH (RFC 8484 unsupported), and DoQ (RFC 9250 unsupported) are tracked as independent listener and upstream capabilities with explicit implementation status, enabled state, trust profile, and limitations. Enabling DoT listener never implies DoT upstream, DoH, or DoQ support.'''
 
 [[requirement]]
 id = "WIRE-004"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "listener::tls::shutdown_tests::wire004_dot_e2e_strict_pkix_alpn_pipelining_trust_rejection_and_hot_reload",
+  "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
+  "listener::tls::shutdown_tests::shutdown_drains_tls_handshake_task",
+  "listener::tls::shutdown_tests::dot_bind_sets_ipv6_only_on_v6_sockets",
+  "listener::tls::shutdown_tests::reloadable_tls_acceptor_keeps_last_good_on_invalid_reload",
+]
+break_tests = [
+  "listener::tls::shutdown_tests::wire004_dot_e2e_strict_pkix_alpn_pipelining_trust_rejection_and_hot_reload",
+  "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
+]
+note = "Code: src/listener/tls.rs (ALPN dot, X.509 validity enforcement, hot reload, connection/timeout caps); src/telemetry.rs and src/metrics.rs (rdns_dot_tls_handshakes_total, rdns_dot_cert_not_after_timestamp_seconds)."
+gaps = '''
+Verified as written for the enabled encrypted transport (DoT listener, RFC 7858): enforces TLS 1.2/1.3 via rustls, advertises ALPN 'dot', validates X.509 leaf notBefore/notAfter on startup and hot-reload (rejecting expired certificates while preserving the last-known-good acceptor), enforces listener/process/per-source connection caps and handshake/idle/read/write/query timeouts, exposes Prometheus handshake and certificate-expiry metrics, and passes end-to-end strict PKIX hostname/CA verification and trust-boundary break-tests. DoH and DoQ remain explicitly disabled/unsupported.'''
 
 [[requirement]]
 id = "WIRE-005"
@@ -746,9 +769,21 @@ Verified as written: RRset identity includes owner, class, and type; RFC 2181 §
 
 [[requirement]]
 id = "RR-010"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "protocol::idna_profile::tests::rr010_u_label_normalization_a_label_storage_and_display_round_trip",
+  "protocol::idna_profile::tests::rr010_non_idna_raw_dns_labels_are_accepted_without_hostname_rejection",
+  "protocol::idna_profile::tests::rr010_rejects_malformed_a_labels_bidi_violations_dot_injection_and_overlong_punycode",
+]
+break_tests = [
+  "protocol::idna_profile::tests::rr010_rejects_malformed_a_labels_bidi_violations_dot_injection_and_overlong_punycode",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire" },
+]
+note = "Code: src/protocol/idna_profile.rs; src/api/validation.rs (canonical_dns_name); docs/api.md (IDNA profile)."
 gaps = '''
-IDNA profile (RFC 5890/5891 A-label storage/wire form, U-label display, normalization, and non-IDNA raw DNS label acceptance) is not yet implemented or documented as a tested contract.'''
+Verified as written: documented RFC 5890/5891 UTS #46 NonTransitional IDNA profile normalizes U-labels (including NFC/NFD equivalence and NonTransitional ß) into canonical lowercase A-labels for storage and wire serving, preserves raw non-IDNA DNS labels (_dmarc, _443._tcp, *) without hostname rejection, provides lossless U-label display round-trip, and rejects malformed Punycode, BiDi violations, non-ASCII dot injection, and >63-octet Punycode labels across unit tests and live API/wire tests.'''
 
 [[requirement]]
 id = "RR-011"
@@ -965,8 +1000,19 @@ note = "GET /api/v1/zones/{zone}/export verified across REST, CLI, MCP, and UI i
 
 [[requirement]]
 id = "MGMT-017"
-state = "implemented-unverified"
-note = "Implemented as GET /api/v1/runtime/stats (CLI stats, MCP dns_runtime_stats); the catalogued /api/v1/stats path and per-zone statistics do not exist."
+state = "verified"
+tests = [
+  "api::runtime::tests::runtime_stats_contract_is_versioned_bounded_and_serializable",
+  "api::runtime::tests::mgmt017_global_and_zone_stats_contracts_serialize_and_aggregate_queries",
+  "tests::runtime_stats_command_is_authenticated_management_api_operation",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt017_global_and_per_zone_stats_reconcile_inventory_and_authoritative_queries" },
+  { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
+]
+note = "GET /api/v1/stats, GET /api/v1/zones/{zone}/stats, and GET /api/v1/runtime/stats exposed across REST, OpenAPI 3.1, CLI (rdns-admin stats [--zone <zone>] [--runtime]), MCP (dns_get_stats, dns_get_zone_stats, dns_runtime_stats), and Web UI Analytics."
+gaps = '''
+Verified as written: authenticated global statistics (GET /api/v1/stats) and per-zone inventory + bounded authoritative query statistics (GET /api/v1/zones/{zone}/stats) are implemented and verified across REST, OpenAPI 3.1, CLI, MCP, and UI, alongside backward-compatible GET /api/v1/runtime/stats.'''
 
 [[requirement]]
 id = "MGMT-018"

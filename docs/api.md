@@ -262,3 +262,25 @@ The import preview (`POST /api/v1/imports/validate`) is not an error, but its `c
 ## CLI and MCP
 
 The web UI pins each write to the ETag of the version the operator was shown: the record as its edit dialog or delete confirmation read it, or the zone as the page showed it (SOA edit, new record, activation, deactivation, zone delete). It never sends a newer ETag read elsewhere, and answers a `412` or a `428` by reading the zone again and showing the current values next to the draft, or the current record or zone in the confirmation, for the operator to apply or discard. Destructive single-target deletes from UI, CLI, and MCP send the `confirm` query parameter with the exact target, verified by the server. The CLI reads the target (zone name with record count, or record owner, type, TTL, and RDATA) and pins its ETag before prompting the operator (or before applying when `--yes` is given), and supports `--if-match <etag>` to pin an explicit revision. MCP returns `etag` with zone objects and record-list envelopes; callers pass it back as `if_match` for writes, and delete tools require exact confirmation parameters forwarded to the REST API. Both use the same REST preconditions and stale writes fail with `412`. A failed request reports the server message with its stable code, field and request ID: `rdns-admin` prints `rdns-admin: API returned HTTP <status>: <message> (code: <code>, field: <field>, request_id: <id>)` on stderr and exits with status 1; the MCP adapter returns the same details as a tool error. Both send the bearer token only over HTTPS, or over plain HTTP to a loopback address (`127.0.0.0/8`, `::1` or `localhost`); any other `http://` URL is refused before a request is made unless `RDNS_ALLOW_PLAIN_HTTP=1` records that the network is trusted, and a plain-HTTP request bypasses any HTTP proxy from the environment. Neither follows a redirect: a 3xx answer is reported as a failed request and the token is not sent to the new location. See [MCP setup and tools](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/mcp/README.md) and the root README for CLI examples.
+
+## Global and per-zone statistics (`MGMT-017`)
+
+- `GET /api/v1/stats` (`readonly` or `admin`): returns `schema_version`, process boot identity (`boot_id`, `started_at_unix_ms`, `sampled_at_unix_ms`), PostgreSQL zone/record inventory summary (`zones`), lock-free query breakdown (`queries.by_transport`, `by_rcode`, `by_path`), recursive `cache` counters, and `udp` budget counters.
+- `GET /api/v1/zones/{zone}/stats` (`readonly` or `admin`): returns zone status, `revision`, `soa_serial`, `total_records`, `active_records`, `inactive_records`, `records_by_type`, and bounded authoritative runtime query counters (`total`, `noerror`, `nxdomain`, `nodata`, capped at 4,096 served zone origins). Returns `404 zone_not_found` for unknown zones.
+- `GET /api/v1/runtime/stats` remains available for backward compatibility. CLI: `rdns-admin stats [--zone <zone>] [--runtime]`. MCP: `dns_get_stats`, `dns_get_zone_stats`, `dns_runtime_stats`.
+
+## Encrypted transport capability and trust profile (`WIRE-003`, `WIRE-004`)
+
+`GET /api/v1/capabilities` reports each transport independently for listener and upstream roles:
+
+- **DoT (RFC 7858)**: listener supported (`partially_supported`, single certificate chain without multi-host SNI; upstream `unsupported`). Enforces TLS 1.2/1.3 via `rustls`, advertises ALPN `"dot"`, validates leaf certificate `notBefore`/`notAfter` on startup and hot-reload (rejecting expired certificates while preserving the last-known-good acceptor), enforces listener (256), process, and per-source connection limits plus handshake/idle/read/write/query timeouts, and exports `rdns_dot_tls_handshakes_total{result}` and `rdns_dot_cert_not_after_timestamp_seconds`.
+- **DoH (RFC 8484)** and **DoQ (RFC 9250)**: explicitly reported as `unsupported` and `disabled` for both listener and upstream roles.
+
+## IDNA DNS name profile (`RR-010`, RFC 5890 / RFC 5891)
+
+- **Input form**: accepts ASCII labels, Unicode U-labels, RFC 5891 A-labels (`xn--...`), and raw non-IDNA DNS labels (`_dmarc`, `_443._tcp`, wildcard `*`).
+- **Storage and wire form**: all names are normalized under UTS #46 NonTransitional (`ß` maps to `xn--zca`, NFC/NFD inputs normalize identically) and persisted/served as canonical lowercase ASCII A-labels with a trailing dot (`xn--mnchen-3ya.example.`).
+- **Non-IDNA raw labels**: pure-ASCII labels outside the `xn--` prefix bypass application hostname checks so underscore service names and wildcards are never rejected.
+- **Invalid labels**: malformed or non-canonical Punycode A-labels, RFC 5893 BiDi violations, non-ASCII dot separators (`U+3002`, `U+FF0E`, `U+FF61`), leading/trailing hyphens, empty labels, and labels exceeding 63 octets after Punycode encoding are rejected with `400` (`invalid_dns_label`, `dns_label_too_long`, `dns_label_hyphen`, `dns_name_empty_label`).
+- **U-label display**: `protocol::idna_profile::display_unicode_dns_name` renders valid A-labels as NFC U-labels while preserving raw labels verbatim and round-tripping losslessly back to the exact A-label.
+

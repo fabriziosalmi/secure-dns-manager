@@ -62,6 +62,11 @@ impl AuthEngine {
         Self { catalog }
     }
 
+    /// Longest matching authoritative zone origin for `name`, if any (`MGMT-017`).
+    pub fn zone_origin_for(&self, name: &DnsName) -> Option<DnsName> {
+        self.catalog.find_zone_origin(name)
+    }
+
     /// The served snapshot that answers `name`. It is shared, never copied:
     /// the whole query, CNAME and DNAME restarts included, reads this one
     /// revision even if a reload replaces it meanwhile.

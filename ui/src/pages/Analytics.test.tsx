@@ -111,7 +111,7 @@ describe('Analytics', () => {
     setToken('test-token');
     const fetchMock = vi.fn().mockImplementation((input: string | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith('/runtime/stats')) {
+      if (url.endsWith('/stats') || url.endsWith('/runtime/stats')) {
         return Promise.resolve(new Response(JSON.stringify({
           schema_version: 1,
           boot_id: 'boot-diag',

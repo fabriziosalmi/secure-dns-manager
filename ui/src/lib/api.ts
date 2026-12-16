@@ -81,6 +81,8 @@ export interface ApiCapabilities {
     listener: TransportDirectionCapability;
     upstream: TransportDirectionCapability;
     limits?: Record<string, number>;
+    trust_profile?: Record<string, unknown>;
+    limitations?: string[];
   }>;
 }
 export interface CacheFlushResponse {
@@ -131,6 +133,43 @@ export interface RuntimeStats {
     resolution_timeouts: number;
     inflight_limit: number;
   };
+}
+export interface ZoneInventorySummary {
+  total_zones: number;
+  active_zones: number;
+  inactive_zones: number;
+  total_records: number;
+  active_records: number;
+}
+export interface QueryStatsSummary {
+  total: number;
+  by_transport: Record<string, number>;
+  by_rcode: Record<string, number>;
+  by_path: Record<string, number>;
+}
+export interface GlobalStats extends RuntimeStats {
+  zones?: ZoneInventorySummary;
+  queries?: QueryStatsSummary;
+}
+export interface ZoneStats {
+  schema_version: number;
+  zone: string;
+  active: boolean;
+  revision: number;
+  soa_serial: number;
+  total_records: number;
+  active_records: number;
+  inactive_records: number;
+  records_by_type: Record<string, number>;
+  queries: {
+    total: number;
+    noerror: number;
+    nxdomain: number;
+    nodata: number;
+  };
+  boot_id?: string;
+  started_at_unix_ms?: number;
+  sampled_at_unix_ms: number;
 }
 
 /** One page of a collection; `next_cursor` is null on the last page (API-002). */

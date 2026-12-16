@@ -69,6 +69,8 @@ class McpProtocolTests(unittest.TestCase):
         self.assertIn("dns_capabilities", names)
         self.assertIn("dns_api_health", names)
         self.assertIn("dns_runtime_stats", names)
+        self.assertIn("dns_get_stats", names)
+        self.assertIn("dns_get_zone_stats", names)
         self.assertIn("dns_flush_cache", names)
         self.assertIn("dns_query_diagnostics", names)
         self.assertIn("dns_verify_audit_chain", names)
@@ -299,6 +301,16 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(rdns_mcp.call_tool("dns_runtime_stats", {}), {"schema_version": 1})
             self.assertEqual(api.call_args.args, ("GET", "/api/v1/runtime/stats"))
 
+    def test_global_and_zone_stats_tools_use_catalogued_api_endpoints(self):
+        with patch.object(rdns_mcp, "api", return_value={"schema_version": 1}) as api:
+            self.assertEqual(rdns_mcp.call_tool("dns_get_stats", {}), {"schema_version": 1})
+            self.assertEqual(api.call_args.args, ("GET", "/api/v1/stats"))
+            self.assertEqual(
+                rdns_mcp.call_tool("dns_get_zone_stats", {"name": "example.test."}),
+                {"schema_version": 1},
+            )
+            self.assertEqual(api.call_args.args, ("GET", "/api/v1/zones/example.test/stats"))
+
     def test_unknown_method_returns_json_rpc_error(self):
         import json
 
@@ -314,6 +326,8 @@ VALID_CALLS = {
     "dns_capabilities": ({}, ("GET", "/api/v1/capabilities")),
     "dns_api_health": ({}, ("GET", "/api/v1/health")),
     "dns_runtime_stats": ({}, ("GET", "/api/v1/runtime/stats")),
+    "dns_get_stats": ({}, ("GET", "/api/v1/stats")),
+    "dns_get_zone_stats": ({"name": "example.test."}, ("GET", "/api/v1/zones/example.test/stats")),
     "dns_flush_cache": ({"name": "www.example.test."}, ("POST", "/api/v1/cache/flush", {"name": "www.example.test."})),
     "dns_query_diagnostics": (
         {"name": "www.example.test.", "rtype": "A", "dnssec_ok": True},

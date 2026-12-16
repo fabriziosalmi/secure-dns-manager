@@ -487,6 +487,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             tls_cfg.cert.clone(),
             tls_cfg.key.clone(),
         )?;
+        telemetry.set_dot_cert_not_after(acceptor.cert_not_after_unix());
         reloadable_tls = Some(acceptor.clone());
         for addr in &tls_cfg.addresses {
             let sock = listener::tls::bind(*addr)

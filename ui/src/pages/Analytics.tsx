@@ -11,7 +11,7 @@ import {
   type CacheFlushResponse,
   type DiagnosticsQueryResponse,
   type DiagnosticsRecord,
-  type RuntimeStats,
+  type GlobalStats,
 } from '../lib/client';
 import { ApiError } from '../lib/errors';
 import { isDemoMode } from '../lib/session';
@@ -66,7 +66,7 @@ export function Analytics() {
   const query = useQuery({
     queryKey: ['runtime-stats'],
     queryFn: async () => {
-      const data = await api<RuntimeStats>('/runtime/stats');
+      const data = await api<GlobalStats>('/stats');
       if (data.boot_id) {
         const currentBootId = data.boot_id;
         setBootState(prev => ({
@@ -149,6 +149,18 @@ export function Analytics() {
           <span>{t('runtimeSchemaVersion', { version: snapshot.schema_version })}</span>
         </div>
       </Section>
+      {(snapshot.zones || snapshot.queries) && (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4" data-global-stats-summary>
+          {snapshot.zones && <>
+            <Metric label={t('dnsZones')} value={`${number.format(snapshot.zones.active_zones)} / ${number.format(snapshot.zones.total_zones)}`} />
+            <Metric label={t('statsRecords')} value={`${number.format(snapshot.zones.active_records)} / ${number.format(snapshot.zones.total_records)}`} />
+          </>}
+          {snapshot.queries && <>
+            <Metric label={t('statsQueries')} value={number.format(snapshot.queries.total)} />
+            <Metric label={t('statsAuthoritative')} value={number.format(snapshot.queries.by_path.authoritative ?? 0)} />
+          </>}
+        </div>
+      )}
       <div className="grid gap-4 xl:grid-cols-2">
         <Section title={t('cache')}>
           <div className="grid gap-3 sm:grid-cols-2">

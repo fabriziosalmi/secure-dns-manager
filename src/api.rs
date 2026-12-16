@@ -150,6 +150,8 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
                 .delete(records::delete_record),
         )
         .route("/api/v1/runtime/stats", get(runtime::stats))
+        .route("/api/v1/stats", get(runtime::global_stats))
+        .route("/api/v1/zones/{zone}/stats", get(runtime::zone_stats))
         .route(
             "/api/v1/cache/flush",
             axum::routing::post(cache::flush_cache),

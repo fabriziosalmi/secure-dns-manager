@@ -318,6 +318,11 @@ impl ReloadCoordinator {
             anyhow::bail!("tls not configured");
         };
         let res = tls.reload();
+        if res.is_ok()
+            && let Some(telemetry) = &self.telemetry
+        {
+            telemetry.set_dot_cert_not_after(tls.cert_not_after_unix());
+        }
         self.record(ReloadComponent::Tls, res.is_ok());
         res
     }
