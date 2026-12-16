@@ -123,6 +123,10 @@ pub enum ZoneRecordError {
     MultipleDname,
     #[error("a CNAME cannot share its owner with a DNAME (RFC 2181 section 10.1)")]
     CnameAndDname,
+    #[error("a DNAME cannot coexist with a non-apex NS record (RFC 6672 section 2.3)")]
+    NonApexNsAndDname,
+    #[error("a wildcard owner cannot hold a DNAME record (RFC 6672 section 3.3)")]
+    WildcardDname,
     #[error("the zone apex has no NS RRset (RFC 2181 section 6.1)")]
     MissingApexNs,
     #[error(
@@ -460,18 +464,26 @@ impl Zone {
         Ok(())
     }
 
-    /// RFC 6672 §2.4: no records below a DNAME owner and one DNAME per
-    /// owner; RFC 2181 §10.1: no CNAME beside a DNAME. NSEC3 records and the
-    /// RRSIGs over them are exempt: their hashed owners sit below the apex by
-    /// construction (RFC 5155 §7.1), also when the apex holds a DNAME.
+    /// RFC 6672 §2.3/§2.4/§3.3: no DNAME beside non-apex NS, no wildcard
+    /// DNAME owners, no records below a DNAME owner, and one DNAME per owner;
+    /// RFC 2181 §10.1: no CNAME beside a DNAME. NSEC3 records and the RRSIGs
+    /// over them are exempt from the descendant rule: their hashed owners sit
+    /// below the apex by construction (RFC 5155 §7.1), also when the apex
+    /// holds a DNAME.
     pub fn validate_dname_owners(&self) -> Result<(), ZoneRecordError> {
         let mut dname_owners = HashSet::new();
         for rrset in self.rrsets.values().filter(|rrset| rrset.rtype == DNAME) {
             if rrset.records.len() > 1 {
                 return Err(ZoneRecordError::MultipleDname);
             }
+            if rrset.name.labels().first().is_some_and(|l| l == "*") {
+                return Err(ZoneRecordError::WildcardDname);
+            }
             if self.lookup(&rrset.name, RecordType::CNAME).is_some() {
                 return Err(ZoneRecordError::CnameAndDname);
+            }
+            if rrset.name != self.origin && self.lookup(&rrset.name, RecordType::NS).is_some() {
+                return Err(ZoneRecordError::NonApexNsAndDname);
             }
             dname_owners.insert(rrset.name.clone());
         }

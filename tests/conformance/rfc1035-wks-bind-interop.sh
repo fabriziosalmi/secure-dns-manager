@@ -6,7 +6,7 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
-RDNS_IMAGE="rdns-wks-bind-interop:$$"
+RDNS_IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-wks-bind-interop:$$}"
 NETWORK="rdns-wks-bind-interop-$$"
 RDNS_NAME="rdns-wks-bind-interop-server-$$"
 BIND_NAME="rdns-wks-bind-interop-bind-$$"
@@ -21,7 +21,9 @@ cleanup() {
   fi
   docker rm -f "$RDNS_NAME" "$BIND_NAME" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$exit_code"
 }
@@ -79,7 +81,9 @@ format = "text"
 sandbox = false
 CONFIG
 
-docker build -t "$RDNS_IMAGE" "$ROOT_DIR"
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build -t "$RDNS_IMAGE" "$ROOT_DIR"
+fi
 docker network create --internal "$NETWORK" >/dev/null
 docker run --platform linux/amd64 -d --rm --name "$BIND_NAME" --network "$NETWORK" \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null

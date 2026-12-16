@@ -101,6 +101,121 @@ pub fn validate_caa_flags(flags: u8) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate RFC 8659 property-value syntax for standard CAA tags:
+/// - `issue` / `issuewild` (RFC 8659 §4.2): optional LDH issuer domain name
+///   followed by optional `; tag=value` parameters (empty or `;` denies issuance).
+/// - `iodef` (RFC 8659 §4.3): `mailto:`, `http://`, or `https://` URI without
+///   whitespace or control characters.
+/// - Unknown / extension tags are left opaque per RFC 8659 §4.1.
+pub fn validate_caa_value(tag: &str, value: &[u8]) -> Result<(), String> {
+    match tag.to_ascii_lowercase().as_str() {
+        "issue" | "issuewild" => validate_caa_issue_value(tag, value),
+        "iodef" => validate_caa_iodef_value(value),
+        _ => Ok(()),
+    }
+}
+
+fn validate_caa_issue_value(tag: &str, value: &[u8]) -> Result<(), String> {
+    if !value
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b))
+    {
+        return Err(format!(
+            "CAA {tag} value must contain only printable ASCII characters (RFC 8659 §4.2)"
+        ));
+    }
+    let text = std::str::from_utf8(value).expect("validated ASCII is valid UTF-8");
+    let (domain_part, params_part) = match text.split_once(';') {
+        Some((d, p)) => (d, Some(p)),
+        None => (text, None),
+    };
+    let domain = domain_part.trim_matches(|c| c == ' ' || c == '\t');
+    if !domain.is_empty() && !is_valid_caa_issuer_domain(domain) {
+        return Err(format!(
+            "CAA {tag} issuer domain '{domain}' is not a valid LDH domain name (RFC 8659 §4.2)"
+        ));
+    }
+    if let Some(params) = params_part {
+        for raw_param in params.split(';') {
+            let param = raw_param.trim_matches(|c| c == ' ' || c == '\t');
+            if param.is_empty() {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = param.split_once('=') else {
+                return Err(format!(
+                    "CAA {tag} parameter '{param}' must use tag=value syntax (RFC 8659 §4.2)"
+                ));
+            };
+            let k = raw_k.trim_matches(|c| c == ' ' || c == '\t');
+            let v = raw_v.trim_matches(|c| c == ' ' || c == '\t');
+            if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(format!(
+                    "CAA {tag} parameter tag '{k}' must be non-empty ASCII alphanumeric (RFC 8659 §4.2)"
+                ));
+            }
+            if v.is_empty() || !v.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b';') {
+                return Err(format!(
+                    "CAA {tag} parameter '{k}' value must contain only visible non-semicolon ASCII characters (RFC 8659 §4.2)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_caa_issuer_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_caa_iodef_value(value: &[u8]) -> Result<(), String> {
+    if value.is_empty() || !value.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+        return Err(
+            "CAA iodef value must be a non-empty URI without whitespace or control characters (RFC 8659 §4.3)"
+                .into(),
+        );
+    }
+    let text = std::str::from_utf8(value).expect("validated ASCII is valid UTF-8");
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if rest.is_empty() || !rest.contains('@') || rest.starts_with('@') || rest.ends_with('@') {
+            return Err(
+                "CAA iodef mailto URI must include a valid recipient address (RFC 8659 §4.3)"
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() {
+            return Err("CAA iodef HTTP(S) URI must include a host (RFC 8659 §4.3)".into());
+        }
+        return Ok(());
+    }
+    Err("CAA iodef URI scheme must be mailto:, http://, or https:// (RFC 8659 §4.3)".into())
+}
+
 /// RFC 9460 SVCB/HTTPS rdata. TargetName is uncompressed on the wire.
 /// SvcParams is kept as an opaque blob so we can round-trip unknown/future
 /// parameter keys without losing data.

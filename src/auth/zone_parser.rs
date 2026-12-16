@@ -930,6 +930,7 @@ pub(crate) fn parse_rdata(
                 return Err("CAA value must be one presentation string".into());
             }
             let value = parsed_value.pop().expect("one parsed CAA value").octets;
+            crate::protocol::rdata::validate_caa_value(&tag, &value)?;
             Ok(RData::CAA(CaaData { flags, tag, value }))
         }
         RecordType::DNSKEY | RecordType::Unknown(60) => {
@@ -2986,13 +2987,89 @@ mod tests {
         assert!(parse("issué").is_err());
         let RData::CAA(spaced) = parse_rdata(
             RecordType::CAA,
-            &["0", "issue", "\"ca.example authority\""],
+            &["0", "xcustom", "\"ca.example authority\""],
             &origin,
         )
         .unwrap() else {
             panic!("expected CAA RDATA");
         };
         assert_eq!(spaced.value, b"ca.example authority");
+        let RData::CAA(issue_params) = parse_rdata(
+            RecordType::CAA,
+            &[
+                "0",
+                "issue",
+                "\"ca.example; accounturi=https://ca.example/acct/1\"",
+            ],
+            &origin,
+        )
+        .unwrap() else {
+            panic!("expected CAA RDATA");
+        };
+        assert_eq!(
+            issue_params.value,
+            b"ca.example; accounturi=https://ca.example/acct/1"
+        );
+        // RFC 8659 §4.2: empty or semicolon-only issue/issuewild values deny issuance.
+        assert!(parse_rdata(RecordType::CAA, &["0", "issue", "\";\""], &origin).is_ok());
+        assert!(parse_rdata(RecordType::CAA, &["0", "issuewild", "\"\""], &origin).is_ok());
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "issue", "\"ca.example authority\""],
+                &origin
+            )
+            .is_err()
+        );
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "issue", "\"-bad.example\""],
+                &origin
+            )
+            .is_err()
+        );
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "issue", "\"ca.example; malformedparam\""],
+                &origin
+            )
+            .is_err()
+        );
+        // RFC 8659 §4.3: iodef requires mailto:, http://, or https:// URI.
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "iodef", "\"mailto:security@example.com\""],
+                &origin
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "iodef", "\"https://iodef.example.com/report\""],
+                &origin
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "iodef", "\"ftp://invalid.example.com\""],
+                &origin
+            )
+            .is_err()
+        );
+        assert!(
+            parse_rdata(
+                RecordType::CAA,
+                &["0", "iodef", "\"mailto:not-an-address\""],
+                &origin
+            )
+            .is_err()
+        );
         let RData::CAA(escaped) = parse_rdata(
             RecordType::CAA,
             &["0", "issue", "\"ca\\046example\""],

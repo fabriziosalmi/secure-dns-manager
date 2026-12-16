@@ -47,6 +47,8 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --all-features --locked
+      - name: Fuzz target compilation check (dns_message, zone_file, zone_file_include)
+        run: RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Requirement ledger matches SPECS.md and names existing tests
         run: |
           python3 scripts/requirements_gate.py check
@@ -265,6 +267,26 @@ jobs:
         run: bash tests/conformance/qname-minimization-bind-interop.sh
       - name: REC-006 BIND 9 signed NSEC/NSEC3 QNAME minimization intermediate-cache interop
         run: bash tests/conformance/qname-minimization-dnssec-bind-interop.sh
+      - name: Build rDNS image once for additional offline RFC interop suites
+        run: docker build -t rdns-interop-conformance:ci .
+      - name: RFC 7858 DNS-over-TLS + Unbound 1.26.2 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/dot-interop.sh
+      - name: RFC 6052/6147 DNS64 synthesis vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/dns64-bind-interop.sh
+      - name: RFC 9460 SVCB/HTTPS AliasMode/ServiceMode vs BIND 9.20.30 interop
+        run: bash tests/conformance/rfc9460-bind-interop.sh
+      - name: RFC 2782 SRV vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2782-srv-bind-interop.sh
+      - name: RFC 1035 WKS vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc1035-wks-bind-interop.sh
 
   supply-chain:
     name: supply-chain

@@ -3014,6 +3014,16 @@ async fn dname_is_substituted_on_the_wire_and_data_below_it_is_refused() {
             StatusCode::CONFLICT,
             "cname_conflict",
         ),
+        (
+            json!({"name": owner, "rtype": "NS", "rclass": "IN", "ttl": 600, "rdata": "ns1.other.example.net.", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
+        (
+            json!({"name": format!("*.wild.{zone}"), "rtype": "DNAME", "rclass": "IN", "ttl": 600, "rdata": "other.example.net.", "active": true}),
+            StatusCode::CONFLICT,
+            "dname_conflict",
+        ),
     ] {
         let reply = post(body).await;
         assert_error(&reply, status, code, Some("name"));

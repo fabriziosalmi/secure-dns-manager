@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # identity plus DNS-over-TCP framing and response semantics with Python stdlib.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-IMAGE="rdns-dot-conformance:$$"
+IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-dot-conformance:$$}"
 UNBOUND_VERSION="${RDNS_UNBOUND_VERSION:-1.26.2}"
 case "$UNBOUND_VERSION" in
   1.26.1)
@@ -44,7 +44,9 @@ cleanup() {
   fi
   docker rm -f "$UNBOUND_BAD_CA_CONTAINER" "$UNBOUND_CONTAINER" "$CONTAINER" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$exit_code"
 }
@@ -138,7 +140,9 @@ echo "unbound_version=$UNBOUND_VERSION"
 echo "unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST"
 echo "dot_tls_profile=$DOT_TLS_VERSION"
 
-docker build -t "$IMAGE" "$ROOT_DIR"
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build -t "$IMAGE" "$ROOT_DIR"
+fi
 docker network create "$NETWORK" >/dev/null
 HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 docker run -d --name "$CONTAINER" --network "$NETWORK" \

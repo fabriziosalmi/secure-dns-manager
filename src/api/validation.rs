@@ -399,7 +399,10 @@ pub(super) fn zone_record_error(error: ZoneRecordError) -> ApiError {
                 .with_param("max", crate::auth::zone::MAX_RECORDS_PER_RRSET)
         }
         ZoneRecordError::InvalidDnsSvcbMapping => invalid_rdata(message.clone(), message),
-        ZoneRecordError::DataBelowDname | ZoneRecordError::MultipleDname => {
+        ZoneRecordError::DataBelowDname
+        | ZoneRecordError::MultipleDname
+        | ZoneRecordError::NonApexNsAndDname
+        | ZoneRecordError::WildcardDname => {
             ApiError::conflict_field(ErrorCode::DnameConflict, "name", message)
         }
         ZoneRecordError::CnameAndDname
@@ -905,10 +908,21 @@ mod tests {
         };
         assert!(
             validate_record(
-                make("128 ISSUE \"ca.example policy\\032team\""),
+                make("128 ISSUE \"ca.example;\\032accounturi=https://ca.example/acct/1\""),
                 "example.com."
             )
             .is_ok()
+        );
+        assert!(
+            validate_record(
+                make("128 XCUSTOM \"ca.example policy\\032team\""),
+                "example.com."
+            )
+            .is_ok()
+        );
+        assert!(validate_record(make("0 issue \"ca.example invalid\""), "example.com.").is_err());
+        assert!(
+            validate_record(make("0 iodef \"ftp://bad.example.com\""), "example.com.").is_err()
         );
         assert!(validate_record(make("1 issue \"ca.example\""), "example.com.").is_err());
         assert!(validate_record(make("0 issue \"unterminated"), "example.com.").is_err());

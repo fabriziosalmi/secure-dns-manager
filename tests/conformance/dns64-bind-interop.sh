@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 DNS64_PREFIX="${DNS64_PREFIX:-64:ff9b::/96}"
 DNS64_EXPECTED_AAAA="${DNS64_EXPECTED_AAAA:-64:ff9b::c000:222}"
-RDNS_IMAGE="rdns-dns64-interop:$$"
+RDNS_IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-dns64-interop:$$}"
 NETWORK="rdns-dns64-interop-$$"
 AUTH_NAME="rdns-dns64-authority-$$"
 BIND64_NAME="rdns-dns64-bind64-$$"
@@ -29,7 +29,9 @@ cleanup() {
   fi
   docker rm -f "$RDNS_NAME" "$BIND64_NAME" "$AUTH_NAME" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+    docker image rm "$RDNS_IMAGE" >/dev/null 2>&1 || true
+  fi
   rm -rf "$WORK_DIR"
   exit "$exit_code"
 }
@@ -211,8 +213,10 @@ docker run --platform linux/amd64 -d --rm --name "$BIND64_NAME" \
   -v "$WORK_DIR/bind64.conf:/work/bind64.conf:ro" \
   "$BIND_IMAGE" -g -c /work/bind64.conf >/dev/null
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null
-docker run --platform linux/arm64 -d --rm --name "$RDNS_NAME" \
+if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then
+  docker build -f "$ROOT_DIR/Dockerfile" -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null
+fi
+docker run -d --rm --name "$RDNS_NAME" \
   --network "$NETWORK" \
   -p "127.0.0.1:${RDNS_PORT}:53/udp" -p "127.0.0.1:${RDNS_PORT}:53/tcp" \
   -v "$WORK_DIR/rdns.toml:/etc/rdns/rdns.toml:ro" "$RDNS_IMAGE" >/dev/null
