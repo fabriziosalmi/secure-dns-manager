@@ -284,3 +284,12 @@ The web UI pins each write to the ETag of the version the operator was shown: th
 - **Invalid labels**: malformed or non-canonical Punycode A-labels, RFC 5893 BiDi violations, non-ASCII dot separators (`U+3002`, `U+FF0E`, `U+FF61`), leading/trailing hyphens, empty labels, and labels exceeding 63 octets after Punycode encoding are rejected with `400` (`invalid_dns_label`, `dns_label_too_long`, `dns_label_hyphen`, `dns_name_empty_label`).
 - **U-label display**: `protocol::idna_profile::display_unicode_dns_name` renders valid A-labels as NFC U-labels while preserving raw labels verbatim and round-tripping losslessly back to the exact A-label.
 
+## Architecture guarantees and catalog propagation bound (`ARCH-001` to `ARCH-004`, `AUTH-007`)
+
+- **In-memory query path (`ARCH-001`)**: UDP, TCP, and DoT listeners answer exclusively from bounded in-memory snapshots (`ZoneCatalog` via `ArcSwap` and `CacheStore` with configured entry/byte limits) and never issue synchronous PostgreSQL queries on the DNS request path.
+- **Catalog propagation bound (`ARCH-002`, release parameter)**: committed zone/record mutations and imports propagate from PostgreSQL `COMMIT` (via `LISTEN/NOTIFY` with periodic reconciliation fallback) to live authoritative DNS wire visibility within **`<= 2,000 ms` max (`<= 1,000 ms` p95)** on local/LAN PostgreSQL deployments.
+- **Transactional atomicity (`ARCH-003`)**: every mutation and multi-record import executes inside one PostgreSQL transaction pinned to the expected zone revision (`If-Match` ETag). Concurrent writers racing on the same ETag serialize cleanly (one commits, one receives `412`); failed transactions leave both PostgreSQL and the served catalog at the prior committed revision.
+- **Last-known-good serving (`ARCH-004`)**: failed zone-file reloads (syntax errors, broken `$INCLUDE`), invalid PostgreSQL snapshots breaking serving invariants, and rejected imports never unload or corrupt the active catalog; the previous valid zone snapshot continues answering until repaired.
+- **Dynamic update disabled fail-closed (`AUTH-007`)**: RFC 2136 `Opcode::Update` is rejected with `NOTIMP` across UDP, TCP, and DoT without mutating zone state or SOA serials, and unrecognized dynamic-update config keys are rejected at startup.
+
+

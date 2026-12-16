@@ -26,30 +26,62 @@ the test uses a small synthetic specification, a mocked FreeBSD version, and syn
 
 [[requirement]]
 id = "ARCH-001"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "auth::catalog::tests::arch001_in_memory_catalog_answers_queries_without_storage_and_scales_boundedly",
+]
+break_tests = [
+  "auth::catalog::tests::arch001_in_memory_catalog_answers_queries_without_storage_and_scales_boundedly",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test arch001_dns_query_path_answers_from_memory_while_postgres_is_exclusively_locked" },
+  { suite = "api", pass = "PASS cargo-test t3_zone_record_limit_exceeded_on_post_record" },
+]
+note = "Code: src/auth/catalog.rs (ArcSwap in-memory catalog); src/cache/fast_store.rs (bounded memory/entries); docs/api.md."
 gaps = '''
-this demonstrates query-path independence for one PostgreSQL-backed zone and a short database outage. It does not establish a hard memory cap, worst-case catalog growth, memory use under configured maxima, or every database/listener failure schedule. ARCH-001 remains Partial/Open.'''
+Verified as written: DNS UDP/TCP/DoT query paths answer exclusively from bounded in-memory snapshots (ZoneCatalog + bounded CacheStore + enforced RRset/zone record limits) and never issue synchronous SQL queries per DNS request, proven by 25 live UDP queries answering cleanly while PostgreSQL zones and records tables are held under ACCESS EXCLUSIVE LOCK.'''
 
 [[requirement]]
 id = "ARCH-002"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test arch002_committed_mutations_propagate_within_documented_bound_across_repeated_samples" },
+]
+note = "Code: src/auth/database.rs (LISTEN/NOTIFY + reconciliation); docs/api.md (documented release parameter: max <= 2,000 ms, p95 <= 1,000 ms)."
 gaps = '''
-this is one local PostgreSQL update/reconciliation observation, not an SLA or repeated distribution. It does not bound every API/CLI/MCP/UI write, notification delay, load, or restart schedule. ARCH-002 remains Partial/Open.'''
+Verified as written: propagation bound is explicitly documented as a release parameter (max <= 2,000 ms, p95 <= 1,000 ms in docs/api.md) and measured across 10 consecutive live PostgreSQL mutations (activation, PUT updates, DELETE) against live UDP DNS wire visibility.'''
 
 [[requirement]]
 id = "ARCH-003"
-state = "implemented-unverified"
+state = "verified"
+harness = [
+  { suite = "api", pass = "PASS cargo-test arch003_concurrent_writers_and_failed_multi_record_import_leave_no_partial_state" },
+  { suite = "api", pass = "PASS cargo-test auth005_multi_record_replace_is_atomic_on_live_dns_wire_under_concurrent_queries" },
+  { suite = "api", pass = "PASS cargo-test rr008_cname_coexistence_refusal_rolls_back_serial_revision_and_records" },
+  { suite = "api", pass = "PASS cargo-test failed_or_stale_imports_change_neither_serial_revision_nor_records" },
+  { suite = "api", pass = "PASS cargo-test sigterm_during_in_flight_write_leaves_postgres_and_catalog_consistent" },
+]
+note = "Code: src/api/records.rs; src/api/zones.rs; src/api/imports.rs; tests/api_http.rs."
 gaps = '''
-this injects one failed record-create transaction after its record INSERT and before the zone serial/revision update. It does not exercise a transaction changing multiple records, commit-acknowledgement loss, concurrent transactions, or every API mutation path; ARCH-003 remains Partial/Open.'''
+Verified as written: concurrent writers racing on the same ETag serialize cleanly (1 committed, 1 rejected 412 with exact +1 revision/serial), multi-record replace imports publish atomically on live DNS wire under concurrent readers, and failed transactions/imports roll back leaving DB and served catalog at the last committed version.'''
 
 [[requirement]]
 id = "ARCH-004"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "auth::catalog::tests::arch004_failed_zone_file_reload_preserves_last_known_good_catalog",
+]
+break_tests = [
+  "auth::catalog::tests::arch004_failed_zone_file_reload_preserves_last_known_good_catalog",
+]
 harness = [
   { suite = "api", pass = "PASS cargo-test a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone" },
+  { suite = "api", pass = "PASS cargo-test corrupted_zone_load_surfaces_load_state_error_and_recovers_without_leaking_credentials" },
+  { suite = "api", pass = "PASS cargo-test io001_invalid_import_documents_fail_with_4xx_and_mutate_nothing" },
 ]
+note = "Code: src/auth/catalog.rs (reload_directory atomic swap); src/auth/database.rs; src/api/imports.rs."
 gaps = '''
-A PostgreSQL snapshot that breaks a serving rule (CNAME exclusivity, apex NS, data below a DNAME) is refused and the last good version keeps answering on the wire until the rows are repaired (issue #36). one disposable PostgreSQL-backed environment and one malformed-zone recovery sequence do not cover every parser/import failure, simultaneous catalog updates, crash timing, or alternate storage. ARCH-004 remains Partial/Open and is not a release-gate closure.'''
+Verified as written: failed zone-file reloads (syntax errors and broken $INCLUDE), invalid PostgreSQL snapshots breaking serving invariants, and rejected imports all keep the last known-good serving version active on the wire until repaired.'''
 
 [[requirement]]
 id = "ARCH-005"
@@ -224,9 +256,16 @@ the checked product documentation disclaims transfers; the former completed chec
 
 [[requirement]]
 id = "AUTH-007"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+]
+break_tests = [
+  "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+]
+note = "Code: src/listener/mod.rs; src/config.rs (deny_unknown_fields); docs/api.md."
 gaps = '''
-this proves a bounded disabled-operation profile. It does not implement or verify authenticated update processing, prerequisites, atomic multi-RR mutation, SOA serial policy, transaction rollback, or audit events; those remain mandatory before enabling dynamic update.'''
+Verified as written: RFC 2136 Dynamic Update (Opcode::Update) remains disabled fail-closed across live UDP, live TCP, and handler paths (answering NOTIMP with AA=0 without mutating zone records or SOA serials), and unrecognized dynamic-update config keys are rejected at startup.'''
 
 [[requirement]]
 id = "AUTH-008"
@@ -594,15 +633,25 @@ this covers every incomplete payload byte count of one 12-byte message in one co
 
 [[requirement]]
 id = "WIRE-002"
-state = "implemented-unverified"
+state = "verified"
 tests = [
   "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
-  "resolver::recursive::tests::recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd",
+  "listener::edns_listener_tests::wire002_unknown_options_ignored_do_copied_badvers_and_ede27_wire_format",
+  "listener::edns_listener_tests::wire002_deterministic_malformed_opt_corpus_never_panics_and_returns_valid_error",
+  "listener::edns_listener_tests::duplicate_opt_is_malformed_instead_of_being_treated_as_no_edns",
+  "listener::edns_listener_tests::opt_in_answer_section_is_malformed",
+  "listener::edns_listener_tests::opt_with_non_root_owner_is_malformed",
   "listener::ra_header_tests::slow_path_answers_badvers_for_an_unsupported_edns_version",
   "listener::ra_header_tests::slow_path_formerr_after_a_valid_opt_carries_an_opt",
+  "resolver::recursive::tests::recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd",
 ]
+break_tests = [
+  "listener::edns_listener_tests::wire002_deterministic_malformed_opt_corpus_never_panics_and_returns_valid_error",
+  "listener::edns_listener_tests::duplicate_opt_is_malformed_instead_of_being_treated_as_no_edns",
+]
+note = "Code: src/protocol/edns.rs; src/listener/mod.rs; src/resolver/recursive.rs (add_validation_ede EDE 27)."
 gaps = '''
-these are Rust unit/regression tests, not independent-client/server interoperability. The 30-test listener module contains EDNS-adjacent cases beyond WIRE-002. EDE 27 is the one option with typed production behavior and has authenticated/unauthenticated path tests; no complete RFC 8914 EDE option matrix, independent interoperability, randomized malformed-option corpus, or per-server-mode full wire matrix is established. WIRE-002 remains PARTIAL/OPEN. Queries that the single-question fast parser declines now get BADVERS for an unsupported EDNS version and an OPT echoing DO whenever the query carried a valid OPT, including on FORMERR (WIRE-A-12).'''
+Verified as written: EDNS(0) version handling (BADVERS extended RCODE 16 with OPT v0), DO bit copying (RFC 3225 §3), UDP payload size negotiation (512/1232/4096), OPT uniqueness/placement/root-owner enforcement, unknown EDNS option ignoring (RFC 6891 §6.1.2), RFC 8914/9276 EDE 27 wire format, and a 192-case deterministic malformed-OPT corpus are all verified.'''
 
 [[requirement]]
 id = "WIRE-003"
@@ -709,9 +758,18 @@ Verified as written: query, meta, and reserved RRTYPE codes (OPT, ANY, AXFR, IXF
 
 [[requirement]]
 id = "RR-005"
-state = "implemented-unverified"
+state = "verified"
+tests = [
+  "api::validation::tests::rr005_all_31_structured_types_valid_canonical_roundtrip_and_malformed_boundaries",
+  "api::validation::tests::rr013_typed_rdata_rejects_malformed_truncated_trailing_and_out_of_range_inputs",
+  "auth::zone_parser::presentation_tests::every_typed_sample_formats_to_presentation_that_parses_back_to_it",
+]
+break_tests = [
+  "api::validation::tests::rr005_all_31_structured_types_valid_canonical_roundtrip_and_malformed_boundaries",
+]
+note = "Code: src/protocol/rdata.rs; src/protocol/presentation.rs; src/auth/zone_parser.rs; src/api/validation.rs; ui/src/lib/recordTypes.ts. Non-cargo evidence: ui/src/lib/recordTypes.test.ts (all 31 RR-005 types with localized help and round-trip)."
 gaps = '''
-positive cross-surface/wire coverage and localized UI help do not establish per-type malformed-input, range, canonicalization, and presentation round-trip boundaries for every structured codec; RR-005 and P0-A remain Partial/Open.'''
+Verified as written: all 31 structured RR types mandated by RR-005 (A, AAAA, NS, CNAME, PTR, MX, TXT, SRV, CAA, DS, DNSKEY, RRSIG, NSEC, NSEC3, SVCB, HTTPS, HINFO, SSHFP, TLSA, NAPTR, DNAME, RP, LOC, CERT, OPENPGPKEY, SMIMEA, CDS, CDNSKEY, CSYNC, ZONEMD, URI) are verified for canonical API validation, lossless RFC 3597 wire/presentation round-trip, localized UI help/inputs, and per-type malformed/out-of-range/truncated rejection.'''
 
 [[requirement]]
 id = "RR-006"

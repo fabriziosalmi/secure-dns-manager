@@ -1627,4 +1627,207 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rr005_all_31_structured_types_valid_canonical_roundtrip_and_malformed_boundaries() {
+        // Every single structured RR type mandated by SPECS.md RR-005 (31 types total):
+        // A, AAAA, NS, CNAME, PTR, MX, TXT, SRV, CAA, DS, DNSKEY, RRSIG, NSEC, NSEC3,
+        // SVCB, HTTPS, HINFO, SSHFP, TLSA, NAPTR, DNAME, RP, LOC, CERT, OPENPGPKEY,
+        // SMIMEA, CDS, CDNSKEY, CSYNC, ZONEMD, URI.
+        let digest32 = "ab".repeat(32);
+        let digest48 = "cd".repeat(48);
+        let digest64 = "ef".repeat(64);
+        let nsec3_hash = "0".repeat(32);
+
+        let valid_cases: Vec<(&str, &str, String)> = vec![
+            ("A", "a.example.com.", "192.0.2.1".into()),
+            ("AAAA", "aaaa.example.com.", "2001:db8::1".into()),
+            ("NS", "sub.example.com.", "ns1.example.com.".into()),
+            ("CNAME", "alias.example.com.", "target.example.com.".into()),
+            ("PTR", "1.2.0.192.example.com.", "host.example.com.".into()),
+            ("MX", "mail.example.com.", "10 mx.example.com.".into()),
+            ("TXT", "txt.example.com.", "\"v=spf1\" \"-all\"".into()),
+            (
+                "SRV",
+                "_sip._tcp.example.com.",
+                "10 5 5060 sip.example.com.".into(),
+            ),
+            (
+                "CAA",
+                "caa.example.com.",
+                "0 issue \"letsencrypt.org\"".into(),
+            ),
+            ("DS", "sub.example.com.", format!("38696 13 2 {digest32}")),
+            ("DNSKEY", "example.com.", "257 3 13 AQIDBA==".into()),
+            (
+                "RRSIG",
+                "www.example.com.",
+                "A 13 2 300 20300101000000 20250101000000 38696 example.com. AQIDBA==".into(),
+            ),
+            (
+                "NSEC",
+                "www.example.com.",
+                "z.example.com. A NS RRSIG NSEC".into(),
+            ),
+            (
+                "NSEC3",
+                "hash.example.com.",
+                format!("1 0 0 - {nsec3_hash} A NS"),
+            ),
+            (
+                "SVCB",
+                "svc.example.com.",
+                "1 svc.example.com. alpn=h2,h3 port=8443".into(),
+            ),
+            ("HTTPS", "web.example.com.", "1 . alpn=h2 port=443".into()),
+            ("HINFO", "host.example.com.", "\"x86_64\" \"Linux\"".into()),
+            ("SSHFP", "ssh.example.com.", format!("4 2 {digest32}")),
+            (
+                "TLSA",
+                "_443._tcp.example.com.",
+                format!("3 1 1 {digest32}"),
+            ),
+            (
+                "NAPTR",
+                "naptr.example.com.",
+                "100 10 \"s\" \"SIP+D2U\" \"\" _sip._udp.example.com.".into(),
+            ),
+            ("DNAME", "old.example.com.", "new.example.com.".into()),
+            (
+                "RP",
+                "rp.example.com.",
+                "hostmaster.example.com. info.example.com.".into(),
+            ),
+            (
+                "LOC",
+                "loc.example.com.",
+                "42 21 54 N 71 6 18 W -24m 30m 10000m 10m".into(),
+            ),
+            ("CERT", "cert.example.com.", "PKIX 38696 8 AQIDBA==".into()),
+            ("OPENPGPKEY", "pgp.example.com.", "AQIDBA==".into()),
+            ("SMIMEA", "mail.example.com.", format!("3 1 2 {digest64}")),
+            ("CDS", "example.com.", format!("38696 13 2 {digest32}")),
+            ("CDNSKEY", "example.com.", "257 3 13 AQIDBA==".into()),
+            ("CSYNC", "example.com.", "66 3 A NS AAAA".into()),
+            (
+                "ZONEMD",
+                "example.com.",
+                format!("2026121601 1 1 {digest48}"),
+            ),
+            (
+                "URI",
+                "_http._tcp.example.com.",
+                "10 1 \"https://example.com/path\"".into(),
+            ),
+        ];
+        assert_eq!(
+            valid_cases.len(),
+            31,
+            "RR-005 requires all 31 structured types"
+        );
+
+        for (rtype, owner, rdata) in &valid_cases {
+            let validated = validate_record(
+                CreateRecord {
+                    name: (*owner).into(),
+                    rtype: (*rtype).into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: rdata.clone(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|e| panic!("valid RR-005 {rtype} ({rdata}) failed: {e:?}"));
+            assert_eq!(validated.rtype, *rtype);
+
+            let wire_1 = canonical_rdata_wire(&validated.rtype, &validated.rdata)
+                .unwrap_or_else(|e| panic!("canonical wire encode failed for {rtype}: {e:?}"));
+            assert!(!wire_1.is_empty(), "{rtype} produced empty canonical wire");
+
+            // Round-trip via generic RFC 3597 wire -> API presentation -> canonical wire.
+            let hex: String = wire_1.iter().map(|b| format!("{b:02x}")).collect();
+            let generic = format!("\\# {} {hex}", wire_1.len());
+            let roundtripped = validate_record(
+                CreateRecord {
+                    name: (*owner).into(),
+                    rtype: (*rtype).into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: generic,
+                    active: true,
+                },
+                "example.com.",
+            )
+            .unwrap_or_else(|e| panic!("RFC 3597 round-trip failed for {rtype}: {e:?}"));
+            let wire_2 = canonical_rdata_wire(&roundtripped.rtype, &roundtripped.rdata)
+                .unwrap_or_else(|e| panic!("second wire encode failed for {rtype}: {e:?}"));
+            assert_eq!(
+                wire_1, wire_2,
+                "canonical wire round-trip drifted for {rtype}"
+            );
+        }
+
+        // Malformed / out-of-range / truncated break-test for EVERY SINGLE ONE of the 31 RR-005 types.
+        let invalid_all_31: Vec<(&str, &str)> = vec![
+            ("A", "256.0.0.1"),
+            ("AAAA", "2001:db8:::1"),
+            ("NS", "ns1.example.com"), // missing trailing dot
+            ("CNAME", "target.example.com"),
+            ("PTR", "host.example.com"),
+            ("MX", "70000 mail.example.com."),
+            ("TXT", "unquoted two words"),
+            ("SRV", "10 5 70000 svc.example.com."),
+            ("CAA", "256 issue \"ca.example\""),
+            ("DS", "38696 13 2 deadbeef"), // wrong SHA-256 digest length
+            ("DNSKEY", "257 99 13 AQIDBA=="), // protocol != 3
+            ("RRSIG", "A 13 2 300"),       // truncated
+            ("NSEC", "next.example.com."), // missing type bitmap
+            ("NSEC3", "1 0 70000 - 00000000000000000000000000000000 A"), // iterations > u16
+            ("SVCB", "1 . mandatory=alpn"), // mandatory key not present
+            ("HTTPS", "0 svc.example.com. alpn=h2"), // alias mode with params
+            ("HINFO", "\"only-cpu\""),     // missing OS
+            ("SSHFP", "4 2 deadbeef"),     // wrong SHA-256 length
+            ("TLSA", "3 1 1 deadbeef"),    // wrong SHA-256 length
+            ("NAPTR", "70000 10 \"s\" \"SIP+D2U\" \"\" ."), // order > u16
+            ("DNAME", "target.example.com"), // missing trailing dot
+            ("RP", "only-one-name.example.com."), // missing txt-dname
+            ("LOC", "95 0 0 N 0 0 0 E 0m"), // latitude > 90
+            ("CERT", "PKIX 70000 8 AQIDBA=="), // key tag > u16
+            ("OPENPGPKEY", "!!!not-base64!!!"),
+            ("SMIMEA", "3 1 2 deadbeef"),      // wrong SHA-512 length
+            ("CDS", "38696 13 2 deadbeef"),    // wrong SHA-256 length
+            ("CDNSKEY", "257 99 13 AQIDBA=="), // protocol != 3
+            ("CSYNC", "66 999 A"),             // invalid flags
+            ("ZONEMD", "2026121601 1 1 deadbeef"), // wrong SHA-384 length
+            ("URI", "70000 1 \"https://example.com\""), // priority > u16
+        ];
+        assert_eq!(
+            invalid_all_31.len(),
+            31,
+            "every RR-005 type must have a malformed break-test"
+        );
+
+        for (rtype, bad_rdata) in invalid_all_31 {
+            let err = validate_record(
+                CreateRecord {
+                    name: "test.example.com.".into(),
+                    rtype: rtype.into(),
+                    rclass: "IN".into(),
+                    ttl: 300,
+                    rdata: bad_rdata.into(),
+                    active: true,
+                },
+                "example.com.",
+            )
+            .expect_err(&format!(
+                "malformed RR-005 {rtype} ({bad_rdata:?}) must be rejected"
+            ));
+            assert_eq!(
+                err.field(),
+                Some("rdata"),
+                "malformed {rtype} ({bad_rdata:?}) must pinpoint rdata field, got {err:?}"
+            );
+        }
+    }
 }

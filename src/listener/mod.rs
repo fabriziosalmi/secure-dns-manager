@@ -2445,6 +2445,188 @@ mod ra_header_tests {
     }
 
     #[tokio::test]
+    async fn auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed() {
+        use super::{MetricsRegistry, PerSourceStreamLimiter, StreamContext, tcp, udp};
+        use crate::auth::{AuthEngine, ZoneCatalog};
+        use crate::protocol::edns::EdnsOpt;
+        use crate::protocol::rdata::SoaData;
+        use crate::security::{acl::RecursionAcl, rate_limit::RateLimiter};
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+
+        // 1. Config rejects unknown dynamic-update toggles fail-closed.
+        for bad_toml in [
+            "[server]\ndynamic_update = true\n",
+            "[server]\nallow_update = [\"127.0.0.1/32\"]\n",
+        ] {
+            assert!(
+                toml::from_str::<crate::config::Config>(bad_toml).is_err(),
+                "config must reject unrecognized dynamic update option: {bad_toml}"
+            );
+        }
+
+        // 2. Live authoritative zone served on real UDP and TCP sockets.
+        let origin = DnsName::from_str("example.test.").unwrap();
+        let mut zone = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns.example.test.").unwrap(),
+                rname: DnsName::from_str("hostmaster.example.test.").unwrap(),
+                serial: 42,
+                refresh: 3600,
+                retry: 900,
+                expire: 604_800,
+                minimum: 300,
+            },
+            300,
+        );
+        zone.add_record(ResourceRecord {
+            name: origin.clone(),
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::NS(DnsName::from_str("ns.example.test.").unwrap()),
+        })
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let auth = AuthEngine::new(catalog);
+
+        let target = DnsName::from_str("pwn.example.test.").unwrap();
+        let update_wire = Message {
+            header: Header {
+                id: 0xA707,
+                qr: false,
+                opcode: Opcode::Update,
+                aa: false,
+                tc: false,
+                rd: false,
+                ra: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 1,
+                ar_count: 1,
+            },
+            questions: vec![Question {
+                name: origin.clone(),
+                qtype: RecordType::SOA,
+                qclass: RecordClass::IN,
+            }],
+            answers: Vec::new(),
+            authority: vec![ResourceRecord {
+                name: target.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(203, 0, 113, 77)),
+            }],
+            additional: Vec::new(),
+            edns: Some(EdnsOpt {
+                dnssec_ok: true,
+                ..EdnsOpt::default()
+            }),
+        }
+        .encode();
+
+        let telemetry = Arc::new(MetricsRegistry::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Live UDP listener test
+        let udp_sock =
+            udp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let udp_ctx = udp::UdpListenerContext {
+            cache: CacheStore::new(16, 60, 3600, 300),
+            resolver: None,
+            auth: Some(auth.clone()),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            rrl: crate::security::rrl::ResponseRateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            inflight: Arc::new(tokio::sync::Semaphore::new(64)),
+            telemetry: telemetry.clone(),
+        };
+        let udp_task = tokio::spawn(udp::serve_sockets(udp_sock, udp_ctx, shutdown_rx.clone()));
+
+        let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp.send_to(&update_wire, udp_addr).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), client_udp.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let udp_resp = Message::decode(&buf[..n]).unwrap();
+        assert_eq!(udp_resp.header.rcode, Rcode::NotImp);
+        assert_eq!(udp_resp.header.opcode, Opcode::Update);
+        assert!(!udp_resp.header.aa);
+        assert!(udp_resp.answers.is_empty());
+
+        // Live TCP listener test
+        let tcp_sock =
+            tcp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let tcp_addr = tcp_sock.local_addr().unwrap();
+        let tcp_ctx = StreamContext {
+            cache: CacheStore::new(16, 60, 3600, 300),
+            resolver: None,
+            auth: Some(auth.clone()),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: Arc::new(tokio::sync::Semaphore::new(64)),
+            per_source_budget: Arc::new(PerSourceStreamLimiter::default()),
+            telemetry: telemetry.clone(),
+        };
+        let tcp_task = tokio::spawn(tcp::serve_listener(tcp_sock, tcp_ctx, shutdown_rx));
+
+        let mut tcp_stream = tokio::net::TcpStream::connect(tcp_addr).await.unwrap();
+        tcp_stream
+            .write_all(&(update_wire.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        tcp_stream.write_all(&update_wire).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), tcp_stream.read_exact(&mut len_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tcp_buf = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+        tcp_stream.read_exact(&mut tcp_buf).await.unwrap();
+        let tcp_resp = Message::decode(&tcp_buf).unwrap();
+        assert_eq!(tcp_resp.header.rcode, Rcode::NotImp);
+        assert_eq!(tcp_resp.header.opcode, Opcode::Update);
+        assert!(!tcp_resp.header.aa);
+        assert!(tcp_resp.answers.is_empty());
+        drop(tcp_stream);
+
+        // Verify SOA serial and zone contents remain completely untouched.
+        let crate::auth::engine::AuthResult::Answer(soa_after) =
+            auth.query(&origin, RecordType::SOA, RecordClass::IN, false)
+        else {
+            panic!("zone apex must still be authoritative");
+        };
+        assert!(matches!(
+            soa_after.answers.first().map(|r| &r.rdata),
+            Some(RData::SOA(soa)) if soa.serial == 42
+        ));
+        let crate::auth::engine::AuthResult::Answer(target_after) =
+            auth.query(&target, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("zone must remain authoritative");
+        };
+        assert_eq!(target_after.header.rcode, Rcode::NxDomain);
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), udp_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), tcp_task).await;
+    }
+
+    #[tokio::test]
     async fn authoritative_answer_advertises_recursion_only_when_available_to_client() {
         let origin = DnsName::from_str("example.test.").unwrap();
         let mut zone = Zone::new(
@@ -3669,6 +3851,245 @@ mod edns_listener_tests {
             opt.dnssec_ok,
             "copy DO from the available malformed OPT fields"
         );
+    }
+
+    #[tokio::test]
+    async fn wire002_unknown_options_ignored_do_copied_badvers_and_ede27_wire_format() {
+        use crate::auth::zone::Zone;
+        use crate::auth::{AuthEngine, ZoneCatalog};
+        use crate::protocol::edns::opt_code;
+        use crate::protocol::rdata::{RData, SoaData};
+        use crate::protocol::record::ResourceRecord;
+
+        let origin = DnsName::from_str("edns.test.").unwrap();
+        let mut zone = Zone::new(
+            origin.clone(),
+            SoaData {
+                mname: DnsName::from_str("ns.edns.test.").unwrap(),
+                rname: DnsName::from_str("hostmaster.edns.test.").unwrap(),
+                serial: 1,
+                refresh: 3600,
+                retry: 900,
+                expire: 604_800,
+                minimum: 300,
+            },
+            300,
+        );
+        zone.add_record(ResourceRecord {
+            name: origin.clone(),
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::NS(DnsName::from_str("ns.edns.test.").unwrap()),
+        })
+        .unwrap();
+        zone.add_record(ResourceRecord {
+            name: DnsName::from_str("www.edns.test.").unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 11)),
+        })
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let auth = Some(AuthEngine::new(catalog));
+        let cache = CacheStore::new(16, 60, 3600, 300);
+        let rpz = RpzEngine::new();
+
+        // 1. Unknown EDNS option codes ignored (RFC 6891 §6.1.2), DO copied (RFC 3225 §3),
+        // and payload sizes negotiated across 512 / 1232 / 4096.
+        for (payload_size, do_bit) in [(512u16, false), (1232, true), (4096, true)] {
+            let opt = EdnsOpt {
+                udp_payload_size: payload_size,
+                extended_rcode: 0,
+                version: 0,
+                dnssec_ok: do_bit,
+                z: 0x0042, // reserved Z bits must be ignored on receipt and cleared on reply
+                options: vec![
+                    EdnsOption {
+                        code: 65001,
+                        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    },
+                    EdnsOption {
+                        code: 65002,
+                        data: Vec::new(),
+                    },
+                ],
+            };
+            let query = build_query_with_opt(0xE002, "www.edns.test", &opt);
+            let resp_wire = handle_query(&query, &cache, &None, &auth, &rpz, false).await;
+            let resp = Message::decode(&resp_wire).expect("valid EDNS0 response");
+            assert_eq!(resp.header.rcode, Rcode::NoError);
+            assert_eq!(resp.answers.len(), 1);
+            let resp_opt = resp.edns.expect("response must include OPT");
+            assert_eq!(resp_opt.version, 0);
+            assert_eq!(resp_opt.dnssec_ok, do_bit);
+            assert_eq!(resp_opt.z, 0, "reserved Z bits must be zero in response");
+            assert!(
+                resp_opt
+                    .options
+                    .iter()
+                    .all(|o| o.code != 65001 && o.code != 65002),
+                "unknown EDNS options must be ignored and not echoed"
+            );
+            assert_eq!(
+                effective_udp_response_size(Some(&opt)),
+                usize::from(payload_size.clamp(512, server_edns_opt().udp_payload_size))
+            );
+        }
+
+        // 2. Unsupported EDNS versions (1, 2, 15, 255) return BADVERS (extended RCODE 16) with OPT v0.
+        for version in [1u8, 2, 15, 255] {
+            let opt = EdnsOpt {
+                version,
+                dnssec_ok: true,
+                ..EdnsOpt::default()
+            };
+            let query = build_query_with_opt(0xBAD0 + u16::from(version), "www.edns.test", &opt);
+            let resp_wire = handle_query(&query, &cache, &None, &auth, &rpz, false).await;
+            let resp = Message::decode(&resp_wire).expect("valid BADVERS response");
+            assert_eq!(
+                resp.rcode_value(),
+                16,
+                "version={version} must yield BADVERS (16)"
+            );
+            let resp_opt = resp.edns.expect("BADVERS must include OPT");
+            assert_eq!(resp_opt.version, 0);
+            assert!(resp_opt.dnssec_ok);
+        }
+
+        // 3. RFC 8914 §2 EDE 27 (Unsupported NSEC3 Iterations Value, RFC 9276 §3.2) wire round-trip.
+        let mut ede_data = Vec::new();
+        ede_data.extend_from_slice(&opt_code::EDE_UNSUPPORTED_NSEC3_ITERATIONS.to_be_bytes());
+        ede_data.extend_from_slice(b"NSEC3 iterations exceed limit");
+        let ede_opt = EdnsOpt {
+            dnssec_ok: true,
+            options: vec![EdnsOption {
+                code: opt_code::EXTENDED_DNS_ERROR,
+                data: ede_data,
+            }],
+            ..EdnsOpt::default()
+        };
+        let mut msg = Message {
+            header: Header {
+                id: 0x8914,
+                qr: true,
+                opcode: crate::protocol::Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: true,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 0,
+                ns_count: 0,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: DnsName::from_str("www.edns.test.").unwrap(),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }],
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+            edns: Some(ede_opt),
+        };
+        let encoded = msg.encode();
+        let decoded = Message::decode(&encoded).expect("EDE 27 message decodes cleanly");
+        let opt = decoded.edns.expect("OPT present");
+        assert_eq!(opt.options.len(), 1);
+        assert_eq!(opt.options[0].code, opt_code::EXTENDED_DNS_ERROR);
+        assert_eq!(
+            u16::from_be_bytes([opt.options[0].data[0], opt.options[0].data[1]]),
+            27
+        );
+        assert_eq!(&opt.options[0].data[2..], b"NSEC3 iterations exceed limit");
+        msg.edns = None;
+    }
+
+    #[tokio::test]
+    async fn wire002_deterministic_malformed_opt_corpus_never_panics_and_returns_valid_error() {
+        let cache = CacheStore::new(16, 60, 3600, 300);
+        let rpz = RpzEngine::new();
+        let base_query = build_query_without_opt(0xC001, "example.test");
+
+        // Deterministic PRNG (xorshift64) generating 192 malformed OPT mutations across:
+        // truncated fixed OPT, length-overflow options, duplicate OPT, non-root OPT owner,
+        // OPT in answer section, and trailing garbage bytes.
+        let mut state: u64 = 0x5EED_6891_8914_2026;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for case in 0..192usize {
+            let mut wire = base_query.clone();
+            match case % 6 {
+                0 => {
+                    // Option length exceeds OPT RDLENGTH.
+                    wire[10..12].copy_from_slice(&1u16.to_be_bytes());
+                    let rdl = ((next_u64() % 8) + 4) as u16;
+                    let opt_len = rdl + 1 + (next_u64() % 32) as u16;
+                    wire.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0, 0, 0x80, 0]);
+                    wire.extend_from_slice(&rdl.to_be_bytes());
+                    wire.extend_from_slice(&((next_u64() % 65535) as u16).to_be_bytes());
+                    wire.extend_from_slice(&opt_len.to_be_bytes());
+                    for _ in 4..rdl {
+                        wire.push(next_u64() as u8);
+                    }
+                }
+                1 => {
+                    // Truncated OPT fixed header (1..=9 bytes after root).
+                    wire[10..12].copy_from_slice(&1u16.to_be_bytes());
+                    let cut = 1 + (next_u64() as usize % 9);
+                    let full = [0x00, 0x00, 0x29, 0x04, 0xD0, 0, 0, 0x80, 0, 0, 0];
+                    wire.extend_from_slice(&full[..cut]);
+                }
+                2 => {
+                    // Duplicate OPT records (RFC 6891 §6.1.1 -> FORMERR).
+                    wire[10..12].copy_from_slice(&2u16.to_be_bytes());
+                    EdnsOpt::default().encode_rr(&mut wire);
+                    EdnsOpt::default().encode_rr(&mut wire);
+                }
+                3 => {
+                    // Non-root owner name on OPT RR.
+                    wire[10..12].copy_from_slice(&1u16.to_be_bytes());
+                    wire.extend_from_slice(&[3, b'b', b'a', b'd', 0]);
+                    wire.extend_from_slice(&[0x00, 0x29, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+                }
+                4 => {
+                    // OPT placed in Answer section (ANCOUNT=1, ARCOUNT=0).
+                    wire[6..8].copy_from_slice(&1u16.to_be_bytes());
+                    EdnsOpt::default().encode_rr(&mut wire);
+                }
+                _ => {
+                    // Trailing random bytes after a valid OPT.
+                    wire[10..12].copy_from_slice(&1u16.to_be_bytes());
+                    EdnsOpt::default().encode_rr(&mut wire);
+                    let extra = 1 + (next_u64() as usize % 16);
+                    for _ in 0..extra {
+                        wire.push(next_u64() as u8);
+                    }
+                }
+            }
+            let resp_wire = handle_query(&wire, &cache, &None, &None, &rpz, false).await;
+            let resp = Message::decode(&resp_wire).unwrap_or_else(|e| {
+                panic!("malformed OPT case {case} produced undecodable response: {e}")
+            });
+            assert!(resp.header.qr, "case {case} must set QR=1");
+            assert!(
+                matches!(resp.header.rcode, Rcode::FormErr) || resp.rcode_value() == 16,
+                "case {case} expected FORMERR or BADVERS, got {:?} ({})",
+                resp.header.rcode,
+                resp.rcode_value()
+            );
+        }
     }
 
     #[tokio::test]
