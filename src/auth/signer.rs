@@ -1506,7 +1506,9 @@ mod tests {
             let deleg_nsec: Vec<ResourceRecord> = msg
                 .authority
                 .iter()
-                .filter(|r| r.rtype == RecordType::NSEC && r.name.to_dotted() == "child.signed.test.")
+                .filter(|r| {
+                    r.rtype == RecordType::NSEC && r.name.to_dotted() == "child.signed.test."
+                })
                 .cloned()
                 .collect();
             assert_eq!(
@@ -1517,7 +1519,9 @@ mod tests {
             let deleg_rrsigs: Vec<ResourceRecord> = msg
                 .authority
                 .iter()
-                .filter(|r| r.rtype == RecordType::RRSIG && r.name.to_dotted() == "child.signed.test.")
+                .filter(|r| {
+                    r.rtype == RecordType::RRSIG && r.name.to_dotted() == "child.signed.test."
+                })
                 .cloned()
                 .collect();
             assert!(

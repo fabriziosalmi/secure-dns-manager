@@ -417,12 +417,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
                 let cb_trigger = notify_trigger.clone();
                 let cb_zone = last_notified_zone.clone();
-                transfer_policy = transfer_policy.with_on_notify(std::sync::Arc::new(
-                    move |origin| {
+                transfer_policy =
+                    transfer_policy.with_on_notify(std::sync::Arc::new(move |origin| {
                         *cb_zone.lock() = origin.to_dotted();
                         cb_trigger.notify_one();
-                    },
-                ));
+                    }));
 
                 let worker_catalog = reload_catalog.clone();
                 let worker_dir = reload_dir.clone();

@@ -7010,7 +7010,12 @@ mod edns_conformance_pack_tests {
             },
         ];
 
-        set_client_response_edns_with_options(&mut response, Some(&client_edns), &server_opts, None);
+        set_client_response_edns_with_options(
+            &mut response,
+            Some(&client_edns),
+            &server_opts,
+            None,
+        );
         let wire = encode_response_safe(&mut response);
         let decoded = Message::decode(&wire).expect("encoded response must decode cleanly");
         let opts = &decoded.edns.expect("OPT must be preserved").options;
@@ -7060,7 +7065,7 @@ mod edns_conformance_pack_tests {
                 ZoneTransferRule {
                     allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(&[]),
                     allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&[
-                        "127.0.0.0/8".into(),
+                        "127.0.0.0/8".into()
                     ]),
                     also_notify: Vec::new(),
                     allowed_tsig_keys: Vec::new(),
@@ -7135,7 +7140,10 @@ mod edns_conformance_pack_tests {
             }),
         };
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(&notify_msg.encode(), udp_addr).await.unwrap();
+        client
+            .send_to(&notify_msg.encode(), udp_addr)
+            .await
+            .unwrap();
         let mut resp_buf = [0u8; 512];
         let (n, _) = tokio::time::timeout(
             std::time::Duration::from_secs(2),

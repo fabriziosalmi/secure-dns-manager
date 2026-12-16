@@ -263,9 +263,7 @@ impl Default for EdnsConfig {
 impl EdnsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.cookies_enabled && self.cookies_require_valid {
-            anyhow::bail!(
-                "edns.cookies_require_valid = true requires edns.cookies_enabled = true"
-            );
+            anyhow::bail!("edns.cookies_require_valid = true requires edns.cookies_enabled = true");
         }
         if let Some(ref nsid) = self.nsid {
             if nsid.is_empty() {
@@ -942,14 +940,12 @@ pub struct TransferConfig {
 impl TransferConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         for cidr in &self.allow_transfer {
-            crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
-                anyhow::anyhow!("authoritative.transfer.allow_transfer {e}")
-            })?;
+            crate::security::acl::RecursionAcl::validate_cidr(cidr)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_transfer {e}"))?;
         }
         for cidr in &self.allow_notify {
-            crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
-                anyhow::anyhow!("authoritative.transfer.allow_notify {e}")
-            })?;
+            crate::security::acl::RecursionAcl::validate_cidr(cidr)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_notify {e}"))?;
         }
         let mut key_names = std::collections::HashSet::new();
         for key in &self.tsig_keys {
@@ -986,10 +982,7 @@ impl TransferConfig {
         for k in &self.allowed_tsig_keys {
             let canonical = crate::protocol::name::DnsName::from_str(k)
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "authoritative.transfer.allowed_tsig_keys {:?}: {e}",
-                        k
-                    )
+                    anyhow::anyhow!("authoritative.transfer.allowed_tsig_keys {:?}: {e}", k)
                 })?
                 .to_dotted()
                 .to_ascii_lowercase();
@@ -1036,10 +1029,7 @@ impl TransferConfig {
             }
             for cidr in &z.allow_notify {
                 crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
-                    anyhow::anyhow!(
-                        "authoritative.transfer.zones '{}' allow_notify {e}",
-                        z.zone
-                    )
+                    anyhow::anyhow!("authoritative.transfer.zones '{}' allow_notify {e}", z.zone)
                 })?;
             }
             for k in &z.tsig_keys {
