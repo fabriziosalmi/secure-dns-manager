@@ -9,10 +9,10 @@ import { withBase } from 'vitepress'
         <div class="sdm-hero-inner">
           <a
             class="sdm-eyebrow"
-            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.21.0"
+            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.22.0"
           >
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v1.21.0 · Rust · MIT · 124/141 Specs Verified</span>
+            <span>v1.22.0 · Rust · MIT · 135/141 Specs Verified</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
@@ -47,9 +47,9 @@ import { withBase } from 'vitepress'
             <div class="sdm-stat-meta">12.9 MiB cgroup · 18/18 lossless</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">124 / 141</div>
+            <div class="sdm-stat-value">135 / 141</div>
             <div class="sdm-stat-label">Verified specifications</div>
-            <div class="sdm-stat-meta">87.9% verified · 129/141 with CI evidence</div>
+            <div class="sdm-stat-meta">95.7% verified · 6 of 9 layers at 100%</div>
           </div>
           <div class="sdm-stat">
             <div class="sdm-stat-value">4 Surfaces</div>
@@ -65,14 +65,14 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v1.21.0</span>
+              <span class="sdm-badge">LATEST · v1.22.0</span>
               <span class="sdm-release-title">
                 Architecture 100%, DoT Trust Lifecycle, IDNA Profile, and Per-Zone Stats
               </span>
             </div>
             <a
               class="sdm-release-link"
-              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.21.0"
+              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v1.22.0"
             >
               Release notes &amp; artifacts
             </a>
@@ -473,7 +473,7 @@ import { withBase } from 'vitepress'
 
         <div class="sdm-scope-grid">
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v1.21.0</span>
+            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v1.22.0</span>
             <ul class="sdm-scope-list">
               <li>
                 <strong>Authoritative &amp; Recursive DNS:</strong> UDP, TCP, DoT
