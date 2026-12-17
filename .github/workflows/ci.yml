@@ -220,6 +220,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
         run: bash tests/conformance/rfc9471-unbound-glue-interop.sh
+      - name: Independent BIND 9.20.30 delv + Unbound 1.26.2 online DNSSEC signing conformance (Wave 4B)
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
+        run: bash tests/conformance/online-dnssec-signing-interop.sh
 
   interop-conformance:
     name: interop-conformance
@@ -287,6 +291,18 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc1035-wks-bind-interop.sh
+      - name: Wave 1 EDNS Cookies, EDE, NSID, and TCP-Keepalive vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/edns-wave1-bind-interop.sh
+      - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/doh-and-dot-upstream-interop.sh
+      - name: Wave 4A RFC 5936/1995/1996/8945 AXFR/IXFR/NOTIFY/TSIG vs BIND 9.20.30 secondary interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/zone-transfer-tsig-bind-interop.sh
 
   supply-chain:
     name: supply-chain

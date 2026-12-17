@@ -654,15 +654,23 @@ fn try_handle_sync_with_meta(
 
     if let Some(auth) = ctx.auth.as_ref()
         && auth.transfer_policy().is_enabled()
-        && let Some(client_ip) = meta.client_ip
-        && let Some(resp) = crate::auth::transfer::handle_udp_transfer_or_notify(
-            buf,
-            client_ip,
-            Some(auth),
-            auth.transfer_policy(),
-        )
     {
-        return Some(resp);
+        if let Some(client_ip) = meta.client_ip
+            && let Some(resp) = crate::auth::transfer::handle_udp_transfer_or_notify(
+                buf,
+                client_ip,
+                Some(auth),
+                auth.transfer_policy(),
+            )
+        {
+            return Some(resp);
+        }
+        // RFC 8945 §5.2: TSIG-signed ordinary queries (e.g. BIND secondary SOA refresh)
+        // must be verified and TSIG-signed via the async handler path.
+        if !auth.transfer_policy().keyring().is_empty() && crate::auth::transfer::wire_has_tsig(buf)
+        {
+            return None;
+        }
     }
 
     if let Some(response) = super::unsupported_operation_fast_response(
