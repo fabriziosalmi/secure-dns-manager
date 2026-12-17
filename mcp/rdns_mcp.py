@@ -118,6 +118,10 @@ TOOLS = [
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
+    {"name": "dns_get_zone_dnssec", "description": "Inspect online DNSSEC signing state, public KSK/ZSK keys (never private keys), and exported DS records for a zone.", "inputSchema": schema({"name": STRING}, ["name"])},
+    {"name": "dns_run_zone_dnssec_action", "description": "Run an audited online DNSSEC operational action for a zone: resign, prepublish_zsk, activate_zsk, start_ksk_rollover, finish_ksk_rollover (requires keep_key_tag), or purge_retired. Requires an admin API token.", "inputSchema": schema({"name": STRING, "action": {"type": "string", "enum": ["resign", "prepublish_zsk", "activate_zsk", "start_ksk_rollover", "finish_ksk_rollover", "purge_retired"]}, "keep_key_tag": INTEGER}, ["name", "action"])},
+    {"name": "dns_get_zone_transfers", "description": "Inspect zone transfer ACLs, NOTIFY targets, TSIG key names (never secrets), and IXFR delta journal status for a zone.", "inputSchema": schema({"name": STRING}, ["name"])},
+    {"name": "dns_trigger_zone_notify", "description": "Send immediate outbound RFC 1996 NOTIFY to configured secondary targets for a zone and return per-target delivery results. Requires an admin API token.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_validate_import", "description": "Validate a canonical JSON zone export without side effects and return its complete diff, conflicts, warnings, canonicalization notices, base ETag, reviewed plan hash, and single-use preview_id. Modes: create or replace.", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}}, ["document", "mode"])},
     {"name": "dns_start_import", "description": "Apply a previously reviewed canonical JSON import. Supply the exact plan_hash and single-use preview_id from dns_validate_import; replace also requires the preview base ETag. Set async_mode=true to run as an asynchronous job (HTTP 202).", "inputSchema": schema({"document": {"type": "object"}, "mode": {"type": "string", "enum": ["create", "replace"]}, "plan_hash": STRING, "preview_id": STRING, "if_match": STRING, "async_mode": BOOLEAN}, ["document", "mode", "plan_hash", "preview_id"])},
     {"name": "dns_create_zone", "description": "Create an authoritative zone. SOA fields use DNS dotted names.", "inputSchema": schema({"name": STRING, "soa_mname": STRING, "soa_rname": STRING, "soa_serial": INTEGER, "soa_refresh": INTEGER, "soa_retry": INTEGER, "soa_expire": INTEGER, "soa_minimum": INTEGER, "soa_ttl": INTEGER}, ["name", "soa_mname", "soa_rname"])},
@@ -230,6 +234,8 @@ _READONLY_TOOLS = {
     "dns_list_zones",
     "dns_get_zone",
     "dns_export_zone",
+    "dns_get_zone_dnssec",
+    "dns_get_zone_transfers",
     "dns_validate_import",
     "dns_list_records",
     "dns_get_record",
@@ -362,6 +368,17 @@ def call_tool(name: str, args: dict):
         return api("GET", f"/api/v1/zones/{zone}")
     if name == "dns_export_zone":
         return api("GET", f"/api/v1/zones/{zone}/export")
+    if name == "dns_get_zone_dnssec":
+        return api("GET", f"/api/v1/zones/{zone}/dnssec")
+    if name == "dns_run_zone_dnssec_action":
+        body = {"action": args["action"]}
+        if "keep_key_tag" in args:
+            body["keep_key_tag"] = args["keep_key_tag"]
+        return api("POST", f"/api/v1/zones/{zone}/dnssec/actions", body)
+    if name == "dns_get_zone_transfers":
+        return api("GET", f"/api/v1/zones/{zone}/transfers")
+    if name == "dns_trigger_zone_notify":
+        return api("POST", f"/api/v1/zones/{zone}/transfers/notify")
     if name == "dns_validate_import":
         query = urllib.parse.urlencode({"mode": args["mode"]})
         return api("POST", f"/api/v1/imports/validate?{query}", args["document"])

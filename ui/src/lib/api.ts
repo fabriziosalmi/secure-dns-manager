@@ -230,6 +230,83 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+export interface DnssecKeyView {
+  role: 'ksk' | 'zsk';
+  state: 'published' | 'active' | 'retired';
+  algorithm: string;
+  algorithm_code: number;
+  flags: number;
+  key_tag: number;
+  created_at_unix: number;
+  public_key_b64: string;
+}
+
+export interface DsRecordView {
+  key_tag: number;
+  algorithm: number;
+  digest_type: number;
+  digest_hex: string;
+  presentation: string;
+}
+
+export interface ZoneDnssecResponse {
+  zone: string;
+  online_signing_enabled: boolean;
+  zone_signed: boolean;
+  algorithm: string | null;
+  denial: string | null;
+  keys: DnssecKeyView[];
+  ds_records: DsRecordView[];
+}
+
+export type ZoneDnssecActionKind =
+  | 'resign'
+  | 'prepublish_zsk'
+  | 'activate_zsk'
+  | 'start_ksk_rollover'
+  | 'finish_ksk_rollover'
+  | 'purge_retired';
+
+export interface ZoneDnssecActionResponse {
+  zone: string;
+  action: string;
+  new_key_tag: number | null;
+  purged_count: number | null;
+  resigned: boolean;
+  keys: DnssecKeyView[];
+  ds_records: DsRecordView[];
+}
+
+export interface ZoneTransfersResponse {
+  zone: string;
+  transfers_enabled: boolean;
+  require_tsig: boolean;
+  allow_transfer: string[];
+  allow_notify: string[];
+  also_notify: string[];
+  allowed_tsig_keys: string[];
+  notify_tsig_key: string | null;
+  current_serial: number | null;
+  ixfr_journal_entries: number;
+  ixfr_oldest_serial: number | null;
+  ixfr_newest_serial: number | null;
+}
+
+export interface NotifyTargetResult {
+  target: string;
+  status: 'ok' | 'rejected' | 'error';
+  rcode: string | null;
+  error: string | null;
+}
+
+export interface ZoneNotifyResponse {
+  zone: string;
+  tsig_key: string | null;
+  targets_attempted: number;
+  targets_succeeded: number;
+  results: NotifyTargetResult[];
+}
+
 const API_ROOT = `${(import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''}/api/v1`;
 export { ApiError };
 export { getToken, setToken } from './session';
@@ -370,4 +447,31 @@ export async function verifyToken(token: string): Promise<void> {
     } catch { /* status fallback */ }
     throw new ApiError(message, response.status, undefined, body, { requestId: response.headers.get('X-Request-Id') });
   }
+}
+
+export function getZoneDnssec(zone: string): Promise<ZoneDnssecResponse> {
+  return api<ZoneDnssecResponse>(`${zonePath(zone)}/dnssec`);
+}
+
+export function runZoneDnssecAction(
+  zone: string,
+  action: ZoneDnssecActionKind,
+  keepKeyTag?: number,
+): Promise<ZoneDnssecActionResponse> {
+  const body: { action: ZoneDnssecActionKind; keep_key_tag?: number } = { action };
+  if (keepKeyTag !== undefined) body.keep_key_tag = keepKeyTag;
+  return api<ZoneDnssecActionResponse>(`${zonePath(zone)}/dnssec/actions`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function getZoneTransfers(zone: string): Promise<ZoneTransfersResponse> {
+  return api<ZoneTransfersResponse>(`${zonePath(zone)}/transfers`);
+}
+
+export function triggerZoneNotify(zone: string): Promise<ZoneNotifyResponse> {
+  return api<ZoneNotifyResponse>(`${zonePath(zone)}/transfers/notify`, {
+    method: 'POST',
+  });
 }

@@ -1,0 +1,169 @@
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { I18nProvider } from '../i18n/I18nProvider';
+import { setToken } from '../lib/session';
+import { ZoneDnssecTransfersPanel } from './ZoneDnssecTransfersPanel';
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+async function flush() {
+  for (let i = 0; i < 6; i++) {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    });
+  }
+}
+
+describe('ZoneDnssecTransfersPanel', () => {
+  beforeEach(() => {
+    localStorage.setItem('rdns_locale', 'en');
+    setToken('test-admin-token-0123456789abcdef0123456789');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root?.unmount();
+    });
+    container?.remove();
+    container = null;
+    root = null;
+    vi.restoreAllMocks();
+    localStorage.clear();
+  });
+
+  it('loads DNSSEC keys, DS records, and transfer status on demand and triggers resign + notify', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/zones/example.test/dnssec') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            zone: 'example.test.',
+            online_signing_enabled: true,
+            zone_signed: true,
+            algorithm: 'ed25519',
+            denial: 'nsec3',
+            keys: [
+              {
+                role: 'ksk',
+                state: 'active',
+                algorithm: 'ed25519',
+                algorithm_code: 15,
+                flags: 257,
+                key_tag: 12345,
+                created_at_unix: 1700000000,
+                public_key_b64: 'AAAA',
+              },
+            ],
+            ds_records: [
+              {
+                key_tag: 12345,
+                algorithm: 15,
+                digest_type: 2,
+                digest_hex: 'ABCDEF',
+                presentation: 'example.test. IN DS 12345 15 2 ABCDEF',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/zones/example.test/transfers') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            zone: 'example.test.',
+            transfers_enabled: true,
+            require_tsig: true,
+            allow_transfer: ['10.0.0.0/8'],
+            allow_notify: ['10.0.0.2/32'],
+            also_notify: ['10.0.0.2:53'],
+            allowed_tsig_keys: ['xfr.example.test.'],
+            notify_tsig_key: 'xfr.example.test.',
+            current_serial: 2026121702,
+            ixfr_journal_entries: 1,
+            ixfr_oldest_serial: 2026121701,
+            ixfr_newest_serial: 2026121702,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/zones/example.test/dnssec/actions') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            zone: 'example.test.',
+            action: 'resign',
+            new_key_tag: null,
+            purged_count: null,
+            resigned: true,
+            keys: [],
+            ds_records: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/zones/example.test/transfers/notify') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            zone: 'example.test.',
+            tsig_key: 'xfr.example.test.',
+            targets_attempted: 1,
+            targets_succeeded: 1,
+            results: [{ target: '10.0.0.2:53', status: 'ok', rcode: 'NoError', error: null }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root!.render(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(I18nProvider, null, createElement(ZoneDnssecTransfersPanel, { zoneName: 'example.test.', demo: false })),
+        ),
+      );
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const inspectBtn = Array.from(container!.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Inspect DNSSEC & transfers'),
+    );
+    expect(inspectBtn).toBeDefined();
+    await act(async () => {
+      inspectBtn!.click();
+    });
+    await flush();
+
+    expect(container!.textContent).toContain('example.test. IN DS 12345 15 2 ABCDEF');
+    expect(container!.textContent).toContain('10.0.0.2:53');
+
+    const resignBtn = Array.from(container!.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Re-sign zone'),
+    );
+    expect(resignBtn).toBeDefined();
+    await act(async () => {
+      resignBtn!.click();
+    });
+    await flush();
+    expect(container!.textContent).toContain('DNSSEC action "resign" completed.');
+
+    const notifyBtn = Array.from(container!.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Send NOTIFY'),
+    );
+    expect(notifyBtn).toBeDefined();
+    await act(async () => {
+      notifyBtn!.click();
+    });
+    await flush();
+    expect(container!.textContent).toContain('NOTIFY sent: 1/1 targets succeeded.');
+  });
+});

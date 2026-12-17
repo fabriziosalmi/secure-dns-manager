@@ -214,6 +214,20 @@ enum ZoneCommand {
     Get { name: String },
     /// Export a zone as a versioned JSON snapshot
     Export { name: String },
+    /// Show online DNSSEC signing status, public keys, and exported DS records
+    Dnssec { name: String },
+    /// Run an audited online DNSSEC action (resign, prepublish_zsk, activate_zsk, start_ksk_rollover, finish_ksk_rollover, purge_retired)
+    DnssecAction {
+        name: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        keep_key_tag: Option<u16>,
+    },
+    /// Show zone transfer ACLs, NOTIFY targets, TSIG key names, and IXFR journal status
+    Transfers { name: String },
+    /// Trigger immediate outbound RFC 1996 NOTIFY to configured secondary targets
+    Notify { name: String },
     /// Preview and apply a reviewed canonical JSON zone import
     Import {
         #[command(subcommand)]
@@ -1121,6 +1135,29 @@ async fn run() -> anyhow::Result<()> {
             }
             ZoneCommand::Get { name } => (Method::GET, zone_path(&name), None, None),
             ZoneCommand::Export { name } => (Method::GET, zone_export_path(&name), None, None),
+            ZoneCommand::Dnssec { name } => (Method::GET, zone_dnssec_path(&name), None, None),
+            ZoneCommand::DnssecAction {
+                name,
+                action,
+                keep_key_tag,
+            } => {
+                let mut body = serde_json::json!({ "action": action });
+                if let Some(tag) = keep_key_tag {
+                    body["keep_key_tag"] = serde_json::json!(tag);
+                }
+                (
+                    Method::POST,
+                    zone_dnssec_actions_path(&name),
+                    Some(body),
+                    None,
+                )
+            }
+            ZoneCommand::Transfers { name } => {
+                (Method::GET, zone_transfers_path(&name), None, None)
+            }
+            ZoneCommand::Notify { name } => {
+                (Method::POST, zone_transfers_notify_path(&name), None, None)
+            }
             ZoneCommand::Import { .. } => {
                 unreachable!("import is handled before generic request setup")
             }
@@ -1654,6 +1691,22 @@ fn records_path(zone: &str) -> String {
 }
 fn zone_export_path(zone: &str) -> String {
     format!("{}/export", zone_path(zone))
+}
+
+fn zone_dnssec_path(zone: &str) -> String {
+    format!("{}/dnssec", zone_path(zone))
+}
+
+fn zone_dnssec_actions_path(zone: &str) -> String {
+    format!("{}/dnssec/actions", zone_path(zone))
+}
+
+fn zone_transfers_path(zone: &str) -> String {
+    format!("{}/transfers", zone_path(zone))
+}
+
+fn zone_transfers_notify_path(zone: &str) -> String {
+    format!("{}/transfers/notify", zone_path(zone))
 }
 fn record_path(zone: &str, id: i64) -> String {
     format!("{}/{}", records_path(zone), id)

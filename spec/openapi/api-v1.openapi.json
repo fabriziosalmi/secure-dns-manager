@@ -21,7 +21,11 @@
         "operationId": "getOpenApiSpec",
         "summary": "Get the canonical OpenAPI 3.1 management API contract",
         "description": "Serves the canonical versioned OpenAPI 3.1 JSON document embedded directly from spec/openapi/api-v1.openapi.json.",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "API-001",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -29,15 +33,25 @@
         "responses": {
           "200": {
             "description": "Canonical OpenAPI 3.1 JSON specification returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "type": "object" }
+                "schema": {
+                  "type": "object"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -46,7 +60,11 @@
         "operationId": "getCapabilities",
         "summary": "Get effective server capabilities",
         "description": "Returns server/API versions, server mode, and independent listener/upstream status for UDP, TCP, DoT, DoH, and DoQ without secrets or certificate paths.",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-001",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -54,15 +72,25 @@
         "responses": {
           "200": {
             "description": "Effective capabilities returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Capabilities" }
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -71,7 +99,11 @@
         "operationId": "getHealth",
         "summary": "Check authenticated process, database, listener and zone-sync readiness",
         "description": "Returns 200 when database connectivity and all configured DNS listeners are ready, or 503 with per-component status when degraded. Never exposes database credentials or connection strings.",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-002",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -79,19 +111,29 @@
         "responses": {
           "200": {
             "description": "Process, database and DNS listeners are ready.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/HealthStatus" }
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatus"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "503": {
             "description": "Database or DNS listener unavailable, or request concurrency limit reached.",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/HealthStatus" }
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatus"
+                }
               }
             }
           }
@@ -102,42 +144,79 @@
       "get": {
         "operationId": "listZones",
         "summary": "List managed zones with keyset pagination, filtering and sorting",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-003",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
         "x-resource-limit": "Page size bounded to 1..=1000 (default 100); at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/PageLimit" },
-          { "$ref": "#/components/parameters/PageCursor" },
-          { "$ref": "#/components/parameters/SearchQuery" },
-          { "$ref": "#/components/parameters/ActiveFilter" },
+          {
+            "$ref": "#/components/parameters/PageLimit"
+          },
+          {
+            "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "$ref": "#/components/parameters/SearchQuery"
+          },
+          {
+            "$ref": "#/components/parameters/ActiveFilter"
+          },
           {
             "name": "sort",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "enum": ["name", "-name", "active", "-active"], "default": "name" }
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "-name",
+                "active",
+                "-active"
+              ],
+              "default": "name"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Page of managed zones.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ZonePage" }
+                "schema": {
+                  "$ref": "#/components/schemas/ZonePage"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "post": {
         "operationId": "createZone",
         "summary": "Create a managed zone (inactive draft by default)",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-005",
         "x-idempotency": "non-idempotent-create",
         "x-auth-policy": "Requires a valid Bearer token with role admin. Readonly tokens receive 403.",
@@ -146,7 +225,9 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/CreateZoneRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/CreateZoneRequest"
+              }
             }
           }
         },
@@ -154,32 +235,56 @@
           "201": {
             "description": "Zone created.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Zone" }
+                "schema": {
+                  "$ref": "#/components/schemas/Zone"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
     "/api/v1/zones/{zone}": {
       "parameters": [
-        { "$ref": "#/components/parameters/ZonePath" }
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
       ],
       "get": {
         "operationId": "getZone",
         "summary": "Get one managed zone and its current strong ETag",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-004",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -188,37 +293,59 @@
           "200": {
             "description": "Managed zone returned.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Zone" }
+                "schema": {
+                  "$ref": "#/components/schemas/Zone"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "patch": {
         "operationId": "updateZone",
         "summary": "Update SOA metadata or active state of a managed zone",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-006",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin and current zone ETag in If-Match.",
         "x-resource-limit": "Maximum request body 1 MiB; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/IfMatchRequired" }
+          {
+            "$ref": "#/components/parameters/IfMatchRequired"
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpdateZoneRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/UpdateZoneRequest"
+              }
             }
           }
         },
@@ -226,63 +353,117 @@
           "200": {
             "description": "Zone updated (or unchanged on semantic no-op).",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Zone" }
+                "schema": {
+                  "$ref": "#/components/schemas/Zone"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "delete": {
         "operationId": "deleteZone",
         "summary": "Delete a managed zone and all its records",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-007",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin and current zone ETag in If-Match.",
         "x-resource-limit": "At most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/IfMatchRequired" }
+          {
+            "$ref": "#/components/parameters/IfMatchRequired"
+          }
         ],
         "responses": {
           "204": {
             "description": "Zone deleted.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
     "/api/v1/zones/{zone}/export": {
       "parameters": [
-        { "$ref": "#/components/parameters/ZonePath" }
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
       ],
       "get": {
         "operationId": "exportZone",
         "summary": "Export a managed zone as a canonical JSON v1 snapshot",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-016",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -291,20 +472,36 @@
           "200": {
             "description": "Canonical JSON v1 zone snapshot.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ZoneExportDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneExportDocument"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -312,38 +509,64 @@
       "post": {
         "operationId": "validateZoneImport",
         "summary": "Preview a canonical JSON v1 zone import without side effects",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-013",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin (side-effect-free preview).",
         "x-resource-limit": "Maximum request body 1 MiB and 10,000 records; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/ImportMode" }
+          {
+            "$ref": "#/components/parameters/ImportMode"
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ZoneExportDocument" }
+              "schema": {
+                "$ref": "#/components/schemas/ZoneExportDocument"
+              }
             }
           }
         },
         "responses": {
           "200": {
             "description": "Deterministic import preview and plan_hash.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ImportPreview" }
+                "schema": {
+                  "$ref": "#/components/schemas/ImportPreview"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -351,54 +574,76 @@
       "post": {
         "operationId": "applyZoneImport",
         "summary": "Apply a reviewed canonical JSON v1 zone import plan atomically",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-014",
         "x-idempotency": "conditional-write-plan-and-etag",
         "x-auth-policy": "Requires a valid Bearer token with role admin, X-Import-Plan and single-use X-Import-Preview-Id from validateZoneImport, and If-Match (replace) or If-None-Match: * (create).",
         "x-resource-limit": "Maximum request body 1 MiB and 10,000 records; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/ImportMode" },
+          {
+            "$ref": "#/components/parameters/ImportMode"
+          },
           {
             "name": "async",
             "in": "query",
             "required": false,
             "description": "When true, enqueue an asynchronous import job and return HTTP 202 Accepted with the Job descriptor (MGMT-015, MGMT-027).",
-            "schema": { "type": "boolean", "default": false }
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           },
           {
             "name": "X-Import-Plan",
             "in": "header",
             "required": true,
             "description": "plan_hash returned by validateZoneImport.",
-            "schema": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "schema": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
           },
           {
             "name": "X-Import-Preview-Id",
             "in": "header",
             "required": true,
             "description": "Single-use server-issued preview_id returned by validateZoneImport (expires after 15 minutes).",
-            "schema": { "type": "string", "pattern": "^prev_[0-9a-f]{32}$" }
+            "schema": {
+              "type": "string",
+              "pattern": "^prev_[0-9a-f]{32}$"
+            }
           },
           {
             "name": "If-Match",
             "in": "header",
             "required": false,
             "description": "Required for mode=replace; exact base_etag from validateZoneImport.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "If-None-Match",
             "in": "header",
             "required": false,
             "description": "Required as '*' for mode=create.",
-            "schema": { "type": "string", "const": "*" }
+            "schema": {
+              "type": "string",
+              "const": "*"
+            }
           }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ZoneExportDocument" }
+              "schema": {
+                "$ref": "#/components/schemas/ZoneExportDocument"
+              }
             }
           }
         },
@@ -406,86 +651,151 @@
           "200": {
             "description": "Zone replacement applied or semantic no-op.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ImportResult" }
+                "schema": {
+                  "$ref": "#/components/schemas/ImportResult"
+                }
               }
             }
           },
           "202": {
             "description": "Asynchronous import job enqueued (when async=true).",
             "headers": {
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Job" }
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
               }
             }
           },
           "201": {
             "description": "New zone created from import.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ImportResult" }
+                "schema": {
+                  "$ref": "#/components/schemas/ImportResult"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
     "/api/v1/zones/{zone}/records": {
       "parameters": [
-        { "$ref": "#/components/parameters/ZonePath" }
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
       ],
       "get": {
         "operationId": "listZoneRecords",
         "summary": "List records in a zone bound to a single zone revision",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-008",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
         "x-resource-limit": "Page size bounded to 1..=1000 (default 100); at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/PageLimit" },
-          { "$ref": "#/components/parameters/PageCursor" },
-          { "$ref": "#/components/parameters/SearchQuery" },
+          {
+            "$ref": "#/components/parameters/PageLimit"
+          },
+          {
+            "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "$ref": "#/components/parameters/SearchQuery"
+          },
           {
             "name": "type",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "minLength": 1, "maxLength": 16 }
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16
+            }
           },
           {
             "name": "class",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "minLength": 1, "maxLength": 16 }
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16
+            }
           },
-          { "$ref": "#/components/parameters/ActiveFilter" },
+          {
+            "$ref": "#/components/parameters/ActiveFilter"
+          },
           {
             "name": "sort",
             "in": "query",
             "required": false,
             "schema": {
               "type": "string",
-              "enum": ["name", "-name", "type", "-type", "ttl", "-ttl", "active", "-active"],
+              "enum": [
+                "name",
+                "-name",
+                "type",
+                "-type",
+                "ttl",
+                "-ttl",
+                "active",
+                "-active"
+              ],
               "default": "name"
             }
           }
@@ -494,38 +804,62 @@
           "200": {
             "description": "Page of records with parent-zone ETag.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/RecordPage" }
+                "schema": {
+                  "$ref": "#/components/schemas/RecordPage"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "post": {
         "operationId": "createZoneRecord",
         "summary": "Create a record inside an existing managed zone",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-010",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin and current zone ETag in If-Match.",
         "x-resource-limit": "Maximum request body 1 MiB; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/IfMatchRequired" }
+          {
+            "$ref": "#/components/parameters/IfMatchRequired"
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/CreateRecordRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/CreateRecordRequest"
+              }
             }
           }
         },
@@ -533,36 +867,68 @@
           "201": {
             "description": "Record created and zone revision incremented.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Record" }
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
     "/api/v1/zones/{zone}/records/{record_id}": {
       "parameters": [
-        { "$ref": "#/components/parameters/ZonePath" },
-        { "$ref": "#/components/parameters/RecordIdPath" }
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        },
+        {
+          "$ref": "#/components/parameters/RecordIdPath"
+        }
       ],
       "get": {
         "operationId": "getZoneRecord",
         "summary": "Get one managed record and current zone ETag",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-009",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -571,37 +937,59 @@
           "200": {
             "description": "Record returned with containing zone ETag.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Record" }
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "put": {
         "operationId": "updateZoneRecord",
         "summary": "Update a managed record inside a zone",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-011",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin and current zone ETag in If-Match.",
         "x-resource-limit": "Maximum request body 1 MiB; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/IfMatchRequired" }
+          {
+            "$ref": "#/components/parameters/IfMatchRequired"
+          }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpdateRecordRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRecordRequest"
+              }
             }
           }
         },
@@ -609,53 +997,103 @@
           "200": {
             "description": "Record updated (or unchanged on semantic no-op).",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Record" }
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "delete": {
         "operationId": "deleteZoneRecord",
         "summary": "Delete a managed record from a zone",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-012",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin and current zone ETag in If-Match.",
         "x-resource-limit": "At most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/IfMatchRequired" }
+          {
+            "$ref": "#/components/parameters/IfMatchRequired"
+          }
         ],
         "responses": {
           "204": {
             "description": "Record deleted and zone revision incremented.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "428": { "$ref": "#/components/responses/PreconditionRequired" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -663,7 +1101,11 @@
       "get": {
         "operationId": "getRuntimeStats",
         "summary": "Get point-in-time runtime cache and UDP statistics with process boot identity",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-017",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -671,15 +1113,25 @@
         "responses": {
           "200": {
             "description": "Runtime statistics returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/RuntimeStats" }
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeStats"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -687,7 +1139,11 @@
       "get": {
         "operationId": "getStats",
         "summary": "Get global zone inventory, query breakdown, cache, and UDP statistics",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-017",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -695,15 +1151,25 @@
         "responses": {
           "200": {
             "description": "Global statistics returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/GlobalStats" }
+                "schema": {
+                  "$ref": "#/components/schemas/GlobalStats"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -711,28 +1177,48 @@
       "get": {
         "operationId": "getZoneStats",
         "summary": "Get per-zone inventory, record-type breakdown, and authoritative query statistics",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-017",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
         "x-resource-limit": "Bounded per-zone snapshot; tracked runtime zone counters capped at 4096 authoritative zones.",
         "parameters": [
-          { "$ref": "#/components/parameters/ZonePath" }
+          {
+            "$ref": "#/components/parameters/ZonePath"
+          }
         ],
         "responses": {
           "200": {
             "description": "Zone statistics returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/ZoneStats" }
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneStats"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -740,7 +1226,11 @@
       "post": {
         "operationId": "flushCache",
         "summary": "Flush the entire recursive cache or every cached entry matching a single DNS name",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-020",
         "x-idempotency": "idempotent-effect",
         "x-auth-policy": "Requires a valid Bearer token with role admin; writes a transactional audit event.",
@@ -749,24 +1239,40 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/CacheFlushRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/CacheFlushRequest"
+              }
             }
           }
         },
         "responses": {
           "200": {
             "description": "Cache flushed and audited.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/CacheFlushResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/CacheFlushResponse"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -774,7 +1280,11 @@
       "post": {
         "operationId": "runDiagnosticsQuery",
         "summary": "Run a controlled DNS diagnostic query against the local server engine",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "DIAG-001",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin; executes strictly against the local engine with no caller-supplied server target.",
@@ -783,23 +1293,37 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/DiagnosticsQueryRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/DiagnosticsQueryRequest"
+              }
             }
           }
         },
         "responses": {
           "200": {
             "description": "Structured DNS diagnostic response returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/DiagnosticsQueryResponse" }
+                "schema": {
+                  "$ref": "#/components/schemas/DiagnosticsQueryResponse"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -807,52 +1331,82 @@
       "get": {
         "operationId": "listAuditEvents",
         "summary": "List append-only management audit events in reverse chronological order",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-019",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
         "x-resource-limit": "Page size bounded to 1..=1000 (default 100); filter values max 255 characters; at most 64 in-flight API requests.",
         "parameters": [
-          { "$ref": "#/components/parameters/PageLimit" },
+          {
+            "$ref": "#/components/parameters/PageLimit"
+          },
           {
             "name": "cursor",
             "in": "query",
             "required": false,
             "description": "Positive integer audit event ID; returns events strictly older than this ID.",
-            "schema": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
           },
           {
             "name": "zone",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "maxLength": 255 }
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
           },
           {
             "name": "actor",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "maxLength": 255 }
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
           },
           {
             "name": "action",
             "in": "query",
             "required": false,
-            "schema": { "type": "string", "maxLength": 255 }
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Page of append-only audit events.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/AuditEventPage" }
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventPage"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -860,7 +1414,11 @@
       "get": {
         "operationId": "verifyAuditChain",
         "summary": "Verify the cryptographic SHA-256 hash chain across all chained audit events",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "OPS-005",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -868,15 +1426,25 @@
         "responses": {
           "200": {
             "description": "Audit hash chain verification report returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/AuditChainVerification" }
+                "schema": {
+                  "$ref": "#/components/schemas/AuditChainVerification"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -884,7 +1452,11 @@
       "get": {
         "operationId": "listJobs",
         "summary": "List asynchronous management jobs with optional state filter and explicit retention window",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-015",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -897,7 +1469,14 @@
             "description": "Filter by exact job state.",
             "schema": {
               "type": "string",
-              "enum": ["queued", "running", "succeeded", "failed", "cancellation_requested", "cancelled"]
+              "enum": [
+                "queued",
+                "running",
+                "succeeded",
+                "failed",
+                "cancellation_requested",
+                "cancelled"
+              ]
             }
           },
           {
@@ -905,22 +1484,39 @@
             "in": "query",
             "required": false,
             "description": "Maximum number of jobs to return (1..1000, default 100).",
-            "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Normalized asynchronous job list returned.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/JobList" }
+                "schema": {
+                  "$ref": "#/components/schemas/JobList"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -928,7 +1524,11 @@
       "get": {
         "operationId": "getJob",
         "summary": "Inspect one asynchronous job by identifier",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-015",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin.",
@@ -939,29 +1539,50 @@
             "in": "path",
             "required": true,
             "description": "Server-issued job identifier (job_<32 lowercase hex chars>).",
-            "schema": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" }
+            "schema": {
+              "type": "string",
+              "pattern": "^job_[0-9a-f]{32}$"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Normalized job state, timestamps, progress, result, or safe terminal error.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Job" }
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "delete": {
         "operationId": "cancelJob",
         "summary": "Cancel a queued or running asynchronous job with commit-boundary guarantees",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-015",
         "x-idempotency": "idempotent-state-transition",
         "x-auth-policy": "Requires a valid Bearer token with role admin. Audited in the hash-chained audit trail.",
@@ -972,24 +1593,43 @@
             "in": "path",
             "required": true,
             "description": "Server-issued job identifier (job_<32 lowercase hex chars>).",
-            "schema": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" }
+            "schema": {
+              "type": "string",
+              "pattern": "^job_[0-9a-f]{32}$"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Actual post-cancellation job state returned. Already committed operations remain succeeded.",
-            "headers": { "X-Request-Id": { "$ref": "#/components/headers/XRequestId" } },
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Job" }
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     },
@@ -997,7 +1637,11 @@
       "get": {
         "operationId": "getSettings",
         "summary": "Read schema-driven global server settings, precedence, effective values, and redacted secret metadata",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-018",
         "x-idempotency": "safe-read",
         "x-auth-policy": "Requires a valid Bearer token with role readonly or admin. Raw secret values are never returned (SEC-011).",
@@ -1006,23 +1650,37 @@
           "200": {
             "description": "Effective settings catalog with revision and ETag.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/SettingsDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDocument"
+                }
               }
             }
           },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       },
       "patch": {
         "operationId": "updateSettings",
         "summary": "Update runtime-mutable global settings or explicitly rotate/clear mutable configuration secrets",
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
         "x-catalog-id": "MGMT-018",
         "x-idempotency": "conditional-write-if-match",
         "x-auth-policy": "Requires a valid Bearer token with role admin. Secret rotation/clearing requires explicit action objects and is audited without storing values (SEC-011).",
@@ -1033,14 +1691,18 @@
             "in": "header",
             "required": false,
             "description": "Optional settings revision ETag returned by getSettings for optimistic concurrency.",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpdateSettingsRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSettingsRequest"
+              }
             }
           }
         },
@@ -1048,21 +1710,272 @@
           "200": {
             "description": "Effective post-update settings catalog applied immediately to runtime subsystems.",
             "headers": {
-              "ETag": { "$ref": "#/components/headers/ETag" },
-              "X-Request-Id": { "$ref": "#/components/headers/XRequestId" }
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
             },
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/SettingsDocument" }
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsDocument"
+                }
               }
             }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" },
-          "409": { "$ref": "#/components/responses/Conflict" },
-          "412": { "$ref": "#/components/responses/PreconditionFailed" },
-          "503": { "$ref": "#/components/responses/Overloaded" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/zones/{zone}/dnssec": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
+      ],
+      "get": {
+        "operationId": "getZoneDnssec",
+        "summary": "Inspect online DNSSEC signing state, public keys, and exported DS records for a zone",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-029",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin. Never returns private key material (SEC-011).",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Zone online DNSSEC signing state, public keys, and DS records.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDnssecResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/zones/{zone}/dnssec/actions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
+      ],
+      "post": {
+        "operationId": "runZoneDnssecAction",
+        "summary": "Run an audited online DNSSEC operational action (re-sign or RFC 6781 key rollover)",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-029",
+        "x-idempotency": "non-idempotent-action",
+        "x-auth-policy": "Requires a valid Bearer token with role admin. Commits a PostgreSQL audit event before mutating keys.",
+        "x-resource-limit": "Request body bounded to 1 MiB; at most 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ZoneDnssecActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Completed DNSSEC action with refreshed public keys and DS records.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneDnssecActionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "description": "Validation error.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/zones/{zone}/transfers": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
+      ],
+      "get": {
+        "operationId": "getZoneTransfers",
+        "summary": "Inspect zone transfer ACLs, NOTIFY targets, TSIG key names, and IXFR journal status",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-030",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin. Never returns TSIG shared secrets (SEC-011).",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Zone transfer policy summary and IXFR delta journal state.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneTransfersResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/zones/{zone}/transfers/notify": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
+      ],
+      "post": {
+        "operationId": "triggerZoneNotify",
+        "summary": "Send immediate outbound RFC 1996 NOTIFY to configured secondary targets",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-030",
+        "x-idempotency": "idempotent-notification",
+        "x-auth-policy": "Requires a valid Bearer token with role admin. Commits a PostgreSQL audit event before sending NOTIFY.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Measured per-target outbound NOTIFY delivery results.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneNotifyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
         }
       }
     }
@@ -1078,12 +1991,19 @@
       "ETag": {
         "required": true,
         "description": "Strong validator for the zone revision.",
-        "schema": { "type": "string", "pattern": "^\\\"[^\\\"]+\\\"$" }
+        "schema": {
+          "type": "string",
+          "pattern": "^\\\"[^\\\"]+\\\"$"
+        }
       },
       "XRequestId": {
         "required": true,
         "description": "Correlates the response with server logs and audit events.",
-        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
       }
     },
     "parameters": {
@@ -1092,83 +2012,165 @@
         "in": "path",
         "required": true,
         "description": "Managed DNS zone name; canonicalized before lookup.",
-        "schema": { "type": "string", "minLength": 1, "maxLength": 254 }
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254
+        }
       },
       "RecordIdPath": {
         "name": "record_id",
         "in": "path",
         "required": true,
         "description": "Positive database identifier of a record belonging to the zone.",
-        "schema": { "type": "integer", "format": "int64", "minimum": 1 }
+        "schema": {
+          "type": "integer",
+          "format": "int64",
+          "minimum": 1
+        }
       },
       "IfMatchRequired": {
         "name": "If-Match",
         "in": "header",
         "required": true,
         "description": "Current strong ETag of the target zone.",
-        "schema": { "type": "string", "pattern": "^\\\"[^\\\"]+\\\"$" }
+        "schema": {
+          "type": "string",
+          "pattern": "^\\\"[^\\\"]+\\\"$"
+        }
       },
       "PageLimit": {
         "name": "limit",
         "in": "query",
         "required": false,
-        "schema": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 100
+        }
       },
       "PageCursor": {
         "name": "cursor",
         "in": "query",
         "required": false,
-        "schema": { "type": "string", "maxLength": 4096 }
+        "schema": {
+          "type": "string",
+          "maxLength": 4096
+        }
       },
       "SearchQuery": {
         "name": "q",
         "in": "query",
         "required": false,
-        "schema": { "type": "string", "maxLength": 253 }
+        "schema": {
+          "type": "string",
+          "maxLength": 253
+        }
       },
       "ActiveFilter": {
         "name": "active",
         "in": "query",
         "required": false,
-        "schema": { "type": "boolean" }
+        "schema": {
+          "type": "boolean"
+        }
       },
       "ImportMode": {
         "name": "mode",
         "in": "query",
         "required": true,
-        "schema": { "type": "string", "enum": ["create", "replace"] }
+        "schema": {
+          "type": "string",
+          "enum": [
+            "create",
+            "replace"
+          ]
+        }
       }
     },
     "schemas": {
       "Capabilities": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "server_version", "api_schema_version", "mode", "transports"],
+        "required": [
+          "schema_version",
+          "server_version",
+          "api_schema_version",
+          "mode",
+          "transports"
+        ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "server_version": { "type": "string", "minLength": 1 },
-          "api_schema_version": { "type": "string", "const": "v1" },
-          "mode": { "type": "string", "enum": ["resolver", "authoritative", "both"] },
-          "resolution_mode": { "type": "string", "enum": ["iterative", "forwarder", "none"] },
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "server_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "api_schema_version": {
+            "type": "string",
+            "const": "v1"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "resolver",
+              "authoritative",
+              "both"
+            ]
+          },
+          "resolution_mode": {
+            "type": "string",
+            "enum": [
+              "iterative",
+              "forwarder",
+              "none"
+            ]
+          },
           "dns64": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["enabled", "supported_prefix_lengths"],
+            "required": [
+              "enabled",
+              "supported_prefix_lengths"
+            ],
             "properties": {
-              "enabled": { "type": "boolean" },
+              "enabled": {
+                "type": "boolean"
+              },
               "supported_prefix_lengths": {
                 "type": "array",
-                "items": { "type": "integer", "enum": [32, 40, 48, 56, 64, 96] }
+                "items": {
+                  "type": "integer",
+                  "enum": [
+                    32,
+                    40,
+                    48,
+                    56,
+                    64,
+                    96
+                  ]
+                }
               }
             }
           },
           "qname_minimization": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["configured", "effective", "reason"],
+            "required": [
+              "configured",
+              "effective",
+              "reason"
+            ],
             "properties": {
-              "configured": { "type": "boolean" },
-              "effective": { "type": "boolean" },
+              "configured": {
+                "type": "boolean"
+              },
+              "effective": {
+                "type": "boolean"
+              },
               "reason": {
                 "type": "string",
                 "enum": [
@@ -1190,10 +2192,18 @@
               "authenticated_responses_require_pre_signed_records"
             ],
             "properties": {
-              "record_storage_and_serving": { "$ref": "#/components/schemas/FeatureState" },
-              "online_zone_signing": { "$ref": "#/components/schemas/FeatureState" },
-              "key_rollover": { "$ref": "#/components/schemas/FeatureState" },
-              "authenticated_responses_require_pre_signed_records": { "type": "boolean" }
+              "record_storage_and_serving": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "online_zone_signing": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "key_rollover": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "authenticated_responses_require_pre_signed_records": {
+                "type": "boolean"
+              }
             }
           },
           "features": {
@@ -1217,418 +2227,1219 @@
               "nsid"
             ],
             "properties": {
-              "dnssec": { "$ref": "#/components/schemas/FeatureState" },
-              "qname_minimization": { "$ref": "#/components/schemas/FeatureState" },
-              "rpz": { "$ref": "#/components/schemas/FeatureState" },
-              "dns64": { "$ref": "#/components/schemas/FeatureState" },
-              "import_export": { "$ref": "#/components/schemas/FeatureState" },
-              "cache_flush": { "$ref": "#/components/schemas/FeatureState" },
-              "diagnostics": { "$ref": "#/components/schemas/FeatureState" },
-              "audit_hash_chain": { "$ref": "#/components/schemas/FeatureState" },
-              "zone_transfers": { "$ref": "#/components/schemas/FeatureState" },
-              "async_jobs": { "$ref": "#/components/schemas/FeatureState" },
-              "runtime_settings_api": { "$ref": "#/components/schemas/FeatureState" },
-              "dns_cookies": { "$ref": "#/components/schemas/FeatureState" },
-              "extended_dns_errors": { "$ref": "#/components/schemas/FeatureState" },
-              "tcp_keepalive": { "$ref": "#/components/schemas/FeatureState" },
-              "nsid": { "$ref": "#/components/schemas/FeatureState" }
+              "dnssec": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "qname_minimization": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "rpz": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "dns64": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "import_export": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "cache_flush": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "diagnostics": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "audit_hash_chain": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "zone_transfers": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "async_jobs": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "runtime_settings_api": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "dns_cookies": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "extended_dns_errors": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "tcp_keepalive": {
+                "$ref": "#/components/schemas/FeatureState"
+              },
+              "nsid": {
+                "$ref": "#/components/schemas/FeatureState"
+              }
             }
           },
           "transports": {
             "type": "object",
-            "required": ["udp", "tcp", "dot", "doh", "doq"],
+            "required": [
+              "udp",
+              "tcp",
+              "dot",
+              "doh",
+              "doq"
+            ],
             "properties": {
-              "udp": { "$ref": "#/components/schemas/Transport" },
-              "tcp": { "$ref": "#/components/schemas/Transport" },
-              "dot": { "$ref": "#/components/schemas/Transport" },
-              "doh": { "$ref": "#/components/schemas/Transport" },
-              "doq": { "$ref": "#/components/schemas/Transport" }
+              "udp": {
+                "$ref": "#/components/schemas/Transport"
+              },
+              "tcp": {
+                "$ref": "#/components/schemas/Transport"
+              },
+              "dot": {
+                "$ref": "#/components/schemas/Transport"
+              },
+              "doh": {
+                "$ref": "#/components/schemas/Transport"
+              },
+              "doq": {
+                "$ref": "#/components/schemas/Transport"
+              }
             }
           }
         }
       },
       "FeatureState": {
         "type": "string",
-        "enum": ["enabled", "disabled", "partial", "unsupported"]
+        "enum": [
+          "enabled",
+          "disabled",
+          "partial",
+          "unsupported"
+        ]
       },
       "Transport": {
         "type": "object",
-        "required": ["listener", "upstream"],
+        "required": [
+          "listener",
+          "upstream"
+        ],
         "properties": {
-          "listener": { "$ref": "#/components/schemas/Direction" },
-          "upstream": { "$ref": "#/components/schemas/Direction" },
-          "limits": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+          "listener": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       },
       "Direction": {
         "type": "object",
-        "required": ["implementation", "state"],
+        "required": [
+          "implementation",
+          "state"
+        ],
         "properties": {
-          "implementation": { "type": "string", "enum": ["implemented", "partially_supported", "unsupported"] },
-          "state": { "type": "string", "enum": ["enabled", "disabled"] },
-          "addresses": { "type": "array", "items": { "type": "string" } }
+          "implementation": {
+            "type": "string",
+            "enum": [
+              "implemented",
+              "partially_supported",
+              "unsupported"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "enabled",
+              "disabled"
+            ]
+          },
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       },
       "ListenerSnapshot": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["transport", "address", "state"],
+        "required": [
+          "transport",
+          "address",
+          "state"
+        ],
         "properties": {
-          "transport": { "type": "string" },
-          "address": { "type": "string" },
-          "state": { "type": "string", "enum": ["starting", "ok", "unavailable"] },
-          "error": { "type": "string" }
+          "transport": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "ok",
+              "unavailable"
+            ]
+          },
+          "error": {
+            "type": "string"
+          }
         }
       },
       "DatabaseSyncSnapshot": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["listener_connected", "errored_zones"],
+        "required": [
+          "listener_connected",
+          "errored_zones"
+        ],
         "properties": {
-          "listener_connected": { "type": "boolean" },
-          "errored_zones": { "type": "integer", "minimum": 0 }
+          "listener_connected": {
+            "type": "boolean"
+          },
+          "errored_zones": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "RpzHealthSnapshot": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["status"],
+        "required": [
+          "status"
+        ],
         "properties": {
-          "status": { "type": "string", "enum": ["ok", "degraded"] },
-          "last_reload_ok_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "last_reload_error": { "type": "string" },
-          "last_reload_error_at_unix_ms": { "type": "integer", "minimum": 0 }
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded"
+            ]
+          },
+          "last_reload_ok_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_reload_error": {
+            "type": "string"
+          },
+          "last_reload_error_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "HealthStatus": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["status", "process", "database", "listeners", "listener_details", "zone_sync", "rpz", "warnings"],
+        "required": [
+          "status",
+          "process",
+          "database",
+          "listeners",
+          "listener_details",
+          "zone_sync",
+          "rpz",
+          "warnings"
+        ],
         "properties": {
-          "status": { "type": "string", "enum": ["ok", "unavailable"] },
-          "process": { "type": "string", "const": "ok" },
-          "database": { "type": "string", "enum": ["ok", "unavailable"] },
-          "listeners": { "type": "string", "enum": ["ok", "starting", "unavailable"] },
-          "listener_details": { "type": "array", "items": { "$ref": "#/components/schemas/ListenerSnapshot" } },
-          "zone_sync": { "$ref": "#/components/schemas/DatabaseSyncSnapshot" },
-          "rpz": { "$ref": "#/components/schemas/RpzHealthSnapshot" },
-          "warnings": { "type": "array", "items": { "type": "string" } }
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "process": {
+            "type": "string",
+            "const": "ok"
+          },
+          "database": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "unavailable"
+            ]
+          },
+          "listeners": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "starting",
+              "unavailable"
+            ]
+          },
+          "listener_details": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListenerSnapshot"
+            }
+          },
+          "zone_sync": {
+            "$ref": "#/components/schemas/DatabaseSyncSnapshot"
+          },
+          "rpz": {
+            "$ref": "#/components/schemas/RpzHealthSnapshot"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       },
       "ZoneLoadStatus": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "last_loaded_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "last_loaded_revision": { "type": "integer", "format": "int64" },
-          "last_error": { "type": "string" },
-          "last_error_at_unix_ms": { "type": "integer", "minimum": 0 }
+          "last_loaded_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_loaded_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "last_error_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "Zone": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "id", "name", "soa_mname", "soa_rname", "soa_serial", "soa_refresh",
-          "soa_retry", "soa_expire", "soa_minimum", "soa_ttl", "active", "revision", "etag"
+          "id",
+          "name",
+          "soa_mname",
+          "soa_rname",
+          "soa_serial",
+          "soa_refresh",
+          "soa_retry",
+          "soa_expire",
+          "soa_minimum",
+          "soa_ttl",
+          "active",
+          "revision",
+          "etag"
         ],
         "properties": {
-          "id": { "type": "integer", "format": "int64", "minimum": 1 },
-          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
-          "soa_mname": { "type": "string" },
-          "soa_rname": { "type": "string" },
-          "soa_serial": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 4294967295 },
-          "soa_refresh": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 4294967295 },
-          "soa_retry": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 4294967295 },
-          "soa_expire": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 4294967295 },
-          "soa_minimum": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 4294967295 },
-          "soa_ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
-          "active": { "type": "boolean" },
-          "revision": { "type": "integer", "format": "int64", "minimum": 1 },
-          "etag": { "type": "string" },
-          "load_state": { "$ref": "#/components/schemas/ZoneLoadStatus" }
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "soa_mname": {
+            "type": "string"
+          },
+          "soa_rname": {
+            "type": "string"
+          },
+          "soa_serial": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_refresh": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_retry": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_expire": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_minimum": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "etag": {
+            "type": "string"
+          },
+          "load_state": {
+            "$ref": "#/components/schemas/ZoneLoadStatus"
+          }
         }
       },
       "ZonePage": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["items", "next_cursor"],
+        "required": [
+          "items",
+          "next_cursor"
+        ],
         "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Zone" } },
-          "next_cursor": { "type": ["string", "null"] }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Zone"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "CreateZoneRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "soa_mname", "soa_rname"],
+        "required": [
+          "name",
+          "soa_mname",
+          "soa_rname"
+        ],
         "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
-          "soa_mname": { "type": "string" },
-          "soa_rname": { "type": "string" },
-          "soa_serial": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 1 },
-          "soa_refresh": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 3600 },
-          "soa_retry": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 900 },
-          "soa_expire": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 604800 },
-          "soa_minimum": { "type": "integer", "minimum": 0, "maximum": 4294967295, "default": 300 },
-          "soa_ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 3600 },
-          "active": { "type": "boolean", "default": false }
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "soa_mname": {
+            "type": "string"
+          },
+          "soa_rname": {
+            "type": "string"
+          },
+          "soa_serial": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 1
+          },
+          "soa_refresh": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 3600
+          },
+          "soa_retry": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 900
+          },
+          "soa_expire": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 604800
+          },
+          "soa_minimum": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "default": 300
+          },
+          "soa_ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 3600
+          },
+          "active": {
+            "type": "boolean",
+            "default": false
+          }
         }
       },
       "UpdateZoneRequest": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "soa_mname": { "type": "string" },
-          "soa_rname": { "type": "string" },
-          "soa_serial": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "soa_refresh": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "soa_retry": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "soa_expire": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "soa_minimum": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "soa_ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
-          "active": { "type": "boolean" }
+          "soa_mname": {
+            "type": "string"
+          },
+          "soa_rname": {
+            "type": "string"
+          },
+          "soa_serial": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_refresh": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_retry": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_expire": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_minimum": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "soa_ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "active": {
+            "type": "boolean"
+          }
         }
       },
       "Record": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "zone_id", "name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "required": [
+          "id",
+          "zone_id",
+          "name",
+          "rtype",
+          "rclass",
+          "ttl",
+          "rdata",
+          "active"
+        ],
         "properties": {
-          "id": { "type": "integer", "format": "int64", "minimum": 1 },
-          "zone_id": { "type": "integer", "format": "int64", "minimum": 1 },
-          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
-          "rtype": { "type": "string", "minLength": 1, "maxLength": 9 },
-          "rclass": { "type": "string", "const": "IN" },
-          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
-          "rdata": { "type": "string" },
-          "active": { "type": "boolean" }
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "zone_id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "rtype": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 9
+          },
+          "rclass": {
+            "type": "string",
+            "const": "IN"
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "rdata": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
         }
       },
       "RecordPage": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["items", "next_cursor"],
+        "required": [
+          "items",
+          "next_cursor"
+        ],
         "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Record" } },
-          "next_cursor": { "type": ["string", "null"] }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "CreateRecordRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "rtype", "rdata"],
+        "required": [
+          "name",
+          "rtype",
+          "rdata"
+        ],
         "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
-          "rtype": { "type": "string", "minLength": 1, "maxLength": 16 },
-          "rclass": { "type": "string", "const": "IN", "default": "IN" },
-          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 3600 },
-          "rdata": { "type": "string" },
-          "active": { "type": "boolean", "default": true }
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "rtype": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "rclass": {
+            "type": "string",
+            "const": "IN",
+            "default": "IN"
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 3600
+          },
+          "rdata": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean",
+            "default": true
+          }
         }
       },
       "UpdateRecordRequest": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 254 },
-          "rtype": { "type": "string", "minLength": 1, "maxLength": 16 },
-          "rclass": { "type": "string", "const": "IN" },
-          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
-          "rdata": { "type": "string" },
-          "active": { "type": "boolean" }
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "rtype": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "rclass": {
+            "type": "string",
+            "const": "IN"
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "rdata": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
         }
       },
       "ZoneExportDocument": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["format", "version", "exported_at", "zone", "records"],
+        "required": [
+          "format",
+          "version",
+          "exported_at",
+          "zone",
+          "records"
+        ],
         "properties": {
-          "format": { "type": "string", "const": "secure-dns-manager.zone-export" },
-          "version": { "type": "integer", "const": 1 },
-          "exported_at": { "type": "string", "format": "date-time" },
-          "zone": { "$ref": "#/components/schemas/ZoneExportMetadata" },
+          "format": {
+            "type": "string",
+            "const": "secure-dns-manager.zone-export"
+          },
+          "version": {
+            "type": "integer",
+            "const": 1
+          },
+          "exported_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "zone": {
+            "$ref": "#/components/schemas/ZoneExportMetadata"
+          },
           "records": {
             "type": "array",
             "maxItems": 10000,
-            "items": { "$ref": "#/components/schemas/ZoneExportRecord" }
+            "items": {
+              "$ref": "#/components/schemas/ZoneExportRecord"
+            }
           }
         }
       },
       "ZoneExportMetadata": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "active", "soa"],
+        "required": [
+          "name",
+          "active",
+          "soa"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "active": { "type": "boolean" },
-          "soa": { "$ref": "#/components/schemas/ZoneExportSoa" }
+          "name": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "soa": {
+            "$ref": "#/components/schemas/ZoneExportSoa"
+          }
         }
       },
       "ZoneExportSoa": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["mname", "rname", "serial", "refresh", "retry", "expire", "minimum", "ttl"],
+        "required": [
+          "mname",
+          "rname",
+          "serial",
+          "refresh",
+          "retry",
+          "expire",
+          "minimum",
+          "ttl"
+        ],
         "properties": {
-          "mname": { "type": "string" },
-          "rname": { "type": "string" },
-          "serial": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "refresh": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "retry": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "expire": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "minimum": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
-          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 }
+          "mname": {
+            "type": "string"
+          },
+          "rname": {
+            "type": "string"
+          },
+          "serial": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "refresh": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "retry": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "expire": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "minimum": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
         }
       },
       "ZoneExportRecord": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "rtype", "rclass", "ttl", "rdata", "active"],
+        "required": [
+          "name",
+          "rtype",
+          "rclass",
+          "ttl",
+          "rdata",
+          "active"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "rtype": { "type": "string" },
-          "rtype_code": { "type": "integer", "minimum": 0, "maximum": 65535 },
-          "rclass": { "type": "string", "const": "IN" },
-          "ttl": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
-          "rdata": { "type": "string" },
-          "active": { "type": "boolean" }
+          "name": {
+            "type": "string"
+          },
+          "rtype": {
+            "type": "string"
+          },
+          "rtype_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "rclass": {
+            "type": "string",
+            "const": "IN"
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "rdata": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
         }
       },
       "ImportPreview": {
         "type": "object",
         "required": [
-          "schema_version", "mode", "zone", "base_etag", "source_serial", "effective_serial",
-          "creates", "updates", "deletes", "record_changes", "soa_changes", "conflicts", "warnings",
-          "canonicalization_notices", "plan_hash", "preview_id", "preview_expires_at"
+          "schema_version",
+          "mode",
+          "zone",
+          "base_etag",
+          "source_serial",
+          "effective_serial",
+          "creates",
+          "updates",
+          "deletes",
+          "record_changes",
+          "soa_changes",
+          "conflicts",
+          "warnings",
+          "canonicalization_notices",
+          "plan_hash",
+          "preview_id",
+          "preview_expires_at"
         ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "mode": { "type": "string", "enum": ["create", "replace"] },
-          "zone": { "type": "string" },
-          "base_etag": { "type": ["string", "null"] },
-          "source_serial": { "type": "integer" },
-          "effective_serial": { "type": "integer" },
-          "creates": { "type": "integer", "minimum": 0 },
-          "updates": { "type": "integer", "minimum": 0 },
-          "deletes": { "type": "integer", "minimum": 0 },
-          "record_changes": { "type": "array", "items": { "type": "object" } },
-          "soa_changes": { "type": "array", "items": { "type": "object" } },
-          "conflicts": { "type": "array", "items": { "type": "string" } },
-          "warnings": { "type": "array", "items": { "type": "string" } },
-          "canonicalization_notices": { "type": "array", "items": { "type": "object" } },
-          "plan_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-          "preview_id": { "type": ["string", "null"], "pattern": "^prev_[0-9a-f]{32}$" },
-          "preview_expires_at": { "type": ["string", "null"], "format": "date-time" }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "create",
+              "replace"
+            ]
+          },
+          "zone": {
+            "type": "string"
+          },
+          "base_etag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_serial": {
+            "type": "integer"
+          },
+          "effective_serial": {
+            "type": "integer"
+          },
+          "creates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "record_changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "soa_changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "conflicts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "canonicalization_notices": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "plan_hash": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "preview_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^prev_[0-9a-f]{32}$"
+          },
+          "preview_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
         }
       },
       "ImportResult": {
         "type": "object",
         "required": [
-          "schema_version", "mode", "zone", "changed", "creates", "updates", "deletes",
-          "source_serial", "effective_serial"
+          "schema_version",
+          "mode",
+          "zone",
+          "changed",
+          "creates",
+          "updates",
+          "deletes",
+          "source_serial",
+          "effective_serial"
         ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "mode": { "type": "string", "enum": ["create", "replace"] },
-          "zone": { "$ref": "#/components/schemas/Zone" },
-          "changed": { "type": "boolean" },
-          "creates": { "type": "integer", "minimum": 0 },
-          "updates": { "type": "integer", "minimum": 0 },
-          "deletes": { "type": "integer", "minimum": 0 },
-          "source_serial": { "type": "integer" },
-          "effective_serial": { "type": "integer" }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "create",
+              "replace"
+            ]
+          },
+          "zone": {
+            "$ref": "#/components/schemas/Zone"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "creates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deletes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_serial": {
+            "type": "integer"
+          },
+          "effective_serial": {
+            "type": "integer"
+          }
         }
       },
       "CacheStats": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "entries", "max_entries", "estimated_bytes", "max_estimated_bytes",
-          "hits", "misses", "insertions", "rejected_admissions", "evictions", "flushes"
+          "entries",
+          "max_entries",
+          "estimated_bytes",
+          "max_estimated_bytes",
+          "hits",
+          "misses",
+          "insertions",
+          "rejected_admissions",
+          "evictions",
+          "flushes"
         ],
         "properties": {
-          "entries": { "type": "integer", "minimum": 0 },
-          "max_entries": { "type": "integer", "minimum": 0 },
-          "estimated_bytes": { "type": "integer", "minimum": 0 },
-          "max_estimated_bytes": { "type": "integer", "minimum": 0 },
-          "hits": { "type": "integer", "minimum": 0 },
-          "misses": { "type": "integer", "minimum": 0 },
-          "insertions": { "type": "integer", "minimum": 0 },
-          "rejected_admissions": { "type": "integer", "minimum": 0 },
-          "evictions": { "type": "integer", "minimum": 0 },
-          "flushes": { "type": "integer", "minimum": 0 }
+          "entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "estimated_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_estimated_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "misses": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "insertions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rejected_admissions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evictions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "flushes": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "UdpStats": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["inflight_rejections", "resolution_timeouts", "inflight_limit"],
+        "required": [
+          "inflight_rejections",
+          "resolution_timeouts",
+          "inflight_limit"
+        ],
         "properties": {
-          "inflight_rejections": { "type": "integer", "minimum": 0 },
-          "resolution_timeouts": { "type": "integer", "minimum": 0 },
-          "inflight_limit": { "type": "integer", "minimum": 0 }
+          "inflight_rejections": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "resolution_timeouts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inflight_limit": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "RuntimeStats": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "boot_id", "started_at_unix_ms", "sampled_at_unix_ms", "cache", "udp"],
+        "required": [
+          "schema_version",
+          "boot_id",
+          "started_at_unix_ms",
+          "sampled_at_unix_ms",
+          "cache",
+          "udp"
+        ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "boot_id": { "type": "string", "minLength": 1 },
-          "started_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "sampled_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "cache": { "$ref": "#/components/schemas/CacheStats" },
-          "udp": { "$ref": "#/components/schemas/UdpStats" }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "boot_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "started_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sampled_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheStats"
+          },
+          "udp": {
+            "$ref": "#/components/schemas/UdpStats"
+          }
         }
       },
       "ZoneInventorySummary": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["total_zones", "active_zones", "inactive_zones", "total_records", "active_records"],
+        "required": [
+          "total_zones",
+          "active_zones",
+          "inactive_zones",
+          "total_records",
+          "active_records"
+        ],
         "properties": {
-          "total_zones": { "type": "integer", "minimum": 0 },
-          "active_zones": { "type": "integer", "minimum": 0 },
-          "inactive_zones": { "type": "integer", "minimum": 0 },
-          "total_records": { "type": "integer", "minimum": 0 },
-          "active_records": { "type": "integer", "minimum": 0 }
+          "total_zones": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_zones": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inactive_zones": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_records": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_records": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "QueryStatsSummary": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["total", "by_transport", "by_rcode", "by_path"],
+        "required": [
+          "total",
+          "by_transport",
+          "by_rcode",
+          "by_path"
+        ],
         "properties": {
-          "total": { "type": "integer", "minimum": 0 },
-          "by_transport": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
-          "by_rcode": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
-          "by_path": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "by_transport": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "by_rcode": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "by_path": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       },
       "GlobalStats": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "boot_id", "started_at_unix_ms", "sampled_at_unix_ms", "zones", "queries", "cache", "udp"],
+        "required": [
+          "schema_version",
+          "boot_id",
+          "started_at_unix_ms",
+          "sampled_at_unix_ms",
+          "zones",
+          "queries",
+          "cache",
+          "udp"
+        ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "boot_id": { "type": "string", "minLength": 1 },
-          "started_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "sampled_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "zones": { "$ref": "#/components/schemas/ZoneInventorySummary" },
-          "queries": { "$ref": "#/components/schemas/QueryStatsSummary" },
-          "cache": { "$ref": "#/components/schemas/CacheStats" },
-          "udp": { "$ref": "#/components/schemas/UdpStats" }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "boot_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "started_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sampled_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "zones": {
+            "$ref": "#/components/schemas/ZoneInventorySummary"
+          },
+          "queries": {
+            "$ref": "#/components/schemas/QueryStatsSummary"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheStats"
+          },
+          "udp": {
+            "$ref": "#/components/schemas/UdpStats"
+          }
         }
       },
       "ZoneRuntimeStats": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["total", "noerror", "nxdomain", "nodata"],
+        "required": [
+          "total",
+          "noerror",
+          "nxdomain",
+          "nodata"
+        ],
         "properties": {
-          "total": { "type": "integer", "minimum": 0 },
-          "noerror": { "type": "integer", "minimum": 0 },
-          "nxdomain": { "type": "integer", "minimum": 0 },
-          "nodata": { "type": "integer", "minimum": 0 }
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "noerror": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nxdomain": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nodata": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "ZoneStats": {
@@ -1650,126 +3461,365 @@
           "sampled_at_unix_ms"
         ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "zone": { "type": "string", "minLength": 1 },
-          "active": { "type": "boolean" },
-          "revision": { "type": "integer", "minimum": 0 },
-          "soa_serial": { "type": "integer", "minimum": 0 },
-          "total_records": { "type": "integer", "minimum": 0 },
-          "active_records": { "type": "integer", "minimum": 0 },
-          "inactive_records": { "type": "integer", "minimum": 0 },
-          "records_by_type": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
-          "queries": { "$ref": "#/components/schemas/ZoneRuntimeStats" },
-          "boot_id": { "type": "string", "minLength": 1 },
-          "started_at_unix_ms": { "type": "integer", "minimum": 0 },
-          "sampled_at_unix_ms": { "type": "integer", "minimum": 0 }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "zone": {
+            "type": "string",
+            "minLength": 1
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "soa_serial": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_records": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "active_records": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inactive_records": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "records_by_type": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "queries": {
+            "$ref": "#/components/schemas/ZoneRuntimeStats"
+          },
+          "boot_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "started_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sampled_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "CacheFlushRequest": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "name": { "type": ["string", "null"] }
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "CacheFlushResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["scope", "name", "entries_before", "entries_after", "flushed_entries"],
+        "required": [
+          "scope",
+          "name",
+          "entries_before",
+          "entries_after",
+          "flushed_entries"
+        ],
         "properties": {
-          "scope": { "type": "string", "enum": ["all", "name"] },
-          "name": { "type": ["string", "null"] },
-          "entries_before": { "type": "integer", "minimum": 0 },
-          "entries_after": { "type": "integer", "minimum": 0 },
-          "flushed_entries": { "type": "integer", "minimum": 0 }
+          "scope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "name"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entries_before": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "entries_after": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "flushed_entries": {
+            "type": "integer",
+            "minimum": 0
+          }
         }
       },
       "DiagnosticsQueryRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name"],
+        "required": [
+          "name"
+        ],
         "properties": {
-          "name": { "type": "string", "minLength": 1, "maxLength": 255 },
-          "rtype": { "type": "string", "minLength": 1, "maxLength": 16 },
-          "dnssec_ok": { "type": "boolean" }
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "rtype": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "dnssec_ok": {
+            "type": "boolean"
+          }
         }
       },
       "DiagnosticsRecord": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["name", "rtype", "rclass", "ttl", "rdata"],
+        "required": [
+          "name",
+          "rtype",
+          "rclass",
+          "ttl",
+          "rdata"
+        ],
         "properties": {
-          "name": { "type": "string" },
-          "rtype": { "type": "string" },
-          "rclass": { "type": "string" },
-          "ttl": { "type": "integer", "minimum": 0 },
-          "rdata": { "type": "string" }
+          "name": {
+            "type": "string"
+          },
+          "rtype": {
+            "type": "string"
+          },
+          "rclass": {
+            "type": "string"
+          },
+          "ttl": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rdata": {
+            "type": "string"
+          }
         }
       },
       "DiagnosticsQueryResponse": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "name", "rtype", "rcode", "authoritative", "authenticated_data",
-          "truncated", "recursion_available", "duration_ms", "answers", "authority", "additional"
+          "name",
+          "rtype",
+          "rcode",
+          "authoritative",
+          "authenticated_data",
+          "truncated",
+          "recursion_available",
+          "duration_ms",
+          "answers",
+          "authority",
+          "additional"
         ],
         "properties": {
-          "name": { "type": "string" },
-          "rtype": { "type": "string" },
-          "rcode": { "type": "string" },
-          "authoritative": { "type": "boolean" },
-          "authenticated_data": { "type": "boolean" },
-          "truncated": { "type": "boolean" },
-          "recursion_available": { "type": "boolean" },
-          "duration_ms": { "type": "integer", "minimum": 0 },
-          "answers": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } },
-          "authority": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } },
-          "additional": { "type": "array", "items": { "$ref": "#/components/schemas/DiagnosticsRecord" } }
+          "name": {
+            "type": "string"
+          },
+          "rtype": {
+            "type": "string"
+          },
+          "rcode": {
+            "type": "string"
+          },
+          "authoritative": {
+            "type": "boolean"
+          },
+          "authenticated_data": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "recursion_available": {
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsRecord"
+            }
+          },
+          "authority": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsRecord"
+            }
+          },
+          "additional": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsRecord"
+            }
+          }
         }
       },
       "AuditEvent": {
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "id", "occurred_at", "request_id", "actor", "actor_role", "action", "outcome",
-          "resource_type", "resource_name", "zone_name", "zone_revision", "detail",
-          "prev_hash", "event_hash"
+          "id",
+          "occurred_at",
+          "request_id",
+          "actor",
+          "actor_role",
+          "action",
+          "outcome",
+          "resource_type",
+          "resource_name",
+          "zone_name",
+          "zone_revision",
+          "detail",
+          "prev_hash",
+          "event_hash"
         ],
         "properties": {
-          "id": { "type": "integer", "format": "int64", "minimum": 1 },
-          "occurred_at": { "type": "string", "format": "date-time" },
-          "request_id": { "type": "string", "minLength": 1 },
-          "actor": { "type": "string", "minLength": 1 },
-          "actor_role": { "type": "string", "enum": ["admin", "readonly"] },
-          "action": { "type": "string", "minLength": 1 },
-          "outcome": { "type": "string", "enum": ["committed", "denied"] },
-          "resource_type": { "type": "string", "enum": ["zone", "record", "import", "api", "cache"] },
-          "resource_name": { "type": "string" },
-          "zone_name": { "type": "string" },
-          "zone_revision": { "type": ["integer", "null"], "format": "int64" },
-          "detail": { "type": "object" },
-          "prev_hash": { "type": "string" },
-          "event_hash": { "type": "string" }
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "request_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "actor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "actor_role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "readonly"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "minLength": 1
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "committed",
+              "denied"
+            ]
+          },
+          "resource_type": {
+            "type": "string",
+            "enum": [
+              "zone",
+              "record",
+              "import",
+              "api",
+              "cache"
+            ]
+          },
+          "resource_name": {
+            "type": "string"
+          },
+          "zone_name": {
+            "type": "string"
+          },
+          "zone_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "detail": {
+            "type": "object"
+          },
+          "prev_hash": {
+            "type": "string"
+          },
+          "event_hash": {
+            "type": "string"
+          }
         }
       },
       "AuditChainVerification": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["valid", "checked_events", "first_broken_id", "head_hash"],
+        "required": [
+          "valid",
+          "checked_events",
+          "first_broken_id",
+          "head_hash"
+        ],
         "properties": {
-          "valid": { "type": "boolean" },
-          "checked_events": { "type": "integer", "minimum": 0 },
-          "first_broken_id": { "type": ["integer", "null"], "format": "int64" },
-          "head_hash": { "type": ["string", "null"] }
+          "valid": {
+            "type": "boolean"
+          },
+          "checked_events": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "first_broken_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "head_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "AuditEventPage": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["items", "next_cursor"],
+        "required": [
+          "items",
+          "next_cursor"
+        ],
         "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/AuditEvent" } },
-          "next_cursor": { "type": ["string", "null"] }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEvent"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "Job": {
@@ -1793,33 +3843,105 @@
           "updated_at"
         ],
         "properties": {
-          "id": { "type": "string", "pattern": "^job_[0-9a-f]{32}$" },
-          "kind": { "type": "string" },
+          "id": {
+            "type": "string",
+            "pattern": "^job_[0-9a-f]{32}$"
+          },
+          "kind": {
+            "type": "string"
+          },
           "state": {
             "type": "string",
-            "enum": ["queued", "running", "succeeded", "failed", "cancellation_requested", "cancelled"]
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "cancellation_requested",
+              "cancelled"
+            ]
           },
-          "actor": { "type": "string" },
-          "target_zone": { "type": ["string", "null"] },
-          "progress_percent": { "type": "integer", "minimum": 0, "maximum": 100 },
-          "progress_message": { "type": "string" },
-          "result": { "type": ["object", "null"] },
-          "error_code": { "type": ["string", "null"] },
-          "error_message": { "type": ["string", "null"] },
-          "retention_days": { "type": "integer", "minimum": 1 },
-          "created_at": { "type": "string", "format": "date-time" },
-          "started_at": { "type": ["string", "null"], "format": "date-time" },
-          "completed_at": { "type": ["string", "null"], "format": "date-time" },
-          "updated_at": { "type": "string", "format": "date-time" }
+          "actor": {
+            "type": "string"
+          },
+          "target_zone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "progress_percent": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "progress_message": {
+            "type": "string"
+          },
+          "result": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
         }
       },
       "JobList": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["items", "retention_days"],
+        "required": [
+          "items",
+          "retention_days"
+        ],
         "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Job" } },
-          "retention_days": { "type": "integer", "minimum": 1 }
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1
+          }
         }
       },
       "SettingItem": {
@@ -1843,92 +3965,613 @@
           "description"
         ],
         "properties": {
-          "key": { "type": "string" },
-          "category": { "type": "string" },
-          "value_type": { "type": "string", "enum": ["integer", "boolean", "string", "secret"] },
-          "units": { "type": ["string", "null"] },
-          "min": { "type": ["integer", "null"], "format": "int64" },
-          "max": { "type": ["integer", "null"], "format": "int64" },
+          "key": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "value_type": {
+            "type": "string",
+            "enum": [
+              "integer",
+              "boolean",
+              "string",
+              "secret"
+            ]
+          },
+          "units": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "default_value": {},
           "effective_value": {},
-          "effective_source": { "type": "string", "enum": ["env", "database", "config_file", "default"] },
-          "mutability": { "type": "string", "enum": ["runtime", "restart_required", "read_only"] },
-          "reload_behavior": { "type": "string", "enum": ["immediate", "restart_required", "none"] },
-          "is_secret": { "type": "boolean" },
-          "configured": { "type": "boolean" },
-          "updated_at": { "type": ["string", "null"], "format": "date-time" },
-          "description": { "type": "string" }
+          "effective_source": {
+            "type": "string",
+            "enum": [
+              "env",
+              "database",
+              "config_file",
+              "default"
+            ]
+          },
+          "mutability": {
+            "type": "string",
+            "enum": [
+              "runtime",
+              "restart_required",
+              "read_only"
+            ]
+          },
+          "reload_behavior": {
+            "type": "string",
+            "enum": [
+              "immediate",
+              "restart_required",
+              "none"
+            ]
+          },
+          "is_secret": {
+            "type": "boolean"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "description": {
+            "type": "string"
+          }
         }
       },
       "SettingsDocument": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "revision", "etag", "precedence", "items"],
+        "required": [
+          "schema_version",
+          "revision",
+          "etag",
+          "precedence",
+          "items"
+        ],
         "properties": {
-          "schema_version": { "type": "integer", "const": 1 },
-          "revision": { "type": "integer", "format": "int64", "minimum": 1 },
-          "etag": { "type": "string" },
-          "precedence": { "type": "array", "items": { "type": "string" } },
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/SettingItem" } }
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "etag": {
+            "type": "string"
+          },
+          "precedence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingItem"
+            }
+          }
         }
       },
       "UpdateSettingsRequest": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["settings"],
+        "required": [
+          "settings"
+        ],
         "properties": {
-          "settings": { "type": "object" }
+          "settings": {
+            "type": "object"
+          }
         }
       },
       "Error": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
-          "error": { "type": "string" },
-          "field": { "type": "string" }
+          "error": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          }
+        }
+      },
+      "DnssecKeyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "role",
+          "state",
+          "algorithm",
+          "algorithm_code",
+          "flags",
+          "key_tag",
+          "created_at_unix",
+          "public_key_b64"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "ksk",
+              "zsk"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "published",
+              "active",
+              "retired"
+            ]
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "algorithm_code": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "flags": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "key_tag": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "created_at_unix": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "public_key_b64": {
+            "type": "string"
+          }
+        }
+      },
+      "DsRecordView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key_tag",
+          "algorithm",
+          "digest_type",
+          "digest_hex",
+          "presentation"
+        ],
+        "properties": {
+          "key_tag": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "algorithm": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "digest_type": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 255
+          },
+          "digest_hex": {
+            "type": "string"
+          },
+          "presentation": {
+            "type": "string"
+          }
+        }
+      },
+      "ZoneDnssecResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "online_signing_enabled",
+          "zone_signed",
+          "algorithm",
+          "denial",
+          "keys",
+          "ds_records"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "online_signing_enabled": {
+            "type": "boolean"
+          },
+          "zone_signed": {
+            "type": "boolean"
+          },
+          "algorithm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "denial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnssecKeyView"
+            }
+          },
+          "ds_records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DsRecordView"
+            }
+          }
+        }
+      },
+      "ZoneDnssecActionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "resign",
+              "prepublish_zsk",
+              "activate_zsk",
+              "start_ksk_rollover",
+              "finish_ksk_rollover",
+              "purge_retired"
+            ]
+          },
+          "keep_key_tag": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 65535
+          }
+        }
+      },
+      "ZoneDnssecActionResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "action",
+          "new_key_tag",
+          "purged_count",
+          "resigned",
+          "keys",
+          "ds_records"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "new_key_tag": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "purged_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "resigned": {
+            "type": "boolean"
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnssecKeyView"
+            }
+          },
+          "ds_records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DsRecordView"
+            }
+          }
+        }
+      },
+      "ZoneTransfersResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "transfers_enabled",
+          "require_tsig",
+          "allow_transfer",
+          "allow_notify",
+          "also_notify",
+          "allowed_tsig_keys",
+          "notify_tsig_key",
+          "current_serial",
+          "ixfr_journal_entries",
+          "ixfr_oldest_serial",
+          "ixfr_newest_serial"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "transfers_enabled": {
+            "type": "boolean"
+          },
+          "require_tsig": {
+            "type": "boolean"
+          },
+          "allow_transfer": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allow_notify": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "also_notify": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_tsig_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notify_tsig_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "current_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "ixfr_journal_entries": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ixfr_oldest_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "ixfr_newest_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "NotifyTargetResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "target",
+          "status",
+          "rcode",
+          "error"
+        ],
+        "properties": {
+          "target": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "rejected",
+              "error"
+            ]
+          },
+          "rcode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ZoneNotifyResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "tsig_key",
+          "targets_attempted",
+          "targets_succeeded",
+          "results"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "tsig_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targets_attempted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "targets_succeeded": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NotifyTargetResult"
+            }
+          }
         }
       }
     },
     "responses": {
       "BadRequest": {
         "description": "Invalid input parameter, body or DNS validation error.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "Unauthorized": {
         "description": "Bearer token is missing or invalid.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "Forbidden": {
         "description": "Authenticated principal lacks the admin role required for mutations.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "NotFound": {
         "description": "Requested zone or record does not exist.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "Conflict": {
         "description": "Uniqueness, DNS invariant or activation constraint violation.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "PreconditionFailed": {
         "description": "If-Match ETag or revision-bound cursor is stale.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "PayloadTooLarge": {
         "description": "Request or export payload exceeds the 1 MiB or 10,000-record bound.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "PreconditionRequired": {
         "description": "Required If-Match or If-None-Match precondition header is missing.",
-        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       },
       "Overloaded": {
         "description": "The process-wide management request limit is full. Retry after the indicated interval.",
         "headers": {
           "Retry-After": {
             "required": true,
-            "schema": { "type": "integer", "const": 1 }
+            "schema": {
+              "type": "integer",
+              "const": 1
+            }
           }
         }
       }
