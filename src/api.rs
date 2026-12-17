@@ -8,6 +8,7 @@ pub(crate) mod auth;
 mod cache;
 pub(crate) mod capabilities;
 mod diagnostics;
+mod dnssec_transfers;
 mod error;
 mod etag;
 mod extract;
@@ -143,6 +144,22 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
                 .delete(zones::delete_zone),
         )
         .route("/api/v1/zones/{zone}/export", get(zones::export_zone))
+        .route(
+            "/api/v1/zones/{zone}/dnssec",
+            get(dnssec_transfers::get_zone_dnssec),
+        )
+        .route(
+            "/api/v1/zones/{zone}/dnssec/actions",
+            axum::routing::post(dnssec_transfers::run_zone_dnssec_action),
+        )
+        .route(
+            "/api/v1/zones/{zone}/transfers",
+            get(dnssec_transfers::get_zone_transfers),
+        )
+        .route(
+            "/api/v1/zones/{zone}/transfers/notify",
+            axum::routing::post(dnssec_transfers::trigger_zone_notify),
+        )
         .route(
             "/api/v1/imports/validate",
             axum::routing::post(imports::validate_import),

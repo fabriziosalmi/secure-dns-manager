@@ -158,6 +158,18 @@ impl ZoneJournal {
         }
         None
     }
+
+    /// Return `(entry_count, oldest_from_serial, newest_to_serial)` for `origin`.
+    pub fn summary(&self, origin: &DnsName) -> (usize, Option<u32>, Option<u32>) {
+        let key = origin.to_dotted().to_ascii_lowercase();
+        let guard = self.zones.lock();
+        let Some(queue) = guard.get(&key) else {
+            return (0, None, None);
+        };
+        let oldest = queue.front().map(|d| d.from_serial);
+        let newest = queue.back().map(|d| d.to_serial);
+        (queue.len(), oldest, newest)
+    }
 }
 
 /// Access control and notification rule for global or per-zone transfers.

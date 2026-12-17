@@ -413,6 +413,22 @@ VALID_CALLS = {
         {"zone": "example.test.", "id": 7, "confirm_id": 7, "if_match": ETAG},
         ("DELETE", "/api/v1/zones/example.test/records/7?confirm=7"),
     ),
+    "dns_get_zone_dnssec": (
+        {"name": "example.test."},
+        ("GET", "/api/v1/zones/example.test/dnssec"),
+    ),
+    "dns_run_zone_dnssec_action": (
+        {"name": "example.test.", "action": "resign"},
+        ("POST", "/api/v1/zones/example.test/dnssec/actions", {"action": "resign"}),
+    ),
+    "dns_get_zone_transfers": (
+        {"name": "example.test."},
+        ("GET", "/api/v1/zones/example.test/transfers"),
+    ),
+    "dns_trigger_zone_notify": (
+        {"name": "example.test."},
+        ("POST", "/api/v1/zones/example.test/transfers/notify"),
+    ),
 }
 
 

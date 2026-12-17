@@ -75,8 +75,11 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **Wave 3 DoH Listener + DoT Upstream Interop** (`tests/conformance/doh-and-dot-upstream-interop.sh`, CI `interop-conformance`): end-to-end RFC 8484 DoH (HTTP/1.1 over TLS, ALPN `http/1.1`, `POST`/`GET`, keep-alive, `Cache-Control: max-age`, HTTP `400/404/405/413/415`) forwarding exclusively over RFC 7858 DoT to pinned Unbound 1.26.2 (no plaintext port 53), plus wrong-SNI PKIX fail-closed `SERVFAIL` break-test.
 - **Wave 1 EDNS & Security Pack Interop** (`tests/conformance/edns-wave1-bind-interop.sh`, CI `interop-conformance`): pinned BIND 9.20.30 `dig` independently verifies RFC 7873/9018 UDP `BADCOOKIE` + automatic retry `(good)` + TCP exemption, RFC 5001 NSID opt-in emission, RFC 7828 `edns-tcp-keepalive` (TCP-only, never UDP), and RFC 8914 EDE codes (`15` Blocked, `18` Prohibited, `20` Not Authoritative, `21` Not Supported).
 
+### Wave 5B: Four-Surface Operational Parity for DNSSEC Signing & Transfers (Completed)
+- **REST API & OpenAPI 3.1** (`src/api/dnssec_transfers.rs`, `spec/openapi/api-v1.openapi.json`): `GET /api/v1/zones/{zone}/dnssec`, `POST /api/v1/zones/{zone}/dnssec/actions` (`resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover`, `purge_retired`), `GET /api/v1/zones/{zone}/transfers`, and `POST /api/v1/zones/{zone}/transfers/notify` with admin RBAC, PostgreSQL audit logging, and strict `SEC-011` redaction (never exposing private keys or TSIG secrets).
+- **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones dnssec|dnssec-action|transfers|notify`, MCP (`dns_get_zone_dnssec`, `dns_run_zone_dnssec_action`, `dns_get_zone_transfers`, `dns_trigger_zone_notify`), and the `ZoneDetail` UI (`ZoneDnssecTransfersPanel`, IT/EN i18n, WCAG 2.2 AA), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
+
 ### Upcoming Waves
-- **Wave 5B — Four-Surface Operational Parity (`v2.2.0`)**: expose online DNSSEC signing (key status, DS export, ZSK/KSK rollover, re-sign) and zone transfer/NOTIFY/TSIG operational workflows across REST/OpenAPI 3.1, `rdns-admin` CLI, MCP, and Web UI (WCAG 2.2 AA).
 - **Wave 6 — Next Protocol Capabilities**: secondary/slave authoritative zones (inbound AXFR/IXFR + SOA timers), RFC 2136 TSIG-authenticated Dynamic DNS Update (DDNS), RFC 7344/8078 `CDS`/`CDNSKEY` publication, and HTTP/2 DoH / RFC 9250 DoQ.
 
 ## Deployment profile parameters

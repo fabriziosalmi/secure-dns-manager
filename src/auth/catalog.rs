@@ -34,6 +34,28 @@ impl ZoneCatalog {
         *self.signer.write() = Some(signer);
     }
 
+    /// Return the active online DNSSEC signer, if configured.
+    pub fn signer(&self) -> Option<Arc<OnlineDnssecSigner>> {
+        self.signer.read().clone()
+    }
+
+    /// Immediately re-sign a single loaded zone (bumping SOA serial by 1 so
+    /// IXFR deltas and outbound NOTIFY propagate the refreshed signatures).
+    /// Returns `Ok(true)` if the zone was re-signed, or `Ok(false)` if not loaded.
+    pub fn resign_zone(&self, origin: &DnsName) -> anyhow::Result<bool> {
+        let Some(signer) = self.signer.read().clone() else {
+            anyhow::bail!("online DNSSEC signing is not enabled");
+        };
+        let Some(current) = self.find_zone(origin).filter(|z| &z.origin == origin) else {
+            return Ok(false);
+        };
+        let mut next_input = (*current).clone();
+        next_input.soa.serial = next_input.soa.serial.wrapping_add(1);
+        let signed = signer.sign_zone(&next_input)?;
+        self.insert_presigned(signed);
+        Ok(true)
+    }
+
     fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
         let signer = self.signer.read().clone();
         let Some(signer) = signer else {
@@ -108,6 +130,11 @@ impl ZoneCatalog {
         to_serial: u32,
     ) -> Option<Vec<ZoneDelta>> {
         self.journal.deltas_since(origin, from_serial, to_serial)
+    }
+
+    /// Return `(entry_count, oldest_from_serial, newest_to_serial)` for `origin`.
+    pub fn journal_summary(&self, origin: &DnsName) -> (usize, Option<u32>, Option<u32>) {
+        self.journal.summary(origin)
     }
 
     /// Load all zone files from a directory.

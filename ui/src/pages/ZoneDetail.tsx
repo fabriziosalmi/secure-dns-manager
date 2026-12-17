@@ -21,6 +21,7 @@ import { listErrorText, useServerList } from '../hooks/useServerList';
 import { ListFooter } from '../components/ListFooter';
 import { TableSkeleton } from '../components/TableSkeleton';
 import { CopyButton } from '../components/CopyButton';
+import { ZoneDnssecTransfersPanel } from '../components/ZoneDnssecTransfersPanel';
 import { DialogAlert } from '../components/ui/DialogAlert';
 import { ApiError, isSessionExpiredError } from '../lib/api';
 import { fieldErrors } from '../lib/fieldErrors';
@@ -396,6 +397,7 @@ export function ZoneDetail() {
                 <ListFooter loaded={rows.length} hasMore={list.hasMore} loadingMore={list.loadingMore} moreError={list.moreError} restartedNotice={list.restartedNotice} loadMoreLabel={t('loadMoreRecords')} fallbackError={t('recordsUnavailable')} onLoadMore={list.loadMore} onRestart={list.restart} focusRow={focusRow} /></>}
             </>}
       </Section>
+      <ZoneDnssecTransfersPanel zoneName={current.name} demo={demo} />
       {soaBase && <SoaDialog zone={soaBase} busy={updateSoa.isPending} notice={soaNotice} fieldError={soaFieldError} conflict={soaConflict} onClearNotice={() => { setSoaNotice(null); setSoaFieldError(null); }} onClose={closeSoa} onSave={body => { setSoaNotice(null); setSoaFieldError(null); updateSoa.mutate({ body, etag: soaBase.etag }); }} onDiscard={discardSoaConflict} onApply={applySoaConflict} />}
       {recordDraft && <RecordDialog initial={recordDraft} focusRdata={recordFocusRdata} zoneName={current.name} busy={saveRecord.isPending} apiError={recordError} notice={recordNotice} conflict={recordConflict} onClearApiError={() => { setRecordError(null); setRecordNotice(null); }} onClose={closeRecord} onSave={record => { setRecordNotice(null); saveRecord.mutate({ record, etag: recordEtag }); }} onDiscard={discardRecordConflict} onApply={applyRecordConflict} />}
       {deletingRecord && <ConfirmDialog title={t('confirmDeleteRecord')} body={<RecordDeleteSummary record={deletingRecord.record} />} confirmLabel={t('delete')} pendingLabel={t('deleting')} cancelLabel={t('cancel')} destructive busy={deleteRecord.isPending} error={deleteNotice} onCancel={() => { setDeletingRecord(null); setDeleteNotice(null); }} onConfirm={() => { setDeleteNotice(null); deleteRecord.mutate({ id: deletingRecord.record.id, etag: deletingRecord.etag }); }} />}

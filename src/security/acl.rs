@@ -130,6 +130,14 @@ impl RecursionAcl {
         !self.entries.is_empty()
     }
 
+    /// Return the configured CIDR entries in canonical `addr/prefix` presentation.
+    pub fn cidrs(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| format!("{}/{}", e.addr, e.prefix_len))
+            .collect()
+    }
+
     /// Address families explicitly opened to every source by a /0 entry.
     pub fn open_families(&self) -> (bool, bool) {
         let ipv4 = self
