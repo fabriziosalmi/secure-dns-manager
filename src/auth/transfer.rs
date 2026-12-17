@@ -263,6 +263,10 @@ impl TransferPolicy {
         self.enabled
     }
 
+    pub fn keyring(&self) -> &TsigKeyRing {
+        &self.keyring
+    }
+
     pub fn rule_for(&self, origin: &DnsName) -> &ZoneTransferRule {
         let key = origin.to_dotted().to_ascii_lowercase();
         self.zones.get(&key).unwrap_or(&self.global)
@@ -455,6 +459,39 @@ fn encode_chunked_transfer_messages(
     }
     flush(&mut current_answers, &mut frames, &mut signer)?;
     Ok(frames)
+}
+
+/// Returns `true` when `wire` carries a trailing TSIG RR (or malformed TSIG)
+/// that must be verified and response-signed per RFC 8945 §5.2.
+pub fn wire_has_tsig(wire: &[u8]) -> bool {
+    if wire.len() < HEADER_SIZE || (wire[10] == 0 && wire[11] == 0) {
+        return false;
+    }
+    matches!(extract_tsig(wire), Ok(Some(_)) | Err(_))
+}
+
+/// Build an RFC 8945 §5.2 NOTAUTH/FORMERR wire response for a failed TSIG
+/// check on an ordinary DNS query (e.g. a secondary's TSIG-signed SOA refresh).
+pub fn build_tsig_error_reply(
+    wire: &[u8],
+    unsigned_wire: Option<&[u8]>,
+    tsig_err: Option<&crate::protocol::tsig::TsigError>,
+    keyring: &TsigKeyRing,
+) -> Vec<u8> {
+    let Ok(raw_header) = Header::decode(wire) else {
+        return Vec::new();
+    };
+    let q = unsigned_wire
+        .and_then(|u| Message::decode(u).ok())
+        .and_then(|m| m.questions.into_iter().next());
+    match tsig_err {
+        Some(err) => {
+            let mut resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+            let _ = append_tsig_error_response(&mut resp, err, keyring);
+            resp
+        }
+        None => build_error_frame(&raw_header, q.as_ref(), Rcode::FormErr, false),
+    }
 }
 
 /// Handle a stream (TCP or DoT) AXFR, IXFR, or NOTIFY request when `policy.is_enabled()`.

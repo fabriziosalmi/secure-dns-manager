@@ -1766,6 +1766,87 @@ pub(crate) async fn handle_query_with_meta(
     if is_dns_response(buf) {
         return Vec::new();
     }
+
+    // RFC 8945 §5.2: if a TSIG keyring is active and the incoming query carries
+    // a TSIG record (e.g. a secondary server's TSIG-signed SOA refresh query),
+    // verify the TSIG before resolving and sign the response with the same key.
+    if let Some(a) = auth.as_ref()
+        && a.transfer_policy().is_enabled()
+        && !a.transfer_policy().keyring().is_empty()
+        && buf.len() >= HEADER_SIZE
+        && (buf[10] != 0 || buf[11] != 0)
+    {
+        match crate::protocol::tsig::extract_tsig(buf) {
+            Ok(Some(extracted)) => {
+                match crate::protocol::tsig::verify_request(
+                    &extracted,
+                    a.transfer_policy().keyring(),
+                ) {
+                    Ok(verified) => {
+                        let mut resp = handle_query_with_meta_inner(
+                            &extracted.unsigned_message,
+                            cache,
+                            resolver,
+                            auth,
+                            rpz,
+                            recursion_allowed,
+                            telemetry,
+                            meta,
+                        )
+                        .await;
+                        if !resp.is_empty() {
+                            let mut signer =
+                                crate::protocol::tsig::TsigResponseSigner::from_verified(&verified);
+                            let _ = signer.sign_next(&mut resp);
+                        }
+                        return resp;
+                    }
+                    Err(tsig_err) => {
+                        return crate::auth::transfer::build_tsig_error_reply(
+                            buf,
+                            Some(&extracted.unsigned_message),
+                            Some(&tsig_err),
+                            a.transfer_policy().keyring(),
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                return crate::auth::transfer::build_tsig_error_reply(
+                    buf,
+                    None,
+                    None,
+                    a.transfer_policy().keyring(),
+                );
+            }
+        }
+    }
+
+    handle_query_with_meta_inner(
+        buf,
+        cache,
+        resolver,
+        auth,
+        rpz,
+        recursion_allowed,
+        telemetry,
+        meta,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_query_with_meta_inner(
+    buf: &[u8],
+    cache: &CacheStore,
+    resolver: &Option<Resolver>,
+    auth: &Option<AuthEngine>,
+    rpz: &RpzEngine,
+    recursion_allowed: bool,
+    telemetry: Option<&MetricsRegistry>,
+    meta: ClientRequestMeta,
+) -> Vec<u8> {
     let record_path = |path: QueryPath| {
         if let Some(t) = telemetry {
             t.record_query_path(path);
@@ -7165,5 +7246,143 @@ mod edns_conformance_pack_tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), udp_task).await;
+    }
+
+    #[tokio::test]
+    async fn rfc8945_tsig_signed_ordinary_soa_query_returns_tsig_signed_response() {
+        use crate::auth::transfer::{TransferPolicy, ZoneTransferRule};
+        use crate::auth::{AuthEngine, ZoneCatalog, zone_parser};
+        use crate::protocol::header::Header;
+        use crate::protocol::record::{Question, RecordClass};
+        use crate::protocol::tsig::{
+            TsigAlgorithm, TsigKey, TsigKeyRing, TsigResponseVerifier, extract_tsig, sign_request,
+        };
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let catalog = ZoneCatalog::new();
+        let origin = DnsName::from_str("tsig-soa.test.").unwrap();
+        let zone = zone_parser::parse_zone_str(
+            "$ORIGIN tsig-soa.test.\n$TTL 300\n@ IN SOA ns1.tsig-soa.test. hostmaster.tsig-soa.test. 2026121701 3600 900 604800 120\n@ IN NS ns1.tsig-soa.test.\n",
+            &origin,
+        )
+        .unwrap();
+        catalog.insert(zone);
+
+        let key = TsigKey::new(
+            DnsName::from_str("xfr.tsig-soa.test.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+        )
+        .unwrap();
+        let wrong_key = TsigKey::new(
+            DnsName::from_str("xfr.tsig-soa.test.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            b"fedcba9876543210fedcba9876543210".to_vec(),
+        )
+        .unwrap();
+        let mut keyring = TsigKeyRing::new();
+        keyring.insert(key.clone());
+
+        let policy = Arc::new(TransferPolicy::new(
+            true,
+            keyring,
+            ZoneTransferRule::default(),
+            HashMap::new(),
+        ));
+        let auth = Some(AuthEngine::new(catalog).with_transfer_policy(policy));
+        let cache = CacheStore::new(100, 0, 3600, 60);
+        let rpz = RpzEngine::new();
+
+        let make_soa_query = |id: u16, name: &DnsName| -> Vec<u8> {
+            Message {
+                header: Header {
+                    id,
+                    qr: false,
+                    opcode: crate::protocol::Opcode::Query,
+                    aa: false,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qd_count: 1,
+                    an_count: 0,
+                    ns_count: 0,
+                    ar_count: 0,
+                },
+                questions: vec![Question {
+                    name: name.clone(),
+                    qtype: RecordType::SOA,
+                    qclass: RecordClass::IN,
+                }],
+                answers: Vec::new(),
+                authority: Vec::new(),
+                additional: Vec::new(),
+                edns: None,
+            }
+            .encode()
+        };
+
+        // 1. Valid TSIG-signed SOA query (as sent by a BIND 9 secondary during refresh).
+        let mut soa_wire = make_soa_query(0x4242, &origin);
+        let req_mac = sign_request(&mut soa_wire, &key).unwrap();
+
+        let resp_wire = handle_query_with_meta(
+            &soa_wire,
+            &cache,
+            &None,
+            &auth,
+            &rpz,
+            false,
+            None,
+            ClientRequestMeta {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                is_udp: true,
+                tcp_keepalive_100ms: None,
+            },
+        )
+        .await;
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut verifier = TsigResponseVerifier::new(key, req_mac);
+        let unsigned_resp = verifier
+            .verify_next_at(&resp_wire, now_unix)
+            .expect("ordinary TSIG-signed SOA query must receive a valid TSIG-signed response");
+        let resp_msg = Message::decode(&unsigned_resp).unwrap();
+        assert_eq!(resp_msg.header.rcode, Rcode::NoError);
+        assert!(resp_msg.header.aa);
+        assert_eq!(resp_msg.answers.len(), 1);
+        assert_eq!(resp_msg.answers[0].rtype, RecordType::SOA);
+
+        // 2. Bad-secret TSIG-signed SOA query MUST return NOTAUTH with BADSIG (TSIG error 16).
+        let mut bad_wire = make_soa_query(0x4243, &origin);
+        sign_request(&mut bad_wire, &wrong_key).unwrap();
+
+        let bad_resp = handle_query_with_meta(
+            &bad_wire,
+            &cache,
+            &None,
+            &auth,
+            &rpz,
+            false,
+            None,
+            ClientRequestMeta {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                is_udp: true,
+                tcp_keepalive_100ms: None,
+            },
+        )
+        .await;
+        let bad_extracted = extract_tsig(&bad_resp)
+            .expect("error response TSIG must parse")
+            .expect("BADSIG error response must carry TSIG RR");
+        let bad_msg = Message::decode(&bad_extracted.unsigned_message).unwrap();
+        assert_eq!(bad_msg.header.rcode, Rcode::NotAuth);
+        assert_eq!(bad_extracted.record.error, 16); // BADSIG
     }
 }
