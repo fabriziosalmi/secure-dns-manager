@@ -103,6 +103,15 @@ directory = "/etc/rdns/zones"
 # allow_transfer = ["10.0.0.2/32"]
 # tsig_keys = ["xfr-primary.example.com."]
 # require_tsig = true
+#
+# Opt-in secondary (slave) authoritative zones pulled via AXFR/IXFR with SOA
+# refresh/retry/expire timers and RFC 1996 inbound NOTIFY wakeups:
+# [[authoritative.secondary_zones]]
+# zone = "secondary.example.com."
+# primaries = ["10.0.0.1:53"]
+# tsig_key = "xfr-primary.example.com."   # optional; references [[authoritative.transfer.tsig_keys]]
+# min_refresh_secs = 5
+# max_refresh_secs = 86400
 
 # Opt-in online authoritative DNSSEC signing (RFC 4035 / RFC 5155 / RFC 6781).
 # Disabled by default; when enabled, KSK/ZSK keys are generated automatically
