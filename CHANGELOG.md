@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-18
+
+### Added
+- **Four-Surface Operational Parity for Online DNSSEC Signing and Zone Transfers (`#66`)**:
+  - Added authenticated zone-scoped REST endpoints and OpenAPI 3.1 contracts (`spec/openapi/api-v1.openapi.json`, `32` operations): `GET /api/v1/zones/{zone}/dnssec`, `POST /api/v1/zones/{zone}/dnssec/actions` (`resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover`, `purge_retired`), `GET /api/v1/zones/{zone}/transfers`, and `POST /api/v1/zones/{zone}/transfers/notify` (measured per-target delivery outcomes).
+  - Enforced `admin` RBAC on mutations, atomic PostgreSQL audit logging before state mutations or outbound NOTIFY, and strict `SEC-011` secret redaction (private PKCS#8 keys and TSIG secrets are never returned).
+  - Exposed matching operational controls across `rdns-admin` CLI (`zones dnssec|dnssec-action|transfers|notify`), MCP (`dns_get_zone_dnssec`, `dns_run_zone_dnssec_action`, `dns_get_zone_transfers`, `dns_trigger_zone_notify`, `31` tools), and Web UI (`ZoneDnssecTransfersPanel`, IT/EN i18n, WCAG 2.2 AA).
+- **Independent BIND 9.20.30 and Unbound 1.26.2 Interoperability CI Gates for Waves 1-4B (`#65`)**:
+  - Added and promoted four offline CI conformance suites: `tests/conformance/online-dnssec-signing-interop.sh` (Ed25519+NSEC, ECDSA P-256+NSEC3, Ed25519+NSEC3 Opt-Out validated by BIND `delv` + Unbound `AD=1` with tampered-anchor break-tests), `tests/conformance/zone-transfer-tsig-bind-interop.sh` (BIND 9 secondary AXFR/IXFR + `SIGHUP` outbound TSIG `NOTIFY` + `HMAC-SHA256`/`384`/`512`), `tests/conformance/doh-and-dot-upstream-interop.sh` (RFC 8484 DoH HTTP/1.1 -> RFC 7858 DoT -> Unbound 1.26.2 + wrong-SNI `SERVFAIL` break-test), and `tests/conformance/edns-wave1-bind-interop.sh` (RFC 7873/9018 Cookies, RFC 5001 NSID, RFC 7828 TCP-keepalive, RFC 8914 EDE `15`/`18`/`20`/`21`).
+
+### Fixed
+- **RFC 8945 Section 5.2 TSIG Verification and Response Signing on Ordinary Queries (`#65`)**: verified and TSIG-signed ordinary DNS queries carrying a TSIG RR (such as a BIND 9 secondary's TSIG-authenticated `SOA` refresh) across UDP, TCP, DoT, and DoH when `[authoritative.transfer]` has an active keyring, returning `NOTAUTH`/`BADSIG` on authentication failure.
+
 ## [2.1.1] - 2026-12-16
 
 ### Security
