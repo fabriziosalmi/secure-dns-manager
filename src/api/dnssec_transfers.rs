@@ -79,6 +79,8 @@ pub(super) struct ZoneTransfersResponse {
     pub(super) require_tsig: bool,
     pub(super) allow_transfer: Vec<String>,
     pub(super) allow_notify: Vec<String>,
+    pub(super) allow_update: Vec<String>,
+    pub(super) ddns_enabled: bool,
     pub(super) also_notify: Vec<String>,
     pub(super) allowed_tsig_keys: Vec<String>,
     pub(super) notify_tsig_key: Option<String>,
@@ -103,6 +105,29 @@ pub(super) struct ZoneNotifyResponse {
     pub(super) targets_attempted: usize,
     pub(super) targets_succeeded: usize,
     pub(super) results: Vec<NotifyTargetResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct SecondaryZoneView {
+    pub(super) zone: String,
+    pub(super) primaries: Vec<String>,
+    pub(super) tsig_key: Option<String>,
+    pub(super) loaded: bool,
+    pub(super) current_serial: Option<u32>,
+    pub(super) min_refresh_secs: u32,
+    pub(super) max_refresh_secs: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct SecondaryZonesResponse {
+    pub(super) secondary_zones: Vec<SecondaryZoneView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct SecondaryRefreshResponse {
+    pub(super) zone: String,
+    pub(super) triggered: bool,
+    pub(super) current_serial: Option<u32>,
 }
 
 fn algorithm_label(alg: SigningAlgorithm) -> &'static str {
@@ -410,6 +435,8 @@ pub(super) async fn get_zone_transfers(
             require_tsig: false,
             allow_transfer: Vec::new(),
             allow_notify: Vec::new(),
+            allow_update: Vec::new(),
+            ddns_enabled: false,
             also_notify: Vec::new(),
             allowed_tsig_keys: Vec::new(),
             notify_tsig_key: None,
@@ -430,12 +457,17 @@ pub(super) async fn get_zone_transfers(
     let (ixfr_journal_entries, ixfr_oldest_serial, ixfr_newest_serial) =
         auth.catalog().journal_summary(&origin);
 
+    let allow_update = rule.allow_update.cidrs();
+    let ddns_enabled = policy.is_enabled() && !allow_update.is_empty();
+
     Ok(Json(ZoneTransfersResponse {
         zone,
         transfers_enabled: policy.is_enabled(),
         require_tsig: rule.require_tsig,
         allow_transfer: rule.allow_transfer.cidrs(),
         allow_notify: rule.allow_notify.cidrs(),
+        allow_update,
+        ddns_enabled,
         also_notify: rule.also_notify.iter().map(ToString::to_string).collect(),
         allowed_tsig_keys: rule.allowed_tsig_keys.clone(),
         notify_tsig_key: rule.notify_tsig_key.clone(),
@@ -528,5 +560,106 @@ pub(super) async fn trigger_zone_notify(
         targets_attempted: results.len(),
         targets_succeeded: succeeded,
         results,
+    }))
+}
+
+/// `GET /api/v1/secondary-zones`: list configured secondary (slave) zones and
+/// their live catalog synchronization status (TSIG key names only, never secrets).
+pub(super) async fn list_secondary_zones(
+    State(state): State<ApiState>,
+) -> Result<Json<SecondaryZonesResponse>, ApiError> {
+    let Some(auth) = state.auth.as_ref() else {
+        return Ok(Json(SecondaryZonesResponse {
+            secondary_zones: Vec::new(),
+        }));
+    };
+
+    let secondary_zones = auth
+        .secondary_zones()
+        .iter()
+        .map(|spec| {
+            let loaded_zone = auth
+                .catalog()
+                .find_zone(&spec.origin)
+                .filter(|z| z.origin == spec.origin);
+            SecondaryZoneView {
+                zone: spec.origin.to_dotted(),
+                primaries: spec.primaries.iter().map(ToString::to_string).collect(),
+                tsig_key: spec.tsig_key.as_ref().map(|k| k.canonical_key_id()),
+                loaded: loaded_zone.is_some(),
+                current_serial: loaded_zone.map(|z| z.soa.serial),
+                min_refresh_secs: spec.min_refresh_secs,
+                max_refresh_secs: spec.max_refresh_secs,
+            }
+        })
+        .collect();
+
+    Ok(Json(SecondaryZonesResponse { secondary_zones }))
+}
+
+/// `POST /api/v1/secondary-zones/{zone}/refresh`: trigger an immediate inbound
+/// AXFR/IXFR refresh wakeup for a configured secondary zone (admin RBAC + audit).
+pub(super) async fn refresh_secondary_zone(
+    State(state): State<ApiState>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(raw_zone): Path<String>,
+) -> Result<Json<SecondaryRefreshResponse>, ApiError> {
+    let canonical = canonical_dns_name(&raw_zone, true).map_err(|e| e.with_field("zone"))?;
+    let origin = DnsName::from_str(&canonical).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidDnsName,
+            format!("invalid DNS zone name '{raw_zone}'"),
+        )
+        .with_field("zone")
+    })?;
+
+    let Some(auth) = state.auth.as_ref() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::SettingReadOnly,
+            "authoritative engine is not enabled on this server",
+        ));
+    };
+
+    let Some(spec) = auth.secondary_zones().iter().find(|s| s.origin == origin) else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            ErrorCode::ZoneNotFound,
+            format!("secondary zone '{canonical}' is not configured"),
+        ));
+    };
+
+    let zone_dotted = spec.origin.to_dotted();
+    let current_serial = auth
+        .catalog()
+        .find_zone(&origin)
+        .filter(|z| z.origin == origin)
+        .map(|z| z.soa.serial);
+
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    audit::record(
+        &mut tx,
+        &ctx,
+        AuditEventRecord {
+            action: "secondary_zone.refresh",
+            resource_type: "secondary_zone",
+            resource_name: &zone_dotted,
+            zone_name: &zone_dotted,
+            zone_revision: None,
+            detail: json!({
+                "primaries": spec.primaries.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "current_serial": current_serial,
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await.map_err(ApiError::internal)?;
+
+    let triggered = auth.trigger_secondary_refresh(&origin);
+    Ok(Json(SecondaryRefreshResponse {
+        zone: zone_dotted,
+        triggered,
+        current_serial,
     }))
 }

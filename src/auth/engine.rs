@@ -1,4 +1,5 @@
 use super::catalog::ZoneCatalog;
+use super::secondary::SecondaryZoneSpec;
 use super::transfer::TransferPolicy;
 use super::zone::{DNAME, Zone, ZoneCut};
 use crate::dnssec::algorithms::RrsigData;
@@ -16,6 +17,8 @@ use std::sync::Arc;
 pub struct AuthEngine {
     catalog: ZoneCatalog,
     transfer_policy: Arc<TransferPolicy>,
+    secondary_zones: Arc<Vec<SecondaryZoneSpec>>,
+    secondary_notify_tx: Option<tokio::sync::mpsc::Sender<DnsName>>,
 }
 
 /// Result of an authoritative query.
@@ -64,6 +67,8 @@ impl AuthEngine {
         Self {
             catalog,
             transfer_policy: Arc::new(TransferPolicy::disabled()),
+            secondary_zones: Arc::new(Vec::new()),
+            secondary_notify_tx: None,
         }
     }
 
@@ -72,8 +77,32 @@ impl AuthEngine {
         self
     }
 
+    pub fn with_secondary_zones(
+        mut self,
+        specs: Vec<SecondaryZoneSpec>,
+        notify_tx: tokio::sync::mpsc::Sender<DnsName>,
+    ) -> Self {
+        self.secondary_zones = Arc::new(specs);
+        self.secondary_notify_tx = Some(notify_tx);
+        self
+    }
+
     pub fn transfer_policy(&self) -> &TransferPolicy {
         &self.transfer_policy
+    }
+
+    pub fn secondary_zones(&self) -> &[SecondaryZoneSpec] {
+        &self.secondary_zones
+    }
+
+    /// Queue an immediate AXFR/IXFR pull wakeup for a configured secondary zone.
+    pub fn trigger_secondary_refresh(&self, origin: &DnsName) -> bool {
+        if !self.secondary_zones.iter().any(|s| s.origin == *origin) {
+            return false;
+        }
+        self.secondary_notify_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(origin.clone()).is_ok())
     }
 
     pub fn catalog(&self) -> &ZoneCatalog {

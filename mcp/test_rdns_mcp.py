@@ -429,6 +429,14 @@ VALID_CALLS = {
         {"name": "example.test."},
         ("POST", "/api/v1/zones/example.test/transfers/notify"),
     ),
+    "dns_list_secondary_zones": (
+        {},
+        ("GET", "/api/v1/secondary-zones"),
+    ),
+    "dns_refresh_secondary_zone": (
+        {"name": "slave.test."},
+        ("POST", "/api/v1/secondary-zones/slave.test/refresh"),
+    ),
 }
 
 

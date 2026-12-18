@@ -99,8 +99,9 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **RFC 7871 ECS Codec & Privacy-First Policy** (`src/protocol/edns.rs`, `[edns].ecs_enabled` / `ecs_ipv4_prefix_len` / `ecs_ipv6_prefix_len`): opt-in (disabled by default for client privacy). Strictly validates RFC 7871 §6 wire framing (family IPv4/IPv6, `SCOPE PREFIX-LENGTH = 0` in queries, prefix bounds, exact address length, and §7.2.2 duplicate-ECS rejection with `FORMERR`), zeroes trailing host bits, provides privacy prefix clamping (`/24` IPv4, `/56` IPv6, preserving `0/0` privacy opt-out), echoes global-scope (`SCOPE = 0`) ECS replies per §7.3.1 across UDP/TCP/DoT/DoH/DoQ, and surfaces `features.edns_client_subnet` in `GET /api/v1/capabilities`.
 - **Independent BIND 9.20.30 `dig +subnet` CI Gate** (`tests/conformance/edns-wave1-bind-interop.sh`, CI `interop-conformance`): verifies IPv4 `/24`, IPv6 `/56` host-bit masking, `0.0.0.0/0` privacy opt-out, omission when disabled, and `FORMERR` break-test on non-zero query scope.
 
-### Upcoming Waves
-- **Wave 7C — Four-Surface Operational Parity**: expose Secondary Zones and DDNS (`allow_update`) controls across REST/OpenAPI, CLI, MCP, and Web UI.
+### Wave 7C: Four-Surface Operational Parity for Secondary Zones & DDNS (Completed)
+- **REST API & OpenAPI 3.1** (`src/api/dnssec_transfers.rs`, `spec/openapi/api-v1.openapi.json`, `34` operations): enriched `GET /api/v1/zones/{zone}/transfers` with `allow_update` (RFC 2136 DDNS CIDR ACL) and `ddns_enabled`, and added `GET /api/v1/secondary-zones` and `POST /api/v1/secondary-zones/{zone}/refresh` (admin RBAC + atomic PostgreSQL audit event + immediate AXFR/IXFR pull wakeup; TSIG key names only, never secrets).
+- **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones secondary-list|secondary-refresh`, MCP (`dns_list_secondary_zones`, `dns_refresh_secondary_zone`, `33` tools), and `ZoneDnssecTransfersPanel` (DDNS ACL badge/CIDRs + secondary zone primaries and refresh button, IT/EN i18n), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
 
 ## Deployment profile parameters
 

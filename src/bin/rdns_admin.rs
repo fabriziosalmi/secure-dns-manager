@@ -224,10 +224,14 @@ enum ZoneCommand {
         #[arg(long)]
         keep_key_tag: Option<u16>,
     },
-    /// Show zone transfer ACLs, NOTIFY targets, TSIG key names, and IXFR journal status
+    /// Show zone transfer ACLs, NOTIFY targets, DDNS allow_update ACLs, TSIG key names, and IXFR journal status
     Transfers { name: String },
     /// Trigger immediate outbound RFC 1996 NOTIFY to configured secondary targets
     Notify { name: String },
+    /// List configured secondary (slave) authoritative zones and live sync status
+    SecondaryList,
+    /// Trigger immediate inbound AXFR/IXFR refresh wakeup for a configured secondary zone
+    SecondaryRefresh { name: String },
     /// Preview and apply a reviewed canonical JSON zone import
     Import {
         #[command(subcommand)]
@@ -1158,6 +1162,12 @@ async fn run() -> anyhow::Result<()> {
             ZoneCommand::Notify { name } => {
                 (Method::POST, zone_transfers_notify_path(&name), None, None)
             }
+            ZoneCommand::SecondaryList => {
+                (Method::GET, "/api/v1/secondary-zones".into(), None, None)
+            }
+            ZoneCommand::SecondaryRefresh { name } => {
+                (Method::POST, secondary_zone_refresh_path(&name), None, None)
+            }
             ZoneCommand::Import { .. } => {
                 unreachable!("import is handled before generic request setup")
             }
@@ -1707,6 +1717,14 @@ fn zone_transfers_path(zone: &str) -> String {
 
 fn zone_transfers_notify_path(zone: &str) -> String {
     format!("{}/transfers/notify", zone_path(zone))
+}
+
+fn secondary_zone_refresh_path(zone: &str) -> String {
+    let encoded = percent_encoding::utf8_percent_encode(
+        zone.trim_end_matches('.'),
+        ZONE_PATH_SEGMENT_ENCODE_SET,
+    );
+    format!("/api/v1/secondary-zones/{encoded}/refresh")
 }
 fn record_path(zone: &str, id: i64) -> String {
     format!("{}/{}", records_path(zone), id)

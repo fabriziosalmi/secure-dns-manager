@@ -5,6 +5,8 @@ import toast from 'react-hot-toast';
 import {
   getZoneDnssec,
   getZoneTransfers,
+  listSecondaryZones,
+  refreshSecondaryZone,
   runZoneDnssecAction,
   triggerZoneNotify,
   type ZoneDnssecActionKind,
@@ -42,6 +44,13 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
     retry: false,
   });
 
+  const secondaryQuery = useQuery({
+    queryKey: ['secondary-zones'],
+    queryFn: () => listSecondaryZones(),
+    enabled: expanded && !demo,
+    retry: false,
+  });
+
   const dnssecAction = useMutation({
     mutationFn: ({ action, keepKeyTag }: { action: ZoneDnssecActionKind; keepKeyTag?: number }) =>
       runZoneDnssecAction(zoneName, action, keepKeyTag),
@@ -73,6 +82,20 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
     },
   });
 
+  const secondaryRefreshMutation = useMutation({
+    mutationFn: () => refreshSecondaryZone(zoneName),
+    onSuccess: (res) => {
+      const msg = t('zoneSecondaryRefreshed', { zone: res.zone });
+      setActionNotice(msg);
+      toast.success(msg);
+      void queryClient.invalidateQueries({ queryKey: ['secondary-zones'] });
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : t('zoneSecondaryRefreshFailed');
+      toast.error(msg);
+    },
+  });
+
   if (demo) return null;
 
   if (!expanded) {
@@ -88,8 +111,13 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
   const dnssec = dnssecQuery.data;
   const transfers = transfersQuery.data;
   const allowTransfer = Array.isArray(transfers?.allow_transfer) ? transfers.allow_transfer : [];
+  const allowUpdate = Array.isArray(transfers?.allow_update) ? transfers.allow_update : [];
   const alsoNotify = Array.isArray(transfers?.also_notify) ? transfers.also_notify : [];
   const allowedTsig = Array.isArray(transfers?.allowed_tsig_keys) ? transfers.allowed_tsig_keys : [];
+  const canonicalZone = zoneName.endsWith('.') ? zoneName.toLowerCase() : `${zoneName.toLowerCase()}.`;
+  const secondaryEntry = (secondaryQuery.data?.secondary_zones ?? []).find(
+    (s) => s.zone.toLowerCase() === canonicalZone,
+  );
   const keys = Array.isArray(dnssec?.keys) ? dnssec.keys : [];
   const dsRecords = Array.isArray(dnssec?.ds_records) ? dnssec.ds_records : [];
 
@@ -235,6 +263,9 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
               <Badge tone="neutral">
                 {t('zoneTransfersIxfrJournal', { count: transfers.ixfr_journal_entries ?? 0 })}
               </Badge>
+              <Badge tone={transfers.ddns_enabled ? 'success' : 'neutral'}>
+                {transfers.ddns_enabled ? t('zoneTransfersDdnsActive') : t('zoneTransfersDdnsInactive')}
+              </Badge>
             </div>
 
             <dl className="grid gap-3 text-xs sm:grid-cols-2">
@@ -242,6 +273,12 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                 <dt className="text-ink-muted">{t('zoneTransfersAllowTransfer')}</dt>
                 <dd className="mt-1 font-mono">
                   {allowTransfer.length > 0 ? allowTransfer.join(', ') : t('zoneTransfersNone')}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-muted">{t('zoneTransfersAllowUpdate')}</dt>
+                <dd className="mt-1 font-mono">
+                  {allowUpdate.length > 0 ? allowUpdate.join(', ') : t('zoneTransfersNone')}
                 </dd>
               </div>
               <div>
@@ -286,6 +323,24 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                     })}
                   </p>
                 )}
+              </div>
+            )}
+            {secondaryEntry && (
+              <div className="space-y-2 border-t border-line pt-3">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                  {t('zoneSecondaryTitle')}
+                </h3>
+                <p className="font-mono text-xs">
+                  {t('zoneSecondaryPrimaries')}: {secondaryEntry.primaries.join(', ')}
+                </p>
+                <Button
+                  size="sm"
+                  icon={<RefreshCw />}
+                  disabled={secondaryRefreshMutation.isPending}
+                  onClick={() => secondaryRefreshMutation.mutate()}
+                >
+                  {t('zoneSecondaryRefresh')}
+                </Button>
               </div>
             )}
           </div>
