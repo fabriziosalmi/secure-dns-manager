@@ -9,10 +9,10 @@ import { withBase } from 'vitepress'
         <div class="sdm-hero-inner">
           <a
             class="sdm-eyebrow"
-            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.4.0"
+            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.5.0"
           >
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v2.4.0 · Rust · MIT · 141/141 Specs Verified</span>
+            <span>v2.5.0 · Rust · MIT · 141/141 Specs Verified</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
@@ -65,14 +65,14 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v2.4.0</span>
+              <span class="sdm-badge">LATEST · v2.5.0</span>
               <span class="sdm-release-title">
                 Full Protocol Conformance: DoH, DoT Upstream, AXFR/IXFR/NOTIFY/TSIG &amp; Online DNSSEC Signing
               </span>
             </div>
             <a
               class="sdm-release-link"
-              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.4.0"
+              href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.5.0"
             >
               Release notes &amp; artifacts
             </a>

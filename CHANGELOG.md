@@ -6,6 +6,20 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-18
+
+### Added
+- **Four-Surface Operational Parity for Secondary Zones and DDNS (`#75`)**:
+  - Enriched `GET /api/v1/zones/{zone}/transfers` with `ddns_enabled` and `allow_update` CIDR ACLs.
+  - Added `GET /api/v1/secondary-zones` (SEC-011 compliant: TSIG key names only, never secrets, plus live catalog serials) and `POST /api/v1/secondary-zones/{zone}/refresh` (admin RBAC, atomic PostgreSQL audit event `secondary_zone.refresh`, immediate AXFR/IXFR wakeup) in OpenAPI 3.1 (`34` operations).
+  - Exposed matching controls across `rdns-admin` CLI (`zones secondary-list|secondary-refresh`), MCP (`dns_list_secondary_zones`, `dns_refresh_secondary_zone`, `33` stdlib-only tools), and Web UI (`ZoneDnssecTransfersPanel` DDNS ACLs and secondary zone primaries + refresh button, IT/EN i18n).
+
+### Security
+- **Wave 6-7 Secondary Zone & RFC 2136 DDNS Hardening (`#76`)**:
+  - Enforced exact primary peer `SocketAddr` on UDP SOA probes and `QR=1` + exact `TXID` verification on SOA probes and every AXFR/IXFR transfer frame, with OS CSPRNG TXIDs (`getrandom`) per RFC 5452 (`S1`, `S3`).
+  - Enforced zone bailiwick (`is_subdomain_of`), `IN` class, and RFC 6895 `is_zone_data_type()` on AXFR and IXFR addition records (`S2`).
+  - Enforced `is_zone_data_type()` in RFC 2136 prescan to reject `OPT`, `AXFR`, `NXNAME`, and other non-data RRTYPEs with `FORMERR` (`D1`), refused DDNS updates targeting configured secondary/slave zones per RFC 2136 section 3.1 (`D2`), and serialized concurrent RFC 2136 read-modify-write mutations via `DDNS_WRITE_LOCK` (`D3`).
+
 ## [2.4.0] - 2026-12-18
 
 ### Added
