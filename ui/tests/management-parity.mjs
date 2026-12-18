@@ -1682,9 +1682,9 @@ try {
   assert.equal(capabilities.data.transports.dot.upstream.state, 'disabled');
   assert.equal(capabilities.data.transports.doh.listener.implementation, 'partially_supported');
   assert.equal(capabilities.data.transports.doh.listener.state, 'disabled');
-  assert.equal(capabilities.data.transports.doh.upstream.implementation, 'unsupported');
+  assert.equal(capabilities.data.transports.doh.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.upstream.state, 'disabled');
-  assert.equal(capabilities.data.transports.doq.upstream.implementation, 'unsupported');
+  assert.equal(capabilities.data.transports.doq.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doq.upstream.state, 'disabled');
   const cliCapabilities = cli(['capabilities']);
   assert.deepEqual(cliCapabilities, capabilities.data);
