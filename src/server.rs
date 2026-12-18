@@ -26,7 +26,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     #[cfg(feature = "postgres")]
     let resolution_mode = if cfg.server.mode == ServerMode::Authoritative {
         "none"
-    } else if !cfg.resolver.forwarders.is_empty() || !cfg.resolver.dot_forwarders.is_empty() {
+    } else if !cfg.resolver.forwarders.is_empty()
+        || !cfg.resolver.dot_forwarders.is_empty()
+        || !cfg.resolver.doh_forwarders.is_empty()
+        || !cfg.resolver.doq_forwarders.is_empty()
+    {
         "forwarder"
     } else {
         "iterative"
@@ -55,6 +59,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .as_ref()
             .map(|doq| doq.addresses.as_slice()),
         !cfg.resolver.dot_forwarders.is_empty(),
+        !cfg.resolver.doh_forwarders.is_empty(),
+        !cfg.resolver.doq_forwarders.is_empty(),
         cfg.authoritative.transfer.enabled,
         cfg.authoritative.dnssec.enabled,
         cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
@@ -181,6 +187,31 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         dot_forwarders.push(target);
     }
 
+    // Parse RFC 8484 DNS-over-HTTPS forwarder targets (strict PKIX, HTTP/2 + HTTP/1.1)
+    let mut doh_forwarders = Vec::with_capacity(cfg.resolver.doh_forwarders.len());
+    for target_cfg in &cfg.resolver.doh_forwarders {
+        let addr = target_cfg.socket_addr()?;
+        let target = crate::resolver::doh_upstream::DohUpstreamTarget::new(
+            addr,
+            target_cfg.server_name.trim(),
+            &target_cfg.path,
+            target_cfg.ca_file.as_deref(),
+        )?;
+        doh_forwarders.push(target);
+    }
+
+    // Parse RFC 9250 DNS-over-QUIC forwarder targets (strict TLS 1.3 PKIX)
+    let mut doq_forwarders = Vec::with_capacity(cfg.resolver.doq_forwarders.len());
+    for target_cfg in &cfg.resolver.doq_forwarders {
+        let addr = target_cfg.socket_addr()?;
+        let target = crate::resolver::doq_upstream::DoqUpstreamTarget::new(
+            addr,
+            target_cfg.server_name.trim(),
+            target_cfg.ca_file.as_deref(),
+        )?;
+        doq_forwarders.push(target);
+    }
+
     // Create DNSSEC validator
     let dnssec_validator = DnssecValidator::new(cfg.resolver.dnssec);
 
@@ -220,12 +251,19 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Create resolver (used in resolver and both modes)
     let probed_forwarders = forwarders.clone();
     let has_dot_forwarders = !dot_forwarders.is_empty();
+    let has_doh_forwarders = !doh_forwarders.is_empty();
+    let has_doq_forwarders = !doq_forwarders.is_empty();
+    let has_encrypted_forwarders = has_dot_forwarders || has_doh_forwarders || has_doq_forwarders;
     let resolver = match cfg.server.mode {
         ServerMode::Resolver | ServerMode::Both => {
-            if (!forwarders.is_empty() || has_dot_forwarders) && cfg.resolver.qname_minimization {
+            if (!forwarders.is_empty() || has_encrypted_forwarders)
+                && cfg.resolver.qname_minimization
+            {
                 tracing::warn!(
                     forwarder_count = forwarders.len(),
                     dot_forwarder_count = dot_forwarders.len(),
+                    doh_forwarder_count = doh_forwarders.len(),
+                    doq_forwarder_count = doq_forwarders.len(),
                     "qname_minimization is enabled in configuration but inactive in forwarding mode: configured forwarders receive the original client question (REC-006)"
                 );
             }
@@ -255,6 +293,20 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     "RFC 7858 DNS-over-TLS upstream forwarding enabled (strict PKIX)"
                 );
                 resolver.set_dot_forwarders(dot_forwarders)?;
+            }
+            if has_doh_forwarders {
+                info!(
+                    count = doh_forwarders.len(),
+                    "RFC 8484 DNS-over-HTTPS upstream forwarding enabled (strict PKIX)"
+                );
+                resolver.set_doh_forwarders(doh_forwarders)?;
+            }
+            if has_doq_forwarders {
+                info!(
+                    count = doq_forwarders.len(),
+                    "RFC 9250 DNS-over-QUIC upstream forwarding enabled (strict TLS 1.3 PKIX)"
+                );
+                resolver.set_doq_forwarders(doq_forwarders)?;
             }
             resolver = resolver.with_telemetry(telemetry.clone());
             if cfg.resolver.query_timeout_ms != 0 {
@@ -859,7 +911,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Spawn background resolver housekeeping tasks only after privileges are
     // dropped and the sandbox is active.
-    if resolver.is_some() && cfg.resolver.dnssec && !has_dot_forwarders {
+    if resolver.is_some() && cfg.resolver.dnssec && !has_encrypted_forwarders {
         handles.push(tokio::spawn(async move {
             use crate::resolver::dnssec_probe;
             let found = if probed_forwarders.is_empty() {
@@ -887,7 +939,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     if let Some(resolver) = resolver
         .as_ref()
-        .filter(|_| cfg.resolver.forwarders.is_empty() && !has_dot_forwarders)
+        .filter(|_| cfg.resolver.forwarders.is_empty() && !has_encrypted_forwarders)
     {
         let resolver = resolver.clone();
         handles.push(tokio::spawn(async move {

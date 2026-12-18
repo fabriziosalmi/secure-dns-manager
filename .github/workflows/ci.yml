@@ -315,6 +315,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/doq-knot-interop.sh
+      - name: Wave 8A RFC 8484 DoH + RFC 9250 DoQ upstream forwarding vs BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/doh-doq-upstream-interop.sh
 
   supply-chain:
     name: supply-chain

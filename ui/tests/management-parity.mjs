@@ -2086,9 +2086,9 @@ try {
   assert.match((await tcpCapability.textContent()) ?? '', /768/);
   assert.match((await tcpCapability.textContent()) ?? '', /512/);
   const dohCapability = page.getByRole('row').filter({ hasText: 'DOH' });
-  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
+  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
-  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
+  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });
   assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   assert.match((await dotCapability.textContent()) ?? '', /256/);
