@@ -155,12 +155,12 @@ pub(crate) fn extract_cert_validity_unix(cert_der: &[u8]) -> anyhow::Result<(u64
 }
 
 /// Load TLS certificate and key, enforce certificate validity bounds and the
-/// configured ALPN protocol list, returning `(TlsAcceptor, leaf_not_after_unix)`.
-fn build_tls_acceptor_with_metadata(
+/// configured ALPN protocol list, returning `(rustls::ServerConfig, leaf_not_after_unix)`.
+pub(crate) fn build_rustls_server_config_with_metadata(
     cert_path: &Path,
     key_path: &Path,
     alpn_protocols: &[Vec<u8>],
-) -> anyhow::Result<(TlsAcceptor, u64)> {
+) -> anyhow::Result<(ServerConfig, u64)> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -207,9 +207,19 @@ fn build_tls_acceptor_with_metadata(
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    // Advertise configured ALPN tokens (RFC 7858 "dot" for DoT, "http/1.1" for DoH).
+    // Advertise configured ALPN tokens (RFC 7858 "dot" for DoT, "h2"/"http/1.1" for DoH, "doq" for DoQ).
     config.alpn_protocols = alpn_protocols.to_vec();
 
+    Ok((config, not_after))
+}
+
+fn build_tls_acceptor_with_metadata(
+    cert_path: &Path,
+    key_path: &Path,
+    alpn_protocols: &[Vec<u8>],
+) -> anyhow::Result<(TlsAcceptor, u64)> {
+    let (config, not_after) =
+        build_rustls_server_config_with_metadata(cert_path, key_path, alpn_protocols)?;
     Ok((TlsAcceptor::from(Arc::new(config)), not_after))
 }
 

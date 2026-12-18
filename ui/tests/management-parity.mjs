@@ -2088,7 +2088,7 @@ try {
   const dohCapability = page.getByRole('row').filter({ hasText: 'DOH' });
   assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
-  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(not supported\)\s*Not in use \(not supported\)/i);
+  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(partially supported\).*Not in use \(not supported\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });
   assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   assert.match((await dotCapability.textContent()) ?? '', /256/);

@@ -1664,6 +1664,7 @@ dependencies = [
  "num-bigint-dig",
  "parking_lot 0.13.0",
  "percent-encoding",
+ "quinn",
  "reqwest",
  "ring",
  "rustls",

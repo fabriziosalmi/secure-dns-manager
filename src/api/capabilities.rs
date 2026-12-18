@@ -29,6 +29,7 @@ pub(crate) fn payload(
     dot_addresses: Option<&[std::net::SocketAddr]>,
     doh_addresses: Option<&[std::net::SocketAddr]>,
     doh_path: Option<&str>,
+    doq_addresses: Option<&[std::net::SocketAddr]>,
     dot_upstream_configured: bool,
     zone_transfers_configured: bool,
     online_dnssec_signing_configured: bool,
@@ -75,6 +76,12 @@ pub(crate) fn payload(
         _ => listener("partially_supported", "disabled", &[]),
     };
     let effective_doh_path = doh_path.unwrap_or(crate::listener::doh::DEFAULT_DOH_PATH);
+    let doq_listener = match doq_addresses {
+        Some(addresses) if !addresses.is_empty() => {
+            listener("partially_supported", "enabled", addresses)
+        }
+        _ => listener("partially_supported", "disabled", &[]),
+    };
     let udp_listener = listener(
         "implemented",
         if udp_addresses.is_empty() {
@@ -214,7 +221,7 @@ pub(crate) fn payload(
                 "trust_profile": {
                     "rfc": "RFC 8484",
                     "tls_versions": ["TLSv1.2", "TLSv1.3"],
-                    "alpn": ["http/1.1"],
+                    "alpn": ["h2", "http/1.1"],
                     "methods": ["GET", "POST"],
                     "content_type": "application/dns-message",
                     "authentication": "server_pkix",
@@ -224,7 +231,6 @@ pub(crate) fn payload(
                 },
                 "limitations": [
                     "listener_only_no_doh_upstream",
-                    "http1_only_no_http2",
                     "single_certificate_chain_no_sni_multihost",
                 ],
                 "limits": {
@@ -239,9 +245,31 @@ pub(crate) fn payload(
                 },
             },
             "doq": {
-                "listener": listener("unsupported", "disabled", &[]),
+                "listener": doq_listener,
                 "upstream": upstream("unsupported", "disabled"),
-                "limitations": ["unsupported_in_this_release"],
+                "trust_profile": {
+                    "rfc": "RFC 9250",
+                    "tls_versions": ["TLSv1.3"],
+                    "alpn": ["doq"],
+                    "authentication": "server_pkix",
+                    "client_auth": "none",
+                    "hot_reload": true,
+                    "rejects_expired_certs": true,
+                    "zero_rtt": false,
+                },
+                "limitations": [
+                    "listener_only_no_doq_upstream",
+                    "single_certificate_chain_no_sni_multihost",
+                ],
+                "limits": {
+                    "listener_connections": crate::listener::doq::MAX_DOQ_CONNECTIONS,
+                    "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+                    "per_source_connections": tcp_per_source_limit,
+                    "handshake_timeout_seconds": 5,
+                    "max_concurrent_streams": crate::listener::doq::DEFAULT_DOQ_MAX_CONCURRENT_STREAMS,
+                    "max_wire_bytes": crate::listener::doq::MAX_DNS_WIRE_SIZE,
+                    "query_timeout_ms": effective_query_timeout_ms,
+                },
             },
         },
     })
@@ -258,6 +286,7 @@ mod tests {
         let tcp = ["127.0.0.1:53".parse::<SocketAddr>().unwrap()];
         let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
         let doh = ["127.0.0.1:443".parse::<SocketAddr>().unwrap()];
+        let doq = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
         let value = payload(
             "both",
             "iterative",
@@ -266,6 +295,7 @@ mod tests {
             Some(&dot),
             Some(&doh),
             Some("/dns-query"),
+            Some(&doq),
             true,
             true,
             true,
@@ -350,6 +380,11 @@ mod tests {
             "unsupported"
         );
         assert_eq!(
+            value["transports"]["doq"]["listener"]["implementation"],
+            "partially_supported"
+        );
+        assert_eq!(value["transports"]["doq"]["listener"]["state"], "enabled");
+        assert_eq!(
             value["transports"]["doq"]["upstream"]["implementation"],
             "unsupported"
         );
@@ -367,6 +402,7 @@ mod tests {
             "none",
             &[],
             &[],
+            None,
             None,
             None,
             None,
@@ -415,6 +451,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -444,6 +481,7 @@ mod tests {
             "iterative",
             &[],
             &[],
+            None,
             None,
             None,
             None,
@@ -490,6 +528,7 @@ mod tests {
             &[],
             &[],
             Some(&dot),
+            None,
             None,
             None,
             false,
@@ -544,7 +583,7 @@ mod tests {
         );
         assert_eq!(
             enabled["transports"]["doq"]["listener"]["implementation"],
-            "unsupported"
+            "partially_supported"
         );
         assert_eq!(
             enabled["transports"]["doq"]["listener"]["state"],
@@ -574,6 +613,7 @@ mod tests {
             "forwarder",
             &[],
             &[],
+            None,
             None,
             None,
             None,
@@ -614,6 +654,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -648,6 +689,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -679,6 +721,7 @@ mod tests {
             "none",
             &[],
             &[],
+            None,
             None,
             None,
             None,
@@ -717,6 +760,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             false,
             true,
@@ -747,6 +791,7 @@ mod tests {
             "iterative",
             &[],
             &[],
+            None,
             None,
             None,
             None,

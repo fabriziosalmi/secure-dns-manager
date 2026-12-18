@@ -1,6 +1,7 @@
 //! Component readiness tracking, hot-reload coordination, and essential-task supervision.
 
 use crate::auth::ZoneCatalog;
+use crate::listener::doq::ReloadableDoqConfig;
 use crate::listener::tls::ReloadableTlsAcceptor;
 use crate::rpz::RpzEngine;
 use crate::telemetry::{MetricsRegistry, ReloadComponent};
@@ -258,6 +259,7 @@ pub struct ReloadCoordinator {
     rpz: Option<Arc<RpzEngine>>,
     tls: Option<ReloadableTlsAcceptor>,
     doh_tls: Option<ReloadableTlsAcceptor>,
+    doq_tls: Option<ReloadableDoqConfig>,
     zone_files: Option<(ZoneCatalog, PathBuf)>,
     telemetry: Option<Arc<MetricsRegistry>>,
     component_health: Option<ComponentHealth>,
@@ -280,6 +282,11 @@ impl ReloadCoordinator {
 
     pub fn with_doh_tls(mut self, doh_tls: ReloadableTlsAcceptor) -> Self {
         self.doh_tls = Some(doh_tls);
+        self
+    }
+
+    pub fn with_doq_tls(mut self, doq_tls: ReloadableDoqConfig) -> Self {
+        self.doq_tls = Some(doq_tls);
         self
     }
 
@@ -320,7 +327,7 @@ impl ReloadCoordinator {
     }
 
     pub fn reload_tls(&self) -> anyhow::Result<()> {
-        if self.tls.is_none() && self.doh_tls.is_none() {
+        if self.tls.is_none() && self.doh_tls.is_none() && self.doq_tls.is_none() {
             anyhow::bail!("tls not configured");
         }
         let mut errors = Vec::new();
@@ -338,6 +345,11 @@ impl ReloadCoordinator {
             && let Err(err) = doh_tls.reload()
         {
             errors.push(format!("doh: {err}"));
+        }
+        if let Some(doq_tls) = &self.doq_tls
+            && let Err(err) = doq_tls.reload()
+        {
+            errors.push(format!("doq: {err}"));
         }
         let res = if errors.is_empty() {
             Ok(())
@@ -385,7 +397,7 @@ impl ReloadCoordinator {
             }
         }
 
-        if self.tls.is_some() || self.doh_tls.is_some() {
+        if self.tls.is_some() || self.doh_tls.is_some() || self.doq_tls.is_some() {
             match self.reload_tls() {
                 Ok(()) => components.push(ComponentReloadStatus {
                     component: "tls",

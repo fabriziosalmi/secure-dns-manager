@@ -311,6 +311,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc2136-nsupdate-bind-interop.sh
+      - name: Wave 7A RFC 9250 DNS-over-QUIC (DoQ) vs Knot DNS 3.6.3 kdig + Unbound 1.26.2
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/doq-knot-interop.sh
 
   supply-chain:
     name: supply-chain

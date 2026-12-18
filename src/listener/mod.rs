@@ -1,4 +1,5 @@
 pub mod doh;
+pub mod doq;
 #[cfg(test)]
 mod stream_acl_tests;
 mod stream_context;
@@ -3379,6 +3380,7 @@ mod ra_header_tests {
                 "iterative",
                 &[udp_addr],
                 &[tcp_addr],
+                None,
                 None,
                 None,
                 None,
