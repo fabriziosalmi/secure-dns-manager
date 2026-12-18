@@ -133,17 +133,17 @@ Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`
 
 ---
 
-## Capabilities and Explicit Scope (v2.1)
+## Capabilities and Explicit Scope (v2.3)
 
 Every capability is documented alongside its measured limits. Opt-in features fail closed by default, and unsupported options return explicit protocol or API status codes surfaced transparently by `GET /api/v1/capabilities`.
 
-| Area | Verified in v2.2.0 | Current Caveats / Intentionally Out of Scope |
+| Area | Verified in v2.3.0 | Current Caveats / Intentionally Out of Scope |
 | --- | --- | --- |
-| **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, RFC 6672 DNAME (§2.3/§2.4/§3.3), RFC 8659 CAA (§4.2/§4.3), RFC 9471 glue truncation, RFC 2308/9077 negative SOA/NSEC/NSEC3 TTLs, opt-in RFC 5936 AXFR, RFC 1995 IXFR (bounded serial journal + AXFR fallback), RFC 1996 inbound/outbound NOTIFY, and RFC 8945 TSIG (`HMAC-SHA256`/`384`/`512`) | RFC 2136 Dynamic DNS UPDATE remains disabled fail-closed (`NOTIMP`). Zone transfers default to disabled (`NOTIMP`) until `[authoritative.transfer]` is explicitly enabled. |
+| **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, RFC 6672 DNAME (§2.3/§2.4/§3.3), RFC 8659 CAA (§4.2/§4.3), RFC 9471 glue truncation, RFC 2308/9077 negative SOA/NSEC/NSEC3 TTLs, opt-in RFC 5936 AXFR, RFC 1995 IXFR (bounded serial journal + AXFR fallback), RFC 1996 inbound/outbound NOTIFY, RFC 8945 TSIG (`HMAC-SHA256`/`384`/`512`), secondary/slave zones (`[[authoritative.secondary_zones]]` with inbound AXFR/IXFR, SOA timers, and NOTIFY wakeup), and opt-in TSIG-authenticated RFC 2136 Dynamic DNS Updates (`allow_update` per-zone ACL) | Zone transfers and RFC 2136 Dynamic DNS UPDATE default to disabled fail-closed (`NOTIMP`) until explicitly enabled per zone. |
 | **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or plaintext/DoT upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (honestly reported disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64, RFC 7873/9018 DNS Cookies, RFC 8914 EDE, RFC 7828 TCP keepalive, RFC 5001 NSID | Forwarding mode disables QNAME minimization and surfaces the effective state explicitly in `GET /api/v1/capabilities`. |
-| **Management & Operations** | Four-surface parity across REST (`28` OpenAPI 3.1 operations), CLI (`rdns-admin`), MCP (`27` stdlib-only tools), and React UI (WCAG 2.2 AA): zones, records, export/import, persistent async jobs with commit-boundary cancellation (`MGMT-015/027`), schema-driven runtime settings & redacted secret management (`MGMT-018/028`, `SEC-011`), cache flush, diagnostics, and SHA-256 hash-chained audit | Single-tenant RBAC (`admin` / `readonly` bearer tokens); multi-tenant SSO/delegation is outside the v2.1 baseline. |
-| **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS listener & strict-PKIX upstream forwarding (RFC 7858, ALPN `"dot"`, hot-reload), DNS-over-HTTPS listener (RFC 8484, `GET`/`POST` `/dns-query`, `application/dns-message`, `Cache-Control: max-age`, hot-reload) | Single certificate chain (no multi-host SNI); DoH is HTTP/1.1 listener-only (no HTTP/2 or DoH upstream); DNS-over-QUIC (RFC 9250) is `unsupported`. |
-| **DNSSEC Authoritative** | Pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` serving plus opt-in online zone signing (`[authoritative.dnssec]`): Ed25519 (alg 15) & ECDSA P-256/SHA-256 (alg 13), persistent `0600` KSK/ZSK key store, NSEC/NSEC3/Opt-Out synthesis, DS export (SHA-256/SHA-384), RFC 6781 ZSK pre-publish & KSK double-signature rollover, and periodic re-signing | Online signing is opt-in (disabled by default); HSM/PKCS#11 hardware offloading is not implemented. |
+| **Management & Operations** | Four-surface parity across REST (`32` OpenAPI 3.1 operations), CLI (`rdns-admin`), MCP (`31` stdlib-only tools), and React UI (WCAG 2.2 AA): zones, records, online DNSSEC & transfer operations, export/import, persistent async jobs with commit-boundary cancellation (`MGMT-015/027`), schema-driven runtime settings & redacted secret management (`MGMT-018/028`, `SEC-011`), cache flush, diagnostics, and SHA-256 hash-chained audit | Single-tenant RBAC (`admin` / `readonly` bearer tokens); multi-tenant SSO/delegation is outside the current baseline. |
+| **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS listener & strict-PKIX upstream forwarding (RFC 7858, ALPN `"dot"`, hot-reload), DNS-over-HTTPS listener (RFC 8484, HTTP/2 `h2` + HTTP/1.1 auto-negotiation, `GET`/`POST` `/dns-query`, `application/dns-message`, `Cache-Control: max-age`, hot-reload, verified with BIND `dig +https` / `+https-get`) | Single certificate chain (no multi-host SNI); DoH is listener-only (no DoH upstream forwarding); DNS-over-QUIC (RFC 9250) is `unsupported`. |
+| **DNSSEC Authoritative** | Pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` serving plus opt-in online zone signing (`[authoritative.dnssec]`): Ed25519 (alg 15) & ECDSA P-256/SHA-256 (alg 13), persistent `0600` KSK/ZSK key store, NSEC/NSEC3/Opt-Out synthesis, DS export (SHA-256/SHA-384), RFC 7344/8078 KSK-signed `CDS`/`CDNSKEY` publication (`publish_cds`), RFC 6781 ZSK pre-publish & KSK double-signature rollover, and periodic re-signing | Online signing is opt-in (disabled by default); HSM/PKCS#11 hardware offloading is not implemented. |
 | **Policy & Sandboxing** | Fail-closed RPZ (exact + wildcard, precedence, per-zone overrides), sharded UDP RRL with `TC=1` slip, IPv6 `/64` stream caps, FreeBSD Capsicum, Linux `PR_SET_NO_NEW_PRIVS` + non-dumpable | Linux does not apply seccomp or Landlock; macOS implements no OS sandbox. |
 
 See [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md), [`docs/RECORD_TYPE_SUPPORT.md`](docs/RECORD_TYPE_SUPPORT.md), and [`docs/ROADMAP.md`](docs/ROADMAP.md) for exact boundaries.
@@ -204,8 +204,8 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 Or pull signed multi-arch OCI images directly from GHCR:
 
 ```sh
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.2.0
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.2.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.3.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.3.0
 ```
 
 ### 3. Build from Source (Rust)

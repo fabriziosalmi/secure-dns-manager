@@ -11,7 +11,7 @@ const softwareLdJson = JSON.stringify({
   name: 'Secure DNS Manager',
   applicationCategory: 'NetworkApplication',
   operatingSystem: 'Linux, FreeBSD, macOS, Kubernetes',
-  softwareVersion: '2.2.0',
+  softwareVersion: '2.3.0',
   license: 'https://opensource.org/licenses/MIT',
   url: siteUrl,
   codeRepository: 'https://github.com/fabriziosalmi/secure-dns-manager',
@@ -97,8 +97,8 @@ export default defineConfig({
       { text: 'Operations', link: '/operations' },
       { text: 'Benchmarks', link: '/benchmarks' },
       {
-        text: 'v2.2.0',
-        link: 'https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.2.0'
+        text: 'v2.3.0',
+        link: 'https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.3.0'
       }
     ],
     sidebar: [
