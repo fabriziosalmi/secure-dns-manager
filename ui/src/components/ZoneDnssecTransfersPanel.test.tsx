@@ -82,6 +82,8 @@ describe('ZoneDnssecTransfersPanel', () => {
             require_tsig: true,
             allow_transfer: ['10.0.0.0/8'],
             allow_notify: ['10.0.0.2/32'],
+            allow_update: ['10.0.0.5/32'],
+            ddns_enabled: true,
             also_notify: ['10.0.0.2:53'],
             allowed_tsig_keys: ['xfr.example.test.'],
             notify_tsig_key: 'xfr.example.test.',
@@ -119,6 +121,34 @@ describe('ZoneDnssecTransfersPanel', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.endsWith('/secondary-zones') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            secondary_zones: [
+              {
+                zone: 'example.test.',
+                primaries: ['10.0.0.10:53'],
+                tsig_key: 'xfr.example.test.',
+                loaded: true,
+                current_serial: 2026121702,
+                min_refresh_secs: 60,
+                max_refresh_secs: 86400,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/secondary-zones/example.test/refresh') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            zone: 'example.test.',
+            triggered: true,
+            current_serial: 2026121702,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
     });
 
@@ -145,6 +175,8 @@ describe('ZoneDnssecTransfersPanel', () => {
 
     expect(container!.textContent).toContain('example.test. IN DS 12345 15 2 ABCDEF');
     expect(container!.textContent).toContain('10.0.0.2:53');
+    expect(container!.textContent).toContain('10.0.0.5/32');
+    expect(container!.textContent).toContain('10.0.0.10:53');
 
     const resignBtn = Array.from(container!.querySelectorAll('button')).find(b =>
       b.textContent?.includes('Re-sign zone'),
@@ -165,5 +197,15 @@ describe('ZoneDnssecTransfersPanel', () => {
     });
     await flush();
     expect(container!.textContent).toContain('NOTIFY sent: 1/1 targets succeeded.');
+
+    const refreshSecBtn = Array.from(container!.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('Refresh AXFR/IXFR now'),
+    );
+    expect(refreshSecBtn).toBeDefined();
+    await act(async () => {
+      refreshSecBtn!.click();
+    });
+    await flush();
+    expect(container!.textContent).toContain('Secondary refresh queued for example.test.');
   });
 });

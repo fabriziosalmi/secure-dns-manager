@@ -413,6 +413,8 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             let mut secondary_notify_tx: Option<
                 tokio::sync::mpsc::Sender<crate::protocol::name::DnsName>,
             > = None;
+            let mut secondary_specs_for_engine: Vec<crate::auth::secondary::SecondaryZoneSpec> =
+                Vec::new();
             if !cfg.authoritative.secondary_zones.is_empty() {
                 let mut specs = Vec::with_capacity(cfg.authoritative.secondary_zones.len());
                 for sec in &cfg.authoritative.secondary_zones {
@@ -446,6 +448,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     });
                 }
                 let sec_count = specs.len();
+                secondary_specs_for_engine = specs.clone();
                 let (sec_mgr, sec_tx) =
                     crate::auth::secondary::SecondaryManager::new(catalog.clone(), specs);
                 handles.push(sec_mgr.spawn(shutdown_rx.clone()));
@@ -614,7 +617,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     }
                 }));
             }
-            Some(AuthEngine::new(catalog).with_transfer_policy(transfer_policy))
+            let mut engine = AuthEngine::new(catalog).with_transfer_policy(transfer_policy);
+            if let Some(sec_tx) = secondary_notify_tx {
+                engine = engine.with_secondary_zones(secondary_specs_for_engine, sec_tx);
+            }
+            Some(engine)
         }
         ServerMode::Resolver => None,
     };

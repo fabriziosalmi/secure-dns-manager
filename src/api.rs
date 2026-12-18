@@ -161,6 +161,14 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
             axum::routing::post(dnssec_transfers::trigger_zone_notify),
         )
         .route(
+            "/api/v1/secondary-zones",
+            get(dnssec_transfers::list_secondary_zones),
+        )
+        .route(
+            "/api/v1/secondary-zones/{zone}/refresh",
+            axum::routing::post(dnssec_transfers::refresh_secondary_zone),
+        )
+        .route(
             "/api/v1/imports/validate",
             axum::routing::post(imports::validate_import),
         )

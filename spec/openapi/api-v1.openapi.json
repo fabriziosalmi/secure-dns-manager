@@ -1978,6 +1978,99 @@
           }
         }
       }
+    },
+    "/api/v1/secondary-zones": {
+      "get": {
+        "operationId": "listSecondaryZones",
+        "summary": "List configured secondary (slave) authoritative zones and live sync status",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-030",
+        "x-idempotency": "safe-read-only",
+        "x-auth-policy": "Requires a valid Bearer token (admin or readonly). Never exposes TSIG secrets.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Configured secondary zones and current catalog serials.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecondaryZonesResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/secondary-zones/{zone}/refresh": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ZonePath"
+        }
+      ],
+      "post": {
+        "operationId": "refreshSecondaryZone",
+        "summary": "Trigger immediate inbound AXFR/IXFR refresh wakeup for a configured secondary zone",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-030",
+        "x-idempotency": "idempotent-refresh",
+        "x-auth-policy": "Requires a valid Bearer token with role admin. Commits a PostgreSQL audit event before queueing refresh.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "Secondary zone refresh wakeup status.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecondaryRefreshResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4341,7 +4434,9 @@
           "current_serial",
           "ixfr_journal_entries",
           "ixfr_oldest_serial",
-          "ixfr_newest_serial"
+          "ixfr_newest_serial",
+          "allow_update",
+          "ddns_enabled"
         ],
         "properties": {
           "zone": {
@@ -4407,6 +4502,15 @@
               "null"
             ],
             "minimum": 0
+          },
+          "allow_update": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ddns_enabled": {
+            "type": "boolean"
           }
         }
       },
@@ -4478,6 +4582,93 @@
             "items": {
               "$ref": "#/components/schemas/NotifyTargetResult"
             }
+          }
+        }
+      },
+      "SecondaryZoneView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "primaries",
+          "tsig_key",
+          "loaded",
+          "current_serial",
+          "min_refresh_secs",
+          "max_refresh_secs"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "primaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tsig_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded": {
+            "type": "boolean"
+          },
+          "current_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "min_refresh_secs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_refresh_secs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SecondaryZonesResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "secondary_zones"
+        ],
+        "properties": {
+          "secondary_zones": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SecondaryZoneView"
+            }
+          }
+        }
+      },
+      "SecondaryRefreshResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "triggered",
+          "current_serial"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "triggered": {
+            "type": "boolean"
+          },
+          "current_serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
           }
         }
       }

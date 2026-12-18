@@ -283,6 +283,8 @@ export interface ZoneTransfersResponse {
   require_tsig: boolean;
   allow_transfer: string[];
   allow_notify: string[];
+  allow_update: string[];
+  ddns_enabled: boolean;
   also_notify: string[];
   allowed_tsig_keys: string[];
   notify_tsig_key: string | null;
@@ -290,6 +292,26 @@ export interface ZoneTransfersResponse {
   ixfr_journal_entries: number;
   ixfr_oldest_serial: number | null;
   ixfr_newest_serial: number | null;
+}
+
+export interface SecondaryZoneView {
+  zone: string;
+  primaries: string[];
+  tsig_key: string | null;
+  loaded: boolean;
+  current_serial: number | null;
+  min_refresh_secs: number;
+  max_refresh_secs: number;
+}
+
+export interface SecondaryZonesResponse {
+  secondary_zones: SecondaryZoneView[];
+}
+
+export interface SecondaryRefreshResponse {
+  zone: string;
+  triggered: boolean;
+  current_serial: number | null;
 }
 
 export interface NotifyTargetResult {
@@ -474,4 +496,15 @@ export function triggerZoneNotify(zone: string): Promise<ZoneNotifyResponse> {
   return api<ZoneNotifyResponse>(`${zonePath(zone)}/transfers/notify`, {
     method: 'POST',
   });
+}
+
+export function listSecondaryZones(): Promise<SecondaryZonesResponse> {
+  return api<SecondaryZonesResponse>('/secondary-zones');
+}
+
+export function refreshSecondaryZone(zone: string): Promise<SecondaryRefreshResponse> {
+  return api<SecondaryRefreshResponse>(
+    `/secondary-zones/${encodeURIComponent(zone.replace(/\.$/, ''))}/refresh`,
+    { method: 'POST' },
+  );
 }
