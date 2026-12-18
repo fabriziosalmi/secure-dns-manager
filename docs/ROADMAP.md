@@ -87,8 +87,12 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **TSIG-Authenticated RFC 2136 UPDATE** (`src/auth/ddns.rs`, `allow_update` per-zone ACL): supports atomic prerequisite evaluation (`YXDOMAIN`, `NXDOMAIN`, `YXRRSET`, `NXRRSET`), add / delete RR / delete RRset / delete all (preserving apex `SOA`/`NS`), `NOTZONE` enforcement, automatic SOA serial increment, and publication through `ZoneCatalog` (triggering online DNSSEC re-signing, IXFR delta journaling, and outbound `NOTIFY`).
 - **Independent BIND 9.20.30 `nsupdate` Interop Gate** (`tests/conformance/rfc2136-nsupdate-bind-interop.sh`, CI `interop-conformance`): verifies UDP and TCP (`-v`) TSIG `nsupdate` add/replace/delete, prerequisite enforcement (`YXDOMAIN`), serial auto-increment, and fail-closed rejection of unsigned and wrong-TSIG updates.
 
+### Wave 6C: HTTP/2 DoH (`h2`) & RFC 7344/8078 `CDS`/`CDNSKEY` Publication (Completed)
+- **RFC 8484 HTTP/2 (`h2`) + HTTP/1.1 Auto-Negotiation** (`src/listener/doh.rs`, `src/server.rs`): advertises TLS ALPN `["h2", "http/1.1"]` and serves both HTTP/2 (bounded to 64 concurrent streams per connection) and HTTP/1.1 via `hyper-util` auto builder. Independently verified with pinned BIND 9.20.30 `dig +https=/dns-query` (HTTP/2 POST) and `dig +https-get=/dns-query` (HTTP/2 GET) for both authoritative and end-to-end DoH -> DoT -> Unbound 1.26.2 queries in `tests/conformance/doh-and-dot-upstream-interop.sh` (CI `interop-conformance`).
+- **RFC 7344 / RFC 8078 `CDS` & `CDNSKEY` Online Publication** (`src/auth/signer.rs`, `[authoritative.dnssec].publish_cds`): synthesizes apex `CDNSKEY` (TYPE 60) and SHA-256/SHA-384 `CDS` (TYPE 59) records for active KSKs, includes them in NSEC/NSEC3 bitmaps, and signs both RRsets with the active KSK(s) per RFC 7344 §4.1 (configurable via `publish_cds`, enabled by default). Independently validated by pinned BIND 9.20.30 `delv` (UDP/TCP) and Unbound 1.26.2 (`AD=1`) across Ed25519+NSEC, ECDSA P-256+NSEC3, and Ed25519+NSEC3 Opt-Out in `tests/conformance/online-dnssec-signing-interop.sh` (CI `dnssec-conformance`).
+
 ### Upcoming Waves
-- **Wave 6C — Next Protocol Capabilities**: HTTP/2 (`h2`) DoH listener (enabling `dig +https`), RFC 7344/8078 `CDS`/`CDNSKEY` publication from the online signer, and RFC 9250 DoQ.
+- **Wave 7 — Next Protocol Capabilities**: RFC 9250 DNS-over-QUIC (DoQ), RFC 7871 EDNS Client Subnet (ECS) policy, and four-surface management parity for Secondary Zones and DDNS (`allow_update`).
 
 ## Deployment profile parameters
 

@@ -737,6 +737,11 @@ pub struct AuthoritativeDnssecConfig {
     #[serde(default = "default_dnssec_dnskey_ttl")]
     pub dnskey_ttl: u32,
 
+    /// Publish RFC 7344 / RFC 8078 `CDS` (TYPE 59) and `CDNSKEY` (TYPE 60)
+    /// records at the zone apex signed by the KSK (default `true`).
+    #[serde(default = "default_true")]
+    pub publish_cds: bool,
+
     /// Optional explicit zone origins to sign. Empty means sign every authoritative zone.
     #[serde(default)]
     pub zones: Vec<String>,
@@ -778,6 +783,7 @@ impl Default for AuthoritativeDnssecConfig {
             inception_offset_secs: default_dnssec_inception_offset(),
             resign_before_expiry_secs: default_dnssec_resign_before(),
             dnskey_ttl: default_dnssec_dnskey_ttl(),
+            publish_cds: true,
             zones: Vec::new(),
         }
     }
@@ -882,6 +888,7 @@ impl AuthoritativeDnssecConfig {
                 inception_offset_secs: self.inception_offset_secs,
                 resign_before_expiry_secs: self.resign_before_expiry_secs,
                 dnskey_ttl: self.dnskey_ttl,
+                publish_cds: self.publish_cds,
                 zones,
             })?;
         Ok(Some(std::sync::Arc::new(signer)))

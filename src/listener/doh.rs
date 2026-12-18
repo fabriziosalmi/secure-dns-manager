@@ -28,7 +28,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, Response, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -216,10 +217,15 @@ pub async fn serve_listener(
             let state = DohConnectionState { src, ctx, path };
             let app = Router::new().fallback(handle_doh_request).with_state(state);
 
-            let mut builder = hyper::server::conn::http1::Builder::new();
+            let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
             builder
+                .http1()
                 .timer(TokioTimer::new())
                 .header_read_timeout(DOH_HEADER_TIMEOUT);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(64);
             let io = TokioIo::new(super::WriteTimeoutIo::new(tls_stream, DOH_WRITE_TIMEOUT));
             let conn = builder.serve_connection(io, TowerToHyperService::new(app));
             tokio::pin!(conn);

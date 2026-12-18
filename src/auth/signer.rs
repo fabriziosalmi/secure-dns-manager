@@ -32,6 +32,8 @@ use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordType, ResourceRecord};
 
 const NSEC3PARAM_TYPE: RecordType = RecordType::Unknown(51);
+const CDS_TYPE: RecordType = RecordType::Unknown(59);
+const CDNSKEY_TYPE: RecordType = RecordType::Unknown(60);
 
 /// Default signature validity (14 days, RFC 6781 operational norm).
 pub const DEFAULT_SIGNATURE_VALIDITY_SECS: u32 = 1_209_600;
@@ -283,6 +285,8 @@ pub struct SigningPolicy {
     pub inception_offset_secs: u32,
     pub resign_before_expiry_secs: u32,
     pub dnskey_ttl: u32,
+    /// Publish RFC 7344 / RFC 8078 `CDS` and `CDNSKEY` records signed by the KSK.
+    pub publish_cds: bool,
     /// Lowercase canonical origins to sign. Empty means sign every authoritative zone.
     pub zones: HashSet<String>,
 }
@@ -537,6 +541,8 @@ impl OnlineDnssecSigner {
                     | RecordType::NSEC
                     | RecordType::NSEC3
             ) || rrset.rtype == NSEC3PARAM_TYPE
+                || rrset.rtype == CDS_TYPE
+                || rrset.rtype == CDNSKEY_TYPE
             {
                 continue;
             }
@@ -577,6 +583,48 @@ impl OnlineDnssecSigner {
             });
         }
 
+        // 2b. Emit RFC 7344 / RFC 8078 CDS (TYPE 59) and CDNSKEY (TYPE 60) for active KSKs.
+        let mut cds_cdnskey_records: Vec<ResourceRecord> = Vec::new();
+        if self.policy.publish_cds {
+            for key in &active_ksks {
+                let dk = key.dnskey_data()?;
+                let dk_wire = dk.to_rdata();
+                cds_cdnskey_records.push(ResourceRecord {
+                    name: origin.clone(),
+                    rtype: CDNSKEY_TYPE,
+                    rclass: zone.rclass,
+                    ttl: self.policy.dnskey_ttl,
+                    rdata: RData::Raw {
+                        type_code: u16::from(CDNSKEY_TYPE),
+                        data: dk_wire.clone(),
+                    },
+                });
+                let mut ds_input = Vec::with_capacity(128);
+                origin.encode_canonical(&mut ds_input);
+                ds_input.extend_from_slice(&dk_wire);
+                for (dt_byte, digest) in [
+                    (2u8, Sha256::digest(&ds_input).to_vec()),
+                    (4u8, Sha384::digest(&ds_input).to_vec()),
+                ] {
+                    let mut cds_wire = Vec::with_capacity(4 + digest.len());
+                    cds_wire.extend_from_slice(&key.key_tag.to_be_bytes());
+                    cds_wire.push(u8::from(key.algorithm.dnssec_algorithm()));
+                    cds_wire.push(dt_byte);
+                    cds_wire.extend_from_slice(&digest);
+                    cds_cdnskey_records.push(ResourceRecord {
+                        name: origin.clone(),
+                        rtype: CDS_TYPE,
+                        rclass: zone.rclass,
+                        ttl: self.policy.dnskey_ttl,
+                        rdata: RData::Raw {
+                            type_code: u16::from(CDS_TYPE),
+                            data: cds_wire,
+                        },
+                    });
+                }
+            }
+        }
+
         // 3. Emit NSEC3PARAM when using NSEC3 (RFC 5155 §4.1.2: flags=0, TTL=0).
         let mut nsec3param_records: Vec<ResourceRecord> = Vec::new();
         if let DenialMode::Nsec3 {
@@ -615,6 +663,7 @@ impl OnlineDnssecSigner {
         for rr in base_records
             .iter()
             .chain(dnskey_records.iter())
+            .chain(cds_cdnskey_records.iter())
             .chain(nsec3param_records.iter())
         {
             if is_below_delegation(&rr.name) {
@@ -737,6 +786,7 @@ impl OnlineDnssecSigner {
         for rr in base_records
             .iter()
             .chain(dnskey_records.iter())
+            .chain(cds_cdnskey_records.iter())
             .chain(nsec3param_records.iter())
             .chain(denial_records.iter())
             .chain(std::iter::once(&soa_rr))
@@ -757,11 +807,15 @@ impl OnlineDnssecSigner {
                 .push(rr.clone());
         }
 
-        // 7. Produce RRSIGs: Active KSKs sign DNSKEY RRset; Active ZSKs sign all other RRsets.
+        // 7. Produce RRSIGs: Active KSKs sign DNSKEY, CDS, and CDNSKEY RRsets (RFC 7344 §4.1);
+        //    Active ZSKs sign all other RRsets.
         let mut rrsigs: Vec<ResourceRecord> = Vec::with_capacity(rrsets_by_key.len());
         for rrset in rrsets_by_key.values() {
-            let is_dnskey_rrset = rrset[0].rtype == RecordType::DNSKEY && rrset[0].name == origin;
-            let signers: &[&StoredDnssecKey] = if is_dnskey_rrset {
+            let is_ksk_signed_rrset = rrset[0].name == origin
+                && (rrset[0].rtype == RecordType::DNSKEY
+                    || rrset[0].rtype == CDS_TYPE
+                    || rrset[0].rtype == CDNSKEY_TYPE);
+            let signers: &[&StoredDnssecKey] = if is_ksk_signed_rrset {
                 &active_ksks
             } else {
                 &active_zsks
@@ -779,6 +833,7 @@ impl OnlineDnssecSigner {
         for rr in base_records
             .into_iter()
             .chain(dnskey_records)
+            .chain(cds_cdnskey_records)
             .chain(nsec3param_records)
             .chain(denial_records)
             .chain(rrsigs)
@@ -1174,6 +1229,7 @@ mod tests {
                     inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
                     resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                     dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                    publish_cds: true,
                     zones: HashSet::new(),
                 })
                 .unwrap(),
@@ -1325,6 +1381,7 @@ mod tests {
             inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: true,
             zones: HashSet::new(),
         })
         .unwrap();
@@ -1435,6 +1492,7 @@ mod tests {
                 inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
                 resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                 dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                publish_cds: true,
                 zones: HashSet::new(),
             })
             .unwrap(),
@@ -1469,6 +1527,7 @@ mod tests {
             inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: true,
             zones: HashSet::new(),
         })
         .unwrap();
@@ -1551,6 +1610,7 @@ mod tests {
             inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: true,
             zones: HashSet::new(),
         })
         .unwrap();
@@ -1589,5 +1649,98 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn rfc7344_synthesizes_ksk_signed_cds_and_cdnskey_and_respects_publish_cds_flag() {
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let now = 1_776_000_000u32;
+
+        // 1. Default publish_cds = true emits CDNSKEY (TYPE 60) and SHA-256/SHA-384 CDS (TYPE 59),
+        //    both signed by the active KSK and cryptographically verifiable.
+        let key_dir = TempKeyDir::new();
+        let signer = OnlineDnssecSigner::new(SigningPolicy {
+            key_directory: key_dir.0.clone(),
+            algorithm: SigningAlgorithm::Ed25519,
+            denial: DenialMode::Nsec,
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: true,
+            zones: HashSet::new(),
+        })
+        .unwrap();
+
+        let signed = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
+        let bundle = signer.ensure_zone_keys(&origin).unwrap();
+        let ksks: Vec<_> = bundle
+            .keys
+            .iter()
+            .filter(|k| k.role == KeyRole::Ksk)
+            .map(|k| k.dnskey_data().unwrap())
+            .collect();
+        assert_eq!(ksks.len(), 1);
+
+        let cds_rrset = signed
+            .lookup(&origin, CDS_TYPE)
+            .expect("CDS RRset should be synthesized at apex");
+        assert_eq!(cds_rrset.records.len(), 2, "expected SHA-256 + SHA-384 CDS");
+        let cdnskey_rrset = signed
+            .lookup(&origin, CDNSKEY_TYPE)
+            .expect("CDNSKEY RRset should be synthesized at apex");
+        assert_eq!(
+            cdnskey_rrset.records.len(),
+            1,
+            "expected 1 active KSK CDNSKEY"
+        );
+
+        let apex_sigs = signed
+            .lookup(&origin, RecordType::RRSIG)
+            .expect("apex RRSIGs must exist");
+        let cds_sigs: Vec<ResourceRecord> = apex_sigs
+            .records
+            .iter()
+            .filter(|r| match &r.rdata {
+                RData::Raw { data, .. } => RrsigData::from_rdata(data)
+                    .is_some_and(|s| s.type_covered == u16::from(CDS_TYPE)),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let cdnskey_sigs: Vec<ResourceRecord> = apex_sigs
+            .records
+            .iter()
+            .filter(|r| match &r.rdata {
+                RData::Raw { data, .. } => RrsigData::from_rdata(data)
+                    .is_some_and(|s| s.type_covered == u16::from(CDNSKEY_TYPE)),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        assert_eq!(cds_sigs.len(), 1);
+        assert_eq!(cdnskey_sigs.len(), 1);
+
+        verify_rrset_with_trusted_keys(&origin, &cds_rrset.records, &cds_sigs, &ksks, now)
+            .expect("CDS RRset must verify against KSK");
+        verify_rrset_with_trusted_keys(&origin, &cdnskey_rrset.records, &cdnskey_sigs, &ksks, now)
+            .expect("CDNSKEY RRset must verify against KSK");
+
+        // 2. publish_cds = false omits both CDS and CDNSKEY even on re-sign of an already-signed zone.
+        let disabled_signer = OnlineDnssecSigner::new(SigningPolicy {
+            key_directory: key_dir.0.clone(),
+            algorithm: SigningAlgorithm::Ed25519,
+            denial: DenialMode::Nsec,
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: false,
+            zones: HashSet::new(),
+        })
+        .unwrap();
+        let resigned = disabled_signer.sign_zone_at(&signed, now + 60).unwrap();
+        assert!(resigned.lookup(&origin, CDS_TYPE).is_none());
+        assert!(resigned.lookup(&origin, CDNSKEY_TYPE).is_none());
     }
 }

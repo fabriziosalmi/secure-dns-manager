@@ -128,6 +128,7 @@ directory = "/etc/rdns/zones"
 # signature_validity_secs = 1209600
 # resign_before_expiry_secs = 259200
 # dnskey_ttl = 3600
+# publish_cds = true              # RFC 7344 / 8078 CDS + CDNSKEY signed by KSK
 # zones = []                      # empty = sign all authoritative zones
 
 # Management API: enable only for PostgreSQL-backed authoritative zones.

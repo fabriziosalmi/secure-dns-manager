@@ -752,7 +752,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         let acceptor = listener::tls::ReloadableTlsAcceptor::from_files_with_alpn(
             doh_cfg.cert.clone(),
             doh_cfg.key.clone(),
-            vec![b"http/1.1".to_vec()],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         )?;
         reloadable_doh_tls = Some(acceptor.clone());
         for addr in &doh_cfg.addresses {
