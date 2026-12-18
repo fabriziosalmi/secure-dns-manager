@@ -1,6 +1,7 @@
 pub mod catalog;
 #[cfg(feature = "postgres")]
 pub mod database;
+pub mod ddns;
 #[cfg(test)]
 mod dname_tests;
 #[cfg(test)]

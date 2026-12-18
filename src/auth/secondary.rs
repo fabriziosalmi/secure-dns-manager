@@ -800,6 +800,7 @@ mod tests {
             ZoneTransferRule {
                 allow_transfer: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
                 allow_notify: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
+                allow_update: RecursionAcl::from_cidrs(&[]),
                 also_notify: Vec::new(),
                 allowed_tsig_keys: vec![key.canonical_key_id()],
                 require_tsig: true,

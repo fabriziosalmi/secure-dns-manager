@@ -177,6 +177,7 @@ impl ZoneJournal {
 pub struct ZoneTransferRule {
     pub allow_transfer: RecursionAcl,
     pub allow_notify: RecursionAcl,
+    pub allow_update: RecursionAcl,
     pub also_notify: Vec<SocketAddr>,
     pub allowed_tsig_keys: Vec<String>,
     pub require_tsig: bool,
@@ -188,6 +189,7 @@ impl Default for ZoneTransferRule {
         Self {
             allow_transfer: RecursionAcl::from_cidrs(&[]),
             allow_notify: RecursionAcl::from_cidrs(&[]),
+            allow_update: RecursionAcl::from_cidrs(&[]),
             also_notify: Vec::new(),
             allowed_tsig_keys: Vec::new(),
             require_tsig: false,
@@ -224,6 +226,14 @@ impl ZoneTransferRule {
     fn authorizes_notify(&self, client_ip: IpAddr, key: Option<&TsigKey>) -> bool {
         // Fail closed per capability: inbound NOTIFY requires an explicit matching allow_notify ACL.
         if !self.allow_notify.is_configured() || !self.allow_notify.is_allowed(client_ip) {
+            return false;
+        }
+        self.key_allowed(key)
+    }
+
+    pub(crate) fn authorizes_update(&self, client_ip: IpAddr, key: Option<&TsigKey>) -> bool {
+        // Fail closed per capability: RFC 2136 UPDATE requires an explicit matching allow_update ACL.
+        if !self.allow_update.is_configured() || !self.allow_update.is_allowed(client_ip) {
             return false;
         }
         self.key_allowed(key)
@@ -352,6 +362,9 @@ fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
     }
     if header.opcode == Opcode::Notify {
         return Some((Opcode::Notify, 0));
+    }
+    if header.opcode == Opcode::Update {
+        return Some((Opcode::Update, 0));
     }
     if header.opcode != Opcode::Query || header.qd_count == 0 {
         return None;
@@ -586,6 +599,19 @@ fn execute_transfer_or_notify(
         }
         vec![resp]
     };
+
+    // 1b. Dispatch RFC 2136 Dynamic DNS Update (uses its own wire decoder so
+    //     RDLENGTH=0 prerequisite/deletion RRs are parsed per RFC 2136 §2.4-2.5).
+    if opcode == Opcode::Update {
+        return vec![super::ddns::execute_rfc2136_update(
+            &raw_header,
+            &unsigned_wire,
+            client_ip,
+            auth,
+            policy,
+            verified_tsig.as_ref(),
+        )];
+    }
 
     // 2. Decode unsigned DNS message and validate question section.
     let msg = match Message::decode(&unsigned_wire) {
@@ -914,6 +940,7 @@ mod tests {
             ZoneTransferRule {
                 allow_transfer: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
                 allow_notify: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
+                allow_update: RecursionAcl::from_cidrs(&[]),
                 also_notify: Vec::new(),
                 allowed_tsig_keys: vec![key.canonical_key_id()],
                 require_tsig: true,
@@ -1093,6 +1120,7 @@ mod tests {
                 ZoneTransferRule {
                     allow_transfer: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
                     allow_notify: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
+                    allow_update: RecursionAcl::from_cidrs(&[]),
                     also_notify: Vec::new(),
                     allowed_tsig_keys: vec![key.canonical_key_id()],
                     require_tsig: true,
