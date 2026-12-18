@@ -27,7 +27,11 @@ assert set(direction["required"]) == {"implementation", "state"}
 assert set(direction["properties"]["implementation"]["enum"]) == {"implemented", "partially_supported", "unsupported"}
 assert set(direction["properties"]["state"]["enum"]) == {"enabled", "disabled"}
 assert f'"{path}"' in api_source and "get(capabilities::get)" in api_source
-assert '"unsupported"' in capabilities_source and "server_version" in capabilities_source
+assert (
+    '"implemented"' in capabilities_source
+    and '"partially_supported"' in capabilities_source
+    and "server_version" in capabilities_source
+)
 assert "Capabilities" in cli_source and path in cli_source
 assert '"dns_capabilities"' in mcp_source and path in mcp_source
 
