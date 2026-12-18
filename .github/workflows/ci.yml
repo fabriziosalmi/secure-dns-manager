@@ -303,6 +303,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/zone-transfer-tsig-bind-interop.sh
+      - name: Wave 6A Secondary/Slave zones (BIND 9.20.30 primary -> rDNS secondary AXFR/IXFR/NOTIFY/TSIG)
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/secondary-zone-bind-interop.sh
 
   supply-chain:
     name: supply-chain

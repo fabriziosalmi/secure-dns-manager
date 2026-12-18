@@ -656,6 +656,39 @@ pub struct AuthoritativeConfig {
     /// explicitly pre-signed records.
     #[serde(default)]
     pub dnssec: AuthoritativeDnssecConfig,
+
+    /// Opt-in secondary (slave) authoritative zones pulled via RFC 5936 AXFR /
+    /// RFC 1995 IXFR from configured primary nameservers with SOA refresh/retry/
+    /// expire timers and RFC 1996 inbound NOTIFY wakeups.
+    #[serde(default)]
+    pub secondary_zones: Vec<SecondaryZoneConfig>,
+}
+
+fn default_secondary_min_refresh_secs() -> u32 {
+    5
+}
+
+fn default_secondary_max_refresh_secs() -> u32 {
+    86_400
+}
+
+/// Secondary (slave) zone pull configuration (`[[authoritative.secondary_zones]]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryZoneConfig {
+    /// Authoritative zone origin to pull (e.g. `"example.com."`).
+    pub zone: String,
+    /// Primary nameservers (`IP:port`) tried in order for SOA refresh and AXFR/IXFR.
+    pub primaries: Vec<String>,
+    /// Optional TSIG key name referencing `[[authoritative.transfer.tsig_keys]]`.
+    #[serde(default)]
+    pub tsig_key: Option<String>,
+    /// Lower clamp for SOA refresh/retry intervals in seconds (default 5).
+    #[serde(default = "default_secondary_min_refresh_secs")]
+    pub min_refresh_secs: u32,
+    /// Upper clamp for SOA refresh/retry intervals in seconds (default 86400).
+    #[serde(default = "default_secondary_max_refresh_secs")]
+    pub max_refresh_secs: u32,
 }
 
 /// Online authoritative DNSSEC signing configuration (`[authoritative.dnssec]`).
@@ -1467,6 +1500,7 @@ impl Default for AuthoritativeConfig {
             database: None,
             transfer: TransferConfig::default(),
             dnssec: AuthoritativeDnssecConfig::default(),
+            secondary_zones: Vec::new(),
         }
     }
 }
@@ -1712,6 +1746,64 @@ impl AuthoritativeConfig {
         }
         self.transfer.validate()?;
         self.dnssec.validate()?;
+        let mut seen_secondary = std::collections::HashSet::new();
+        let configured_tsig_names: std::collections::HashSet<String> = self
+            .transfer
+            .tsig_keys
+            .iter()
+            .filter_map(|k| crate::protocol::name::DnsName::from_str(&k.name).ok())
+            .map(|n| n.to_dotted().to_ascii_lowercase())
+            .collect();
+        for sec in &self.secondary_zones {
+            let origin = crate::protocol::name::DnsName::from_str(&sec.zone).map_err(|e| {
+                anyhow::anyhow!(
+                    "authoritative.secondary_zones invalid zone '{}': {e}",
+                    sec.zone
+                )
+            })?;
+            let canonical = origin.to_dotted().to_ascii_lowercase();
+            if !seen_secondary.insert(canonical.clone()) {
+                anyhow::bail!("duplicate authoritative.secondary_zones entry for '{canonical}'");
+            }
+            if sec.primaries.is_empty() {
+                anyhow::bail!(
+                    "authoritative.secondary_zones '{}' requires at least one primary address",
+                    sec.zone
+                );
+            }
+            for primary in &sec.primaries {
+                primary.parse::<std::net::SocketAddr>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.secondary_zones '{}' invalid primary '{}': {e}",
+                        sec.zone,
+                        primary
+                    )
+                })?;
+            }
+            if sec.min_refresh_secs == 0 || sec.max_refresh_secs < sec.min_refresh_secs {
+                anyhow::bail!(
+                    "authoritative.secondary_zones '{}' requires 1 <= min_refresh_secs <= max_refresh_secs",
+                    sec.zone
+                );
+            }
+            if let Some(ref key_name) = sec.tsig_key {
+                let parsed = crate::protocol::name::DnsName::from_str(key_name).map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.secondary_zones '{}' invalid tsig_key '{}': {e}",
+                        sec.zone,
+                        key_name
+                    )
+                })?;
+                let key_id = parsed.to_dotted().to_ascii_lowercase();
+                if !configured_tsig_names.contains(&key_id) {
+                    anyhow::bail!(
+                        "authoritative.secondary_zones '{}' references unknown tsig_key '{}' (must be defined in [[authoritative.transfer.tsig_keys]])",
+                        sec.zone,
+                        key_name
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

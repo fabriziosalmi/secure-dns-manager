@@ -406,68 +406,123 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             }
 
             let mut transfer_policy = cfg.authoritative.transfer.build_policy()?;
+            let mut secondary_notify_tx: Option<
+                tokio::sync::mpsc::Sender<crate::protocol::name::DnsName>,
+            > = None;
+            if !cfg.authoritative.secondary_zones.is_empty() {
+                let mut specs = Vec::with_capacity(cfg.authoritative.secondary_zones.len());
+                for sec in &cfg.authoritative.secondary_zones {
+                    let origin = crate::protocol::name::DnsName::from_str(&sec.zone)?;
+                    let primaries: Vec<SocketAddr> = sec
+                        .primaries
+                        .iter()
+                        .map(|p| p.parse::<SocketAddr>())
+                        .collect::<Result<_, _>>()?;
+                    let tsig_key = match sec.tsig_key.as_deref() {
+                        Some(kname) => {
+                            let parsed = crate::protocol::name::DnsName::from_str(kname)?;
+                            Some(transfer_policy.keyring().get(&parsed).cloned().ok_or_else(
+                                || {
+                                    anyhow::anyhow!(
+                                        "secondary zone '{}' references unknown tsig_key '{}'",
+                                        sec.zone,
+                                        kname
+                                    )
+                                },
+                            )?)
+                        }
+                        None => None,
+                    };
+                    specs.push(crate::auth::secondary::SecondaryZoneSpec {
+                        origin,
+                        primaries,
+                        tsig_key,
+                        min_refresh_secs: sec.min_refresh_secs,
+                        max_refresh_secs: sec.max_refresh_secs,
+                    });
+                }
+                let sec_count = specs.len();
+                let (sec_mgr, sec_tx) =
+                    crate::auth::secondary::SecondaryManager::new(catalog.clone(), specs);
+                handles.push(sec_mgr.spawn(shutdown_rx.clone()));
+                secondary_notify_tx = Some(sec_tx);
+                info!(
+                    zones = sec_count,
+                    "Secondary authoritative zone synchronization enabled (AXFR/IXFR/NOTIFY)"
+                );
+            }
+
             if transfer_policy.is_enabled()
-                && let Some((ref reload_catalog, ref reload_dir)) = reloadable_zone_files
+                && (reloadable_zone_files.is_some() || secondary_notify_tx.is_some())
             {
                 // Coalesce inbound RFC 1996 NOTIFY bursts into a single sequential
-                // debounced reload task so a burst cannot saturate Tokio's blocking pool
-                // or contend concurrently on ZoneCatalog's write lock.
+                // debounced reload task for file-backed zones and immediate pull wakeups
+                // for secondary zones.
                 let notify_trigger = std::sync::Arc::new(tokio::sync::Notify::new());
                 let last_notified_zone =
                     std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
                 let cb_trigger = notify_trigger.clone();
                 let cb_zone = last_notified_zone.clone();
+                let cb_sec_tx = secondary_notify_tx.clone();
+                let has_file_reload = reloadable_zone_files.is_some();
                 transfer_policy =
                     transfer_policy.with_on_notify(std::sync::Arc::new(move |origin| {
-                        *cb_zone.lock() = origin.to_dotted();
-                        cb_trigger.notify_one();
+                        if let Some(ref tx) = cb_sec_tx {
+                            let _ = tx.try_send(origin.clone());
+                        }
+                        if has_file_reload {
+                            *cb_zone.lock() = origin.to_dotted();
+                            cb_trigger.notify_one();
+                        }
                     }));
 
-                let worker_catalog = reload_catalog.clone();
-                let worker_dir = reload_dir.clone();
-                let worker_zone = last_notified_zone;
-                let mut reload_shutdown = shutdown_rx.clone();
-                handles.push(tokio::spawn(async move {
-                    const NOTIFY_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = reload_shutdown.changed() => {
-                                if *reload_shutdown.borrow() {
-                                    break;
+                if let Some((ref reload_catalog, ref reload_dir)) = reloadable_zone_files {
+                    let worker_catalog = reload_catalog.clone();
+                    let worker_dir = reload_dir.clone();
+                    let worker_zone = last_notified_zone;
+                    let mut reload_shutdown = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        const NOTIFY_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = reload_shutdown.changed() => {
+                                    if *reload_shutdown.borrow() {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                _ = notify_trigger.notified() => {}
                             }
-                            _ = notify_trigger.notified() => {}
-                        }
-                        // Coalesce additional NOTIFY packets arriving within the debounce window.
-                        tokio::select! {
-                            biased;
-                            _ = reload_shutdown.changed() => {
-                                if *reload_shutdown.borrow() {
-                                    break;
+                            // Coalesce additional NOTIFY packets arriving within the debounce window.
+                            tokio::select! {
+                                biased;
+                                _ = reload_shutdown.changed() => {
+                                    if *reload_shutdown.borrow() {
+                                        break;
+                                    }
                                 }
+                                _ = tokio::time::sleep(NOTIFY_RELOAD_DEBOUNCE) => {}
                             }
-                            _ = tokio::time::sleep(NOTIFY_RELOAD_DEBOUNCE) => {}
+                            let cat = worker_catalog.clone();
+                            let dir = worker_dir.clone();
+                            let zone_name = worker_zone.lock().clone();
+                            let _ = tokio::task::spawn_blocking(move || match cat.reload_directory(&dir) {
+                                Ok(count) => tracing::info!(
+                                    zone = %zone_name,
+                                    zones = count,
+                                    "Reloaded zone files after authenticated RFC 1996 NOTIFY"
+                                ),
+                                Err(err) => tracing::warn!(
+                                    zone = %zone_name,
+                                    error = %err,
+                                    "Zone-file reload after RFC 1996 NOTIFY failed; keeping last-known-good catalog"
+                                ),
+                            })
+                            .await;
                         }
-                        let cat = worker_catalog.clone();
-                        let dir = worker_dir.clone();
-                        let zone_name = worker_zone.lock().clone();
-                        let _ = tokio::task::spawn_blocking(move || match cat.reload_directory(&dir) {
-                            Ok(count) => tracing::info!(
-                                zone = %zone_name,
-                                zones = count,
-                                "Reloaded zone files after authenticated RFC 1996 NOTIFY"
-                            ),
-                            Err(err) => tracing::warn!(
-                                zone = %zone_name,
-                                error = %err,
-                                "Zone-file reload after RFC 1996 NOTIFY failed; keeping last-known-good catalog"
-                            ),
-                        })
-                        .await;
-                    }
-                }));
+                    }));
+                }
             }
             let transfer_policy = std::sync::Arc::new(transfer_policy);
             if transfer_policy.is_enabled() {

@@ -79,8 +79,12 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **REST API & OpenAPI 3.1** (`src/api/dnssec_transfers.rs`, `spec/openapi/api-v1.openapi.json`): `GET /api/v1/zones/{zone}/dnssec`, `POST /api/v1/zones/{zone}/dnssec/actions` (`resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover`, `purge_retired`), `GET /api/v1/zones/{zone}/transfers`, and `POST /api/v1/zones/{zone}/transfers/notify` with admin RBAC, PostgreSQL audit logging, and strict `SEC-011` redaction (never exposing private keys or TSIG secrets).
 - **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones dnssec|dnssec-action|transfers|notify`, MCP (`dns_get_zone_dnssec`, `dns_run_zone_dnssec_action`, `dns_get_zone_transfers`, `dns_trigger_zone_notify`), and the `ZoneDetail` UI (`ZoneDnssecTransfersPanel`, IT/EN i18n, WCAG 2.2 AA), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
 
+### Wave 6A: Secondary/Slave Authoritative Zones (Completed)
+- **Inbound AXFR/IXFR, SOA Timers, and NOTIFY Wakeup** (`src/auth/secondary.rs`, `[[authoritative.secondary_zones]]`): pulls zones from configured primaries using RFC 5936 AXFR (cold start) and RFC 1995 IXFR (with automatic AXFR fallback), enforces RFC 8945 TSIG (including §5.3.1 chained multi-message verification), tracks RFC 1035 SOA `refresh`/`retry`/`expire` eviction, and wakes immediately on authenticated RFC 1996 inbound `NOTIFY`.
+- **Independent BIND 9.20.30 Primary Interop Gate** (`tests/conformance/secondary-zone-bind-interop.sh`, CI `interop-conformance`): verifies cold-start AXFR, `rndc reload` -> TSIG `NOTIFY` -> live sync, record addition/deletion, and wrong-TSIG fail-closed rejection against pinned BIND 9.20.30 primary.
+
 ### Upcoming Waves
-- **Wave 6 — Next Protocol Capabilities**: secondary/slave authoritative zones (inbound AXFR/IXFR + SOA timers), RFC 2136 TSIG-authenticated Dynamic DNS Update (DDNS), RFC 7344/8078 `CDS`/`CDNSKEY` publication, and HTTP/2 DoH / RFC 9250 DoQ.
+- **Wave 6B/6C — Next Protocol Capabilities**: RFC 2136 TSIG-authenticated Dynamic DNS Update (DDNS), HTTP/2 (`h2`) DoH listener, RFC 7344/8078 `CDS`/`CDNSKEY` publication, and RFC 9250 DoQ.
 
 ## Deployment profile parameters
 
