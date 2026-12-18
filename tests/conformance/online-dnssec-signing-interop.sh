@@ -280,14 +280,16 @@ run_delv_suite() {
     local tname="udp"
     [[ -n "$transport" ]] && tname="tcp"
 
-    # Positive A, AAAA, MX, CNAME, SOA, DNSKEY
+    # Positive A, AAAA, MX, CNAME, SOA, DNSKEY, CDS, CDNSKEY
     for spec in \
       "www.${zone}:A:192.0.2.80" \
       "www.${zone}:AAAA:2001:db8::80" \
       "mail.${zone}:MX:10 mailhost.${zone}" \
       "alias.${zone}:CNAME:www.${zone}" \
       "${zone}:SOA:2026121701" \
-      "${zone}:DNSKEY:257 3"
+      "${zone}:DNSKEY:257 3" \
+      "${zone}:CDNSKEY:257 3" \
+      "${zone}:CDS: 2 "
     do
       IFS=: read -r qname qtype expect <<< "$spec"
       out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" +rtrace $transport "$qname" "$qtype" 2>&1)"
@@ -440,6 +442,8 @@ for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
   check_unbound_ad "$zone" "www.${zone}" A NOERROR
   check_unbound_ad "$zone" "www.${zone}" AAAA NOERROR
   check_unbound_ad "$zone" "alias.${zone}" CNAME NOERROR
+  check_unbound_ad "$zone" "${zone}" CDS NOERROR
+  check_unbound_ad "$zone" "${zone}" CDNSKEY NOERROR
   if [[ "$zone" == "ed25519-optout.test." ]]; then
     check_unbound_insecure "$zone" "foo.wild.${zone}" TXT NOERROR
     check_unbound_insecure "$zone" "missing.${zone}" A NXDOMAIN

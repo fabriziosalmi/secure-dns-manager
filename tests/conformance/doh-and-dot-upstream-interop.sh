@@ -371,4 +371,20 @@ assert resp.status == 413, f"oversized POST expected 413, got {resp.status}"
 print("PASS doh_http_negative_status_codes (400/404/405/413/415)")
 PY
 
-echo "PASS doh-and-dot-upstream-interop (RFC 8484 DoH HTTP/1.1 + RFC 7858 DoT upstream verified with Unbound 1.26.2 + BIND 9.20.30)"
+# 6. RFC 8484 DoH over HTTP/2 (ALPN h2) verified with pinned BIND 9.20.30 dig:
+#    - +https=/dns-query (HTTP/2 POST) authoritative + end-to-end DoH -> DoT -> Unbound 1.26.2
+#    - +https-get=/dns-query (HTTP/2 GET) authoritative + end-to-end DoH -> DoT -> Unbound 1.26.2
+for mode in "+https=/dns-query" "+https-get=/dns-query"; do
+  h2_auth="$(bind_dig @"$RDNS_GOOD_IP" -p 8443 "$mode" +tls-ca=/tls/ca.crt +tls-hostname=doh.test +time=5 +tries=1 www.doh-local.test. A 2>&1)"
+  echo "$h2_auth" | grep -q "status: NOERROR" || { echo "BIND dig $mode auth failed: $h2_auth" >&2; exit 1; }
+  echo "$h2_auth" | grep -qE "flags:.* aa[; ]" || { echo "BIND dig $mode auth missing AA flag: $h2_auth" >&2; exit 1; }
+  echo "$h2_auth" | grep -q "192.0.2.84" || { echo "BIND dig $mode auth wrong answer: $h2_auth" >&2; exit 1; }
+
+  h2_dot="$(bind_dig @"$RDNS_GOOD_IP" -p 8443 "$mode" +tls-ca=/tls/ca.crt +tls-hostname=doh.test +time=5 +tries=1 secret.upstream-dot.test. A 2>&1)"
+  echo "$h2_dot" | grep -q "status: NOERROR" || { echo "BIND dig $mode DoH->DoT failed: $h2_dot" >&2; exit 1; }
+  echo "$h2_dot" | grep -q "198.51.100.42" || { echo "BIND dig $mode DoH->DoT wrong answer: $h2_dot" >&2; exit 1; }
+
+  echo "PASS doh_http2_bind_dig mode=$mode"
+done
+
+echo "PASS doh-and-dot-upstream-interop (RFC 8484 DoH HTTP/2 h2 + HTTP/1.1 + RFC 7858 DoT upstream verified with Unbound 1.26.2 + BIND 9.20.30)"
