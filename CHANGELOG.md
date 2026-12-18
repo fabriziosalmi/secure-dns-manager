@@ -6,6 +6,23 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-18
+
+### Added
+- **RFC 8484 DoH & RFC 9250 DoQ Upstream Forwarding (`#78`)**:
+  - Added `src/resolver/doh_upstream.rs` (`[[resolver.doh_forwarders]]`, default port `443`, path `/dns-query`): HTTP/2 + HTTP/1.1 POST `application/dns-message` via `reqwest` (`http2` feature enabled), Message ID `0`, pinned `resolve()` IP:port resolution (no OS DNS bootstrap loop), `redirect::Policy::none()`, `no_proxy()`, 65535-byte response cap, connection pooling, hedged failover, and strict PKIX/SNI verification.
+  - Added `src/resolver/doq_upstream.rs` (`[[resolver.doq_forwarders]]`, default port `853`): QUIC TLS 1.3 via `quinn`, ALPN `"doq"`, 0-RTT disabled, Message ID `0` per RFC 9250 section 4.2.1, 2-byte big-endian framing, multiplexed connection pooling with single reconnect on stale stream, hedged failover, and strict PKIX/SNI verification.
+  - Enforced mutual exclusion across encrypted global forwarder transports (`dot_forwarders`, `doh_forwarders`, `doq_forwarders`) in config validation.
+  - Reported `doh.upstream` and `doq.upstream` as `implemented` with `upstream_verification: "strict_pkix_hostname"` in `GET /api/v1/capabilities`, removing the `listener_only_no_*_upstream` limitations, and updated `tests/openapi/check_mgmt_001.py` and `ui/tests/management-parity.mjs`.
+  - Added offline Docker interoperability CI gate (`tests/conformance/doh-doq-upstream-interop.sh`) covering `rDNS -> BIND 9.20.30` DoH and `rDNS -> rDNS` DoQ including wrong-SNI `SERVFAIL` break-tests.
+- **Multi-cert TLS SNI Selection on DoT, DoH, and DoQ Listeners (`#79`)**:
+  - Added `TlsSniCertConfig` (`server_name`, `cert`, `key`) and optional `sni_certs` on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with lowercase/trailing-dot normalization, RFC 6125 exact and single-label wildcard (`*.example.com`) validation, and duplicate/IP/malformed-wildcard rejection.
+  - Added `MultiCertSniResolver` (`rustls::server::ResolvesServerCert`) in `src/listener/tls.rs` shared across DoT, DoH, and DoQ (`ReloadableDoqConfig::from_files_with_sni`), enforcing `notBefore`/`notAfter` on every leaf certificate, tracking earliest expiry across all loaded certs, and performing atomic fail-closed hot reloads.
+  - Reported `sni_multihost: true` on `dot`, `doh`, and `doq` in `GET /api/v1/capabilities` and removed the `single_certificate_chain_no_sni_multihost` limitation.
+
+### Verified
+- Reproducible Linux `ubuntu-24.04` smoke benchmark (`benchmark.yml` run `50392298904` on `fb9a4c7`) passed `PERF-005` variance-aware thresholds against `ubuntu-24.04-v1.18.0.json` (`3000.0 QPS`, `0` lost packets, avg `0.038-0.068 ms`).
+
 ## [2.5.0] - 2026-12-18
 
 ### Added
