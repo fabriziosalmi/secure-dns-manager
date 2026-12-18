@@ -795,9 +795,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let mut bound_dot = Vec::new();
     let mut reloadable_tls = None;
     if let Some(ref tls_cfg) = cfg.listeners.tls {
-        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files(
+        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files_with_sni(
             tls_cfg.cert.clone(),
             tls_cfg.key.clone(),
+            tls_cfg.sni_certs.clone(),
+            vec![b"dot".to_vec()],
         )?;
         telemetry.set_dot_cert_not_after(acceptor.cert_not_after_unix());
         reloadable_tls = Some(acceptor.clone());
@@ -812,9 +814,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let mut bound_doh = Vec::new();
     let mut reloadable_doh_tls = None;
     if let Some(ref doh_cfg) = cfg.listeners.doh {
-        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files_with_alpn(
+        let acceptor = listener::tls::ReloadableTlsAcceptor::from_files_with_sni(
             doh_cfg.cert.clone(),
             doh_cfg.key.clone(),
+            doh_cfg.sni_certs.clone(),
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         )?;
         reloadable_doh_tls = Some(acceptor.clone());
@@ -835,9 +838,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let mut bound_doq = Vec::new();
     let mut reloadable_doq_tls = None;
     if let Some(ref doq_cfg) = cfg.listeners.doq {
-        let doq_config = listener::doq::ReloadableDoqConfig::from_files(
+        let doq_config = listener::doq::ReloadableDoqConfig::from_files_with_sni(
             doq_cfg.cert.clone(),
             doq_cfg.key.clone(),
+            doq_cfg.sni_certs.clone(),
             doq_cfg.max_concurrent_streams,
             Duration::from_secs(doq_cfg.idle_timeout_secs),
         )?;

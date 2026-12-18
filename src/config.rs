@@ -434,11 +434,82 @@ pub struct ListenersConfig {
     pub doq: Option<DoqListenerConfig>,
 }
 
+/// Per-hostname TLS certificate override selected via TLS SNI on DoT, DoH,
+/// and DoQ listeners. Supports exact DNS names and single-label wildcards
+/// (`*.example.com`, RFC 6125).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsSniCertConfig {
+    pub server_name: String,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+impl TlsSniCertConfig {
+    /// Normalize `server_name` (lowercase, trimmed, trailing dot stripped) and
+    /// validate exact hostname or single-label wildcard (`*.example.com`).
+    pub fn normalized_server_name(&self) -> anyhow::Result<String> {
+        let raw = self.server_name.trim().trim_end_matches('.');
+        if raw.is_empty() {
+            anyhow::bail!("sni_certs[].server_name must not be empty");
+        }
+        let lower = raw.to_ascii_lowercase();
+        let to_validate = if let Some(rest) = lower.strip_prefix("*.") {
+            if rest.is_empty() || !rest.contains('.') || rest.contains('*') {
+                anyhow::bail!(
+                    "sni_certs[].server_name {:?} is not a valid single-label wildcard hostname",
+                    self.server_name
+                );
+            }
+            rest
+        } else {
+            if lower.contains('*') {
+                anyhow::bail!(
+                    "sni_certs[].server_name {:?} contains invalid wildcard placement",
+                    self.server_name
+                );
+            }
+            lower.as_str()
+        };
+        if to_validate.parse::<std::net::IpAddr>().is_ok() {
+            anyhow::bail!(
+                "sni_certs[].server_name {:?} must be a DNS hostname, not an IP literal",
+                self.server_name
+            );
+        }
+        rustls::pki_types::ServerName::try_from(to_validate.to_string()).map_err(|_| {
+            anyhow::anyhow!(
+                "sni_certs[].server_name {:?} is not a valid TLS DNS hostname",
+                self.server_name
+            )
+        })?;
+        Ok(lower)
+    }
+}
+
+fn validate_sni_certs(section: &str, certs: &[TlsSniCertConfig]) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(certs.len());
+    for entry in certs {
+        let normalized = entry
+            .normalized_server_name()
+            .map_err(|e| anyhow::anyhow!("{section}: {e}"))?;
+        if !seen.insert(normalized.clone()) {
+            anyhow::bail!(
+                "{section}: duplicate sni_certs entry for server_name {:?}",
+                normalized
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TlsListenerConfig {
     pub addresses: Vec<SocketAddr>,
     pub cert: PathBuf,
     pub key: PathBuf,
+    #[serde(default)]
+    pub sni_certs: Vec<TlsSniCertConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -449,6 +520,8 @@ pub struct DohListenerConfig {
     pub key: PathBuf,
     #[serde(default = "default_doh_path")]
     pub path: String,
+    #[serde(default)]
+    pub sni_certs: Vec<TlsSniCertConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -461,6 +534,8 @@ pub struct DoqListenerConfig {
     pub max_concurrent_streams: usize,
     #[serde(default = "default_doq_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub sni_certs: Vec<TlsSniCertConfig>,
 }
 
 fn default_doq_max_concurrent_streams() -> usize {
@@ -477,6 +552,9 @@ fn default_doh_path() -> String {
 
 impl ListenersConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(ref tls) = self.tls {
+            validate_sni_certs("listeners.tls", &tls.sni_certs)?;
+        }
         if let Some(ref doh) = self.doh {
             doh.validate()?;
         }
@@ -504,6 +582,7 @@ impl DoqListenerConfig {
                 self.idle_timeout_secs
             );
         }
+        validate_sni_certs("listeners.doq", &self.sni_certs)?;
         Ok(())
     }
 }
@@ -522,6 +601,7 @@ impl DohListenerConfig {
                 self.path
             );
         }
+        validate_sni_certs("listeners.doh", &self.sni_certs)?;
         Ok(())
     }
 }
@@ -2704,6 +2784,103 @@ server_name = ""
 "#;
         let cfg_bad_dot: super::Config = toml::from_str(bad_dot_sni).unwrap();
         assert!(cfg_bad_dot.validate().is_err());
+    }
+
+    #[test]
+    fn listeners_sni_certs_validate_exact_wildcards_and_reject_invalid_or_duplicate_names() {
+        use std::path::PathBuf;
+        let valid = r#"
+[server]
+mode = "authoritative"
+
+[listeners.tls]
+addresses = ["127.0.0.1:853"]
+cert = "/etc/rdns/default.crt"
+key = "/etc/rdns/default.key"
+[[listeners.tls.sni_certs]]
+server_name = "DNS1.Example.Test."
+cert = "/etc/rdns/dns1.crt"
+key = "/etc/rdns/dns1.key"
+[[listeners.tls.sni_certs]]
+server_name = "*.wild.test"
+cert = "/etc/rdns/wild.crt"
+key = "/etc/rdns/wild.key"
+
+[listeners.doh]
+addresses = ["127.0.0.1:443"]
+cert = "/etc/rdns/default.crt"
+key = "/etc/rdns/default.key"
+[[listeners.doh.sni_certs]]
+server_name = "doh.example.test"
+cert = "/etc/rdns/doh.crt"
+key = "/etc/rdns/doh.key"
+
+[listeners.doq]
+addresses = ["127.0.0.1:853"]
+cert = "/etc/rdns/default.crt"
+key = "/etc/rdns/default.key"
+[[listeners.doq.sni_certs]]
+server_name = "doq.example.test"
+cert = "/etc/rdns/doq.crt"
+key = "/etc/rdns/doq.key"
+"#;
+        let cfg: super::Config = toml::from_str(valid).unwrap();
+        cfg.validate().expect("valid multi-cert SNI config");
+        assert_eq!(
+            cfg.listeners.tls.as_ref().unwrap().sni_certs[0]
+                .normalized_server_name()
+                .unwrap(),
+            "dns1.example.test"
+        );
+        assert_eq!(
+            cfg.listeners.tls.as_ref().unwrap().sni_certs[1]
+                .normalized_server_name()
+                .unwrap(),
+            "*.wild.test"
+        );
+
+        // Break-tests: duplicate normalized names, IP literal, empty, invalid wildcards.
+        for bad_name in [
+            "",
+            "127.0.0.1",
+            "*.com",
+            "*.*.example.test",
+            "foo.*.example.test",
+            "foo*.example.test",
+        ] {
+            let entry = super::TlsSniCertConfig {
+                server_name: bad_name.to_string(),
+                cert: PathBuf::from("/tmp/c.pem"),
+                key: PathBuf::from("/tmp/k.pem"),
+            };
+            assert!(
+                entry.normalized_server_name().is_err(),
+                "expected invalid SNI server_name {bad_name:?} to fail"
+            );
+        }
+
+        let dup = r#"
+[server]
+mode = "authoritative"
+[listeners.tls]
+addresses = ["127.0.0.1:853"]
+cert = "/etc/rdns/default.crt"
+key = "/etc/rdns/default.key"
+[[listeners.tls.sni_certs]]
+server_name = "host.example.test"
+cert = "/etc/rdns/a.crt"
+key = "/etc/rdns/a.key"
+[[listeners.tls.sni_certs]]
+server_name = "HOST.EXAMPLE.TEST."
+cert = "/etc/rdns/b.crt"
+key = "/etc/rdns/b.key"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(dup)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]
