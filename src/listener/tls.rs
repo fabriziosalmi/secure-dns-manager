@@ -1,10 +1,14 @@
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
+use crate::config::TlsSniCertConfig;
 use crate::telemetry::{
     DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
 };
 use arc_swap::ArcSwap;
 use rustls::ServerConfig;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -154,13 +158,39 @@ pub(crate) fn extract_cert_validity_unix(cert_der: &[u8]) -> anyhow::Result<(u64
     Ok((not_before, not_after))
 }
 
-/// Load TLS certificate and key, enforce certificate validity bounds and the
-/// configured ALPN protocol list, returning `(rustls::ServerConfig, leaf_not_after_unix)`.
-pub(crate) fn build_rustls_server_config_with_metadata(
+/// Multi-host SNI certificate resolver supporting exact DNS hostnames,
+/// single-label wildcards (`*.example.com`, RFC 6125), and a default fallback
+/// certificate when SNI is absent or unmatched.
+#[derive(Debug)]
+struct MultiCertSniResolver {
+    default_cert: Arc<CertifiedKey>,
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcards: HashMap<String, Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for MultiCertSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(raw_name) = client_hello.server_name() {
+            let name = raw_name.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(cert) = self.exact.get(&name) {
+                return Some(Arc::clone(cert));
+            }
+            if let Some((_, suffix)) = name.split_once('.')
+                && suffix.contains('.')
+                && let Some(cert) = self.wildcards.get(suffix)
+            {
+                return Some(Arc::clone(cert));
+            }
+        }
+        Some(Arc::clone(&self.default_cert))
+    }
+}
+
+fn load_certified_key_with_metadata(
     cert_path: &Path,
     key_path: &Path,
-    alpn_protocols: &[Vec<u8>],
-) -> anyhow::Result<(ServerConfig, u64)> {
+    provider: &rustls::crypto::CryptoProvider,
+) -> anyhow::Result<(Arc<CertifiedKey>, u64)> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -185,48 +215,86 @@ pub(crate) fn build_rustls_server_config_with_metadata(
         .as_secs();
     if now_unix > not_after {
         anyhow::bail!(
-            "DoT leaf certificate {} is expired (notAfter={not_after}, now={now_unix})",
+            "TLS leaf certificate {} is expired (notAfter={not_after}, now={now_unix})",
             cert_path.display()
         );
     }
     if now_unix < not_before {
         anyhow::bail!(
-            "DoT leaf certificate {} is not yet valid (notBefore={not_before}, now={now_unix})",
+            "TLS leaf certificate {} is not yet valid (notBefore={not_before}, now={now_unix})",
             cert_path.display()
         );
     }
 
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| anyhow::anyhow!("Failed to read key {}: {}", key_path.display(), e))?;
+    let certified_key = CertifiedKey::from_der(certs, key, provider)
+        .map_err(|e| anyhow::anyhow!("Failed to load key pair {}: {e}", key_path.display()))?;
+    Ok((Arc::new(certified_key), not_after))
+}
 
+/// Load TLS default certificate/key plus optional per-SNI certificates, enforce
+/// validity bounds on every leaf certificate, and return
+/// `(rustls::ServerConfig, earliest_leaf_not_after_unix)`.
+pub(crate) fn build_rustls_server_config_with_sni(
+    cert_path: &Path,
+    key_path: &Path,
+    sni_certs: &[TlsSniCertConfig],
+    alpn_protocols: &[Vec<u8>],
+) -> anyhow::Result<(ServerConfig, u64)> {
     // Both ring and aws-lc may be enabled transitively. Select the provider
     // explicitly instead of relying on a process-global default (which can
     // panic when more than one provider is compiled in).
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let (default_cert, mut earliest_not_after) =
+        load_certified_key_with_metadata(cert_path, key_path, &provider)?;
+
+    let mut exact = HashMap::new();
+    let mut wildcards = HashMap::new();
+    for entry in sni_certs {
+        let normalized = entry.normalized_server_name()?;
+        let (cert_key, not_after) =
+            load_certified_key_with_metadata(&entry.cert, &entry.key, &provider)?;
+        earliest_not_after = earliest_not_after.min(not_after);
+        if let Some(suffix) = normalized.strip_prefix("*.") {
+            if wildcards.insert(suffix.to_string(), cert_key).is_some() {
+                anyhow::bail!("duplicate SNI certificate for wildcard {:?}", normalized);
+            }
+        } else if exact.insert(normalized.clone(), cert_key).is_some() {
+            anyhow::bail!("duplicate SNI certificate for server_name {:?}", normalized);
+        }
+    }
+
+    let resolver = MultiCertSniResolver {
+        default_cert,
+        exact,
+        wildcards,
+    };
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(Arc::new(resolver));
     // Advertise configured ALPN tokens (RFC 7858 "dot" for DoT, "h2"/"http/1.1" for DoH, "doq" for DoQ).
     config.alpn_protocols = alpn_protocols.to_vec();
 
-    Ok((config, not_after))
+    Ok((config, earliest_not_after))
 }
 
 fn build_tls_acceptor_with_metadata(
     cert_path: &Path,
     key_path: &Path,
+    sni_certs: &[TlsSniCertConfig],
     alpn_protocols: &[Vec<u8>],
 ) -> anyhow::Result<(TlsAcceptor, u64)> {
     let (config, not_after) =
-        build_rustls_server_config_with_metadata(cert_path, key_path, alpn_protocols)?;
+        build_rustls_server_config_with_sni(cert_path, key_path, sni_certs, alpn_protocols)?;
     Ok((TlsAcceptor::from(Arc::new(config)), not_after))
 }
 
 /// Load TLS certificate and key, returning a configured TlsAcceptor for DoT.
 #[allow(dead_code)]
 pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
-    build_tls_acceptor_with_metadata(cert_path, key_path, &[b"dot".to_vec()])
+    build_tls_acceptor_with_metadata(cert_path, key_path, &[], &[b"dot".to_vec()])
         .map(|(acceptor, _)| acceptor)
 }
 
@@ -244,26 +312,39 @@ pub struct ReloadableTlsAcceptor {
 struct ReloadableTlsAcceptorInner {
     current: ArcSwap<TlsAcceptor>,
     paths: Option<(PathBuf, PathBuf)>,
+    sni_certs: Vec<TlsSniCertConfig>,
     alpn_protocols: Vec<Vec<u8>>,
     not_after_unix: AtomicU64,
 }
 
 impl ReloadableTlsAcceptor {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_files(cert_path: PathBuf, key_path: PathBuf) -> anyhow::Result<Self> {
-        Self::from_files_with_alpn(cert_path, key_path, vec![b"dot".to_vec()])
+        Self::from_files_with_sni(cert_path, key_path, Vec::new(), vec![b"dot".to_vec()])
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_files_with_alpn(
         cert_path: PathBuf,
         key_path: PathBuf,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> anyhow::Result<Self> {
+        Self::from_files_with_sni(cert_path, key_path, Vec::new(), alpn_protocols)
+    }
+
+    pub fn from_files_with_sni(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        sni_certs: Vec<TlsSniCertConfig>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
         let (acceptor, not_after) =
-            build_tls_acceptor_with_metadata(&cert_path, &key_path, &alpn_protocols)?;
+            build_tls_acceptor_with_metadata(&cert_path, &key_path, &sni_certs, &alpn_protocols)?;
         Ok(Self {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: Some((cert_path, key_path)),
+                sni_certs,
                 alpn_protocols,
                 not_after_unix: AtomicU64::new(not_after),
             }),
@@ -275,6 +356,7 @@ impl ReloadableTlsAcceptor {
             inner: Arc::new(ReloadableTlsAcceptorInner {
                 current: ArcSwap::from_pointee(acceptor),
                 paths: None,
+                sni_certs: Vec::new(),
                 alpn_protocols: Vec::new(),
                 not_after_unix: AtomicU64::new(0),
             }),
@@ -286,26 +368,31 @@ impl ReloadableTlsAcceptor {
         self.inner.current.load_full()
     }
 
-    /// Active leaf certificate `notAfter` Unix timestamp (`0` for static test acceptors).
+    /// Active earliest leaf certificate `notAfter` Unix timestamp (`0` for static test acceptors).
     pub fn cert_not_after_unix(&self) -> u64 {
         self.inner.not_after_unix.load(Ordering::Relaxed)
     }
 
-    /// Re-read and validate cert/key from disk, swapping atomically on success.
+    /// Re-read and validate default and SNI cert/key pairs from disk, swapping atomically on success.
     pub fn reload(&self) -> anyhow::Result<()> {
         let Some((cert_path, key_path)) = &self.inner.paths else {
             anyhow::bail!("TLS acceptor has no backing certificate files");
         };
-        let (next, not_after) =
-            build_tls_acceptor_with_metadata(cert_path, key_path, &self.inner.alpn_protocols)?;
+        let (next, not_after) = build_tls_acceptor_with_metadata(
+            cert_path,
+            key_path,
+            &self.inner.sni_certs,
+            &self.inner.alpn_protocols,
+        )?;
         self.inner.current.store(Arc::new(next));
         self.inner
             .not_after_unix
             .store(not_after, Ordering::Relaxed);
         tracing::info!(
             cert = %cert_path.display(),
+            sni_count = self.inner.sni_certs.len(),
             not_after_unix = not_after,
-            "TLS certificate reloaded"
+            "TLS certificate(s) reloaded"
         );
         Ok(())
     }
@@ -1160,5 +1247,157 @@ mod shutdown_tests {
         let non_ascii = "é0101000000Z".as_bytes();
         assert_eq!(non_ascii.len(), 13);
         assert!(super::parse_asn1_time_unix(0x17, non_ascii).is_err());
+    }
+
+    #[tokio::test]
+    async fn wave8b_multicert_sni_selects_exact_wildcard_fallback_and_fails_closed_on_bad_reload() {
+        use super::{ReloadableTlsAcceptor, TlsSniCertConfig};
+        use crate::auth::{AuthEngine, ZoneCatalog};
+        use crate::cache::CacheStore;
+        use crate::protocol::name::DnsName;
+        use crate::protocol::rcode::Rcode;
+        use crate::rpz::RpzEngine;
+        use crate::security::acl::RecursionAcl;
+        use crate::security::rate_limit::RateLimiter;
+        use rustls::pki_types::ServerName;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (default_ca, default_cert, default_key) =
+            generate_ca_and_leaf_dot_cert("default.sni.test", 1, "200101000000Z", "350101000000Z");
+        let (alpha_ca, alpha_cert, alpha_key) =
+            generate_ca_and_leaf_dot_cert("alpha.sni.test", 2, "200101000000Z", "350101000000Z");
+        let (wild_ca, wild_cert, wild_key) =
+            generate_ca_and_leaf_dot_cert("*.wild.test", 3, "200101000000Z", "350101000000Z");
+
+        let (default_cert_path, default_key_path) =
+            write_temp_cert_pair("sni-default", &default_cert, &default_key);
+        let (alpha_cert_path, alpha_key_path) =
+            write_temp_cert_pair("sni-alpha", &alpha_cert, &alpha_key);
+        let (wild_cert_path, wild_key_path) =
+            write_temp_cert_pair("sni-wild", &wild_cert, &wild_key);
+
+        let acceptor = ReloadableTlsAcceptor::from_files_with_sni(
+            default_cert_path.clone(),
+            default_key_path.clone(),
+            vec![
+                TlsSniCertConfig {
+                    server_name: "ALPHA.SNI.TEST.".to_string(),
+                    cert: alpha_cert_path.clone(),
+                    key: alpha_key_path.clone(),
+                },
+                TlsSniCertConfig {
+                    server_name: "*.wild.test".to_string(),
+                    cert: wild_cert_path.clone(),
+                    key: wild_key_path.clone(),
+                },
+            ],
+            vec![b"dot".to_vec()],
+        )
+        .unwrap();
+
+        let catalog = ZoneCatalog::new();
+        let zone_text = "\
+            $ORIGIN example.test.\n\
+            @ 300 IN SOA ns1.example.test. hostmaster.example.test. 1 3600 900 604800 300\n\
+            @ 300 IN NS ns1.example.test.\n\
+            www 300 IN A 192.0.2.77\n";
+        let origin = DnsName::from_str("example.test.").unwrap();
+        let zone =
+            crate::auth::zone_parser::parse_zone_str(zone_text, &origin).expect("zone parses");
+        catalog.insert(zone);
+        let ctx = StreamContext {
+            cache: CacheStore::new(32, 60, 86400, 60),
+            resolver: None,
+            auth: Some(AuthEngine::new(catalog)),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: Arc::new(tokio::sync::Semaphore::new(
+                crate::listener::MAX_DNS_STREAM_CONNECTIONS,
+            )),
+            per_source_budget: Arc::new(crate::listener::PerSourceStreamLimiter::default()),
+            telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
+        };
+
+        let listener =
+            super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(super::serve_listener(
+            listener,
+            acceptor.clone(),
+            ctx,
+            shutdown_rx,
+        ));
+
+        // 1. Exact SNI match serves alpha cert (trusted only by alpha_ca).
+        let alpha_connector =
+            tokio_rustls::TlsConnector::from(build_dot_client_config(Some(&alpha_ca)));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = alpha_connector
+            .connect(ServerName::try_from("alpha.sni.test").unwrap(), tcp)
+            .await
+            .expect("exact SNI must select alpha certificate");
+        let resp = send_dot_query(&mut tls, 0x1001, "www.example.test.").await;
+        assert_eq!(resp.header.rcode, Rcode::NoError);
+        drop(tls);
+
+        // 2. Single-label wildcard SNI match serves wildcard cert (trusted only by wild_ca).
+        let wild_connector =
+            tokio_rustls::TlsConnector::from(build_dot_client_config(Some(&wild_ca)));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = wild_connector
+            .connect(ServerName::try_from("api.wild.test").unwrap(), tcp)
+            .await
+            .expect("single-label wildcard SNI must select *.wild.test certificate");
+        let resp = send_dot_query(&mut tls, 0x1002, "www.example.test.").await;
+        assert_eq!(resp.header.rcode, Rcode::NoError);
+        drop(tls);
+
+        // 3. Break-test: multi-label subdomain a.b.wild.test MUST NOT match *.wild.test (RFC 6125).
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let err = wild_connector
+            .connect(ServerName::try_from("a.b.wild.test").unwrap(), tcp)
+            .await;
+        assert!(
+            err.is_err(),
+            "multi-label subdomain must not match single-label wildcard cert"
+        );
+
+        // 4. Unmatched SNI falls back to default cert (trusted only by default_ca).
+        let default_connector =
+            tokio_rustls::TlsConnector::from(build_dot_client_config(Some(&default_ca)));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = default_connector
+            .connect(ServerName::try_from("default.sni.test").unwrap(), tcp)
+            .await
+            .expect("unmatched SNI must fall back to default certificate");
+        let resp = send_dot_query(&mut tls, 0x1003, "www.example.test.").await;
+        assert_eq!(resp.header.rcode, Rcode::NoError);
+        drop(tls);
+
+        // 5. Break-test: corrupting an SNI cert causes reload() to fail closed and preserves last-known-good state.
+        let backup_alpha = std::fs::read(&alpha_cert_path).unwrap();
+        std::fs::write(&alpha_cert_path, b"not a valid pem").unwrap();
+        assert!(
+            acceptor.reload().is_err(),
+            "reload with corrupted SNI cert must fail closed"
+        );
+        std::fs::write(&alpha_cert_path, backup_alpha).unwrap();
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = alpha_connector
+            .connect(ServerName::try_from("alpha.sni.test").unwrap(), tcp)
+            .await
+            .expect("last-known-good SNI cert must remain active after failed reload");
+        let resp = send_dot_query(&mut tls, 0x1004, "www.example.test.").await;
+        assert_eq!(resp.header.rcode, Rcode::NoError);
+        drop(tls);
+
+        shutdown_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        for path in [&default_cert_path, &alpha_cert_path, &wild_cert_path] {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 }

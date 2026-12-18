@@ -212,11 +212,10 @@ pub(crate) fn payload(
                     "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
+                    "sni_multihost": true,
                     "rejects_expired_certs": true,
                 },
-                "limitations": [
-                    "single_certificate_chain_no_sni_multihost",
-                ],
+                "limitations": [],
                 "limits": {
                     "listener_connections": 256,
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
@@ -241,11 +240,10 @@ pub(crate) fn payload(
                     "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
+                    "sni_multihost": true,
                     "rejects_expired_certs": true,
                 },
-                "limitations": [
-                    "single_certificate_chain_no_sni_multihost",
-                ],
+                "limitations": [],
                 "limits": {
                     "listener_connections": crate::listener::doh::MAX_DOH_CONNECTIONS,
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
@@ -268,12 +266,11 @@ pub(crate) fn payload(
                     "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
+                    "sni_multihost": true,
                     "rejects_expired_certs": true,
                     "zero_rtt": false,
                 },
-                "limitations": [
-                    "single_certificate_chain_no_sni_multihost",
-                ],
+                "limitations": [],
                 "limits": {
                     "listener_connections": crate::listener::doq::MAX_DOQ_CONNECTIONS,
                     "process_stream_connections": crate::listener::MAX_DNS_STREAM_CONNECTIONS,
@@ -622,11 +619,14 @@ mod tests {
             enabled["transports"]["doq"]["upstream"]["state"],
             "disabled"
         );
-        for limited in ["dot", "doh", "doq"] {
-            assert!(
-                enabled["transports"][limited]["limitations"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
+        for encrypted in ["dot", "doh", "doq"] {
+            assert_eq!(
+                enabled["transports"][encrypted]["trust_profile"]["sni_multihost"],
+                true
+            );
+            assert_eq!(
+                enabled["transports"][encrypted]["limitations"],
+                serde_json::json!([])
             );
         }
     }

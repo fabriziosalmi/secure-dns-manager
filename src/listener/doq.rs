@@ -16,6 +16,7 @@
 
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
+use crate::config::TlsSniCertConfig;
 use crate::telemetry::{
     DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
 };
@@ -104,23 +105,42 @@ pub struct ReloadableDoqConfig {
 struct ReloadableDoqConfigInner {
     initial: Mutex<QuinnServerConfig>,
     paths: Option<(PathBuf, PathBuf)>,
+    sni_certs: Vec<TlsSniCertConfig>,
     max_concurrent_streams: u32,
     idle_timeout: Duration,
     endpoints: Mutex<Vec<Endpoint>>,
 }
 
 impl ReloadableDoqConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_files(
         cert_path: PathBuf,
         key_path: PathBuf,
         max_concurrent_streams: usize,
         idle_timeout: Duration,
     ) -> anyhow::Result<Self> {
+        Self::from_files_with_sni(
+            cert_path,
+            key_path,
+            Vec::new(),
+            max_concurrent_streams,
+            idle_timeout,
+        )
+    }
+
+    pub fn from_files_with_sni(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        sni_certs: Vec<TlsSniCertConfig>,
+        max_concurrent_streams: usize,
+        idle_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         let max_streams_u32 = u32::try_from(max_concurrent_streams)
             .map_err(|_| anyhow::anyhow!("DoQ max_concurrent_streams out of range"))?;
-        let (rustls_cfg, _) = super::tls::build_rustls_server_config_with_metadata(
+        let (rustls_cfg, _) = super::tls::build_rustls_server_config_with_sni(
             &cert_path,
             &key_path,
+            &sni_certs,
             &[b"doq".to_vec()],
         )?;
         let quinn_cfg = build_quinn_server_config(rustls_cfg, max_streams_u32, idle_timeout)?;
@@ -128,6 +148,7 @@ impl ReloadableDoqConfig {
             inner: Arc::new(ReloadableDoqConfigInner {
                 initial: Mutex::new(quinn_cfg),
                 paths: Some((cert_path, key_path)),
+                sni_certs,
                 max_concurrent_streams: max_streams_u32,
                 idle_timeout,
                 endpoints: Mutex::new(Vec::new()),
@@ -147,14 +168,15 @@ impl ReloadableDoqConfig {
         self.inner.max_concurrent_streams as usize
     }
 
-    /// Re-read and validate cert/key from disk, updating all active DoQ endpoints.
+    /// Re-read and validate default and SNI cert/key pairs from disk, updating all active DoQ endpoints.
     pub fn reload(&self) -> anyhow::Result<()> {
         let Some((cert_path, key_path)) = &self.inner.paths else {
             anyhow::bail!("DoQ config has no backing certificate files");
         };
-        let (rustls_cfg, _) = super::tls::build_rustls_server_config_with_metadata(
+        let (rustls_cfg, _) = super::tls::build_rustls_server_config_with_sni(
             cert_path,
             key_path,
+            &self.inner.sni_certs,
             &[b"doq".to_vec()],
         )?;
         let next = build_quinn_server_config(
