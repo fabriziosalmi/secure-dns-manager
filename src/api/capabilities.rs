@@ -165,6 +165,7 @@ pub(crate) fn payload(
             "dns_cookies": if edns_rt.cookies_enabled { "enabled" } else { "disabled" },
             "extended_dns_errors": if edns_rt.extended_dns_errors { "enabled" } else { "disabled" },
             "tcp_keepalive": if edns_rt.tcp_keepalive_enabled { "enabled" } else { "disabled" },
+            "edns_client_subnet": if edns_rt.ecs_enabled { "enabled" } else { "disabled" },
             "nsid": if edns_rt.nsid.is_some() { "enabled" } else { "disabled" },
         },
         "transports": {

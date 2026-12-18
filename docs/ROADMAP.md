@@ -95,8 +95,12 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **RFC 9250 DoQ Listener** (`src/listener/doq.rs`, `[listeners.doq]`): serves DNS wire messages over QUIC / TLS 1.3 (ALPN `"doq"`) using one client-initiated bidirectional stream per query with 2-octet big-endian length prefixing, unidirectional streams disabled, 0-RTT early data disabled (`max_early_data_size = 0`), RFC 9250 §4.3 error codes (`DOQ_NO_ERROR`, `DOQ_INTERNAL_ERROR`, `DOQ_PROTOCOL_ERROR`, `DOQ_REQUEST_CANCELLED`, `DOQ_EXCESSIVE_LOAD`), RFC 9250 §5.5.2 suppression of `edns-tcp-keepalive`, shared stream/per-source/listener connection caps, rate limiting, recursion ACL, lock-free `SIGHUP` hot certificate reload via `quinn::Endpoint::set_server_config`, and `Transport::Doq` telemetry.
 - **Independent Knot DNS 3.6.3 Interop CI Gate** (`tests/conformance/doq-knot-interop.sh`, CI `interop-conformance`): pinned CZ.NIC Knot DNS 3.6.3 `kdig +quic` independently verifies authoritative `A`/`TXT`/`NXDOMAIN`, end-to-end DoQ -> DoT -> Unbound 1.26.2, wrong-hostname PKIX fail-closed rejection, and live `SIGHUP` TLS certificate rotation without restarting rDNS.
 
+### Wave 7B: RFC 7871 EDNS Client Subnet (ECS) Policy (Completed)
+- **RFC 7871 ECS Codec & Privacy-First Policy** (`src/protocol/edns.rs`, `[edns].ecs_enabled` / `ecs_ipv4_prefix_len` / `ecs_ipv6_prefix_len`): opt-in (disabled by default for client privacy). Strictly validates RFC 7871 §6 wire framing (family IPv4/IPv6, `SCOPE PREFIX-LENGTH = 0` in queries, prefix bounds, exact address length, and §7.2.2 duplicate-ECS rejection with `FORMERR`), zeroes trailing host bits, provides privacy prefix clamping (`/24` IPv4, `/56` IPv6, preserving `0/0` privacy opt-out), echoes global-scope (`SCOPE = 0`) ECS replies per §7.3.1 across UDP/TCP/DoT/DoH/DoQ, and surfaces `features.edns_client_subnet` in `GET /api/v1/capabilities`.
+- **Independent BIND 9.20.30 `dig +subnet` CI Gate** (`tests/conformance/edns-wave1-bind-interop.sh`, CI `interop-conformance`): verifies IPv4 `/24`, IPv6 `/56` host-bit masking, `0.0.0.0/0` privacy opt-out, omission when disabled, and `FORMERR` break-test on non-zero query scope.
+
 ### Upcoming Waves
-- **Wave 7B / 7C — Next Operational & Protocol Capabilities**: four-surface management parity (REST/CLI/MCP/UI) for Secondary Zones and DDNS (`allow_update`), and RFC 7871 EDNS Client Subnet (ECS) policy.
+- **Wave 7C — Four-Surface Operational Parity**: expose Secondary Zones and DDNS (`allow_update`) controls across REST/OpenAPI, CLI, MCP, and Web UI.
 
 ## Deployment profile parameters
 
