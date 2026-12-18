@@ -105,6 +105,9 @@ cookie_previous_secret = "env:RDNS_COOKIE_PREV_SECRET"
 nsid = "rdns-wave5a-nsid"
 tcp_keepalive_enabled = true
 extended_dns_errors = true
+ecs_enabled = true
+ecs_ipv4_prefix_len = 24
+ecs_ipv6_prefix_len = 56
 
 [security]
 sandbox = false
@@ -303,4 +306,37 @@ echo "$ede15_out" | grep -q "status: NXDOMAIN" || { echo "Expected NXDOMAIN for 
 echo "$ede15_out" | grep -q "; EDE: 15 (Blocked)" || { echo "Expected EDE 15 (Blocked): $ede15_out" >&2; exit 1; }
 echo "PASS rfc8914_ede_15_blocked"
 
-echo "PASS edns-wave1-bind-interop (RFC 7873/9018 Cookies, RFC 5001 NSID, RFC 7828 TCP-Keepalive, RFC 8914 EDE verified with BIND 9.20.30)"
+# 5. RFC 7871 EDNS Client Subnet (ECS):
+# 5a. IPv4 /24 query -> echoed with SCOPE=0 (globally valid).
+ecs_v4="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +subnet=198.51.100.42/24 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$ecs_v4" | grep -q "status: NOERROR" || { echo "ECS IPv4 failed: $ecs_v4" >&2; exit 1; }
+echo "$ecs_v4" | grep -q "; CLIENT-SUBNET: 198.51.100.0/24/0" || { echo "ECS IPv4 option mismatch: $ecs_v4" >&2; exit 1; }
+echo "PASS rfc7871_ecs_ipv4_global_scope"
+
+# 5b. IPv6 /56 query -> echoed with SCOPE=0 (masked host bits).
+ecs_v6="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +subnet=2001:db8:abcd:1234::1/56 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$ecs_v6" | grep -q "status: NOERROR" || { echo "ECS IPv6 failed: $ecs_v6" >&2; exit 1; }
+echo "$ecs_v6" | grep -q "; CLIENT-SUBNET: 2001:db8:abcd:1200::/56/0" || { echo "ECS IPv6 option mismatch: $ecs_v6" >&2; exit 1; }
+echo "PASS rfc7871_ecs_ipv6_global_scope"
+
+# 5c. Privacy opt-out (0.0.0.0/0) -> echoed as 0.0.0.0/0/0.
+ecs_zero="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +subnet=0.0.0.0/0 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$ecs_zero" | grep -q "status: NOERROR" || { echo "ECS 0/0 failed: $ecs_zero" >&2; exit 1; }
+echo "$ecs_zero" | grep -q "; CLIENT-SUBNET: 0.0.0.0/0/0" || { echo "ECS 0/0 option mismatch: $ecs_zero" >&2; exit 1; }
+echo "PASS rfc7871_ecs_privacy_opt_out"
+
+# 5d. Disabled by default (RDNS_AUTH has ecs_enabled=false) -> CLIENT-SUBNET MUST NOT be echoed.
+ecs_off="$(bind_dig @"$IP_AUTH" -p 1053 +tcp +subnet=198.51.100.0/24 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$ecs_off" | grep -q "status: NOERROR" || { echo "ECS disabled query failed: $ecs_off" >&2; exit 1; }
+if echo "$ecs_off" | grep -q "; CLIENT-SUBNET:"; then
+  echo "ECS was echoed even though ecs_enabled=false: $ecs_off" >&2
+  exit 1
+fi
+echo "PASS rfc7871_ecs_omitted_when_disabled"
+
+# 5e. Negative break-test: RFC 7871 §6 non-zero SCOPE PREFIX-LENGTH in query MUST return FORMERR.
+bad_ecs_out="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +ednsopt=8:00011818c63364 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$bad_ecs_out" | grep -q "status: FORMERR" || { echo "BREAK-TEST FAILED: non-zero query ECS scope did not return FORMERR: $bad_ecs_out" >&2; exit 1; }
+echo "PASS rfc7871_ecs_nonzero_query_scope_formerr"
+
+echo "PASS edns-wave1-bind-interop (RFC 7873/9018 Cookies, RFC 5001 NSID, RFC 7828 TCP-Keepalive, RFC 8914 EDE, RFC 7871 ECS verified with BIND 9.20.30)"

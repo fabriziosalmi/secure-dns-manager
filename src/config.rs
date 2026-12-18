@@ -222,6 +222,19 @@ pub struct EdnsConfig {
     /// Enable RFC 8914 Extended DNS Error (EDE) options on EDNS responses.
     #[serde(default = "default_true")]
     pub extended_dns_errors: bool,
+
+    /// Opt-in RFC 7871 EDNS Client Subnet (ECS) validation and global-scope
+    /// (`SCOPE = 0`) echoing. Disabled by default for client privacy.
+    #[serde(default)]
+    pub ecs_enabled: bool,
+
+    /// Maximum IPv4 prefix length preserved for ECS privacy clamping (0..=32, default 24).
+    #[serde(default = "default_ecs_ipv4_prefix_len")]
+    pub ecs_ipv4_prefix_len: u8,
+
+    /// Maximum IPv6 prefix length preserved for ECS privacy clamping (0..=128, default 56).
+    #[serde(default = "default_ecs_ipv6_prefix_len")]
+    pub ecs_ipv6_prefix_len: u8,
 }
 
 impl std::fmt::Debug for EdnsConfig {
@@ -241,6 +254,9 @@ impl std::fmt::Debug for EdnsConfig {
             .field("nsid", &self.nsid)
             .field("tcp_keepalive_enabled", &self.tcp_keepalive_enabled)
             .field("extended_dns_errors", &self.extended_dns_errors)
+            .field("ecs_enabled", &self.ecs_enabled)
+            .field("ecs_ipv4_prefix_len", &self.ecs_ipv4_prefix_len)
+            .field("ecs_ipv6_prefix_len", &self.ecs_ipv6_prefix_len)
             .finish()
     }
 }
@@ -256,6 +272,9 @@ impl Default for EdnsConfig {
             nsid: None,
             tcp_keepalive_enabled: true,
             extended_dns_errors: true,
+            ecs_enabled: false,
+            ecs_ipv4_prefix_len: default_ecs_ipv4_prefix_len(),
+            ecs_ipv6_prefix_len: default_ecs_ipv6_prefix_len(),
         }
     }
 }
@@ -264,6 +283,18 @@ impl EdnsConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.cookies_enabled && self.cookies_require_valid {
             anyhow::bail!("edns.cookies_require_valid = true requires edns.cookies_enabled = true");
+        }
+        if self.ecs_ipv4_prefix_len > 32 {
+            anyhow::bail!(
+                "edns.ecs_ipv4_prefix_len ({}) must be in 0..=32",
+                self.ecs_ipv4_prefix_len
+            );
+        }
+        if self.ecs_ipv6_prefix_len > 128 {
+            anyhow::bail!(
+                "edns.ecs_ipv6_prefix_len ({}) must be in 0..=128",
+                self.ecs_ipv6_prefix_len
+            );
         }
         if let Some(ref nsid) = self.nsid {
             if nsid.is_empty() {
@@ -344,12 +375,23 @@ impl EdnsConfig {
         rt.nsid = self.nsid.as_ref().map(|s| s.as_bytes().to_vec());
         rt.tcp_keepalive_enabled = self.tcp_keepalive_enabled;
         rt.extended_dns_errors = self.extended_dns_errors;
+        rt.ecs_enabled = self.ecs_enabled;
+        rt.ecs_ipv4_prefix_len = self.ecs_ipv4_prefix_len;
+        rt.ecs_ipv6_prefix_len = self.ecs_ipv6_prefix_len;
         Ok(rt)
     }
 }
 
 fn default_edns_udp_payload_size() -> u16 {
     crate::protocol::edns::DEFAULT_UDP_PAYLOAD_SIZE
+}
+
+fn default_ecs_ipv4_prefix_len() -> u8 {
+    crate::protocol::edns::DEFAULT_ECS_IPV4_PREFIX_LEN
+}
+
+fn default_ecs_ipv6_prefix_len() -> u8 {
+    crate::protocol::edns::DEFAULT_ECS_IPV6_PREFIX_LEN
 }
 
 #[derive(Debug, Clone, Deserialize)]

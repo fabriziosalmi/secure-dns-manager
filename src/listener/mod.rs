@@ -951,6 +951,7 @@ pub(super) fn evaluate_client_edns(
     let mut seen_nsid = false;
     let mut seen_keepalive = false;
     let mut seen_cookie = false;
+    let mut seen_ecs = false;
 
     for option in &opt.options {
         match option.code {
@@ -1019,6 +1020,20 @@ pub(super) fn evaluate_client_edns(
                         }
                     }
                 }
+            }
+            edns::opt_code::CLIENT_SUBNET => {
+                if !rt.ecs_enabled {
+                    continue;
+                }
+                // RFC 7871 §7.2.2: at most one ECS option per query.
+                if seen_ecs {
+                    return ClientEdnsAction::FormErr;
+                }
+                seen_ecs = true;
+                let Ok(ecs) = edns::ClientSubnet::decode_query(&option.data) else {
+                    return ClientEdnsAction::FormErr;
+                };
+                response_options.push(EdnsOption::client_subnet(&ecs.to_global_scope_response()));
             }
             _ => {}
         }

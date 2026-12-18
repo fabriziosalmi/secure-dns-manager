@@ -28,6 +28,12 @@ pub const MIN_UDP_PAYLOAD_SIZE: u16 = 512;
 /// avoids IP fragmentation (and the spoofing risks fragmentation enables).
 pub const DEFAULT_UDP_PAYLOAD_SIZE: u16 = 1232;
 
+/// Default privacy cap for RFC 7871 IPv4 EDNS Client Subnet prefixes.
+pub const DEFAULT_ECS_IPV4_PREFIX_LEN: u8 = 24;
+
+/// Default privacy cap for RFC 7871 IPv6 EDNS Client Subnet prefixes.
+pub const DEFAULT_ECS_IPV6_PREFIX_LEN: u8 = 56;
+
 /// Process-wide EDNS runtime settings. Single-sourced so every path —
 /// server responses, outbound recursive queries, truncation calculations —
 /// agrees on what "our UDP capacity" and EDNS option policies are.
@@ -49,6 +55,12 @@ pub struct EdnsRuntime {
     pub tcp_keepalive_enabled: bool,
     /// Emit RFC 8914 Extended DNS Error options on EDNS responses.
     pub extended_dns_errors: bool,
+    /// Opt-in RFC 7871 EDNS Client Subnet (ECS) handling (disabled by default).
+    pub ecs_enabled: bool,
+    /// Maximum IPv4 prefix length preserved for ECS privacy clamping (default /24).
+    pub ecs_ipv4_prefix_len: u8,
+    /// Maximum IPv6 prefix length preserved for ECS privacy clamping (default /56).
+    pub ecs_ipv6_prefix_len: u8,
 }
 
 impl Default for EdnsRuntime {
@@ -61,6 +73,9 @@ impl Default for EdnsRuntime {
             nsid: None,
             tcp_keepalive_enabled: true,
             extended_dns_errors: true,
+            ecs_enabled: false,
+            ecs_ipv4_prefix_len: DEFAULT_ECS_IPV4_PREFIX_LEN,
+            ecs_ipv6_prefix_len: DEFAULT_ECS_IPV6_PREFIX_LEN,
         }
     }
 }
@@ -199,12 +214,173 @@ impl EdnsOption {
         }
     }
 
+    /// Construct an RFC 7871 EDNS Client Subnet (ECS) option.
+    pub fn client_subnet(ecs: &ClientSubnet) -> Self {
+        Self {
+            code: opt_code::CLIENT_SUBNET,
+            data: ecs.encode(),
+        }
+    }
+
     /// Extract the 16-bit RFC 8914 EDE INFO-CODE when this is a valid EDE option.
     pub fn ede_info_code(&self) -> Option<u16> {
         if self.code == opt_code::EXTENDED_DNS_ERROR && self.data.len() >= 2 {
             Some(u16::from_be_bytes([self.data[0], self.data[1]]))
         } else {
             None
+        }
+    }
+}
+
+/// RFC 7871 EDNS Client Subnet (ECS) option (code 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientSubnet {
+    /// IANA Address Family Number: `1` (IPv4) or `2` (IPv6).
+    pub family: u16,
+    /// Significant leftmost bits of the client address (`0..=32` for IPv4, `0..=128` for IPv6).
+    pub source_prefix_len: u8,
+    /// Scope prefix length (`0` in queries; `0` in responses means valid for all addresses).
+    pub scope_prefix_len: u8,
+    /// Truncated address bytes (`ceil(source_prefix_len / 8)` octets, trailing bits zeroed).
+    pub address: Vec<u8>,
+}
+
+impl ClientSubnet {
+    pub const FAMILY_IPV4: u16 = 1;
+    pub const FAMILY_IPV6: u16 = 2;
+
+    fn max_bits_for_family(family: u16) -> Result<u8, &'static str> {
+        match family {
+            Self::FAMILY_IPV4 => Ok(32),
+            Self::FAMILY_IPV6 => Ok(128),
+            _ => Err("unsupported ECS address family"),
+        }
+    }
+
+    fn mask_trailing_bits(bytes: &mut [u8], prefix_len: u8) {
+        let rem = prefix_len % 8;
+        if rem != 0
+            && let Some(last) = bytes.last_mut()
+        {
+            *last &= 0xFFu8 << (8 - rem);
+        }
+    }
+
+    /// Decode and strictly validate an RFC 7871 §6 ECS option from wire bytes.
+    pub fn decode(data: &[u8]) -> Result<Self, &'static str> {
+        if data.len() < 4 {
+            return Err("ECS option shorter than 4-byte header");
+        }
+        let family = u16::from_be_bytes([data[0], data[1]]);
+        let max_bits = Self::max_bits_for_family(family)?;
+        let source_prefix_len = data[2];
+        let scope_prefix_len = data[3];
+        if source_prefix_len > max_bits {
+            return Err("ECS source prefix length exceeds address family size");
+        }
+        if scope_prefix_len > max_bits {
+            return Err("ECS scope prefix length exceeds address family size");
+        }
+        let expected_addr_len = usize::from(source_prefix_len).div_ceil(8);
+        if data.len() != 4 + expected_addr_len {
+            return Err("ECS address length does not match source prefix length");
+        }
+        let mut address = data[4..].to_vec();
+        Self::mask_trailing_bits(&mut address, source_prefix_len);
+        Ok(Self {
+            family,
+            source_prefix_len,
+            scope_prefix_len,
+            address,
+        })
+    }
+
+    /// Decode an RFC 7871 §6 ECS option from a client query, rejecting non-zero
+    /// `SCOPE PREFIX-LENGTH` with an error (mapped to `FORMERR`).
+    pub fn decode_query(data: &[u8]) -> Result<Self, &'static str> {
+        let ecs = Self::decode(data)?;
+        if ecs.scope_prefix_len != 0 {
+            return Err("RFC 7871 §6 requires scope prefix length 0 in queries");
+        }
+        Ok(ecs)
+    }
+
+    /// Encode this ECS option to wire RDATA bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.address.len());
+        out.extend_from_slice(&self.family.to_be_bytes());
+        out.push(self.source_prefix_len);
+        out.push(self.scope_prefix_len);
+        out.extend_from_slice(&self.address);
+        out
+    }
+
+    /// Build an RFC 7871 §7.3.1 global-scope response ECS option echoing the
+    /// query's `FAMILY`, `SOURCE PREFIX-LENGTH`, and masked `ADDRESS` with
+    /// `SCOPE PREFIX-LENGTH = 0` (suitable for all client addresses).
+    pub fn to_global_scope_response(&self) -> Self {
+        Self {
+            family: self.family,
+            source_prefix_len: self.source_prefix_len,
+            scope_prefix_len: 0,
+            address: self.address.clone(),
+        }
+    }
+
+    /// Clamp this ECS prefix to the configured IPv4/IPv6 privacy caps (RFC 7871 §7.1.2).
+    /// Preserves `source_prefix_len == 0` (explicit client privacy opt-out).
+    #[allow(dead_code)]
+    pub fn truncate_for_privacy(&self, max_v4: u8, max_v6: u8) -> Self {
+        let cap = match self.family {
+            Self::FAMILY_IPV4 => max_v4.min(32),
+            Self::FAMILY_IPV6 => max_v6.min(128),
+            _ => 0,
+        };
+        let clamped_len = self.source_prefix_len.min(cap);
+        let byte_len = usize::from(clamped_len).div_ceil(8);
+        let mut address = self
+            .address
+            .iter()
+            .copied()
+            .take(byte_len)
+            .collect::<Vec<_>>();
+        Self::mask_trailing_bits(&mut address, clamped_len);
+        Self {
+            family: self.family,
+            source_prefix_len: clamped_len,
+            scope_prefix_len: 0,
+            address,
+        }
+    }
+
+    /// Construct a privacy-capped ECS option from a client IP address.
+    #[allow(dead_code)]
+    pub fn from_client_ip(ip: std::net::IpAddr, max_v4: u8, max_v6: u8) -> Self {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let prefix = max_v4.min(32);
+                let byte_len = usize::from(prefix).div_ceil(8);
+                let mut address = v4.octets()[..byte_len].to_vec();
+                Self::mask_trailing_bits(&mut address, prefix);
+                Self {
+                    family: Self::FAMILY_IPV4,
+                    source_prefix_len: prefix,
+                    scope_prefix_len: 0,
+                    address,
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix = max_v6.min(128);
+                let byte_len = usize::from(prefix).div_ceil(8);
+                let mut address = v6.octets()[..byte_len].to_vec();
+                Self::mask_trailing_bits(&mut address, prefix);
+                Self {
+                    family: Self::FAMILY_IPV6,
+                    source_prefix_len: prefix,
+                    scope_prefix_len: 0,
+                    address,
+                }
+            }
         }
     }
 }
@@ -653,5 +829,49 @@ mod tests {
             .unwrap(),
             opt
         );
+    }
+
+    #[test]
+    fn rfc7871_client_subnet_codec_validation_and_privacy_clamping() {
+        // 1. Valid IPv4 /24 query (198.51.100.0/24) + global-scope response (SCOPE=0).
+        let raw_v4 = [0x00, 0x01, 24, 0, 198, 51, 100];
+        let ecs_v4 = ClientSubnet::decode_query(&raw_v4).unwrap();
+        assert_eq!(ecs_v4.family, ClientSubnet::FAMILY_IPV4);
+        assert_eq!(ecs_v4.source_prefix_len, 24);
+        assert_eq!(ecs_v4.scope_prefix_len, 0);
+        assert_eq!(ecs_v4.address, vec![198, 51, 100]);
+        assert_eq!(ecs_v4.to_global_scope_response().encode(), raw_v4);
+
+        // 2. Non-zero trailing host bits in query address are zeroed cleanly.
+        let raw_unmasked = [0x00, 0x01, 20, 0, 198, 51, 0xFF];
+        let masked = ClientSubnet::decode_query(&raw_unmasked).unwrap();
+        assert_eq!(masked.address, vec![198, 51, 0xF0]);
+
+        // 3. Privacy clamping: IPv4 /32 -> /24, IPv6 /128 -> /56, and /0 opt-out preserved.
+        let v4_host = ClientSubnet::from_client_ip("198.51.100.42".parse().unwrap(), 32, 128);
+        let v4_clamped = v4_host.truncate_for_privacy(24, 56);
+        assert_eq!(v4_clamped.source_prefix_len, 24);
+        assert_eq!(v4_clamped.address, vec![198, 51, 100]);
+
+        let v6_host =
+            ClientSubnet::from_client_ip("2001:db8:abcd:1234::1".parse().unwrap(), 32, 128);
+        let v6_clamped = v6_host.truncate_for_privacy(24, 56);
+        assert_eq!(v6_clamped.source_prefix_len, 56);
+        assert_eq!(
+            v6_clamped.address,
+            vec![0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x12]
+        );
+
+        let opt_out = ClientSubnet::decode_query(&[0x00, 0x01, 0, 0]).unwrap();
+        assert_eq!(opt_out.truncate_for_privacy(24, 56).source_prefix_len, 0);
+        assert!(opt_out.address.is_empty());
+
+        // 4. Malformed ECS queries MUST be rejected (mapped to FORMERR by listener).
+        assert!(ClientSubnet::decode_query(&[0x00, 0x01, 24]).is_err()); // truncated header
+        assert!(ClientSubnet::decode_query(&[0x00, 0x03, 24, 0, 1, 2, 3]).is_err()); // unknown family
+        assert!(ClientSubnet::decode_query(&[0x00, 0x01, 33, 0, 1, 2, 3, 4, 5]).is_err()); // >32
+        assert!(ClientSubnet::decode_query(&[0x00, 0x01, 24, 24, 198, 51, 100]).is_err()); // non-zero scope in query
+        assert!(ClientSubnet::decode_query(&[0x00, 0x01, 24, 0, 198, 51]).is_err()); // short addr
+        assert!(ClientSubnet::decode_query(&[0x00, 0x01, 24, 0, 198, 51, 100, 0]).is_err()); // trailing byte
     }
 }
