@@ -6,6 +6,16 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-18
+
+### Added
+- **RFC 9250 DNS-over-QUIC (DoQ) Listener (`#72`)**:
+  - Added `src/listener/doq.rs` and `[listeners.doq]` configuration built on `quinn 0.11` and the existing `rustls 0.23` + `ring` stack: QUICv1 / TLS 1.3 with ALPN `"doq"`, 0-RTT early data disabled (section 4.5), unidirectional streams disabled, one client-initiated bidirectional stream per DNS query with 2-octet big-endian length prefixing and FIN (section 4.2.1), RFC 9250 section 4.3 application error codes (`DOQ_NO_ERROR` through `DOQ_EXCESSIVE_LOAD`), section 5.5.2 suppression of `edns-tcp-keepalive`, shared connection/stream caps, rate limiting, recursion ACL, lock-free `SIGHUP` hot certificate reload (`quinn::Endpoint::set_server_config`), `Transport::Doq` telemetry, and `GET /api/v1/capabilities` reporting.
+  - Added offline CZ.NIC Knot DNS 3.6.3 (`kdig +quic`) + Unbound 1.26.2 interoperability CI gate (`tests/conformance/doq-knot-interop.sh`) covering authoritative `A`/`TXT`/`NXDOMAIN`, end-to-end DoQ -> DoT -> Unbound, wrong-hostname PKIX rejection, and live `SIGHUP` certificate rotation.
+- **RFC 7871 EDNS Client Subnet (ECS) Policy (`#73`)**:
+  - Added opt-in `[edns].ecs_enabled` (disabled by default for client privacy), `ecs_ipv4_prefix_len` (default `24`), and `ecs_ipv6_prefix_len` (default `56`) with strict RFC 7871 section 6 wire validation (`FORMERR` on unknown family, non-zero query scope, length mismatch, or section 7.2.2 duplicate ECS), trailing host-bit zeroing, privacy prefix clamping preserving `0/0` opt-out, global-scope (`SCOPE = 0`) replies per section 7.3.1 across UDP/TCP/DoT/DoH/DoQ, and `features.edns_client_subnet` in `GET /api/v1/capabilities`.
+  - Extended `tests/conformance/edns-wave1-bind-interop.sh` with pinned BIND 9.20.30 `dig +subnet` checks (IPv4 `/24`, IPv6 `/56`, `0.0.0.0/0`, disabled omission, and non-zero query scope `FORMERR` break-test).
+
 ## [2.3.0] - 2026-12-18
 
 ### Added
