@@ -7148,6 +7148,7 @@ mod edns_conformance_pack_tests {
                     allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&[
                         "127.0.0.0/8".into()
                     ]),
+                    allow_update: crate::security::acl::RecursionAcl::from_cidrs(&[]),
                     also_notify: Vec::new(),
                     allowed_tsig_keys: Vec::new(),
                     require_tsig: false,

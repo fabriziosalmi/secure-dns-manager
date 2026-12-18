@@ -926,6 +926,8 @@ pub struct ZoneTransferConfig {
     #[serde(default)]
     pub allow_notify: Vec<String>,
     #[serde(default)]
+    pub allow_update: Vec<String>,
+    #[serde(default)]
     pub also_notify: Vec<SocketAddr>,
     #[serde(default)]
     pub tsig_keys: Vec<String>,
@@ -948,6 +950,9 @@ pub struct TransferConfig {
     /// Global CIDR prefixes allowed to send inbound RFC 1996 NOTIFY.
     #[serde(default)]
     pub allow_notify: Vec<String>,
+    /// Global CIDR prefixes allowed to send RFC 2136 Dynamic DNS Updates (DDNS).
+    #[serde(default)]
+    pub allow_update: Vec<String>,
     /// Global secondary endpoints to receive outbound RFC 1996 NOTIFY on serial updates.
     #[serde(default)]
     pub also_notify: Vec<SocketAddr>,
@@ -979,6 +984,10 @@ impl TransferConfig {
         for cidr in &self.allow_notify {
             crate::security::acl::RecursionAcl::validate_cidr(cidr)
                 .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_notify {e}"))?;
+        }
+        for cidr in &self.allow_update {
+            crate::security::acl::RecursionAcl::validate_cidr(cidr)
+                .map_err(|e| anyhow::anyhow!("authoritative.transfer.allow_update {e}"))?;
         }
         let mut key_names = std::collections::HashSet::new();
         for key in &self.tsig_keys {
@@ -1065,6 +1074,11 @@ impl TransferConfig {
                     anyhow::anyhow!("authoritative.transfer.zones '{}' allow_notify {e}", z.zone)
                 })?;
             }
+            for cidr in &z.allow_update {
+                crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
+                    anyhow::anyhow!("authoritative.transfer.zones '{}' allow_update {e}", z.zone)
+                })?;
+            }
             for k in &z.tsig_keys {
                 let canonical = crate::protocol::name::DnsName::from_str(k)
                     .map_err(|e| {
@@ -1142,6 +1156,7 @@ impl TransferConfig {
         let global = crate::auth::transfer::ZoneTransferRule {
             allow_transfer: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_transfer),
             allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_notify),
+            allow_update: crate::security::acl::RecursionAcl::from_cidrs(&self.allow_update),
             also_notify: self.also_notify.clone(),
             allowed_tsig_keys: global_allowed_keys,
             require_tsig: self.require_tsig,
@@ -1167,6 +1182,7 @@ impl TransferConfig {
                         &z.allow_transfer,
                     ),
                     allow_notify: crate::security::acl::RecursionAcl::from_cidrs(&z.allow_notify),
+                    allow_update: crate::security::acl::RecursionAcl::from_cidrs(&z.allow_update),
                     also_notify: z.also_notify.clone(),
                     allowed_tsig_keys: allowed_keys,
                     require_tsig: z.require_tsig,

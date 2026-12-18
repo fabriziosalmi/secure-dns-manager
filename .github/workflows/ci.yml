@@ -307,6 +307,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/secondary-zone-bind-interop.sh
+      - name: Wave 6B RFC 2136 Dynamic DNS Update (DDNS) + TSIG vs BIND 9.20.30 nsupdate
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2136-nsupdate-bind-interop.sh
 
   supply-chain:
     name: supply-chain

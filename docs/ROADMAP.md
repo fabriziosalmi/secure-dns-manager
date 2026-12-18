@@ -83,8 +83,12 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **Inbound AXFR/IXFR, SOA Timers, and NOTIFY Wakeup** (`src/auth/secondary.rs`, `[[authoritative.secondary_zones]]`): pulls zones from configured primaries using RFC 5936 AXFR (cold start) and RFC 1995 IXFR (with automatic AXFR fallback), enforces RFC 8945 TSIG (including §5.3.1 chained multi-message verification), tracks RFC 1035 SOA `refresh`/`retry`/`expire` eviction, and wakes immediately on authenticated RFC 1996 inbound `NOTIFY`.
 - **Independent BIND 9.20.30 Primary Interop Gate** (`tests/conformance/secondary-zone-bind-interop.sh`, CI `interop-conformance`): verifies cold-start AXFR, `rndc reload` -> TSIG `NOTIFY` -> live sync, record addition/deletion, and wrong-TSIG fail-closed rejection against pinned BIND 9.20.30 primary.
 
+### Wave 6B: RFC 2136 Dynamic DNS Updates (DDNS) (Completed)
+- **TSIG-Authenticated RFC 2136 UPDATE** (`src/auth/ddns.rs`, `allow_update` per-zone ACL): supports atomic prerequisite evaluation (`YXDOMAIN`, `NXDOMAIN`, `YXRRSET`, `NXRRSET`), add / delete RR / delete RRset / delete all (preserving apex `SOA`/`NS`), `NOTZONE` enforcement, automatic SOA serial increment, and publication through `ZoneCatalog` (triggering online DNSSEC re-signing, IXFR delta journaling, and outbound `NOTIFY`).
+- **Independent BIND 9.20.30 `nsupdate` Interop Gate** (`tests/conformance/rfc2136-nsupdate-bind-interop.sh`, CI `interop-conformance`): verifies UDP and TCP (`-v`) TSIG `nsupdate` add/replace/delete, prerequisite enforcement (`YXDOMAIN`), serial auto-increment, and fail-closed rejection of unsigned and wrong-TSIG updates.
+
 ### Upcoming Waves
-- **Wave 6B/6C — Next Protocol Capabilities**: RFC 2136 TSIG-authenticated Dynamic DNS Update (DDNS), HTTP/2 (`h2`) DoH listener, RFC 7344/8078 `CDS`/`CDNSKEY` publication, and RFC 9250 DoQ.
+- **Wave 6C — Next Protocol Capabilities**: HTTP/2 (`h2`) DoH listener (enabling `dig +https`), RFC 7344/8078 `CDS`/`CDNSKEY` publication from the online signer, and RFC 9250 DoQ.
 
 ## Deployment profile parameters
 

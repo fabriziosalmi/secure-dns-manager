@@ -101,6 +101,7 @@ directory = "/etc/rdns/zones"
 # [[authoritative.transfer.zones]]
 # zone = "example.com."
 # allow_transfer = ["10.0.0.2/32"]
+# allow_update = ["10.0.0.10/32"]         # RFC 2136 Dynamic DNS Update ACL (fail-closed)
 # tsig_keys = ["xfr-primary.example.com."]
 # require_tsig = true
 #
