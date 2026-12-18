@@ -258,6 +258,11 @@ fn evaluate_prerequisites(zone: &Zone, prereqs: &[UpdateRr]) -> Result<(), Rcode
     Ok(())
 }
 
+/// Process-wide serializer for RFC 2136 read-modify-write mutations so
+/// concurrent UPDATE requests against the same zone never lose updates or
+/// collide on SOA serial increments.
+static DDNS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Execute an authenticated RFC 2136 Dynamic DNS Update against `auth`.
 pub fn execute_rfc2136_update(
     raw_header: &Header,
@@ -281,6 +286,8 @@ pub fn execute_rfc2136_update(
         );
     };
 
+    let _ddns_guard = DDNS_WRITE_LOCK.lock();
+
     let Some(zone) = auth
         .catalog()
         .find_zone(&parsed.zone.name)
@@ -293,6 +300,25 @@ pub fn execute_rfc2136_update(
             verified_tsig,
         );
     };
+
+    // RFC 2136 §3.1: never locally mutate a secondary/slave zone via DDNS.
+    if auth
+        .secondary_zones()
+        .iter()
+        .any(|s| s.origin == zone.origin)
+    {
+        tracing::warn!(
+            zone = %zone.origin,
+            %client_ip,
+            "Refused RFC 2136 UPDATE targeting a secondary/slave zone"
+        );
+        return build_update_response(
+            &parsed.header,
+            Some(&parsed.zone),
+            Rcode::Refused,
+            verified_tsig,
+        );
+    }
 
     let rule = policy.rule_for(&zone.origin);
     let verified_key = verified_tsig.map(|v| &v.key);
@@ -328,7 +354,8 @@ pub fn execute_rfc2136_update(
         }
         let rtype_raw = u16::from(up.rtype);
         if up.rclass_raw == zclass_raw {
-            if rtype_raw == TYPE_ANY || up.rdlength == 0 {
+            // RFC 2136 §3.4.1.2 & RFC 6895: reject ANY, meta/query, and reserved RRTYPEs on add.
+            if rtype_raw == TYPE_ANY || !up.rtype.is_zone_data_type() || up.rdlength == 0 {
                 return build_update_response(
                     &parsed.header,
                     Some(&parsed.zone),
@@ -337,7 +364,10 @@ pub fn execute_rfc2136_update(
                 );
             }
         } else if up.rclass_raw == CLASS_ANY {
-            if up.ttl != 0 || up.rdlength != 0 {
+            if up.ttl != 0
+                || up.rdlength != 0
+                || (rtype_raw != TYPE_ANY && !up.rtype.is_zone_data_type())
+            {
                 return build_update_response(
                     &parsed.header,
                     Some(&parsed.zone),
@@ -346,7 +376,7 @@ pub fn execute_rfc2136_update(
                 );
             }
         } else if up.rclass_raw == CLASS_NONE {
-            if up.ttl != 0 || rtype_raw == TYPE_ANY {
+            if up.ttl != 0 || rtype_raw == TYPE_ANY || !up.rtype.is_zone_data_type() {
                 return build_update_response(
                     &parsed.header,
                     Some(&parsed.zone),
@@ -682,5 +712,127 @@ mod tests {
             z.lookup(&DnsName::from_str("dyn.ddns.test.").unwrap(), RecordType::A)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn sec_audit_d1_d2_d3_ddns_rejects_meta_types_secondary_zones_and_serializes_concurrent_updates()
+     {
+        let origin = DnsName::from_str("ddns-sec.test.").unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(
+            crate::auth::zone_parser::parse_zone_str(
+                "$ORIGIN ddns-sec.test.\n$TTL 300\n@ IN SOA ns1.ddns-sec.test. admin.ddns-sec.test. 200 3600 600 86400 300\n@ IN NS ns1.ddns-sec.test.\n",
+                &origin,
+            )
+            .unwrap(),
+        );
+        let key = TsigKey::new(
+            DnsName::from_str("ddns.key.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            vec![0x5Au8; 32],
+        )
+        .unwrap();
+        let mut keyring = crate::protocol::tsig::TsigKeyRing::new();
+        keyring.insert(key.clone());
+        let policy = TransferPolicy::new(
+            true,
+            keyring,
+            ZoneTransferRule {
+                allow_transfer: RecursionAcl::from_cidrs(&[]),
+                allow_notify: RecursionAcl::from_cidrs(&[]),
+                allow_update: RecursionAcl::from_cidrs(&["127.0.0.1/32".into()]),
+                also_notify: Vec::new(),
+                require_tsig: true,
+                allowed_tsig_keys: vec![key.canonical_key_id()],
+                notify_tsig_key: None,
+            },
+            std::collections::HashMap::new(),
+        );
+        let allowed_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // D1: Meta/query RRTYPEs (OPT=41, AXFR=252) MUST return FORMERR.
+        let auth = AuthEngine::new(catalog.clone())
+            .with_transfer_policy(std::sync::Arc::new(policy.clone()));
+        for meta_type in [41u16, 252u16, 128u16] {
+            let mut req = encode_raw_update(
+                10,
+                "ddns-sec.test.",
+                &[],
+                &[("bad.ddns-sec.test.", meta_type, 1, 60, &[1, 2, 3, 4])],
+            );
+            sign_request(&mut req, &key).unwrap();
+            let resp =
+                handle_udp_transfer_or_notify(&req, allowed_ip, Some(&auth), &policy).unwrap();
+            assert_eq!(
+                Header::decode(&resp).unwrap().rcode,
+                Rcode::FormErr,
+                "meta RRTYPE {meta_type} must be rejected with FORMERR"
+            );
+        }
+
+        // D2: Secondary/slave zone MUST refuse even TSIG-authenticated DDNS UPDATE.
+        let (sec_tx, _sec_rx) = tokio::sync::mpsc::channel(4);
+        let secondary_auth = AuthEngine::new(catalog.clone())
+            .with_transfer_policy(std::sync::Arc::new(policy.clone()))
+            .with_secondary_zones(
+                vec![crate::auth::secondary::SecondaryZoneSpec {
+                    origin: origin.clone(),
+                    primaries: vec!["127.0.0.1:5353".parse().unwrap()],
+                    tsig_key: None,
+                    min_refresh_secs: 60,
+                    max_refresh_secs: 3600,
+                }],
+                sec_tx,
+            );
+        let mut sec_upd = encode_raw_update(
+            11,
+            "ddns-sec.test.",
+            &[],
+            &[("slave.ddns-sec.test.", 1, 1, 60, &[192, 0, 2, 11])],
+        );
+        sign_request(&mut sec_upd, &key).unwrap();
+        let resp =
+            handle_udp_transfer_or_notify(&sec_upd, allowed_ip, Some(&secondary_auth), &policy)
+                .unwrap();
+        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::Refused);
+
+        // D3: Concurrent updates from multiple threads MUST NOT lose any record or serial bump.
+        let auth = std::sync::Arc::new(auth);
+        let policy = std::sync::Arc::new(policy);
+        let mut threads = Vec::new();
+        for i in 0u8..8 {
+            let auth_c = auth.clone();
+            let policy_c = policy.clone();
+            let key_c = key.clone();
+            threads.push(std::thread::spawn(move || {
+                let host = format!("c{i}.ddns-sec.test.");
+                let mut req = encode_raw_update(
+                    100 + u16::from(i),
+                    "ddns-sec.test.",
+                    &[],
+                    &[(&host, 1, 1, 60, &[192, 0, 2, 100 + i])],
+                );
+                sign_request(&mut req, &key_c).unwrap();
+                let resp =
+                    handle_udp_transfer_or_notify(&req, allowed_ip, Some(&auth_c), &policy_c)
+                        .unwrap();
+                assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::NoError);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(
+            final_zone.soa.serial, 208,
+            "all 8 concurrent updates must increment serial"
+        );
+        for i in 0u8..8 {
+            let name = DnsName::from_str(&format!("c{i}.ddns-sec.test.")).unwrap();
+            assert!(
+                final_zone.lookup(&name, RecordType::A).is_some(),
+                "concurrent update c{i} was lost!"
+            );
+        }
     }
 }
