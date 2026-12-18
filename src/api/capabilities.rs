@@ -31,6 +31,8 @@ pub(crate) fn payload(
     doh_path: Option<&str>,
     doq_addresses: Option<&[std::net::SocketAddr]>,
     dot_upstream_configured: bool,
+    doh_upstream_configured: bool,
+    doq_upstream_configured: bool,
     zone_transfers_configured: bool,
     online_dnssec_signing_configured: bool,
     resolver_enabled: bool,
@@ -65,6 +67,16 @@ pub(crate) fn payload(
         _ => listener("partially_supported", "disabled", &[]),
     };
     let dot_upstream_state = if resolver_enabled && dot_upstream_configured {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let doh_upstream_state = if resolver_enabled && doh_upstream_configured {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let doq_upstream_state = if resolver_enabled && doq_upstream_configured {
         "enabled"
     } else {
         "disabled"
@@ -217,7 +229,7 @@ pub(crate) fn payload(
             },
             "doh": {
                 "listener": doh_listener,
-                "upstream": upstream("unsupported", "disabled"),
+                "upstream": upstream("implemented", doh_upstream_state),
                 "path": effective_doh_path,
                 "trust_profile": {
                     "rfc": "RFC 8484",
@@ -226,12 +238,12 @@ pub(crate) fn payload(
                     "methods": ["GET", "POST"],
                     "content_type": "application/dns-message",
                     "authentication": "server_pkix",
+                    "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
                     "rejects_expired_certs": true,
                 },
                 "limitations": [
-                    "listener_only_no_doh_upstream",
                     "single_certificate_chain_no_sni_multihost",
                 ],
                 "limits": {
@@ -247,19 +259,19 @@ pub(crate) fn payload(
             },
             "doq": {
                 "listener": doq_listener,
-                "upstream": upstream("unsupported", "disabled"),
+                "upstream": upstream("implemented", doq_upstream_state),
                 "trust_profile": {
                     "rfc": "RFC 9250",
                     "tls_versions": ["TLSv1.3"],
                     "alpn": ["doq"],
                     "authentication": "server_pkix",
+                    "upstream_verification": "strict_pkix_hostname",
                     "client_auth": "none",
                     "hot_reload": true,
                     "rejects_expired_certs": true,
                     "zero_rtt": false,
                 },
                 "limitations": [
-                    "listener_only_no_doq_upstream",
                     "single_certificate_chain_no_sni_multihost",
                 ],
                 "limits": {
@@ -297,6 +309,8 @@ mod tests {
             Some(&doh),
             Some("/dns-query"),
             Some(&doq),
+            true,
+            true,
             true,
             true,
             true,
@@ -378,8 +392,9 @@ mod tests {
         assert_eq!(value["transports"]["doh"]["path"], "/dns-query");
         assert_eq!(
             value["transports"]["doh"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
+        assert_eq!(value["transports"]["doh"]["upstream"]["state"], "enabled");
         assert_eq!(
             value["transports"]["doq"]["listener"]["implementation"],
             "partially_supported"
@@ -387,8 +402,9 @@ mod tests {
         assert_eq!(value["transports"]["doq"]["listener"]["state"], "enabled");
         assert_eq!(
             value["transports"]["doq"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
+        assert_eq!(value["transports"]["doq"]["upstream"]["state"], "enabled");
         assert_eq!(
             value["transports"]["tcp"]["limits"]["frame_read_timeout_seconds"],
             5
@@ -407,6 +423,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
             false,
@@ -458,6 +476,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
             true,
             false,
             false,
@@ -486,6 +506,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
             false,
@@ -540,6 +562,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
             1024,
             64,
             0,
@@ -576,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             enabled["transports"]["doh"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
         assert_eq!(
             enabled["transports"]["doh"]["upstream"]["state"],
@@ -592,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             enabled["transports"]["doq"]["upstream"]["implementation"],
-            "unsupported"
+            "implemented"
         );
         assert_eq!(
             enabled["transports"]["doq"]["upstream"]["state"],
@@ -618,6 +642,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
             false,
@@ -659,6 +685,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
             true,
             true,
             false,
@@ -691,6 +719,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
             false,
@@ -734,6 +764,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            false,
             1024,
             64,
             0,
@@ -762,6 +794,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             false,
             true,
@@ -796,6 +830,8 @@ mod tests {
             None,
             None,
             None,
+            false,
+            false,
             false,
             true,
             true,

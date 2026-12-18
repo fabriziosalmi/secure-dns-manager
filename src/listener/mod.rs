@@ -3402,6 +3402,8 @@ mod ra_header_tests {
                 false,
                 false,
                 false,
+                false,
+                false,
                 true,
                 true,
                 true,

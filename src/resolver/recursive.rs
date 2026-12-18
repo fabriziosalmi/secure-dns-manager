@@ -127,6 +127,10 @@ struct ResolverInner {
     /// RFC 7858 DNS-over-TLS upstream targets with strict PKIX hostname verification.
     /// When non-empty, global forwarding uses TLS exclusively (no silent plaintext fallback).
     dot_forwarders: Vec<super::dot_upstream::DotUpstreamTarget>,
+    /// RFC 8484 DNS-over-HTTPS upstream targets with strict PKIX hostname verification.
+    doh_forwarders: Vec<super::doh_upstream::DohUpstreamTarget>,
+    /// RFC 9250 DNS-over-QUIC upstream targets with strict TLS 1.3 PKIX verification.
+    doq_forwarders: Vec<super::doq_upstream::DoqUpstreamTarget>,
     root_hints: Vec<SocketAddr>,
     primed_root_hints: arc_swap::ArcSwapOption<PrimedRootHints>,
     max_depth: u8,
@@ -348,9 +352,42 @@ impl Resolver {
         Ok(())
     }
 
+    /// Configure RFC 8484 DNS-over-HTTPS upstream forwarders before this
+    /// resolver is shared with listeners or other tasks.
+    pub fn set_doh_forwarders(
+        &mut self,
+        targets: Vec<super::doh_upstream::DohUpstreamTarget>,
+    ) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!(
+                "resolver DoH forwarders must be configured before sharing the resolver"
+            )
+        })?;
+        inner.doh_forwarders = targets;
+        Ok(())
+    }
+
+    /// Configure RFC 9250 DNS-over-QUIC upstream forwarders before this
+    /// resolver is shared with listeners or other tasks.
+    pub fn set_doq_forwarders(
+        &mut self,
+        targets: Vec<super::doq_upstream::DoqUpstreamTarget>,
+    ) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!(
+                "resolver DoQ forwarders must be configured before sharing the resolver"
+            )
+        })?;
+        inner.doq_forwarders = targets;
+        Ok(())
+    }
+
     #[inline]
     fn has_global_forwarders(&self) -> bool {
-        !self.inner.forwarders.is_empty() || !self.inner.dot_forwarders.is_empty()
+        !self.inner.forwarders.is_empty()
+            || !self.inner.dot_forwarders.is_empty()
+            || !self.inner.doh_forwarders.is_empty()
+            || !self.inner.doq_forwarders.is_empty()
     }
 
     /// Replace the root hints before this resolver is shared, so a test can
@@ -626,6 +663,8 @@ impl Resolver {
                 last_flush_epoch: tokio::sync::Mutex::new(flush_epoch),
                 forwarders,
                 dot_forwarders: Vec::new(),
+                doh_forwarders: Vec::new(),
+                doq_forwarders: Vec::new(),
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
@@ -699,6 +738,8 @@ impl Resolver {
                 last_flush_epoch: tokio::sync::Mutex::new(flush_epoch),
                 forwarders,
                 dot_forwarders: Vec::new(),
+                doh_forwarders: Vec::new(),
+                doq_forwarders: Vec::new(),
                 root_hints: super::iterator::root_hints(),
                 primed_root_hints: arc_swap::ArcSwapOption::empty(),
                 max_depth,
@@ -3057,6 +3098,30 @@ impl Resolver {
         checking_disabled: bool,
         dnssec_ok: bool,
     ) -> anyhow::Result<Message> {
+        if !self.inner.doq_forwarders.is_empty() {
+            return super::doq_upstream::forward_doq(
+                name,
+                rtype,
+                rclass,
+                &self.inner.doq_forwarders,
+                self.inner.query_timeout,
+                dnssec_ok,
+                checking_disabled,
+            )
+            .await;
+        }
+        if !self.inner.doh_forwarders.is_empty() {
+            return super::doh_upstream::forward_doh(
+                name,
+                rtype,
+                rclass,
+                &self.inner.doh_forwarders,
+                self.inner.query_timeout,
+                dnssec_ok,
+                checking_disabled,
+            )
+            .await;
+        }
         if !self.inner.dot_forwarders.is_empty() {
             return super::dot_upstream::forward_dot(
                 name,

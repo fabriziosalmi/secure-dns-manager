@@ -1,4 +1,6 @@
 pub mod dnssec_probe;
+pub mod doh_upstream;
+pub mod doq_upstream;
 pub mod dot_upstream;
 pub mod forwarder;
 #[cfg(test)]

@@ -109,7 +109,7 @@ fn build_target(
     })
 }
 
-fn load_root_cert_store(ca_file: Option<&Path>) -> anyhow::Result<RootCertStore> {
+pub(super) fn load_root_cert_store(ca_file: Option<&Path>) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     let load_pem_file = |path: &Path, store: &mut RootCertStore| -> anyhow::Result<usize> {
         let mut count = 0usize;

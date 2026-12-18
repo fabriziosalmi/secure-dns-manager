@@ -608,6 +608,18 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub dot_forwarders: Vec<DotForwarderConfig>,
 
+    /// RFC 8484 DNS-over-HTTPS upstream forwarders with strict PKIX hostname
+    /// verification, HTTP/2 + HTTP/1.1 connection pooling, and pinned socket
+    /// resolution. When non-empty, global forwarding uses DoH exclusively.
+    #[serde(default)]
+    pub doh_forwarders: Vec<DohForwarderConfig>,
+
+    /// RFC 9250 DNS-over-QUIC upstream forwarders with strict TLS 1.3 PKIX
+    /// verification, ALPN `"doq"`, 0-RTT disabled, and multiplexed QUIC
+    /// connection pooling. When non-empty, global forwarding uses DoQ exclusively.
+    #[serde(default)]
+    pub doq_forwarders: Vec<DoqForwarderConfig>,
+
     /// Enables iterative DNSSEC validation. Validation is enabled by default;
     /// disabling this opts out of cryptographic validation.
     #[serde(default = "default_true")]
@@ -705,10 +717,118 @@ impl DotForwarderConfig {
     }
 }
 
+/// RFC 8484 DNS-over-HTTPS upstream forwarder target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DohForwarderConfig {
+    /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 443).
+    pub address: String,
+    /// Required TLS SNI and PKIX certificate SAN hostname (also HTTP Host/:authority).
+    pub server_name: String,
+    /// HTTPS endpoint path (default: `/dns-query`).
+    #[serde(default = "default_doh_path")]
+    pub path: String,
+    /// Optional custom PEM CA bundle (uses system trust store when omitted).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl DohForwarderConfig {
+    /// Parse `address` into a `SocketAddr`, defaulting bare IPv4/IPv6 literals to port 443.
+    pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
+        let trimmed = self.address.trim();
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, 443));
+        }
+        anyhow::bail!(
+            "resolver.doh_forwarders address {:?} is not a valid IP or IP:port",
+            self.address
+        );
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let _ = self.socket_addr()?;
+        let name = self.server_name.trim();
+        if name.is_empty() {
+            anyhow::bail!("resolver.doh_forwarders server_name must not be empty");
+        }
+        rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|_| {
+            anyhow::anyhow!(
+                "resolver.doh_forwarders server_name {:?} is not a valid TLS server name",
+                self.server_name
+            )
+        })?;
+        crate::resolver::doh_upstream::validate_doh_path(&self.path)?;
+        Ok(())
+    }
+}
+
+/// RFC 9250 DNS-over-QUIC upstream forwarder target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoqForwarderConfig {
+    /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 853).
+    pub address: String,
+    /// Required TLS 1.3 SNI and PKIX certificate SAN hostname.
+    pub server_name: String,
+    /// Optional custom PEM CA bundle (uses system trust store when omitted).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl DoqForwarderConfig {
+    /// Parse `address` into a `SocketAddr`, defaulting bare IPv4/IPv6 literals to port 853.
+    pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
+        let trimmed = self.address.trim();
+        if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+            return Ok(addr);
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, 853));
+        }
+        anyhow::bail!(
+            "resolver.doq_forwarders address {:?} is not a valid IP or IP:port",
+            self.address
+        );
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let _ = self.socket_addr()?;
+        let name = self.server_name.trim();
+        if name.is_empty() {
+            anyhow::bail!("resolver.doq_forwarders server_name must not be empty");
+        }
+        rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|_| {
+            anyhow::anyhow!(
+                "resolver.doq_forwarders server_name {:?} is not a valid TLS server name",
+                self.server_name
+            )
+        })?;
+        Ok(())
+    }
+}
+
 impl ResolverConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         for target in &self.dot_forwarders {
             target.validate()?;
+        }
+        for target in &self.doh_forwarders {
+            target.validate()?;
+        }
+        for target in &self.doq_forwarders {
+            target.validate()?;
+        }
+        let encrypted_kinds = usize::from(!self.dot_forwarders.is_empty())
+            + usize::from(!self.doh_forwarders.is_empty())
+            + usize::from(!self.doq_forwarders.is_empty());
+        if encrypted_kinds > 1 {
+            anyhow::bail!(
+                "configure at most one encrypted global forwarder transport (dot_forwarders, doh_forwarders, or doq_forwarders)"
+            );
         }
         Ok(())
     }
@@ -1592,6 +1712,8 @@ impl Default for ResolverConfig {
         Self {
             forwarders: Vec::new(),
             dot_forwarders: Vec::new(),
+            doh_forwarders: Vec::new(),
+            doq_forwarders: Vec::new(),
             dnssec: true,
             dnssec_trust_anchor_state_file: None,
             qname_minimization: true,
@@ -2582,6 +2704,102 @@ server_name = ""
 "#;
         let cfg_bad_dot: super::Config = toml::from_str(bad_dot_sni).unwrap();
         assert!(cfg_bad_dot.validate().is_err());
+    }
+
+    #[test]
+    fn doh_and_doq_forwarder_configs_validate_strictly_and_enforce_exclusivity() {
+        use std::net::SocketAddr;
+        let valid_doh = r#"
+[server]
+mode = "resolver"
+[[resolver.doh_forwarders]]
+address = "1.1.1.1"
+server_name = "cloudflare-dns.com"
+[[resolver.doh_forwarders]]
+address = "[2606:4700:4700::1111]:8443"
+server_name = "cloudflare-dns.com"
+path = "/custom-dns"
+"#;
+        let cfg_doh: super::Config = toml::from_str(valid_doh).unwrap();
+        cfg_doh.validate().expect("valid DoH forwarders");
+        assert_eq!(
+            cfg_doh.resolver.doh_forwarders[0].socket_addr().unwrap(),
+            "1.1.1.1:443".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(cfg_doh.resolver.doh_forwarders[0].path, "/dns-query");
+        assert_eq!(
+            cfg_doh.resolver.doh_forwarders[1].socket_addr().unwrap(),
+            "[2606:4700:4700::1111]:8443".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(cfg_doh.resolver.doh_forwarders[1].path, "/custom-dns");
+
+        let valid_doq = r#"
+[server]
+mode = "resolver"
+[[resolver.doq_forwarders]]
+address = "9.9.9.9"
+server_name = "dns.quad9.net"
+[[resolver.doq_forwarders]]
+address = "[2620:fe::fe]:8853"
+server_name = "dns.quad9.net"
+"#;
+        let cfg_doq: super::Config = toml::from_str(valid_doq).unwrap();
+        cfg_doq.validate().expect("valid DoQ forwarders");
+        assert_eq!(
+            cfg_doq.resolver.doq_forwarders[0].socket_addr().unwrap(),
+            "9.9.9.9:853".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg_doq.resolver.doq_forwarders[1].socket_addr().unwrap(),
+            "[2620:fe::fe]:8853".parse::<SocketAddr>().unwrap()
+        );
+
+        let bad_doh_path = r#"
+[server]
+mode = "resolver"
+[[resolver.doh_forwarders]]
+address = "1.1.1.1:443"
+server_name = "cloudflare-dns.com"
+path = "no-leading-slash"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(bad_doh_path)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        let bad_doq_sni = r#"
+[server]
+mode = "resolver"
+[[resolver.doq_forwarders]]
+address = "9.9.9.9:853"
+server_name = ""
+"#;
+        assert!(
+            toml::from_str::<super::Config>(bad_doq_sni)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        // Break-test: configuring two encrypted global forwarder transports at once must fail closed.
+        let conflicting = r#"
+[server]
+mode = "resolver"
+[[resolver.doh_forwarders]]
+address = "1.1.1.1:443"
+server_name = "cloudflare-dns.com"
+[[resolver.doq_forwarders]]
+address = "9.9.9.9:853"
+server_name = "dns.quad9.net"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(conflicting)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]
