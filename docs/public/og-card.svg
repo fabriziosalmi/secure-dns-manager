@@ -13,7 +13,7 @@
   <path d="M156.2 156.7L153 161.5M159.8 156.7L163 161.5M154.3 164H161.7" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/>
 
   <rect x="208" y="144" width="232" height="36" rx="18" fill="#1e293b" stroke="#334155"/>
-  <text x="324" y="167" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600">v2.2.0 · RUST · MIT</text>
+  <text x="324" y="167" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="600">v2.3.0 · RUST · MIT</text>
 
   <text x="128" y="274" fill="#f8fafc" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="56" font-weight="700" letter-spacing="-1.5">Secure DNS Manager</text>
   <text x="128" y="334" fill="#94a3b8" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="27" font-weight="400">Enterprise authoritative &amp; recursive DNS in Rust (built on rDNS).</text>

@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-18
+
+### Added
+- **Secondary / Slave Authoritative Zones (`#68`)**:
+  - Added `src/auth/secondary.rs` and `[[authoritative.secondary_zones]]` configuration for pulling zones from configured primaries via RFC 5936 AXFR (cold start) and RFC 1995 IXFR (with automatic AXFR fallback), enforcing RFC 8945 TSIG (including section 5.3.1 chained multi-message verification), tracking RFC 1035 SOA `refresh`/`retry`/`expire` eviction, and waking immediately on authenticated RFC 1996 inbound `NOTIFY`.
+  - Added offline BIND 9.20.30 primary interoperability CI gate (`tests/conformance/secondary-zone-bind-interop.sh`) covering cold-start AXFR, `rndc reload` -> TSIG `NOTIFY` -> live sync, record add/delete, and wrong-TSIG fail-closed rejection.
+- **RFC 2136 Dynamic DNS Updates (DDNS) (`#69`)**:
+  - Added `src/auth/ddns.rs` and opt-in per-zone `allow_update` CIDR ACL with mandatory RFC 8945 TSIG authentication (fail-closed `NOTIMP` by default). Evaluates prerequisites (`YXDOMAIN`, `NXDOMAIN`, `YXRRSET`, `NXRRSET`), enforces `NOTZONE`, applies add / delete-RR / delete-RRset / delete-all atomically while preserving apex `SOA`/`NS`, auto-increments SOA serial, and republishes through `ZoneCatalog` (triggering online DNSSEC re-signing, IXFR journaling, and outbound `NOTIFY`).
+  - Added offline BIND 9.20.30 `nsupdate` interoperability CI gate (`tests/conformance/rfc2136-nsupdate-bind-interop.sh`) covering UDP and TCP (`-v`) TSIG updates, prerequisites, serial increment, and fail-closed rejection of unsigned and wrong-TSIG updates.
+- **RFC 8484 DoH HTTP/2 (`h2`) & RFC 7344 / RFC 8078 `CDS`/`CDNSKEY` Online Publication (`#70`)**:
+  - Enabled HTTP/2 (`h2`, bounded to 64 concurrent streams per connection) and HTTP/1.1 auto-negotiation on `[listeners.doh]` with TLS ALPN `["h2", "http/1.1"]`, verified against pinned BIND 9.20.30 `dig +https=/dns-query` and `dig +https-get=/dns-query` in `tests/conformance/doh-and-dot-upstream-interop.sh`.
+  - Extended `OnlineDnssecSigner` (`[authoritative.dnssec].publish_cds`, default `true`) to synthesize apex `CDNSKEY` (TYPE 60) and SHA-256/SHA-384 `CDS` (TYPE 59) records for active KSKs, include them in NSEC/NSEC3 bitmaps, and sign both RRsets with the active KSK(s), validated by pinned BIND 9.20.30 `delv` and Unbound 1.26.2 (`AD=1`) across all three signing profiles in `tests/conformance/online-dnssec-signing-interop.sh`.
+
 ## [2.2.0] - 2026-12-18
 
 ### Added
