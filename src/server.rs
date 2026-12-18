@@ -50,6 +50,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             .as_ref()
             .map(|doh| doh.addresses.as_slice()),
         cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
+        cfg.listeners
+            .doq
+            .as_ref()
+            .map(|doq| doq.addresses.as_slice()),
         !cfg.resolver.dot_forwarders.is_empty(),
         cfg.authoritative.transfer.enabled,
         cfg.authoritative.dnssec.enabled,
@@ -769,6 +773,24 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         }
     }
 
+    let mut bound_doq = Vec::new();
+    let mut reloadable_doq_tls = None;
+    if let Some(ref doq_cfg) = cfg.listeners.doq {
+        let doq_config = listener::doq::ReloadableDoqConfig::from_files(
+            doq_cfg.cert.clone(),
+            doq_cfg.key.clone(),
+            doq_cfg.max_concurrent_streams,
+            Duration::from_secs(doq_cfg.idle_timeout_secs),
+        )?;
+        reloadable_doq_tls = Some(doq_config.clone());
+        for addr in &doq_cfg.addresses {
+            let sock = listener::doq::bind(*addr)
+                .map_err(|e| anyhow::anyhow!("failed to bind DoQ listener {addr}: {e}"))?;
+            let listener_id = component_health.register_listener("doq", *addr);
+            bound_doq.push((*addr, listener_id, sock, doq_config.clone()));
+        }
+    }
+
     let mut reload_coordinator = ReloadCoordinator::new()
         .with_rpz(rpz_engine_arc.clone())
         .with_telemetry(telemetry.clone())
@@ -778,6 +800,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     if let Some(doh_tls) = reloadable_doh_tls {
         reload_coordinator = reload_coordinator.with_doh_tls(doh_tls);
+    }
+    if let Some(doq_tls) = reloadable_doq_tls {
+        reload_coordinator = reload_coordinator.with_doq_tls(doq_tls);
     }
     if let Some((catalog, dir)) = reloadable_zone_files {
         reload_coordinator = reload_coordinator.with_zone_files(catalog, dir);
@@ -1005,6 +1030,33 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             }
         });
         info!(%addr, "DNS-over-HTTPS listener started");
+    }
+
+    for (addr, listener_id, sock, doq_config) in bound_doq {
+        let ctx = listener::StreamContext {
+            cache: cache.clone(),
+            resolver: resolver.clone(),
+            auth: auth_engine.clone(),
+            rpz: rpz_engine.clone(),
+            rate_limiter: rate_limiter.clone(),
+            acl: recursion_acl.clone(),
+            connection_budget: stream_connection_budget.clone(),
+            per_source_budget: stream_per_source_budget.clone(),
+            telemetry: telemetry.clone(),
+        };
+        let listener_shutdown = shutdown_rx.clone();
+        component_health.mark_ready(listener_id);
+        services.spawn(async move {
+            let result =
+                listener::doq::serve_listener(sock, doq_config, ctx, listener_shutdown).await;
+            ServiceExit {
+                name: format!("doq:{addr}"),
+                listener_id: Some(listener_id),
+                essential: true,
+                result,
+            }
+        });
+        info!(%addr, "DNS-over-QUIC listener started");
     }
 
     #[cfg(feature = "postgres")]

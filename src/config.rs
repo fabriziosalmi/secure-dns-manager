@@ -387,6 +387,9 @@ pub struct ListenersConfig {
 
     #[serde(default)]
     pub doh: Option<DohListenerConfig>,
+
+    #[serde(default)]
+    pub doq: Option<DoqListenerConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,6 +409,26 @@ pub struct DohListenerConfig {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoqListenerConfig {
+    pub addresses: Vec<SocketAddr>,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    #[serde(default = "default_doq_max_concurrent_streams")]
+    pub max_concurrent_streams: usize,
+    #[serde(default = "default_doq_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_doq_max_concurrent_streams() -> usize {
+    crate::listener::doq::DEFAULT_DOQ_MAX_CONCURRENT_STREAMS
+}
+
+fn default_doq_idle_timeout_secs() -> u64 {
+    crate::listener::doq::DEFAULT_DOQ_IDLE_TIMEOUT_SECS
+}
+
 fn default_doh_path() -> String {
     crate::listener::doh::DEFAULT_DOH_PATH.to_string()
 }
@@ -414,6 +437,30 @@ impl ListenersConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(ref doh) = self.doh {
             doh.validate()?;
+        }
+        if let Some(ref doq) = self.doq {
+            doq.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl DoqListenerConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.addresses.is_empty() {
+            anyhow::bail!("listeners.doq.addresses must not be empty");
+        }
+        if !(1..=1024).contains(&self.max_concurrent_streams) {
+            anyhow::bail!(
+                "listeners.doq.max_concurrent_streams ({}) must be in 1..=1024",
+                self.max_concurrent_streams
+            );
+        }
+        if !(1..=300).contains(&self.idle_timeout_secs) {
+            anyhow::bail!(
+                "listeners.doq.idle_timeout_secs ({}) must be in 1..=300",
+                self.idle_timeout_secs
+            );
         }
         Ok(())
     }
@@ -1478,6 +1525,7 @@ impl Default for ListenersConfig {
             tcp: default_tcp_addrs(),
             tls: None,
             doh: None,
+            doq: None,
         }
     }
 }
