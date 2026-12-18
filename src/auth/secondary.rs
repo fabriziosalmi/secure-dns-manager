@@ -68,18 +68,24 @@ fn now_unix_secs() -> u64 {
 }
 
 fn next_query_id() -> u16 {
+    // RFC 5452 §9.2: unpredictable transaction IDs for outbound SOA probes and transfers.
+    let mut bytes = [0u8; 2];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u16::from_be_bytes(bytes);
+    }
     use std::sync::atomic::{AtomicU16, Ordering};
-    static COUNTER: AtomicU16 = AtomicU16::new(0x1337);
-    COUNTER.fetch_add(1, Ordering::Relaxed)
+    static FALLBACK: AtomicU16 = AtomicU16::new(0x1337);
+    FALLBACK.fetch_add(1, Ordering::Relaxed)
 }
 
 fn build_soa_query(
     origin: &DnsName,
     tsig_key: Option<&TsigKey>,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+) -> anyhow::Result<(u16, Vec<u8>, Vec<u8>)> {
+    let txid = next_query_id();
     let mut wire = Message {
         header: Header {
-            id: next_query_id(),
+            id: txid,
             qr: false,
             opcode: Opcode::Query,
             aa: false,
@@ -110,14 +116,15 @@ fn build_soa_query(
     } else {
         Vec::new()
     };
-    Ok((wire, req_mac))
+    Ok((txid, wire, req_mac))
 }
 
 fn build_transfer_query(
     origin: &DnsName,
     current_zone: Option<&Zone>,
     tsig_key: Option<&TsigKey>,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>, bool)> {
+) -> anyhow::Result<(u16, Vec<u8>, Vec<u8>, bool)> {
+    let txid = next_query_id();
     let is_ixfr = current_zone.is_some();
     let authority = match current_zone {
         Some(zone) => vec![zone_soa_record(zone)],
@@ -125,7 +132,7 @@ fn build_transfer_query(
     };
     let mut wire = Message {
         header: Header {
-            id: next_query_id(),
+            id: txid,
             qr: false,
             opcode: Opcode::Query,
             aa: false,
@@ -156,7 +163,7 @@ fn build_transfer_query(
     } else {
         Vec::new()
     };
-    Ok((wire, req_mac, is_ixfr))
+    Ok((txid, wire, req_mac, is_ixfr))
 }
 
 async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<()> {
@@ -198,7 +205,7 @@ pub async fn query_primary_soa(
     primary: SocketAddr,
     tsig_key: Option<&TsigKey>,
 ) -> anyhow::Result<SoaData> {
-    let (wire, req_mac) = build_soa_query(origin, tsig_key)?;
+    let (expected_txid, wire, req_mac) = build_soa_query(origin, tsig_key)?;
     let bind_addr = if primary.is_ipv6() {
         "[::]:0"
     } else {
@@ -209,15 +216,28 @@ pub async fn query_primary_soa(
         let sock = UdpSocket::bind(bind_addr).await?;
         sock.send_to(&wire, primary).await?;
         let mut buf = vec![0u8; 4096];
-        let (n, _) = tokio::time::timeout(SOA_PROBE_TIMEOUT, sock.recv_from(&mut buf))
+        // RFC 5452: enforce exact primary source SocketAddr on UDP SOA probe.
+        let (n, peer) = tokio::time::timeout(SOA_PROBE_TIMEOUT, sock.recv_from(&mut buf))
             .await
             .map_err(|_| anyhow::anyhow!("UDP SOA probe timed out"))??;
+        if peer != primary {
+            anyhow::bail!(
+                "UDP SOA probe received packet from unexpected source {peer} (expected {primary})"
+            );
+        }
         buf.truncate(n);
         Ok::<Vec<u8>, anyhow::Error>(buf)
     }
     .await
     {
-        Ok(buf) if buf.len() >= 12 && (buf[2] & 0x02) == 0 => buf,
+        Ok(buf)
+            if buf.len() >= 12
+                && (buf[2] & 0x80) != 0
+                && (buf[2] & 0x02) == 0
+                && u16::from_be_bytes([buf[0], buf[1]]) == expected_txid =>
+        {
+            buf
+        }
         _ => {
             let mut stream =
                 tokio::time::timeout(TRANSFER_CONNECT_TIMEOUT, TcpStream::connect(primary))
@@ -241,6 +261,13 @@ pub async fn query_primary_soa(
 
     let msg = Message::decode(&unsigned)
         .map_err(|e| anyhow::anyhow!("failed to decode SOA response: {e}"))?;
+    if !msg.header.qr || msg.header.id != expected_txid {
+        anyhow::bail!(
+            "primary SOA response header mismatch (qr={}, id={}, expected={expected_txid})",
+            msg.header.qr,
+            msg.header.id
+        );
+    }
     if msg.header.rcode != Rcode::NoError {
         anyhow::bail!("primary SOA query returned {:?}", msg.header.rcode);
     }
@@ -252,6 +279,30 @@ pub async fn query_primary_soa(
         }
     }
     anyhow::bail!("primary SOA response did not contain apex SOA for {origin}");
+}
+
+fn validate_transfer_record(origin: &DnsName, rr: &ResourceRecord) -> anyhow::Result<()> {
+    if !rr.name.is_subdomain_of(origin) {
+        anyhow::bail!(
+            "transfer record owner {} is outside zone bailiwick {origin}",
+            rr.name
+        );
+    }
+    if rr.rclass != RecordClass::IN {
+        anyhow::bail!(
+            "transfer record {} has unsupported class {:?} (expected IN)",
+            rr.name,
+            rr.rclass
+        );
+    }
+    if !rr.rtype.is_zone_data_type() {
+        anyhow::bail!(
+            "transfer record {} carries non-zone-data RRTYPE {:?}",
+            rr.name,
+            rr.rtype
+        );
+    }
+    Ok(())
 }
 
 /// Apply streamed AXFR or RFC 1995 IXFR answer records to produce a validated `Zone`.
@@ -363,6 +414,7 @@ pub fn apply_transfer_records(
                 if body[idx].name == *origin && matches!(body[idx].rdata, RData::SOA(_)) {
                     break;
                 }
+                validate_transfer_record(origin, &body[idx])?;
                 working.push(body[idx].clone());
                 total_added += 1;
                 idx += 1;
@@ -398,6 +450,7 @@ pub fn apply_transfer_records(
         if rr.name == *origin && matches!(rr.rdata, RData::SOA(_)) {
             continue;
         }
+        validate_transfer_record(origin, rr)?;
         zone.add_record(rr.clone())
             .map_err(|e| anyhow::anyhow!("AXFR record rejected for {origin}: {e}"))?;
         count += 1;
@@ -417,7 +470,8 @@ async fn run_tcp_transfer(
     current_zone: Option<&Zone>,
     tsig_key: Option<&TsigKey>,
 ) -> anyhow::Result<(Option<Zone>, SecondarySyncOutcome)> {
-    let (wire, req_mac, _is_ixfr) = build_transfer_query(origin, current_zone, tsig_key)?;
+    let (expected_txid, wire, req_mac, _is_ixfr) =
+        build_transfer_query(origin, current_zone, tsig_key)?;
     let mut stream = tokio::time::timeout(TRANSFER_CONNECT_TIMEOUT, TcpStream::connect(primary))
         .await
         .map_err(|_| anyhow::anyhow!("TCP transfer connect to {primary} timed out"))??;
@@ -447,6 +501,13 @@ async fn run_tcp_transfer(
 
         let msg = Message::decode(&unsigned)
             .map_err(|e| anyhow::anyhow!("failed to decode transfer frame {msg_idx}: {e}"))?;
+        if !msg.header.qr || msg.header.id != expected_txid {
+            anyhow::bail!(
+                "transfer frame {msg_idx} header mismatch (qr={}, id={}, expected={expected_txid})",
+                msg.header.qr,
+                msg.header.id
+            );
+        }
         if msg.header.rcode != Rcode::NoError {
             anyhow::bail!(
                 "primary {primary} rejected transfer with {:?}",
@@ -864,5 +925,130 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn sec_audit_s2_rejects_out_of_bailiwick_and_meta_rr_in_axfr_and_ixfr() {
+        let origin = DnsName::from_str("sec-bailiwick.test.").unwrap();
+        let soa = SoaData {
+            mname: DnsName::from_str("ns1.sec-bailiwick.test.").unwrap(),
+            rname: DnsName::from_str("admin.sec-bailiwick.test.").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 86400,
+            minimum: 300,
+        };
+        let soa_rr = ResourceRecord {
+            name: origin.clone(),
+            rtype: RecordType::SOA,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::SOA(soa),
+        };
+        let ns_rr = ResourceRecord {
+            name: origin.clone(),
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::NS(DnsName::from_str("ns1.sec-bailiwick.test.").unwrap()),
+        };
+
+        // 1. Out-of-bailiwick owner injected in AXFR MUST fail.
+        let evil_rr = ResourceRecord {
+            name: DnsName::from_str("hijack.other.test.").unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::A("192.0.2.99".parse().unwrap()),
+        };
+        let err = apply_transfer_records(
+            &origin,
+            None,
+            vec![soa_rr.clone(), ns_rr.clone(), evil_rr, soa_rr.clone()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bailiwick"),
+            "expected bailiwick rejection, got: {err}"
+        );
+
+        // 2. Non-zone-data RRTYPE (OPT=41 / AXFR=252) injected in AXFR MUST fail.
+        let meta_rr = ResourceRecord {
+            name: DnsName::from_str("meta.sec-bailiwick.test.").unwrap(),
+            rtype: RecordType::Unknown(252),
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::Raw {
+                type_code: 252,
+                data: vec![1, 2, 3],
+            },
+        };
+        let err =
+            apply_transfer_records(&origin, None, vec![soa_rr.clone(), ns_rr, meta_rr, soa_rr])
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("non-zone-data"),
+            "expected non-zone-data rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sec_audit_s1_rejects_mismatched_txid_on_primary_soa_probe() {
+        let origin = DnsName::from_str("txid.test.").unwrap();
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let req = read_tcp_frame(&mut stream).await.unwrap().unwrap();
+            let req_id = u16::from_be_bytes([req[0], req[1]]);
+            let bad_resp = Message {
+                header: Header {
+                    id: req_id.wrapping_add(1), // deliberately wrong TXID
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qd_count: 0,
+                    an_count: 1,
+                    ns_count: 0,
+                    ar_count: 0,
+                },
+                questions: Vec::new(),
+                answers: vec![ResourceRecord {
+                    name: DnsName::from_str("txid.test.").unwrap(),
+                    rtype: RecordType::SOA,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::SOA(SoaData {
+                        mname: DnsName::from_str("ns1.txid.test.").unwrap(),
+                        rname: DnsName::from_str("admin.txid.test.").unwrap(),
+                        serial: 42,
+                        refresh: 3600,
+                        retry: 600,
+                        expire: 86400,
+                        minimum: 300,
+                    }),
+                }],
+                authority: Vec::new(),
+                additional: Vec::new(),
+                edns: None,
+            }
+            .encode();
+            write_tcp_frame(&mut stream, &bad_resp).await.unwrap();
+        });
+
+        let err = query_primary_soa(&origin, addr, None).await.unwrap_err();
+        assert!(
+            err.to_string().contains("header mismatch"),
+            "expected TXID header mismatch rejection, got: {err}"
+        );
+        server.await.unwrap();
     }
 }
