@@ -69,10 +69,10 @@ pub(crate) fn validate_doh_path(path: &str) -> anyhow::Result<()> {
         || path.len() > 256
         || path
             .chars()
-            .any(|c| c.is_whitespace() || c == '?' || c == '#')
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
     {
         anyhow::bail!(
-            "DoH path {path:?} must start with '/', be <= 256 bytes, and contain no whitespace, '?' or '#'"
+            "DoH path {path:?} must start with '/', be <= 256 bytes, and contain no whitespace, control characters, '?' or '#'"
         );
     }
     Ok(())
@@ -107,6 +107,7 @@ fn build_target(
         .redirect(reqwest::redirect::Policy::none())
         // Never route direct DNS-over-HTTPS upstream queries through ambient HTTP_PROXY env vars.
         .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build DoH upstream client for {addr}: {e}"))?;
@@ -613,5 +614,26 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[test]
+    fn validate_doh_path_rejects_control_characters() {
+        assert!(validate_doh_path("/dns-query").is_ok());
+        for bad in [
+            "/dns\x00query",
+            "/dns\rquery",
+            "/dns\nquery",
+            "/dns\x7fquery",
+            "/dns\x07query",
+            "/dns query",
+            "/dns?query=1",
+            "/dns#frag",
+            "dns-query",
+        ] {
+            assert!(
+                validate_doh_path(bad).is_err(),
+                "expected validate_doh_path({bad:?}) to reject invalid path"
+            );
+        }
     }
 }
