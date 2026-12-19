@@ -2316,6 +2316,116 @@ pub fn open_access_controlled_query_log(path: &Path) -> std::io::Result<std::fs:
     Ok(file)
 }
 
+impl Config {
+    /// Render the effective resolved configuration as pretty-printed JSON with
+    /// credential-bearing fields redacted. Secret environment variables and key
+    /// file contents are never read or emitted.
+    pub fn effective_config_json(&self) -> String {
+        let value = serde_json::json!({
+            "server": {
+                "mode": format!("{:?}", self.server.mode).to_ascii_lowercase(),
+                "user": self.server.user,
+                "group": self.server.group,
+                "pidfile": self.server.pidfile,
+            },
+            "listeners": {
+                "udp": self.listeners.udp,
+                "tcp": self.listeners.tcp,
+                "tls_enabled": self.listeners.tls.is_some(),
+                "doh_enabled": self.listeners.doh.is_some(),
+                "doq_enabled": self.listeners.doq.is_some(),
+            },
+            "cache": {
+                "max_entries": self.cache.max_entries,
+                "max_bytes": self.cache.max_bytes,
+                "max_ttl": self.cache.max_ttl,
+                "min_ttl": self.cache.min_ttl,
+                "negative_ttl": self.cache.negative_ttl,
+                "serve_stale": self.cache.serve_stale,
+                "stale_max_ttl": self.cache.stale_max_ttl,
+                "stale_answer_ttl": self.cache.stale_answer_ttl,
+            },
+            "limits": {
+                "udp_max_inflight": self.limits.udp_max_inflight,
+                "tcp_max_connections_per_ip": self.limits.tcp_max_connections_per_ip,
+                "tcp_max_connections": self.limits.tcp_max_connections,
+                "doh_max_connections": self.limits.doh_max_connections,
+                "doq_max_connections": self.limits.doq_max_connections,
+            },
+            "resolver": {
+                "forwarders": self.resolver.forwarders,
+                "dot_forwarders_count": self.resolver.dot_forwarders.len(),
+                "doh_forwarders_count": self.resolver.doh_forwarders.len(),
+                "doq_forwarders_count": self.resolver.doq_forwarders.len(),
+                "forward_zones_count": self.resolver.forward_zones.len(),
+                "dnssec": self.resolver.dnssec,
+                "qname_minimization": self.resolver.qname_minimization,
+            },
+            "authoritative": {
+                "database": self.authoritative.database.as_ref().map(|db| serde_json::json!({
+                    "connection": redact_connection_url(&db.connection),
+                    "max_connections": db.max_connections,
+                    "acquire_timeout_ms": db.acquire_timeout_ms,
+                    "reconcile_interval_secs": db.reconcile_interval_secs,
+                })),
+                "secondary_zones_count": self.authoritative.secondary_zones.len(),
+                "tsig_keys_count": self.authoritative.transfer.tsig_keys.len(),
+            },
+            "control": {
+                "socket": self.control.socket,
+            },
+            "metrics": {
+                "enabled": self.metrics.enabled,
+                "address": self.metrics.address,
+                "allow_unauthenticated_network": self.metrics.allow_unauthenticated_network,
+            },
+            "logging": {
+                "level": self.logging.level,
+                "format": format!("{:?}", self.logging.format).to_ascii_lowercase(),
+                "query_log": self.logging.query_log,
+            },
+            "security": {
+                "profile": format!("{:?}", self.security.profile).to_ascii_lowercase(),
+            },
+            "rpz": {
+                "fail_closed": self.rpz.fail_closed,
+                "precedence": format!("{:?}", self.rpz.precedence).to_ascii_lowercase(),
+                "zones_count": self.rpz.zones.len(),
+            },
+            "edns": {
+                "udp_payload_size": self.edns.udp_payload_size,
+            },
+            "api": {
+                "enabled": self.api.enabled,
+                "address": self.api.address,
+                "token_env": self.api.token_env,
+                "operator_id": self.api.operator_id,
+                "additional_tokens": self.api.tokens.iter().map(|t| serde_json::json!({
+                    "id": t.id,
+                    "role": t.role.as_str(),
+                    "token_env": t.token_env,
+                })).collect::<Vec<_>>(),
+                "allow_plain_http_network": self.api.allow_plain_http_network,
+            },
+        });
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Mask any password embedded in a database connection URI (`scheme://user:pass@host`).
+fn redact_connection_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let Some((authority, tail)) = rest.split_once('@') else {
+        return url.to_string();
+    };
+    let Some((user, _pass)) = authority.split_once(':') else {
+        return url.to_string();
+    };
+    format!("{scheme}://{user}:<redacted>@{tail}")
+}
+
 impl LimitsConfig {
     fn validate(&self) -> anyhow::Result<()> {
         if !(1..=MAX_UDP_MAX_INFLIGHT).contains(&self.udp_max_inflight) {
@@ -2748,6 +2858,18 @@ mod resolver_config_tests {
                 assert!(configured.validate().is_err(), "accepted {field}={value}");
             }
         }
+    }
+
+    #[test]
+    fn redact_connection_url_masks_password_and_preserves_non_secret_parts() {
+        assert_eq!(
+            super::redact_connection_url("postgres://rdns:s3cr3t@127.0.0.1:5432/rdns"),
+            "postgres://rdns:<redacted>@127.0.0.1:5432/rdns"
+        );
+        assert_eq!(
+            super::redact_connection_url("postgres://rdns@127.0.0.1:5432/rdns"),
+            "postgres://rdns@127.0.0.1:5432/rdns"
+        );
     }
 
     #[test]

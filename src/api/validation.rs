@@ -103,7 +103,7 @@ pub(super) fn validate_record(
     }
     let target = match rtype {
         RecordType::NS | RecordType::CNAME | RecordType::PTR => Some(input.rdata.trim()),
-        RecordType::Unknown(39) if !input.rdata.trim_start().starts_with("\\#") => {
+        RecordType::DNAME if !input.rdata.trim_start().starts_with("\\#") => {
             Some(input.rdata.trim())
         }
         RecordType::Unknown(17) if !input.rdata.trim_start().starts_with("\\#") => {

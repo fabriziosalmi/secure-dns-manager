@@ -543,7 +543,7 @@ fn restore_minimized_dname_response(
     use crate::protocol::record::{Question, ResourceRecord};
 
     let Some(dname) = response.answers.iter().find(|record| {
-        record.rtype == RecordType::Unknown(39)
+        record.rtype == RecordType::DNAME
             && record.rclass == RecordClass::IN
             && minimized_name.is_subdomain_of(&record.name)
             && original_name != &record.name
@@ -1520,7 +1520,7 @@ fn scrub_response(mut response: Message, query_name: &DnsName, zone: &DnsName) -
             {
                 grew = true;
             }
-            if record.rtype == RecordType::Unknown(39)
+            if record.rtype == RecordType::DNAME
                 && !dname_owners.contains(&record.name)
                 && chain
                     .iter()
@@ -2743,7 +2743,7 @@ mod tests {
                     target.encode(&mut wire_target);
                     response.answers.push(ResourceRecord {
                         name: owner,
-                        rtype: RecordType::Unknown(39),
+                        rtype: RecordType::DNAME,
                         rclass: RecordClass::IN,
                         ttl: 300,
                         rdata: RData::Raw {
@@ -2794,7 +2794,7 @@ mod tests {
                 && record.rdata == RData::CNAME(DnsName::from_str("www.example.net.").unwrap())
         }));
         assert!(response.answers.iter().any(|record| {
-            record.rtype == RecordType::Unknown(39)
+            record.rtype == RecordType::DNAME
                 && record.name == DnsName::from_str("example.com.").unwrap()
         }));
         assert_eq!(
@@ -2908,7 +2908,7 @@ mod tests {
             questions: vec![],
             answers: vec![ResourceRecord {
                 name: owner.clone(),
-                rtype: RecordType::Unknown(39),
+                rtype: RecordType::DNAME,
                 rclass: RecordClass::IN,
                 ttl: 60,
                 rdata: RData::Raw {
@@ -4130,7 +4130,7 @@ mod tests {
         assert_eq!(response.questions[0].name, original);
         assert_eq!(response.questions[0].qtype, RecordType::MX);
         assert!(response.answers.iter().any(|record| {
-            record.rtype == RecordType::Unknown(39)
+            record.rtype == RecordType::DNAME
                 && record.name == DnsName::from_str("example.com.").unwrap()
         }));
         assert!(response.answers.iter().any(|record| {

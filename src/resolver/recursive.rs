@@ -2713,7 +2713,7 @@ impl Resolver {
         if response.answers.iter().any(|rr| {
             rr.rtype != RecordType::RRSIG
                 && rr.rtype != RecordType::CNAME
-                && rr.rtype != RecordType::Unknown(39)
+                && rr.rtype != RecordType::DNAME
         }) {
             return ValidationStatus::Bogus;
         }
@@ -3466,7 +3466,7 @@ impl Resolver {
                     {
                         grew = true;
                     }
-                    if rr.rtype == RecordType::Unknown(39) {
+                    if rr.rtype == RecordType::DNAME {
                         for current_name in &known_names {
                             if let Ok(Some(target)) = dname_target(current_name, rr) {
                                 if set.insert(rr.name.clone()) {
@@ -4056,7 +4056,7 @@ fn dname_synthesized_cname_matches(response: &Message, cname: &ResourceRecord) -
         return None;
     };
     response.answers.iter().find_map(|dname| {
-        if dname.rtype != RecordType::Unknown(39)
+        if dname.rtype != RecordType::DNAME
             || dname.rclass != cname.rclass
             || cname.name == dname.name
             || !cname.name.is_subdomain_of(&dname.name)
@@ -4326,7 +4326,7 @@ fn synthesize_aaaa_records(
                 rdata: RData::AAAA(prefix.embed(*v4)),
             }),
             RData::CNAME(_) => Some(rr.clone()),
-            _ if rr.rtype == RecordType::Unknown(39) => Some(rr.clone()),
+            _ if rr.rtype == RecordType::DNAME => Some(rr.clone()),
             RData::Raw { data, .. }
                 if rr.rtype == RecordType::RRSIG
                     && RrsigData::from_rdata(data).is_some_and(|signature| {
@@ -4334,10 +4334,7 @@ fn synthesize_aaaa_records(
                             covered.name == rr.name
                                 && covered.rclass == rr.rclass
                                 && u16::from(covered.rtype) == signature.type_covered
-                                && matches!(
-                                    covered.rtype,
-                                    RecordType::CNAME | RecordType::Unknown(39)
-                                )
+                                && matches!(covered.rtype, RecordType::CNAME | RecordType::DNAME)
                         })
                     }) =>
             {
@@ -4360,7 +4357,7 @@ fn dname_target(
     name: &DnsName,
     record: &ResourceRecord,
 ) -> Result<Option<DnsName>, DnameTargetError> {
-    if record.rtype != RecordType::Unknown(39)
+    if record.rtype != RecordType::DNAME
         || record.rclass != RecordClass::IN
         || name == &record.name
         || !name.is_subdomain_of(&record.name)
@@ -10046,7 +10043,7 @@ mod tests {
             .encode(&mut dname_rdata);
         let dname = ResourceRecord {
             name: dname_owner,
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 60,
             rdata: RData::Raw {
@@ -10254,7 +10251,7 @@ mod tests {
             response
                 .answers
                 .iter()
-                .any(|rr| rr.rtype == RecordType::Unknown(39))
+                .any(|rr| rr.rtype == RecordType::DNAME)
         );
         assert!(
             response
@@ -10313,7 +10310,7 @@ mod tests {
         );
         assert!(
             synthesized.answers.iter().any(|rr| {
-                rr.rtype == RecordType::Unknown(39)
+                rr.rtype == RecordType::DNAME
                     && rr.name == DnsName::from_str("alias.test.").unwrap()
             }),
             "signed DNAME must remain in the synthesized answer: {synthesized:?}"
@@ -10340,7 +10337,7 @@ mod tests {
         );
         assert!(
             cached_without_do.answers.iter().any(|rr| {
-                rr.rtype == RecordType::Unknown(39)
+                rr.rtype == RecordType::DNAME
                     && rr.name == DnsName::from_str("alias.test.").unwrap()
             }),
             "cached DNS64 answer lost its DNAME chain: {cached_without_do:?}"
@@ -12373,7 +12370,7 @@ mod tests {
                         target_response.answers.extend([
                             ResourceRecord {
                                 name: dname_owner,
-                                rtype: RecordType::Unknown(39),
+                                rtype: RecordType::DNAME,
                                 rclass: RecordClass::IN,
                                 ttl: 60,
                                 rdata: RData::Raw {
@@ -12524,7 +12521,7 @@ mod tests {
                     vec![
                         ResourceRecord {
                             name: upstream_dname_owner.clone(),
-                            rtype: RecordType::Unknown(39),
+                            rtype: RecordType::DNAME,
                             rclass: RecordClass::IN,
                             ttl: 180,
                             rdata: RData::Raw {
@@ -12559,7 +12556,7 @@ mod tests {
                     vec![
                         ResourceRecord {
                             name: upstream_second_dname_owner.clone(),
-                            rtype: RecordType::Unknown(39),
+                            rtype: RecordType::DNAME,
                             rclass: RecordClass::IN,
                             ttl: 180,
                             rdata: RData::Raw {
@@ -12668,10 +12665,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 RecordType::CNAME,
-                RecordType::Unknown(39),
+                RecordType::DNAME,
                 RecordType::RRSIG,
                 RecordType::CNAME,
-                RecordType::Unknown(39),
+                RecordType::DNAME,
                 RecordType::RRSIG,
                 RecordType::CNAME,
                 RecordType::AAAA,
@@ -12720,9 +12717,10 @@ mod tests {
             .resolve(&original_name, RecordType::AAAA, RecordClass::IN, false)
             .await;
         assert!(
-            no_do_response.answers.iter().any(|record| {
-                record.rtype == RecordType::Unknown(39) && record.name == dname_owner
-            }),
+            no_do_response
+                .answers
+                .iter()
+                .any(|record| { record.rtype == RecordType::DNAME && record.name == dname_owner }),
             "no-DO cached response lost DNAME chain: {:?}",
             no_do_response
                 .answers
@@ -12731,7 +12729,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(no_do_response.answers.iter().any(|record| {
-            record.rtype == RecordType::Unknown(39) && record.name == second_dname_owner
+            record.rtype == RecordType::DNAME && record.name == second_dname_owner
         }));
         assert!(
             no_do_response.answers.iter().any(|record| {
@@ -13583,7 +13581,7 @@ mod tests {
             .encode(&mut dname_rdata);
         let dname = ResourceRecord {
             name: dname_owner,
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 60,
             rdata: RData::Raw {
@@ -13786,9 +13784,12 @@ mod tests {
             response.header.ad,
             "validated DNS64 source data should set AD for DO=1"
         );
-        assert!(response.answers.iter().any(|record| {
-            record.name == dname.name && record.rtype == RecordType::Unknown(39)
-        }));
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|record| { record.name == dname.name && record.rtype == RecordType::DNAME })
+        );
         assert!(response.answers.iter().any(|record| {
             record.name == dname.name
                 && record.rtype == RecordType::RRSIG
@@ -13819,9 +13820,12 @@ mod tests {
             .await;
         assert_eq!(no_do_response.header.rcode, Rcode::NoError);
         assert!(!no_do_response.header.ad);
-        assert!(no_do_response.answers.iter().any(|record| {
-            record.name == dname.name && record.rtype == RecordType::Unknown(39)
-        }));
+        assert!(
+            no_do_response
+                .answers
+                .iter()
+                .any(|record| { record.name == dname.name && record.rtype == RecordType::DNAME })
+        );
         assert!(
             no_do_response
                 .answers
@@ -13967,7 +13971,7 @@ mod tests {
         dname_target.encode(&mut dname_rdata);
         let dname = ResourceRecord {
             name: dname_owner.clone(),
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 180,
             rdata: RData::Raw {
@@ -13990,7 +13994,7 @@ mod tests {
         overflow_target.encode(&mut overflow_rdata);
         let overflow_dname = ResourceRecord {
             name: overflow_owner,
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 180,
             rdata: RData::Raw {
@@ -14002,7 +14006,7 @@ mod tests {
         let malformed_name = DnsName::from_str("host.alias-malformed.example.test").unwrap();
         let malformed_dname = ResourceRecord {
             name: malformed_owner,
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 180,
             rdata: RData::Raw {
@@ -14086,9 +14090,12 @@ mod tests {
             .resolve(&name, RecordType::AAAA, RecordClass::IN, false)
             .await;
         assert_eq!(response.header.rcode, Rcode::NoError);
-        assert!(response.answers.iter().any(|record| {
-            record.rtype == RecordType::Unknown(39) && record.name == dname_owner
-        }));
+        assert!(
+            response
+                .answers
+                .iter()
+                .any(|record| { record.rtype == RecordType::DNAME && record.name == dname_owner })
+        );
         assert!(response.answers.iter().any(|record| {
             record.rtype == RecordType::CNAME
                 && record.name == name
@@ -14130,7 +14137,7 @@ mod tests {
         target.encode(&mut target_wire);
         let oversized = ResourceRecord {
             name: owner.clone(),
-            rtype: RecordType::Unknown(39),
+            rtype: RecordType::DNAME,
             rclass: RecordClass::IN,
             ttl: 60,
             rdata: RData::Raw {

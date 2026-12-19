@@ -696,7 +696,7 @@ pub(crate) fn parse_rdata(
             let name = resolve_name(tokens[0], origin).map_err(|e| format!("{}", e))?;
             Ok(RData::PTR(name))
         }
-        RecordType::Unknown(39) => {
+        RecordType::DNAME => {
             if tokens.len() != 1 {
                 return Err("DNAME requires exactly one target domain name".into());
             }
@@ -2421,7 +2421,7 @@ fn parse_record_type(s: &str) -> Option<RecordType> {
         "SSHFP" => Some(RecordType::Unknown(44)),
         "TLSA" => Some(RecordType::Unknown(52)),
         "SMIMEA" => Some(RecordType::Unknown(53)),
-        "DNAME" => Some(RecordType::Unknown(39)),
+        "DNAME" => Some(RecordType::DNAME),
         "NAPTR" => Some(RecordType::Unknown(35)),
         "CERT" => Some(RecordType::Unknown(37)),
         "CDS" => Some(RecordType::Unknown(59)),
@@ -3199,7 +3199,7 @@ mod tests {
     fn parses_dname_target_as_uncompressed_domain_name_rdata() {
         let target = DnsName::from_str("target.example.net.").unwrap();
         let parsed = parse_rdata(
-            RecordType::Unknown(39),
+            RecordType::DNAME,
             &["target.example.net."],
             &DnsName::root(),
         )
@@ -3213,10 +3213,10 @@ mod tests {
                 data: expected,
             }
         );
-        assert!(parse_rdata(RecordType::Unknown(39), &[], &DnsName::root()).is_err());
+        assert!(parse_rdata(RecordType::DNAME, &[], &DnsName::root()).is_err());
         assert!(
             parse_rdata(
-                RecordType::Unknown(39),
+                RecordType::DNAME,
                 &["target.example.net.", "extra.example.net."],
                 &DnsName::root(),
             )

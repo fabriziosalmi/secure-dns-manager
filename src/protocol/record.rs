@@ -20,6 +20,7 @@ pub enum RecordType {
     TXT,    // 16 - Text
     AAAA,   // 28 - IPv6 address
     SRV,    // 33 - Service locator
+    DNAME,  // 39 - Delegation name (RFC 6672)
     OPT,    // 41 - EDNS(0) pseudo-record
     DS,     // 43 - Delegation signer (DNSSEC)
     RRSIG,  // 46 - DNSSEC signature
@@ -50,6 +51,7 @@ impl From<u16> for RecordType {
             16 => Self::TXT,
             28 => Self::AAAA,
             33 => Self::SRV,
+            39 => Self::DNAME,
             41 => Self::OPT,
             43 => Self::DS,
             46 => Self::RRSIG,
@@ -82,6 +84,7 @@ impl From<RecordType> for u16 {
             RecordType::TXT => 16,
             RecordType::AAAA => 28,
             RecordType::SRV => 33,
+            RecordType::DNAME => 39,
             RecordType::OPT => 41,
             RecordType::DS => 43,
             RecordType::RRSIG => 46,
@@ -129,6 +132,7 @@ impl std::fmt::Display for RecordType {
             Self::TXT => write!(f, "TXT"),
             Self::AAAA => write!(f, "AAAA"),
             Self::SRV => write!(f, "SRV"),
+            Self::DNAME => write!(f, "DNAME"),
             Self::OPT => write!(f, "OPT"),
             Self::DS => write!(f, "DS"),
             Self::RRSIG => write!(f, "RRSIG"),
@@ -449,5 +453,9 @@ mod tests {
         assert!(!RecordType::OPT.is_zone_data_type());
         assert!(!RecordType::ANY.is_zone_data_type());
         assert!(RecordType::A.is_zone_data_type());
+        assert_eq!(RecordType::from(39), RecordType::DNAME);
+        assert_eq!(u16::from(RecordType::DNAME), 39);
+        assert_eq!(RecordType::DNAME.to_string(), "DNAME");
+        assert!(RecordType::DNAME.is_zone_data_type());
     }
 }
