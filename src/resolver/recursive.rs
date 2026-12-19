@@ -3715,7 +3715,7 @@ impl Resolver {
             // validated positive answer keeps its NSEC or NSEC3 proof (a
             // wildcard expansion, RFC 4035 section 3.1.3.3); the DO=0 strip
             // removes it for clients that did not ask for DNSSEC records.
-            authority: if crate::listener::minimal_keep_authority(entry.negative) {
+            authority: if crate::protocol::minimal_keep_authority(entry.negative) {
                 entry.authority_with_adjusted_ttl()
             } else if entry.validation_status.is_some() {
                 entry.denial_proof_with_adjusted_ttl()
@@ -3787,7 +3787,7 @@ impl Resolver {
                 qclass: rclass,
             }],
             answers: with_stale_ttl(&entry.answers),
-            authority: if crate::listener::minimal_keep_authority(entry.negative) {
+            authority: if crate::protocol::minimal_keep_authority(entry.negative) {
                 with_stale_ttl(&entry.authority)
             } else {
                 Vec::new()

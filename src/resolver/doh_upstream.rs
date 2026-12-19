@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::task::JoinSet;
 
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
@@ -119,70 +118,23 @@ pub(crate) async fn forward_doh(
     dnssec_ok: bool,
     checking_disabled: bool,
 ) -> anyhow::Result<Message> {
-    if upstreams.is_empty() {
-        anyhow::bail!("No DoH forwarders configured");
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let attempt = timeout.min(super::UPSTREAM_ATTEMPT_TIMEOUT);
-    let mut exchanges = JoinSet::new();
-    let mut next = 0usize;
-    let mut next_start = tokio::time::Instant::now();
-    let mut last_error = None;
-    let mut error_response = None;
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if next < upstreams.len() && (exchanges.is_empty() || now >= next_start) {
-            let target = upstreams[next].clone();
-            next += 1;
-            next_start = now + attempt;
-            let name = question_name.clone();
-            let remaining = deadline.saturating_duration_since(now);
-            exchanges.spawn(async move {
-                let result = exchange_doh_query(
-                    &name,
-                    question_type,
-                    question_class,
-                    &target,
-                    remaining,
-                    dnssec_ok,
-                    checking_disabled,
-                )
-                .await;
-                (target.addr, result)
-            });
+    super::hedged_upstream_query("DoH", upstreams, timeout, move |target, remaining| {
+        let name = question_name.clone();
+        async move {
+            let result = exchange_doh_query(
+                &name,
+                question_type,
+                question_class,
+                &target,
+                remaining,
+                dnssec_ok,
+                checking_disabled,
+            )
+            .await;
+            (target.addr, result)
         }
-        if exchanges.is_empty() {
-            break;
-        }
-        tokio::select! {
-            joined = exchanges.join_next() => {
-                let Some(joined) = joined else { break };
-                match joined {
-                    Ok((_, Ok(response))) if matches!(response.rcode_value(), 0 | 3) => {
-                        return Ok(response);
-                    }
-                    Ok((server, Ok(response))) => {
-                        tracing::debug!(%server, rcode = response.rcode_value(), "DoH forwarder answered with an error; trying next");
-                        error_response.get_or_insert(response);
-                    }
-                    Ok((server, Err(error))) => {
-                        tracing::debug!(%server, %error, "DoH forwarder query failed");
-                        last_error = Some(error);
-                    }
-                    Err(error) => last_error = Some(anyhow::anyhow!("DoH forwarder task failed: {error}")),
-                }
-                next_start = tokio::time::Instant::now();
-            }
-            () = tokio::time::sleep_until(next_start), if next < upstreams.len() && !exchanges.is_empty() => {}
-            () = tokio::time::sleep_until(deadline) => break,
-        }
-    }
-
-    if let Some(response) = error_response {
-        return Ok(response);
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DoH forwarder query timed out")))
+    })
+    .await
 }
 
 async fn exchange_doh_query(
