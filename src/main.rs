@@ -49,17 +49,18 @@ async fn main() -> anyhow::Result<()> {
     // and continue when the lockfile path isn't writable, so existing
     // appliances that haven't yet upgraded their rc.d don't get bricked.
     #[cfg(unix)]
-    let _instance_lock = match single_instance::acquire("rdns") {
-        Ok(lock) => Some(lock),
-        Err(single_instance::InstanceLockError::AlreadyRunning(pid)) => {
-            eprintln!("rdns: another instance is already running (pid {pid})");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("rdns: warning: singleton lock unavailable: {e} (continuing)");
-            None
-        }
-    };
+    let _instance_lock =
+        match single_instance::acquire_with_fallback("rdns", cfg.server.pidfile.parent()) {
+            Ok(lock) => Some(lock),
+            Err(single_instance::InstanceLockError::AlreadyRunning(pid)) => {
+                eprintln!("rdns: another instance is already running (pid {pid})");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("rdns: warning: singleton lock unavailable: {e} (continuing)");
+                None
+            }
+        };
 
     // Hold guard for process lifetime — drops only on shutdown, which
     // flushes the async log drain thread. Never discard or shadow.

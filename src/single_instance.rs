@@ -44,10 +44,26 @@ pub struct InstanceLock {
 /// more than one instance on a host (e.g. the AiFw t10 DNS64 harness runs
 /// an authoritative upstream and a front resolver side by side). The
 /// default path keeps the rc.d double-start protection for appliances.
-pub fn acquire(name: &str) -> Result<InstanceLock, InstanceLockError> {
+/// Acquire an exclusive singleton lock, honoring `RDNS_LOCK_PATH` first, then
+/// `<fallback_dir>/<name>.lock` (for example the parent directory of
+/// `server.pidfile`), and finally `/var/run/<name>.lock`.
+pub fn acquire_with_fallback(
+    name: &str,
+    fallback_dir: Option<&Path>,
+) -> Result<InstanceLock, InstanceLockError> {
     match std::env::var("RDNS_LOCK_PATH") {
         Ok(p) if !p.is_empty() => acquire_at(&PathBuf::from(p)),
-        _ => acquire_at(&PathBuf::from(format!("/var/run/{name}.lock"))),
+        _ => {
+            if let Some(dir) = fallback_dir
+                && !dir.as_os_str().is_empty()
+            {
+                let candidate = dir.join(format!("{name}.lock"));
+                if dir.is_dir() {
+                    return acquire_at(&candidate);
+                }
+            }
+            acquire_at(&PathBuf::from(format!("/var/run/{name}.lock")))
+        }
     }
 }
 
