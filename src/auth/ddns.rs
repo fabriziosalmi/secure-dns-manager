@@ -261,10 +261,22 @@ fn evaluate_prerequisites(zone: &Zone, prereqs: &[UpdateRr]) -> Result<(), Rcode
     Ok(())
 }
 
-/// Process-wide serializer for RFC 2136 read-modify-write mutations so
-/// concurrent UPDATE requests against the same zone never lose updates or
-/// collide on SOA serial increments.
-static DDNS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Per-zone serializer for RFC 2136 read-modify-write mutations so concurrent
+/// UPDATE requests against the same zone never lose updates or collide on SOA
+/// serial increments, while updates to independent zones proceed in parallel.
+fn zone_write_lock(origin: &DnsName) -> std::sync::Arc<parking_lot::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+    static LOCKS: OnceLock<parking_lot::Mutex<HashMap<DnsName, Arc<parking_lot::Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(origin.clone())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
+    )
+}
 
 /// Execute an authenticated RFC 2136 Dynamic DNS Update against `auth`.
 pub fn execute_rfc2136_update(
@@ -289,7 +301,8 @@ pub fn execute_rfc2136_update(
         );
     };
 
-    let _ddns_guard = DDNS_WRITE_LOCK.lock();
+    let zone_lock = zone_write_lock(&parsed.zone.name);
+    let _ddns_guard = zone_lock.lock();
 
     let Some(zone) = auth
         .catalog()
