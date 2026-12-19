@@ -3410,29 +3410,30 @@ mod ra_header_tests {
 
         #[cfg(feature = "postgres")]
         {
-            let caps = crate::api::capabilities::payload(
-                "both",
-                "iterative",
-                &[udp_addr],
-                &[tcp_addr],
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                false,
-                false,
-                false,
-                true,
-                true,
-                true,
-                false,
-                false,
-                1024,
-                64,
-                0,
-            );
+            let caps =
+                crate::api::capabilities::payload(&crate::api::capabilities::CapabilitiesInput {
+                    mode: "both",
+                    resolution_mode: "iterative",
+                    udp_addresses: &[udp_addr],
+                    tcp_addresses: &[tcp_addr],
+                    dot_addresses: None,
+                    doh_addresses: None,
+                    doh_path: None,
+                    doq_addresses: None,
+                    dot_upstream_configured: false,
+                    doh_upstream_configured: false,
+                    doq_upstream_configured: false,
+                    zone_transfers_configured: false,
+                    online_dnssec_signing_configured: false,
+                    resolver_enabled: true,
+                    dnssec_enabled: true,
+                    qname_minimization_configured: true,
+                    rpz_enabled: false,
+                    dns64_enabled: false,
+                    udp_inflight_limit: 1024,
+                    tcp_per_source_limit: 64,
+                    query_timeout_ms: 0,
+                });
             assert_eq!(caps["features"]["zone_transfers"], "disabled");
         }
 
