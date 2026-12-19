@@ -1,0 +1,45 @@
+# Runs targeted concurrent Rust unit tests under nightly ThreadSanitizer
+# (-Z sanitizer=thread). Triggered weekly and manually so pull-request CI
+# stays fast and pinned to stable Rust 1.98.
+name: Sanitizers
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tsan:
+    name: thread-sanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      RUSTFLAGS: "-Z sanitizer=thread"
+      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust nightly with rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup default nightly
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-tsan-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-tsan-${{ runner.os }}-
+      - name: Run targeted concurrency tests under ThreadSanitizer
+        run: |
+          cargo test --bin rdns --no-default-features --locked -Z build-std --target x86_64-unknown-linux-gnu resolver::tests
+          cargo test --bin rdns --no-default-features --locked -Z build-std --target x86_64-unknown-linux-gnu auth::ddns::tests
+          cargo test --bin rdns --no-default-features --locked -Z build-std --target x86_64-unknown-linux-gnu cache::
