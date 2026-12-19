@@ -1,6 +1,6 @@
 use crate::cache::CacheStore;
 use crate::cache::entry::{CacheEntry, CacheKey};
-use crate::config::ForwardZoneConfig;
+use crate::config::{ForwardZoneConfig, ForwardZoneTransport};
 use crate::dnssec::DnssecValidator;
 use crate::dnssec::algorithms::{DnskeyData, RrsigData};
 use crate::dnssec::anchor_update::PersistentTrustAnchorStore;
@@ -709,50 +709,55 @@ impl Resolver {
         for z in zones {
             z.validate()?;
             let zone = DnsName::from_str(z.name.trim())?;
-            let target = if !z.doq_forwarders.is_empty() {
-                let mut targets = Vec::with_capacity(z.doq_forwarders.len());
-                for cfg in &z.doq_forwarders {
-                    targets.push(super::doq_upstream::DoqUpstreamTarget::new(
-                        cfg.socket_addr()?,
-                        cfg.server_name.trim(),
-                        cfg.ca_file.as_deref(),
-                    )?);
+            let target = match z.transport()? {
+                ForwardZoneTransport::Doq(cfgs) => {
+                    let mut targets = Vec::with_capacity(cfgs.len());
+                    for cfg in cfgs {
+                        targets.push(super::doq_upstream::DoqUpstreamTarget::new(
+                            cfg.socket_addr()?,
+                            cfg.server_name.trim(),
+                            cfg.ca_file.as_deref(),
+                        )?);
+                    }
+                    ForwardZoneTarget::Doq(targets)
                 }
-                ForwardZoneTarget::Doq(targets)
-            } else if !z.doh_forwarders.is_empty() {
-                let mut targets = Vec::with_capacity(z.doh_forwarders.len());
-                for cfg in &z.doh_forwarders {
-                    targets.push(super::doh_upstream::DohUpstreamTarget::new(
-                        cfg.socket_addr()?,
-                        cfg.server_name.trim(),
-                        &cfg.path,
-                        cfg.ca_file.as_deref(),
-                    )?);
+                ForwardZoneTransport::Doh(cfgs) => {
+                    let mut targets = Vec::with_capacity(cfgs.len());
+                    for cfg in cfgs {
+                        targets.push(super::doh_upstream::DohUpstreamTarget::new(
+                            cfg.socket_addr()?,
+                            cfg.server_name.trim(),
+                            &cfg.path,
+                            cfg.ca_file.as_deref(),
+                        )?);
+                    }
+                    ForwardZoneTarget::Doh(targets)
                 }
-                ForwardZoneTarget::Doh(targets)
-            } else if !z.dot_forwarders.is_empty() {
-                let mut targets = Vec::with_capacity(z.dot_forwarders.len());
-                for cfg in &z.dot_forwarders {
-                    targets.push(super::dot_upstream::DotUpstreamTarget::new(
-                        cfg.socket_addr()?,
-                        cfg.server_name.trim(),
-                        cfg.ca_file.as_deref(),
-                    )?);
+                ForwardZoneTransport::Dot(cfgs) => {
+                    let mut targets = Vec::with_capacity(cfgs.len());
+                    for cfg in cfgs {
+                        targets.push(super::dot_upstream::DotUpstreamTarget::new(
+                            cfg.socket_addr()?,
+                            cfg.server_name.trim(),
+                            cfg.ca_file.as_deref(),
+                        )?);
+                    }
+                    ForwardZoneTarget::Dot(targets)
                 }
-                ForwardZoneTarget::Dot(targets)
-            } else {
-                let mut servers = Vec::with_capacity(z.forwarders.len());
-                for s in &z.forwarders {
-                    let trimmed = s.trim();
-                    let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-                        addr
-                    } else {
-                        let ip: std::net::IpAddr = trimmed.parse()?;
-                        SocketAddr::new(ip, 53)
-                    };
-                    servers.push(addr);
+                ForwardZoneTransport::Plain(forwarders) => {
+                    let mut servers = Vec::with_capacity(forwarders.len());
+                    for s in forwarders {
+                        let trimmed = s.trim();
+                        let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                            addr
+                        } else {
+                            let ip: std::net::IpAddr = trimmed.parse()?;
+                            SocketAddr::new(ip, 53)
+                        };
+                        servers.push(addr);
+                    }
+                    ForwardZoneTarget::Plain(servers)
                 }
-                ForwardZoneTarget::Plain(servers)
             };
             forward_zones.push(ForwardZone { zone, target });
         }

@@ -139,7 +139,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     // Install EDNS runtime before any listener or resolver starts.
-    crate::protocol::edns::install_runtime(cfg.edns.build_runtime()?);
+    crate::protocol::edns::install_runtime(build_edns_runtime(&cfg.edns)?);
 
     // Initialize cache
     if cfg.cache.min_ttl != 0 {
@@ -385,7 +385,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let auth_engine = match cfg.server.mode {
         ServerMode::Authoritative | ServerMode::Both => {
             let catalog = ZoneCatalog::new();
-            let online_signer = cfg.authoritative.dnssec.build_signer()?;
+            let online_signer = build_dnssec_signer(&cfg.authoritative.dnssec)?;
             if let Some(ref signer) = online_signer {
                 catalog.set_signer(signer.clone());
                 info!(
@@ -1494,6 +1494,109 @@ fn parse_dns64_exclusions(values: &[String]) -> Option<Vec<Dns64ExclusionPrefix>
         .iter()
         .map(|value| Dns64ExclusionPrefix::parse(value))
         .collect()
+}
+
+/// Build the runtime EDNS configuration from pure config values.
+pub(crate) fn build_edns_runtime(
+    cfg: &crate::config::EdnsConfig,
+) -> anyhow::Result<crate::protocol::edns::EdnsRuntime> {
+    cfg.validate()?;
+    let resolve_secret = |configured: Option<&str>,
+                          env_fallback: &str,
+                          field: &str|
+     -> anyhow::Result<Option<[u8; 16]>> {
+        let raw = match configured {
+            Some(val) if val.starts_with("env:") => {
+                let var = &val[4..];
+                Some(std::env::var(var).map_err(|_| {
+                    anyhow::anyhow!("{field} references unset environment variable '{var}'")
+                })?)
+            }
+            Some(val) => Some(val.to_string()),
+            None => std::env::var(env_fallback)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+        };
+        match raw {
+            Some(hex) => crate::protocol::cookie::CookieEngine::parse_hex_secret(&hex)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("{field}: {e}")),
+            None => Ok(None),
+        }
+    };
+
+    let primary = resolve_secret(
+        cfg.cookie_secret.as_deref(),
+        "RDNS_COOKIE_SECRET",
+        "edns.cookie_secret",
+    )?;
+    let previous = resolve_secret(
+        cfg.cookie_previous_secret.as_deref(),
+        "RDNS_COOKIE_PREVIOUS_SECRET",
+        "edns.cookie_previous_secret",
+    )?;
+    let cookie_engine = match primary {
+        Some(secret) => crate::protocol::cookie::CookieEngine::new(secret, previous),
+        None => {
+            let mut engine = crate::protocol::cookie::CookieEngine::random();
+            if let Some(prev) = previous {
+                let mut secret = [0u8; 16];
+                getrandom::fill(&mut secret).expect("OS CSPRNG must supply DNS cookie secret");
+                engine = crate::protocol::cookie::CookieEngine::new(secret, Some(prev));
+            }
+            engine
+        }
+    };
+
+    let mut rt = crate::protocol::edns::EdnsRuntime::from_config(cfg.udp_payload_size);
+    rt.cookies_enabled = cfg.cookies_enabled;
+    rt.cookies_require_valid = cfg.cookies_require_valid;
+    rt.cookie_engine = cookie_engine;
+    rt.nsid = cfg.nsid.as_ref().map(|s| s.as_bytes().to_vec());
+    rt.tcp_keepalive_enabled = cfg.tcp_keepalive_enabled;
+    rt.extended_dns_errors = cfg.extended_dns_errors;
+    rt.ecs_enabled = cfg.ecs_enabled;
+    rt.ecs_ipv4_prefix_len = cfg.ecs_ipv4_prefix_len;
+    rt.ecs_ipv6_prefix_len = cfg.ecs_ipv6_prefix_len;
+    Ok(rt)
+}
+
+/// Build the online authoritative DNSSEC signer from pure config values.
+fn build_dnssec_signer(
+    cfg: &crate::config::AuthoritativeDnssecConfig,
+) -> anyhow::Result<Option<std::sync::Arc<crate::auth::signer::OnlineDnssecSigner>>> {
+    cfg.validate()?;
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let algorithm =
+        crate::auth::signer::SigningAlgorithm::parse(&cfg.algorithm).expect("validated algorithm");
+    let denial = match cfg.denial.trim().to_ascii_lowercase().as_str() {
+        "nsec" => crate::auth::signer::DenialMode::Nsec,
+        _ => crate::auth::signer::DenialMode::Nsec3 {
+            salt: crate::config::decode_hex_salt(&cfg.nsec3_salt_hex)?,
+            iterations: cfg.nsec3_iterations,
+            opt_out: cfg.nsec3_opt_out,
+        },
+    };
+    let mut zones = std::collections::HashSet::with_capacity(cfg.zones.len());
+    for z in &cfg.zones {
+        let origin = crate::protocol::name::DnsName::from_str(z)?;
+        zones.insert(origin.to_dotted().to_ascii_lowercase());
+    }
+    let signer =
+        crate::auth::signer::OnlineDnssecSigner::new(crate::auth::signer::SigningPolicy {
+            key_directory: cfg.key_directory.clone(),
+            algorithm,
+            denial,
+            signature_validity_secs: cfg.signature_validity_secs,
+            inception_offset_secs: cfg.inception_offset_secs,
+            resign_before_expiry_secs: cfg.resign_before_expiry_secs,
+            dnskey_ttl: cfg.dnskey_ttl,
+            publish_cds: cfg.publish_cds,
+            zones,
+        })?;
+    Ok(Some(std::sync::Arc::new(signer)))
 }
 
 #[cfg(test)]
