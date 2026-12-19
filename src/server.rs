@@ -1052,10 +1052,17 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             per_source_budget: stream_per_source_budget.clone(),
             telemetry: telemetry.clone(),
         };
+        let tcp_max_connections = cfg.limits.tcp_max_connections;
         let listener_shutdown = shutdown_rx.clone();
         component_health.mark_ready(listener_id);
         services.spawn(async move {
-            let result = listener::tcp::serve_listener(sock, ctx, listener_shutdown).await;
+            let result = listener::tcp::serve_listener_with_max_connections(
+                sock,
+                ctx,
+                listener_shutdown,
+                tcp_max_connections,
+            )
+            .await;
             ServiceExit {
                 name: format!("tcp:{addr}"),
                 listener_id: Some(listener_id),
@@ -1105,12 +1112,19 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             per_source_budget: stream_per_source_budget.clone(),
             telemetry: telemetry.clone(),
         };
+        let doh_max_connections = cfg.limits.doh_max_connections;
         let listener_shutdown = shutdown_rx.clone();
         component_health.mark_ready(listener_id);
         services.spawn(async move {
-            let result =
-                listener::doh::serve_listener(sock, acceptor, doh_path, ctx, listener_shutdown)
-                    .await;
+            let result = listener::doh::serve_listener_with_max_connections(
+                sock,
+                acceptor,
+                doh_path,
+                ctx,
+                listener_shutdown,
+                doh_max_connections,
+            )
+            .await;
             ServiceExit {
                 name: format!("doh:{addr}"),
                 listener_id: Some(listener_id),
@@ -1133,11 +1147,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             per_source_budget: stream_per_source_budget.clone(),
             telemetry: telemetry.clone(),
         };
+        let doq_max_connections = cfg.limits.doq_max_connections;
         let listener_shutdown = shutdown_rx.clone();
         component_health.mark_ready(listener_id);
         services.spawn(async move {
-            let result =
-                listener::doq::serve_listener(sock, doq_config, ctx, listener_shutdown).await;
+            let result = listener::doq::serve_listener_with_max_connections(
+                sock,
+                doq_config,
+                ctx,
+                listener_shutdown,
+                doq_max_connections,
+            )
+            .await;
             ServiceExit {
                 name: format!("doq:{addr}"),
                 listener_id: Some(listener_id),

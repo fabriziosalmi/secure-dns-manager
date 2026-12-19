@@ -252,6 +252,7 @@ mod tests {
             job_retention_days: Arc::new(std::sync::atomic::AtomicI32::new(
                 super::super::jobs::DEFAULT_JOB_RETENTION_DAYS,
             )),
+            import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
         };
         let app = super::super::router(state, 8, Duration::from_secs(5));
 

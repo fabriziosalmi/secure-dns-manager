@@ -203,6 +203,7 @@ mod tests {
             job_retention_days: Arc::new(std::sync::atomic::AtomicI32::new(
                 super::super::jobs::DEFAULT_JOB_RETENTION_DAYS,
             )),
+            import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
         }
     }
 

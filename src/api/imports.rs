@@ -467,7 +467,10 @@ pub(super) async fn apply_import(
         let expected_plan_hash = preview.plan_hash.clone();
         let preview_id_owned = supplied_preview_id.to_string();
         let mode = query.mode;
-        tokio::spawn(async move {
+        let mut tasks = state.import_tasks.lock().await;
+        // Reap finished handles so the set never grows without bound.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
             run_async_import_job(
                 pool,
                 worker_ctx,
@@ -480,6 +483,7 @@ pub(super) async fn apply_import(
             )
             .await;
         });
+        drop(tasks);
 
         let mut response = (StatusCode::ACCEPTED, Json(&job)).into_response();
         if let Ok(location) = HeaderValue::from_str(&format!("/api/v1/jobs/{}", job.id)) {

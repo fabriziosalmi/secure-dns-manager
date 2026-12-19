@@ -667,14 +667,42 @@ pub struct LimitsConfig {
     /// per-source cap while keeping the process-wide 768 ceiling.
     #[serde(default = "default_tcp_max_connections_per_ip")]
     pub tcp_max_connections_per_ip: usize,
+
+    /// Maximum concurrent TCP connections accepted per TCP listener.
+    #[serde(default = "default_tcp_max_connections")]
+    pub tcp_max_connections: usize,
+
+    /// Maximum concurrent DoH TLS connections accepted per DoH listener.
+    #[serde(default = "default_doh_max_connections")]
+    pub doh_max_connections: usize,
+
+    /// Maximum concurrent DoQ connections accepted per DoQ listener.
+    #[serde(default = "default_doq_max_connections")]
+    pub doq_max_connections: usize,
 }
 
 pub const DEFAULT_UDP_MAX_INFLIGHT: usize = 4096;
 pub const MAX_UDP_MAX_INFLIGHT: usize = 8192;
 pub const DEFAULT_TCP_MAX_CONNECTIONS_PER_IP: usize = 64;
+pub const DEFAULT_TCP_MAX_CONNECTIONS: usize = 512;
+pub const DEFAULT_DOH_MAX_CONNECTIONS: usize = 256;
+pub const DEFAULT_DOQ_MAX_CONNECTIONS: usize = 256;
+pub const MAX_LISTENER_CONNECTIONS: usize = 65_535;
 
 fn default_tcp_max_connections_per_ip() -> usize {
     DEFAULT_TCP_MAX_CONNECTIONS_PER_IP
+}
+
+fn default_tcp_max_connections() -> usize {
+    DEFAULT_TCP_MAX_CONNECTIONS
+}
+
+fn default_doh_max_connections() -> usize {
+    DEFAULT_DOH_MAX_CONNECTIONS
+}
+
+fn default_doq_max_connections() -> usize {
+    DEFAULT_DOQ_MAX_CONNECTIONS
 }
 
 impl Default for LimitsConfig {
@@ -682,6 +710,9 @@ impl Default for LimitsConfig {
         Self {
             udp_max_inflight: default_udp_max_inflight(),
             tcp_max_connections_per_ip: default_tcp_max_connections_per_ip(),
+            tcp_max_connections: default_tcp_max_connections(),
+            doh_max_connections: default_doh_max_connections(),
+            doq_max_connections: default_doq_max_connections(),
         }
     }
 }
@@ -2025,6 +2056,9 @@ impl Config {
             limits: LimitsConfig {
                 udp_max_inflight: PUBLIC_RESOLVER_MAX_UDP_INFLIGHT,
                 tcp_max_connections_per_ip: PUBLIC_RESOLVER_MAX_TCP_CONNS_PER_IP,
+                tcp_max_connections: default_tcp_max_connections(),
+                doh_max_connections: default_doh_max_connections(),
+                doq_max_connections: default_doq_max_connections(),
             },
             resolver: ResolverConfig {
                 max_recursion_depth: PUBLIC_RESOLVER_MAX_RECURSION_DEPTH,
@@ -2286,6 +2320,15 @@ impl LimitsConfig {
     fn validate(&self) -> anyhow::Result<()> {
         if !(1..=MAX_UDP_MAX_INFLIGHT).contains(&self.udp_max_inflight) {
             anyhow::bail!("limits.udp_max_inflight must be between 1 and {MAX_UDP_MAX_INFLIGHT}");
+        }
+        for (name, value) in [
+            ("limits.tcp_max_connections", self.tcp_max_connections),
+            ("limits.doh_max_connections", self.doh_max_connections),
+            ("limits.doq_max_connections", self.doq_max_connections),
+        ] {
+            if !(1..=MAX_LISTENER_CONNECTIONS).contains(&value) {
+                anyhow::bail!("{name} must be between 1 and {MAX_LISTENER_CONNECTIONS}");
+            }
         }
         Ok(())
     }
@@ -2674,6 +2717,36 @@ mod resolver_config_tests {
                 configured.validate().is_err(),
                 "accepted udp_max_inflight={value}"
             );
+        }
+    }
+
+    #[test]
+    fn listener_connection_limits_default_and_validate_bounds() {
+        let defaults = LimitsConfig::default();
+        assert_eq!(
+            defaults.tcp_max_connections,
+            super::DEFAULT_TCP_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            defaults.doh_max_connections,
+            super::DEFAULT_DOH_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            defaults.doq_max_connections,
+            super::DEFAULT_DOQ_MAX_CONNECTIONS
+        );
+        assert!(defaults.validate().is_ok());
+
+        for field in [
+            "tcp_max_connections",
+            "doh_max_connections",
+            "doq_max_connections",
+        ] {
+            for value in [0, super::MAX_LISTENER_CONNECTIONS + 1] {
+                let configured: LimitsConfig =
+                    toml::from_str(&format!("{field} = {value}")).unwrap();
+                assert!(configured.validate().is_err(), "accepted {field}={value}");
+            }
         }
     }
 

@@ -74,6 +74,9 @@ pub(super) struct ApiState {
     pub(super) rate_limiter: crate::security::rate_limit::RateLimiter,
     pub(super) settings_snapshot: Arc<settings::SettingsSnapshot>,
     pub(super) job_retention_days: Arc<AtomicI32>,
+    /// Tracked background tasks spawned for asynchronous zone import jobs so
+    /// shutdown can drain or abort them instead of leaving detached tasks.
+    pub(super) import_tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,14 +118,40 @@ pub async fn serve(
         rate_limiter,
         settings_snapshot: Arc::new(settings_snapshot),
         job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
+        import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
     };
+    let import_tasks = state.import_tasks.clone();
     settings::load_persisted_runtime_settings(&state).await;
     let app = router(state, MAX_API_INFLIGHT_REQUESTS, API_BODY_READ_TIMEOUT);
     if let Some(started) = started {
         let _ = started.send(());
     }
-    serve_router(listener, app, shutdown).await?;
+    let result = serve_router(listener, app, shutdown).await;
+    shutdown_import_tasks(import_tasks).await;
+    result?;
     Ok(())
+}
+
+async fn shutdown_import_tasks(tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>) {
+    let mut set = tasks.lock().await;
+    if set.is_empty() {
+        return;
+    }
+    let pending = set.len();
+    tracing::info!(pending, "waiting for in-flight async import jobs to finish");
+    let drain = tokio::time::timeout(Duration::from_secs(10), async {
+        while set.join_next().await.is_some() {}
+    })
+    .await;
+    if drain.is_err() {
+        let remaining = set.len();
+        tracing::warn!(
+            remaining,
+            "aborting in-flight async import jobs after shutdown grace period"
+        );
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+    }
 }
 
 /// Every API route behind its middleware: request ID (outermost), body
@@ -540,6 +569,7 @@ mod error_contract_tests {
                 rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
                 settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
                 job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
+                import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
             },
             slots,
             body_read_timeout,
@@ -830,6 +860,7 @@ mod error_contract_tests {
                 rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
                 settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
                 job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
+                import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
             },
             8,
             API_BODY_READ_TIMEOUT,

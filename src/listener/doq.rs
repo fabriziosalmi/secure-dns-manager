@@ -216,12 +216,26 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<std::net::UdpSocket> {
 }
 
 /// Serve DNS-over-QUIC (RFC 9250) on a pre-bound UDP socket from [`bind`].
+/// Serve DNS-over-QUIC (RFC 9250) on a bound UDP socket using the default ceiling.
+#[cfg(test)]
 pub async fn serve_listener(
     socket: std::net::UdpSocket,
     config: ReloadableDoqConfig,
     ctx: StreamContext,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_listener_with_max_connections(socket, config, ctx, shutdown, MAX_DOQ_CONNECTIONS).await
+}
+
+/// Serve DNS-over-QUIC (RFC 9250) on a bound UDP socket with a configurable ceiling.
+pub async fn serve_listener_with_max_connections(
+    socket: std::net::UdpSocket,
+    config: ReloadableDoqConfig,
+    ctx: StreamContext,
+    mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
+) -> anyhow::Result<()> {
+    let max_connections = max_connections.max(1);
     let endpoint = Endpoint::new(
         EndpointConfig::default(),
         Some(config.current_config()),
@@ -230,10 +244,10 @@ pub async fn serve_listener(
     )?;
     let addr = endpoint.local_addr()?;
     config.register_endpoint(endpoint.clone());
-    tracing::info!(%addr, "DNS-over-QUIC (RFC 9250) listener bound");
+    tracing::info!(%addr, max_connections, "DNS-over-QUIC (RFC 9250) listener bound");
 
     let ctx = Arc::new(ctx);
-    let semaphore = Arc::new(Semaphore::new(MAX_DOQ_CONNECTIONS));
+    let semaphore = Arc::new(Semaphore::new(max_connections));
     let max_streams = config.max_concurrent_streams();
     let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
