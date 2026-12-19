@@ -1081,6 +1081,9 @@ async fn forward_zone_matches_on_label_boundaries() {
         &[crate::config::ForwardZoneConfig {
             name: "Example.COM".into(),
             forwarders: vec![forwarder_address.to_string()],
+            dot_forwarders: Vec::new(),
+            doh_forwarders: Vec::new(),
+            doq_forwarders: Vec::new(),
         }],
     );
 
@@ -1931,4 +1934,258 @@ async fn rec006_qname_minimization_fallback_parent_types_forwarding_and_cname_bo
         "nested CNAME work under minimization must stay within the 100-query bound, saw {}",
         loop_root.count()
     );
+}
+
+#[tokio::test]
+async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fail_closed() {
+    use crate::auth::{AuthEngine, ZoneCatalog};
+    use crate::config::{
+        DohForwarderConfig, DoqForwarderConfig, DotForwarderConfig, ForwardZoneConfig,
+    };
+    use crate::listener::doh::{
+        DEFAULT_DOH_PATH, bind as bind_doh, serve_listener as serve_doh_listener,
+    };
+    use crate::listener::doq::{
+        DEFAULT_DOQ_IDLE_TIMEOUT_SECS, DEFAULT_DOQ_MAX_CONCURRENT_STREAMS, ReloadableDoqConfig,
+        bind as bind_doq, serve_listener as serve_doq_listener,
+    };
+    use crate::listener::tls::{
+        ReloadableTlsAcceptor, bind as bind_dot, serve_listener as serve_dot_listener,
+    };
+    use crate::listener::{PerSourceStreamLimiter, StreamContext};
+    use crate::rpz::RpzEngine;
+    use crate::security::acl::RecursionAcl;
+    use crate::security::rate_limit::RateLimiter;
+    use crate::telemetry::MetricsRegistry;
+    use std::net::SocketAddrV4;
+    use std::process::Command;
+    use tokio::sync::{Semaphore, watch};
+
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).unwrap();
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::temp_dir().join(format!("rdns-wave9a-test-{hex}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_openssl = |args: &[&str]| {
+        let out = Command::new("openssl").args(args).output().unwrap();
+        assert!(out.status.success(), "openssl failed: {:?}", out.status);
+    };
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.crt");
+    let srv_key = dir.join("srv.key");
+    let srv_csr = dir.join("srv.csr");
+    let srv_cert = dir.join("srv.crt");
+    let ext = dir.join("srv.ext");
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=wave9a test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_cert.to_str().unwrap(),
+    ]);
+    run_openssl(&[
+        "req",
+        "-new",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-subj",
+        "/CN=fw.wave9a.test",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+    ]);
+    std::fs::write(
+        &ext,
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:fw.wave9a.test\n",
+    )
+    .unwrap();
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_cert.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-days",
+        "1",
+        "-extfile",
+        ext.to_str().unwrap(),
+        "-out",
+        srv_cert.to_str().unwrap(),
+    ]);
+
+    let make_ctx = |origin: &str, ip: &str| {
+        let catalog = ZoneCatalog::new();
+        let zone_text = format!(
+            "$ORIGIN {origin}\n@ 3600 IN SOA ns1.{origin} admin.{origin} 1 3600 900 604800 300\n@ 3600 IN NS ns1.{origin}\napp 300 IN A {ip}\n"
+        );
+        catalog
+            .insert(crate::auth::zone_parser::parse_zone_str(&zone_text, &name(origin)).unwrap());
+        StreamContext {
+            cache: CacheStore::new(100, 60, 3600, 300),
+            resolver: None,
+            auth: Some(AuthEngine::new(catalog)),
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(1000),
+            acl: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
+            connection_budget: Arc::new(Semaphore::new(64)),
+            per_source_budget: PerSourceStreamLimiter::new(64),
+            telemetry: Arc::new(MetricsRegistry::new()),
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // DoT upstream for corp-dot.test. -> 198.51.100.11
+    let dot_listener = bind_dot(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let dot_addr = dot_listener.local_addr().unwrap();
+    let dot_acceptor =
+        ReloadableTlsAcceptor::from_files(srv_cert.clone(), srv_key.clone()).unwrap();
+    let dot_task = tokio::spawn(serve_dot_listener(
+        dot_listener,
+        dot_acceptor,
+        make_ctx("corp-dot.test.", "198.51.100.11"),
+        shutdown_rx.clone(),
+    ));
+
+    // DoH upstream for corp-doh.test. -> 198.51.100.12
+    let doh_listener = bind_doh(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let doh_addr = doh_listener.local_addr().unwrap();
+    let doh_acceptor = ReloadableTlsAcceptor::from_files_with_alpn(
+        srv_cert.clone(),
+        srv_key.clone(),
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let doh_task = tokio::spawn(serve_doh_listener(
+        doh_listener,
+        doh_acceptor,
+        DEFAULT_DOH_PATH.to_string(),
+        make_ctx("corp-doh.test.", "198.51.100.12"),
+        shutdown_rx.clone(),
+    ));
+
+    // DoQ upstream for corp-doq.test. -> 198.51.100.13
+    let doq_sock = bind_doq(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let doq_addr = doq_sock.local_addr().unwrap();
+    let doq_cfg = ReloadableDoqConfig::from_files(
+        srv_cert.clone(),
+        srv_key.clone(),
+        DEFAULT_DOQ_MAX_CONCURRENT_STREAMS,
+        Duration::from_secs(DEFAULT_DOQ_IDLE_TIMEOUT_SECS),
+    )
+    .unwrap();
+    let doq_task = tokio::spawn(serve_doq_listener(
+        doq_sock,
+        doq_cfg,
+        make_ctx("corp-doq.test.", "198.51.100.13"),
+        shutdown_rx.clone(),
+    ));
+
+    let resolver = Resolver::try_with_forward_zones(
+        CacheStore::new(100, 60, 3600, 300),
+        vec![],
+        16,
+        DnssecValidator::new(false),
+        false,
+        30,
+        &[
+            ForwardZoneConfig {
+                name: "corp-dot.test".into(),
+                forwarders: vec![],
+                dot_forwarders: vec![DotForwarderConfig {
+                    address: dot_addr.to_string(),
+                    server_name: "fw.wave9a.test".into(),
+                    ca_file: Some(ca_cert.clone()),
+                }],
+                doh_forwarders: vec![],
+                doq_forwarders: vec![],
+            },
+            ForwardZoneConfig {
+                name: "corp-doh.test".into(),
+                forwarders: vec![],
+                dot_forwarders: vec![],
+                doh_forwarders: vec![DohForwarderConfig {
+                    address: doh_addr.to_string(),
+                    server_name: "fw.wave9a.test".into(),
+                    path: DEFAULT_DOH_PATH.to_string(),
+                    ca_file: Some(ca_cert.clone()),
+                }],
+                doq_forwarders: vec![],
+            },
+            ForwardZoneConfig {
+                name: "corp-doq.test".into(),
+                forwarders: vec![],
+                dot_forwarders: vec![],
+                doh_forwarders: vec![],
+                doq_forwarders: vec![DoqForwarderConfig {
+                    address: doq_addr.to_string(),
+                    server_name: "fw.wave9a.test".into(),
+                    ca_file: Some(ca_cert.clone()),
+                }],
+            },
+            // Break-test: wrong SNI on DoT forward zone must fail closed (SERVFAIL).
+            ForwardZoneConfig {
+                name: "bad-sni.test".into(),
+                forwarders: vec![],
+                dot_forwarders: vec![DotForwarderConfig {
+                    address: dot_addr.to_string(),
+                    server_name: "wrong.wave9a.test".into(),
+                    ca_file: Some(ca_cert.clone()),
+                }],
+                doh_forwarders: vec![],
+                doq_forwarders: vec![],
+            },
+        ],
+    )
+    .expect("try_with_forward_zones must succeed");
+
+    for (qname, expected_ip) in [
+        ("app.corp-dot.test.", Ipv4Addr::new(198, 51, 100, 11)),
+        ("app.corp-doh.test.", Ipv4Addr::new(198, 51, 100, 12)),
+        ("app.corp-doq.test.", Ipv4Addr::new(198, 51, 100, 13)),
+    ] {
+        let resp = resolver
+            .resolve(&name(qname), RecordType::A, RecordClass::IN, false)
+            .await;
+        assert_eq!(resp.header.rcode, Rcode::NoError, "failed for {qname}");
+        assert_eq!(resp.answers.len(), 1, "expected 1 answer for {qname}");
+        assert_eq!(resp.answers[0].rdata, RData::A(expected_ip));
+    }
+
+    let bad = resolver
+        .resolve(
+            &name("app.bad-sni.test."),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        )
+        .await;
+    assert_eq!(
+        bad.header.rcode,
+        Rcode::ServFail,
+        "wrong SNI in encrypted forward zone must fail closed with SERVFAIL"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), dot_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), doh_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), doq_task).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -910,17 +910,88 @@ impl ResolverConfig {
                 "configure at most one encrypted global forwarder transport (dot_forwarders, doh_forwarders, or doq_forwarders)"
             );
         }
+        for zone in &self.forward_zones {
+            zone.validate()?;
+        }
         Ok(())
     }
 }
 
 /// Per-domain forwarding configuration.
+///
+/// Configure exactly one upstream transport per zone: plaintext `forwarders`,
+/// RFC 7858 `dot_forwarders`, RFC 8484 `doh_forwarders`, or RFC 9250
+/// `doq_forwarders`. Mixing transports in a single zone is rejected fail-closed.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardZoneConfig {
     /// Domain name to match (e.g. "corp.example.com").
     pub name: String,
-    /// Upstream DNS servers for this domain (IP or IP:port).
+    /// Plaintext upstream DNS servers for this domain (IP or IP:port).
+    #[serde(default)]
     pub forwarders: Vec<String>,
+    /// RFC 7858 DNS-over-TLS upstream forwarders for this domain.
+    #[serde(default)]
+    pub dot_forwarders: Vec<DotForwarderConfig>,
+    /// RFC 8484 DNS-over-HTTPS upstream forwarders for this domain.
+    #[serde(default)]
+    pub doh_forwarders: Vec<DohForwarderConfig>,
+    /// RFC 9250 DNS-over-QUIC upstream forwarders for this domain.
+    #[serde(default)]
+    pub doq_forwarders: Vec<DoqForwarderConfig>,
+}
+
+impl ForwardZoneConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            anyhow::bail!("resolver.forward_zones[].name must not be empty");
+        }
+        crate::protocol::name::DnsName::from_str(name).map_err(|e| {
+            anyhow::anyhow!(
+                "resolver.forward_zones[].name {:?} is invalid: {e}",
+                self.name
+            )
+        })?;
+        for target in &self.dot_forwarders {
+            target.validate()?;
+        }
+        for target in &self.doh_forwarders {
+            target.validate()?;
+        }
+        for target in &self.doq_forwarders {
+            target.validate()?;
+        }
+        let configured_kinds = usize::from(!self.forwarders.is_empty())
+            + usize::from(!self.dot_forwarders.is_empty())
+            + usize::from(!self.doh_forwarders.is_empty())
+            + usize::from(!self.doq_forwarders.is_empty());
+        if configured_kinds == 0 {
+            anyhow::bail!(
+                "resolver.forward_zones[{}] must configure one of forwarders, dot_forwarders, doh_forwarders, or doq_forwarders",
+                self.name
+            );
+        }
+        if configured_kinds > 1 {
+            anyhow::bail!(
+                "resolver.forward_zones[{}] must configure at most one transport (forwarders, dot_forwarders, doh_forwarders, or doq_forwarders)",
+                self.name
+            );
+        }
+        for server in &self.forwarders {
+            let trimmed = server.trim();
+            if trimmed.parse::<SocketAddr>().is_err()
+                && trimmed.parse::<std::net::IpAddr>().is_err()
+            {
+                anyhow::bail!(
+                    "resolver.forward_zones[{}].forwarders address {:?} is not a valid IP or IP:port",
+                    self.name,
+                    server
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2877,6 +2948,107 @@ key = "/etc/rdns/b.key"
 "#;
         assert!(
             toml::from_str::<super::Config>(dup)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn encrypted_forward_zones_validate_single_transport_and_reject_mixed_or_empty() {
+        let valid = r#"
+[server]
+mode = "resolver"
+
+[[resolver.forward_zones]]
+name = "plain.example.test"
+forwarders = ["192.0.2.53", "198.51.100.53:5353"]
+
+[[resolver.forward_zones]]
+name = "dot.example.test"
+[[resolver.forward_zones.dot_forwarders]]
+address = "1.1.1.1"
+server_name = "cloudflare-dns.com"
+
+[[resolver.forward_zones]]
+name = "doh.example.test"
+[[resolver.forward_zones.doh_forwarders]]
+address = "1.0.0.1:443"
+server_name = "cloudflare-dns.com"
+path = "/dns-query"
+
+[[resolver.forward_zones]]
+name = "doq.example.test"
+[[resolver.forward_zones.doq_forwarders]]
+address = "9.9.9.9"
+server_name = "dns.quad9.net"
+"#;
+        let cfg: super::Config = toml::from_str(valid).unwrap();
+        cfg.validate()
+            .expect("distinct single-transport forward zones must validate");
+
+        // Break-test: empty forward zone.
+        let empty = r#"
+[server]
+mode = "resolver"
+[[resolver.forward_zones]]
+name = "empty.example.test"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(empty)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        // Break-test: mixing plaintext + DoT in the same zone must fail closed.
+        let mixed_plain_dot = r#"
+[server]
+mode = "resolver"
+[[resolver.forward_zones]]
+name = "mixed.example.test"
+forwarders = ["192.0.2.53"]
+[[resolver.forward_zones.dot_forwarders]]
+address = "1.1.1.1:853"
+server_name = "cloudflare-dns.com"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(mixed_plain_dot)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        // Break-test: mixing DoH + DoQ in the same zone must fail closed.
+        let mixed_doh_doq = r#"
+[server]
+mode = "resolver"
+[[resolver.forward_zones]]
+name = "mixed2.example.test"
+[[resolver.forward_zones.doh_forwarders]]
+address = "1.1.1.1:443"
+server_name = "cloudflare-dns.com"
+[[resolver.forward_zones.doq_forwarders]]
+address = "9.9.9.9:853"
+server_name = "dns.quad9.net"
+"#;
+        assert!(
+            toml::from_str::<super::Config>(mixed_doh_doq)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        // Break-test: invalid plaintext IP.
+        let bad_ip = r#"
+[server]
+mode = "resolver"
+[[resolver.forward_zones]]
+name = "bad.example.test"
+forwarders = ["not-an-ip"]
+"#;
+        assert!(
+            toml::from_str::<super::Config>(bad_ip)
                 .unwrap()
                 .validate()
                 .is_err()

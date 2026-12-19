@@ -21,13 +21,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
-/// A parsed forward zone: zone apex → upstream servers.
+/// Compiled upstream transport for a per-domain forward zone.
+enum ForwardZoneTarget {
+    Plain(Vec<SocketAddr>),
+    Dot(Vec<super::dot_upstream::DotUpstreamTarget>),
+    Doh(Vec<super::doh_upstream::DohUpstreamTarget>),
+    Doq(Vec<super::doq_upstream::DoqUpstreamTarget>),
+}
+
+/// A parsed forward zone: zone apex → upstream transport.
 struct ForwardZone {
     /// Zone apex. A query matches it when the QNAME is the apex or lies
     /// below it on a label boundary (RFC 1034 §3.1).
     zone: DnsName,
-    /// Upstream DNS servers for this zone.
-    servers: Vec<SocketAddr>,
+    /// Upstream DNS transport for this zone.
+    target: ForwardZoneTarget,
 }
 
 /// Bounded RFC 8109 primed root server set with TTL expiration.
@@ -685,7 +693,109 @@ impl Resolver {
         }
     }
 
+    /// Create a resolver with per-domain forward zones, failing closed if any
+    /// encrypted forward zone (`dot_forwarders`, `doh_forwarders`, or
+    /// `doq_forwarders`) cannot be initialized.
+    pub fn try_with_forward_zones(
+        cache: CacheStore,
+        forwarders: Vec<SocketAddr>,
+        max_depth: u8,
+        dnssec_validator: DnssecValidator,
+        qname_minimization: bool,
+        stale_answer_ttl: u32,
+        zones: &[ForwardZoneConfig],
+    ) -> anyhow::Result<Self> {
+        let mut forward_zones = Vec::with_capacity(zones.len());
+        for z in zones {
+            z.validate()?;
+            let zone = DnsName::from_str(z.name.trim())?;
+            let target = if !z.doq_forwarders.is_empty() {
+                let mut targets = Vec::with_capacity(z.doq_forwarders.len());
+                for cfg in &z.doq_forwarders {
+                    targets.push(super::doq_upstream::DoqUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Doq(targets)
+            } else if !z.doh_forwarders.is_empty() {
+                let mut targets = Vec::with_capacity(z.doh_forwarders.len());
+                for cfg in &z.doh_forwarders {
+                    targets.push(super::doh_upstream::DohUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        &cfg.path,
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Doh(targets)
+            } else if !z.dot_forwarders.is_empty() {
+                let mut targets = Vec::with_capacity(z.dot_forwarders.len());
+                for cfg in &z.dot_forwarders {
+                    targets.push(super::dot_upstream::DotUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Dot(targets)
+            } else {
+                let mut servers = Vec::with_capacity(z.forwarders.len());
+                for s in &z.forwarders {
+                    let trimmed = s.trim();
+                    let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                        addr
+                    } else {
+                        let ip: std::net::IpAddr = trimmed.parse()?;
+                        SocketAddr::new(ip, 53)
+                    };
+                    servers.push(addr);
+                }
+                ForwardZoneTarget::Plain(servers)
+            };
+            forward_zones.push(ForwardZone { zone, target });
+        }
+
+        if !forward_zones.is_empty() {
+            tracing::info!(count = forward_zones.len(), "Forward zones configured");
+        }
+
+        let delegation_cache = super::iterator::DelegationCache::with_max_ttl(cache.max_ttl());
+        let flush_epoch = cache.invalidation_epoch();
+        Ok(Self {
+            inner: Arc::new(ResolverInner {
+                cache,
+                delegation_cache,
+                failure_cache: parking_lot::Mutex::new(HashMap::new()),
+                failure_cache_ttl: DEFAULT_FAILURE_CACHE_TTL,
+                last_flush_epoch: tokio::sync::Mutex::new(flush_epoch),
+                forwarders,
+                dot_forwarders: Vec::new(),
+                doh_forwarders: Vec::new(),
+                doq_forwarders: Vec::new(),
+                root_hints: super::iterator::root_hints(),
+                primed_root_hints: arc_swap::ArcSwapOption::empty(),
+                max_depth,
+                qname_minimization,
+                query_timeout: Duration::from_secs(5),
+                dnssec_validator,
+                dnssec_keys: RwLock::new(HashMap::new()),
+                trust_anchors: root_trust_anchors(),
+                trust_anchor_store: None,
+                stale_answer_ttl,
+                stale_refresh_rechecks: Mutex::new(HashMap::new()),
+                tcp_upstream_pool: TcpUpstreamPool::new(),
+                forward_zones,
+                dns64_prefix: None,
+                dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
+                telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
+            }),
+        })
+    }
+
     /// Create a resolver with per-domain forward zones.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_forward_zones(
         cache: CacheStore,
         forwarders: Vec<SocketAddr>,
@@ -719,7 +829,10 @@ impl Resolver {
                         return None;
                     }
                 };
-                Some(ForwardZone { zone, servers })
+                Some(ForwardZone {
+                    zone,
+                    target: ForwardZoneTarget::Plain(servers),
+                })
             })
             .collect();
 
@@ -1131,13 +1244,74 @@ impl Resolver {
     /// must equal the zone or lie below it on a label boundary, so
     /// `notexample.com` never matches `example.com`. The zone with the most
     /// labels wins.
-    fn match_forward_zone(&self, name: &DnsName) -> Option<&[SocketAddr]> {
+    fn match_forward_zone(&self, name: &DnsName) -> Option<&ForwardZoneTarget> {
         self.inner
             .forward_zones
             .iter()
             .filter(|fz| name.is_subdomain_of(&fz.zone))
             .max_by_key(|fz| fz.zone.labels().len())
-            .map(|fz| fz.servers.as_slice())
+            .map(|fz| &fz.target)
+    }
+
+    async fn forward_to_zone_target(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        target: &ForwardZoneTarget,
+        dnssec_ok: bool,
+        checking_disabled: bool,
+    ) -> anyhow::Result<Message> {
+        match target {
+            ForwardZoneTarget::Plain(servers) => {
+                super::forwarder::forward_with_class(
+                    name,
+                    rtype,
+                    rclass,
+                    servers,
+                    self.inner.query_timeout,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await
+            }
+            ForwardZoneTarget::Dot(targets) => {
+                super::dot_upstream::forward_dot(
+                    name,
+                    rtype,
+                    rclass,
+                    targets,
+                    self.inner.query_timeout,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await
+            }
+            ForwardZoneTarget::Doh(targets) => {
+                super::doh_upstream::forward_doh(
+                    name,
+                    rtype,
+                    rclass,
+                    targets,
+                    self.inner.query_timeout,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await
+            }
+            ForwardZoneTarget::Doq(targets) => {
+                super::doq_upstream::forward_doq(
+                    name,
+                    rtype,
+                    rclass,
+                    targets,
+                    self.inner.query_timeout,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await
+            }
+        }
     }
 
     /// Resolve a DNS query. Checks cache first, then resolves recursively or forwards.
@@ -1751,14 +1925,13 @@ impl Resolver {
         // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
         // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
         let forward_cd = checking_disabled || validation_required;
-        let result = if let Some(zone_servers) = self.match_forward_zone(name) {
-            tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
-            super::forwarder::forward_with_class(
+        let result = if let Some(zone_target) = self.match_forward_zone(name) {
+            tracing::debug!(name = %name, "Using forward zone");
+            self.forward_to_zone_target(
                 name,
                 rtype,
                 rclass,
-                zone_servers,
-                self.inner.query_timeout,
+                zone_target,
                 upstream_dnssec_ok,
                 forward_cd,
             )
@@ -2939,16 +3112,9 @@ impl Resolver {
         name: &DnsName,
         rtype: RecordType,
     ) -> Result<Message, ChainValidationError> {
-        let response = if let Some(zone_servers) = self.match_forward_zone(name) {
-            super::forwarder::forward(
-                name,
-                rtype,
-                zone_servers,
-                self.inner.query_timeout,
-                true,
-                true,
-            )
-            .await
+        let response = if let Some(zone_target) = self.match_forward_zone(name) {
+            self.forward_to_zone_target(name, rtype, RecordClass::IN, zone_target, true, true)
+                .await
         } else if self.has_global_forwarders() {
             self.resolve_forwarded(name, rtype, RecordClass::IN, true, true)
                 .await
