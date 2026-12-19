@@ -15,10 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384};
+use zeroize::Zeroizing;
 
 use crate::auth::zone::Zone;
 use crate::dnssec::algorithms::{
@@ -1015,6 +1017,157 @@ fn ensure_secure_key_directory(dir: &Path) -> anyhow::Result<()> {
 
 /// TOCTOU-free key bundle loader: opens with `O_NOFOLLOW | O_CLOEXEC` and validates
 /// file type, UID ownership, `0600` mode, and size cap on the open descriptor (`fstat`).
+const KEY_ENCRYPTION_ENV_VAR: &str = "RDNS_DNSSEC_KEY_ENCRYPTION_KEY";
+const ENCRYPTED_BUNDLE_FORMAT: &str = "rdns-encrypted-key-bundle-v1";
+const ENCRYPTED_BUNDLE_ALG: &str = "aes-256-gcm";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EncryptedZoneKeyBundle {
+    format: String,
+    zone: String,
+    alg: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+fn load_key_encryption_key() -> anyhow::Result<Option<Zeroizing<[u8; 32]>>> {
+    let raw = match std::env::var(KEY_ENCRYPTION_ENV_VAR) {
+        Ok(v) if !v.trim().is_empty() => Zeroizing::new(v),
+        _ => return Ok(None),
+    };
+    parse_encryption_key_hex(raw.trim()).map(Some)
+}
+
+fn parse_encryption_key_hex(hex: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "{KEY_ENCRYPTION_ENV_VAR} must be exactly 64 hexadecimal characters (32 bytes)"
+        );
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let pair = std::str::from_utf8(chunk).expect("ascii hex");
+        key[i] = u8::from_str_radix(pair, 16)
+            .map_err(|_| anyhow::anyhow!("{KEY_ENCRYPTION_ENV_VAR} contains invalid hex"))?;
+    }
+    Ok(key)
+}
+
+fn bundle_aad(zone: &str) -> Vec<u8> {
+    format!("{ENCRYPTED_BUNDLE_FORMAT}:{zone}").into_bytes()
+}
+
+fn encrypt_bundle_json(bundle: &ZoneKeyBundle, key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+    let mut plaintext = Zeroizing::new(serde_json::to_vec_pretty(bundle)?);
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|e| anyhow::anyhow!("failed to generate CSPRNG AEAD nonce: {e}"))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| anyhow::anyhow!("failed to initialize AES-256-GCM key"))?;
+    let sealing_key = LessSafeKey::new(unbound);
+    sealing_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(bundle_aad(&bundle.zone)),
+            &mut *plaintext,
+        )
+        .map_err(|_| anyhow::anyhow!("failed to encrypt DNSSEC key bundle"))?;
+    let envelope = EncryptedZoneKeyBundle {
+        format: ENCRYPTED_BUNDLE_FORMAT.to_string(),
+        zone: bundle.zone.clone(),
+        alg: ENCRYPTED_BUNDLE_ALG.to_string(),
+        nonce_b64: BASE64_STANDARD.encode(nonce_bytes),
+        ciphertext_b64: BASE64_STANDARD.encode(plaintext.as_slice()),
+    };
+    Ok(serde_json::to_vec_pretty(&envelope)?)
+}
+
+fn decode_bundle_json(
+    raw: &str,
+    expected_zone: &str,
+    key: Option<&[u8; 32]>,
+    path: &Path,
+) -> anyhow::Result<ZoneKeyBundle> {
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display()))?;
+    if value.get("format").and_then(|v| v.as_str()) == Some(ENCRYPTED_BUNDLE_FORMAT) {
+        let envelope: EncryptedZoneKeyBundle = serde_json::from_value(value).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to parse encrypted DNSSEC key file {}: {e}",
+                path.display()
+            )
+        })?;
+        if envelope.alg != ENCRYPTED_BUNDLE_ALG {
+            anyhow::bail!(
+                "DNSSEC key file {} uses unsupported encryption algorithm '{}'",
+                path.display(),
+                envelope.alg
+            );
+        }
+        if envelope.zone != expected_zone {
+            anyhow::bail!(
+                "DNSSEC key file {} zone mismatch: expected '{}', got '{}'",
+                path.display(),
+                expected_zone,
+                envelope.zone
+            );
+        }
+        let Some(key_bytes) = key else {
+            anyhow::bail!(
+                "DNSSEC key file {} is encrypted; set {KEY_ENCRYPTION_ENV_VAR}",
+                path.display()
+            );
+        };
+        let nonce_raw = BASE64_STANDARD
+            .decode(envelope.nonce_b64.as_bytes())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid nonce_b64 in encrypted DNSSEC key file {}: {e}",
+                    path.display()
+                )
+            })?;
+        let nonce_bytes: [u8; 12] = nonce_raw.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "encrypted DNSSEC key file {} has invalid nonce length (expected 12 bytes)",
+                path.display()
+            )
+        })?;
+        let mut ciphertext = Zeroizing::new(
+            BASE64_STANDARD
+                .decode(envelope.ciphertext_b64.as_bytes())
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid ciphertext_b64 in encrypted DNSSEC key file {}: {e}",
+                        path.display()
+                    )
+                })?,
+        );
+        let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+            .map_err(|_| anyhow::anyhow!("failed to initialize AES-256-GCM key"))?;
+        let opening_key = LessSafeKey::new(unbound);
+        let plaintext = opening_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(bundle_aad(expected_zone)),
+                &mut ciphertext,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to decrypt DNSSEC key file {} (wrong {KEY_ENCRYPTION_ENV_VAR} or tampered ciphertext)",
+                    path.display()
+                )
+            })?;
+        return serde_json::from_slice(plaintext).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to parse decrypted DNSSEC key file {}: {e}",
+                path.display()
+            )
+        });
+    }
+    serde_json::from_value(value)
+        .map_err(|e| anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display()))
+}
+
 fn read_secure_key_bundle(
     path: &Path,
     expected_zone: &str,
@@ -1083,8 +1236,8 @@ fn read_secure_key_bundle(
             MAX_KEY_BUNDLE_BYTES
         );
     }
-    let bundle: ZoneKeyBundle = serde_json::from_str(&raw)
-        .map_err(|e| anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display()))?;
+    let encryption_key = load_key_encryption_key()?;
+    let bundle = decode_bundle_json(&raw, expected_zone, encryption_key.as_deref(), path)?;
     if bundle.zone != expected_zone {
         anyhow::bail!(
             "DNSSEC key file {} zone mismatch: expected '{}', got '{}'",
@@ -1098,7 +1251,10 @@ fn read_secure_key_bundle(
 
 fn write_secure_key_bundle(path: &Path, bundle: &ZoneKeyBundle) -> anyhow::Result<()> {
     use std::io::Write;
-    let payload = serde_json::to_vec_pretty(bundle)?;
+    let payload = match load_key_encryption_key()? {
+        Some(key) => Zeroizing::new(encrypt_bundle_json(bundle, &key)?),
+        None => Zeroizing::new(serde_json::to_vec_pretty(bundle)?),
+    };
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce)
         .map_err(|e| anyhow::anyhow!("failed to generate CSPRNG temp filename nonce: {e}"))?;
@@ -1757,5 +1913,65 @@ mod tests {
         let resigned = disabled_signer.sign_zone_at(&signed, now + 60).unwrap();
         assert!(resigned.lookup(&origin, CDS_TYPE).is_none());
         assert!(resigned.lookup(&origin, CDNSKEY_TYPE).is_none());
+    }
+
+    #[test]
+    fn key_bundle_envelope_encryption_roundtrips_and_fails_closed() {
+        let key_hex = "a".repeat(64);
+        let wrong_hex = "b".repeat(64);
+        let key = parse_encryption_key_hex(&key_hex).unwrap();
+        let wrong_key = parse_encryption_key_hex(&wrong_hex).unwrap();
+        assert!(parse_encryption_key_hex("deadbeef").is_err());
+
+        let zsk = StoredDnssecKey::generate(KeyRole::Zsk, SigningAlgorithm::Ed25519).unwrap();
+        let pkcs8_plain = zsk.pkcs8_b64.clone();
+        let bundle = ZoneKeyBundle {
+            schema_version: 1,
+            zone: "example.com.".to_string(),
+            keys: vec![zsk],
+        };
+        let path = Path::new("example.com.keys.json");
+
+        let encrypted = String::from_utf8(encrypt_bundle_json(&bundle, &key).unwrap()).unwrap();
+        assert!(encrypted.contains(ENCRYPTED_BUNDLE_FORMAT));
+        assert!(
+            !encrypted.contains(&pkcs8_plain),
+            "plaintext PKCS#8 must not appear in encrypted bundle"
+        );
+
+        let decoded = decode_bundle_json(&encrypted, "example.com.", Some(&key), path).unwrap();
+        assert_eq!(decoded.zone, "example.com.");
+        assert_eq!(decoded.keys.len(), 1);
+        assert_eq!(decoded.keys[0].pkcs8_b64, pkcs8_plain);
+
+        assert!(
+            decode_bundle_json(&encrypted, "example.com.", None, path).is_err(),
+            "encrypted bundle without key must fail closed"
+        );
+        assert!(
+            decode_bundle_json(&encrypted, "example.com.", Some(&wrong_key), path).is_err(),
+            "wrong key must fail closed"
+        );
+        assert!(
+            decode_bundle_json(&encrypted, "other.example.", Some(&key), path).is_err(),
+            "zone AAD mismatch must fail closed"
+        );
+
+        let mut tampered_val: serde_json::Value = serde_json::from_str(&encrypted).unwrap();
+        let ct = tampered_val["ciphertext_b64"].as_str().unwrap();
+        let mut ct_bytes = BASE64_STANDARD.decode(ct).unwrap();
+        ct_bytes[0] ^= 0xff;
+        tampered_val["ciphertext_b64"] =
+            serde_json::Value::String(BASE64_STANDARD.encode(ct_bytes));
+        let tampered = serde_json::to_string(&tampered_val).unwrap();
+        assert!(
+            decode_bundle_json(&tampered, "example.com.", Some(&key), path).is_err(),
+            "tampered ciphertext must fail closed"
+        );
+
+        let legacy = serde_json::to_string_pretty(&bundle).unwrap();
+        let legacy_with_key =
+            decode_bundle_json(&legacy, "example.com.", Some(&key), path).unwrap();
+        assert_eq!(legacy_with_key.keys[0].pkcs8_b64, pkcs8_plain);
     }
 }
