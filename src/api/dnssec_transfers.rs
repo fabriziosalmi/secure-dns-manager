@@ -529,8 +529,27 @@ pub(super) async fn trigger_zone_notify(
 
     let mut results = Vec::with_capacity(targets.len());
     let mut succeeded = 0usize;
-    for target in targets {
-        match send_notify_udp(&origin, target, tsig_key.as_ref()).await {
+    let mut join_set = tokio::task::JoinSet::new();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    for (idx, target) in targets.into_iter().enumerate() {
+        let origin = origin.clone();
+        let tsig_key = tsig_key.clone();
+        let sem = sem.clone();
+        join_set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let outcome = send_notify_udp(&origin, target, tsig_key.as_ref()).await;
+            (idx, target, outcome)
+        });
+    }
+    let mut ordered = Vec::with_capacity(join_set.len());
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            ordered.push(item);
+        }
+    }
+    ordered.sort_by_key(|(idx, _, _)| *idx);
+    for (_, target, outcome) in ordered {
+        match outcome {
             Ok(rcode) => {
                 let ok = rcode == crate::protocol::Rcode::NoError;
                 if ok {

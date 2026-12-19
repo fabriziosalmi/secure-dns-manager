@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
+        git_sha = option_env!("RDNS_GIT_SHA").unwrap_or("unknown"),
         mode = ?cfg.server.mode,
         "rDNS starting"
     );
