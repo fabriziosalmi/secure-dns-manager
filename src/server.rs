@@ -36,42 +36,47 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         "iterative"
     };
     #[cfg(feature = "postgres")]
-    let capabilities = crate::api::capabilities::payload(
-        match cfg.server.mode {
-            ServerMode::Resolver => "resolver",
-            ServerMode::Authoritative => "authoritative",
-            ServerMode::Both => "both",
-        },
-        resolution_mode,
-        &cfg.listeners.udp,
-        &cfg.listeners.tcp,
-        cfg.listeners
-            .tls
-            .as_ref()
-            .map(|tls| tls.addresses.as_slice()),
-        cfg.listeners
-            .doh
-            .as_ref()
-            .map(|doh| doh.addresses.as_slice()),
-        cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
-        cfg.listeners
-            .doq
-            .as_ref()
-            .map(|doq| doq.addresses.as_slice()),
-        !cfg.resolver.dot_forwarders.is_empty(),
-        !cfg.resolver.doh_forwarders.is_empty(),
-        !cfg.resolver.doq_forwarders.is_empty(),
-        cfg.authoritative.transfer.enabled,
-        cfg.authoritative.dnssec.enabled,
-        cfg.server.mode != ServerMode::Authoritative && recursion_acl.is_configured(),
-        cfg.resolver.dnssec,
-        cfg.resolver.qname_minimization,
-        !cfg.rpz.zones.is_empty(),
-        cfg.resolver.dns64,
-        cfg.limits.udp_max_inflight,
-        cfg.limits.tcp_max_connections_per_ip,
-        cfg.resolver.query_timeout_ms,
-    );
+    let capabilities =
+        crate::api::capabilities::payload(&crate::api::capabilities::CapabilitiesInput {
+            mode: match cfg.server.mode {
+                ServerMode::Resolver => "resolver",
+                ServerMode::Authoritative => "authoritative",
+                ServerMode::Both => "both",
+            },
+            resolution_mode,
+            udp_addresses: &cfg.listeners.udp,
+            tcp_addresses: &cfg.listeners.tcp,
+            dot_addresses: cfg
+                .listeners
+                .tls
+                .as_ref()
+                .map(|tls| tls.addresses.as_slice()),
+            doh_addresses: cfg
+                .listeners
+                .doh
+                .as_ref()
+                .map(|doh| doh.addresses.as_slice()),
+            doh_path: cfg.listeners.doh.as_ref().map(|doh| doh.path.as_str()),
+            doq_addresses: cfg
+                .listeners
+                .doq
+                .as_ref()
+                .map(|doq| doq.addresses.as_slice()),
+            dot_upstream_configured: !cfg.resolver.dot_forwarders.is_empty(),
+            doh_upstream_configured: !cfg.resolver.doh_forwarders.is_empty(),
+            doq_upstream_configured: !cfg.resolver.doq_forwarders.is_empty(),
+            zone_transfers_configured: cfg.authoritative.transfer.enabled,
+            online_dnssec_signing_configured: cfg.authoritative.dnssec.enabled,
+            resolver_enabled: cfg.server.mode != ServerMode::Authoritative
+                && recursion_acl.is_configured(),
+            dnssec_enabled: cfg.resolver.dnssec,
+            qname_minimization_configured: cfg.resolver.qname_minimization,
+            rpz_enabled: !cfg.rpz.zones.is_empty(),
+            dns64_enabled: cfg.resolver.dns64,
+            udp_inflight_limit: cfg.limits.udp_max_inflight,
+            tcp_per_source_limit: cfg.limits.tcp_max_connections_per_ip,
+            query_timeout_ms: cfg.resolver.query_timeout_ms,
+        });
     #[cfg(feature = "postgres")]
     let api_principals = if cfg.api.enabled {
         if cfg.server.mode == ServerMode::Resolver {

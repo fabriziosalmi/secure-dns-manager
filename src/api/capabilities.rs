@@ -20,30 +20,55 @@ pub(super) async fn openapi() -> ([(header::HeaderName, &'static str); 1], &'sta
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn payload(
-    mode: &'static str,
-    resolution_mode: &'static str,
-    udp_addresses: &[std::net::SocketAddr],
-    tcp_addresses: &[std::net::SocketAddr],
-    dot_addresses: Option<&[std::net::SocketAddr]>,
-    doh_addresses: Option<&[std::net::SocketAddr]>,
-    doh_path: Option<&str>,
-    doq_addresses: Option<&[std::net::SocketAddr]>,
-    dot_upstream_configured: bool,
-    doh_upstream_configured: bool,
-    doq_upstream_configured: bool,
-    zone_transfers_configured: bool,
-    online_dnssec_signing_configured: bool,
-    resolver_enabled: bool,
-    dnssec_enabled: bool,
-    qname_minimization_configured: bool,
-    rpz_enabled: bool,
-    dns64_enabled: bool,
-    udp_inflight_limit: usize,
-    tcp_per_source_limit: usize,
-    query_timeout_ms: u64,
-) -> Value {
+/// Structured inputs for [`payload`], avoiding 21 positional arguments.
+pub(crate) struct CapabilitiesInput<'a> {
+    pub mode: &'static str,
+    pub resolution_mode: &'static str,
+    pub udp_addresses: &'a [std::net::SocketAddr],
+    pub tcp_addresses: &'a [std::net::SocketAddr],
+    pub dot_addresses: Option<&'a [std::net::SocketAddr]>,
+    pub doh_addresses: Option<&'a [std::net::SocketAddr]>,
+    pub doh_path: Option<&'a str>,
+    pub doq_addresses: Option<&'a [std::net::SocketAddr]>,
+    pub dot_upstream_configured: bool,
+    pub doh_upstream_configured: bool,
+    pub doq_upstream_configured: bool,
+    pub zone_transfers_configured: bool,
+    pub online_dnssec_signing_configured: bool,
+    pub resolver_enabled: bool,
+    pub dnssec_enabled: bool,
+    pub qname_minimization_configured: bool,
+    pub rpz_enabled: bool,
+    pub dns64_enabled: bool,
+    pub udp_inflight_limit: usize,
+    pub tcp_per_source_limit: usize,
+    pub query_timeout_ms: u64,
+}
+
+pub(crate) fn payload(input: &CapabilitiesInput<'_>) -> Value {
+    let CapabilitiesInput {
+        mode,
+        resolution_mode,
+        udp_addresses,
+        tcp_addresses,
+        dot_addresses,
+        doh_addresses,
+        doh_path,
+        doq_addresses,
+        dot_upstream_configured,
+        doh_upstream_configured,
+        doq_upstream_configured,
+        zone_transfers_configured,
+        online_dnssec_signing_configured,
+        resolver_enabled,
+        dnssec_enabled,
+        qname_minimization_configured,
+        rpz_enabled,
+        dns64_enabled,
+        udp_inflight_limit,
+        tcp_per_source_limit,
+        query_timeout_ms,
+    } = *input;
     fn listener(
         implementation: &'static str,
         state: &'static str,
@@ -287,7 +312,7 @@ pub(crate) fn payload(
 
 #[cfg(test)]
 mod tests {
-    use super::payload;
+    use super::{CapabilitiesInput, payload};
     use std::net::SocketAddr;
 
     #[test]
@@ -297,29 +322,29 @@ mod tests {
         let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
         let doh = ["127.0.0.1:443".parse::<SocketAddr>().unwrap()];
         let doq = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
-        let value = payload(
-            "both",
-            "iterative",
-            &udp,
-            &tcp,
-            Some(&dot),
-            Some(&doh),
-            Some("/dns-query"),
-            Some(&doq),
-            true,
-            true,
-            true,
-            true,
-            true,
-            true,
-            true,
-            true,
-            true,
-            true,
-            4096,
-            64,
-            0,
-        );
+        let value = payload(&CapabilitiesInput {
+            mode: "both",
+            resolution_mode: "iterative",
+            udp_addresses: &udp,
+            tcp_addresses: &tcp,
+            dot_addresses: Some(&dot),
+            doh_addresses: Some(&doh),
+            doh_path: Some("/dns-query"),
+            doq_addresses: Some(&doq),
+            dot_upstream_configured: true,
+            doh_upstream_configured: true,
+            doq_upstream_configured: true,
+            zone_transfers_configured: true,
+            online_dnssec_signing_configured: true,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: true,
+            dns64_enabled: true,
+            udp_inflight_limit: 4096,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
 
         assert_eq!(value["server_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["api_schema_version"], "v1");
@@ -411,29 +436,29 @@ mod tests {
     #[test]
     fn capability_contract_disables_absent_listeners_and_resolver_upstreams_in_authoritative_mode()
     {
-        let value = payload(
-            "authoritative",
-            "none",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            false,
-            true,
-            1024,
-            64,
-            0,
-        );
+        let value = payload(&CapabilitiesInput {
+            mode: "authoritative",
+            resolution_mode: "none",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: false,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: true,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(value["resolution_mode"], "none");
         assert_eq!(value["dns64"]["enabled"], false);
         assert_eq!(value["qname_minimization"]["effective"], false);
@@ -459,29 +484,29 @@ mod tests {
 
     #[test]
     fn resolver_upstreams_are_disabled_when_the_mode_has_no_recursion_acl() {
-        let value = payload(
-            "both",
-            "forwarder",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let value = payload(&CapabilitiesInput {
+            mode: "both",
+            resolution_mode: "forwarder",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: false,
+            dnssec_enabled: false,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(value["mode"], "both");
         assert_eq!(value["resolution_mode"], "forwarder");
         assert_eq!(
@@ -494,29 +519,29 @@ mod tests {
 
     #[test]
     fn capabilities_report_configured_resource_limits_and_query_timeout_override() {
-        let value = payload(
-            "both",
-            "iterative",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            true,
-            false,
-            false,
-            2048,
-            32,
-            12_500,
-        );
+        let value = payload(&CapabilitiesInput {
+            mode: "both",
+            resolution_mode: "iterative",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 2048,
+            tcp_per_source_limit: 32,
+            query_timeout_ms: 12_500,
+        });
         assert_eq!(
             value["transports"]["udp"]["limits"]["udp_max_inflight"],
             2048
@@ -542,29 +567,29 @@ mod tests {
     #[test]
     fn wire003_transport_capability_matrix_isolates_dot_doh_doq_roles_and_limitations() {
         let dot = ["127.0.0.1:853".parse::<SocketAddr>().unwrap()];
-        let enabled = payload(
-            "authoritative",
-            "none",
-            &[],
-            &[],
-            Some(&dot),
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let enabled = payload(&CapabilitiesInput {
+            mode: "authoritative",
+            resolution_mode: "none",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: Some(&dot),
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: false,
+            dnssec_enabled: false,
+            qname_minimization_configured: false,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         // Enabling DoT listener must never enable DoT upstream, DoH listener/upstream, or DoQ (WIRE-003).
         assert_eq!(enabled["transports"]["dot"]["listener"]["state"], "enabled");
         assert_eq!(
@@ -633,29 +658,29 @@ mod tests {
 
     #[test]
     fn rec006_capabilities_never_claim_qname_minimization_in_forwarding_mode() {
-        let forwarding_configured = payload(
-            "both",
-            "forwarder",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            true,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let forwarding_configured = payload(&CapabilitiesInput {
+            mode: "both",
+            resolution_mode: "forwarder",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(
             forwarding_configured["qname_minimization"]["configured"],
             true
@@ -673,29 +698,29 @@ mod tests {
             "disabled"
         );
 
-        let iterative_disabled = payload(
-            "resolver",
-            "iterative",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            false,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let iterative_disabled = payload(&CapabilitiesInput {
+            mode: "resolver",
+            resolution_mode: "iterative",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: false,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(
             iterative_disabled["qname_minimization"]["configured"],
             false
@@ -710,29 +735,29 @@ mod tests {
             "disabled"
         );
 
-        let iterative_active = payload(
-            "resolver",
-            "iterative",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            true,
-            true,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let iterative_active = payload(&CapabilitiesInput {
+            mode: "resolver",
+            resolution_mode: "iterative",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(iterative_active["qname_minimization"]["configured"], true);
         assert_eq!(iterative_active["qname_minimization"]["effective"], true);
         assert_eq!(
@@ -747,29 +772,29 @@ mod tests {
 
     #[test]
     fn auth008_capabilities_separate_dnssec_storage_from_signing_and_rollover() {
-        let auth = payload(
-            "authoritative",
-            "none",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let auth = payload(&CapabilitiesInput {
+            mode: "authoritative",
+            resolution_mode: "none",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: false,
+            resolver_enabled: false,
+            dnssec_enabled: false,
+            qname_minimization_configured: false,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(
             auth["authoritative_dnssec"]["record_storage_and_serving"],
             "enabled"
@@ -785,29 +810,29 @@ mod tests {
         );
         assert_eq!(auth["features"]["zone_transfers"], "disabled");
 
-        let auth_signed = payload(
-            "authoritative",
-            "none",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            false,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let auth_signed = payload(&CapabilitiesInput {
+            mode: "authoritative",
+            resolution_mode: "none",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: false,
+            online_dnssec_signing_configured: true,
+            resolver_enabled: false,
+            dnssec_enabled: false,
+            qname_minimization_configured: false,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(
             auth_signed["authoritative_dnssec"]["online_zone_signing"],
             "enabled"
@@ -821,29 +846,29 @@ mod tests {
             false
         );
 
-        let resolver_only = payload(
-            "resolver",
-            "iterative",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            true,
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            1024,
-            64,
-            0,
-        );
+        let resolver_only = payload(&CapabilitiesInput {
+            mode: "resolver",
+            resolution_mode: "iterative",
+            udp_addresses: &[],
+            tcp_addresses: &[],
+            dot_addresses: None,
+            doh_addresses: None,
+            doh_path: None,
+            doq_addresses: None,
+            dot_upstream_configured: false,
+            doh_upstream_configured: false,
+            doq_upstream_configured: false,
+            zone_transfers_configured: true,
+            online_dnssec_signing_configured: true,
+            resolver_enabled: true,
+            dnssec_enabled: true,
+            qname_minimization_configured: true,
+            rpz_enabled: false,
+            dns64_enabled: false,
+            udp_inflight_limit: 1024,
+            tcp_per_source_limit: 64,
+            query_timeout_ms: 0,
+        });
         assert_eq!(
             resolver_only["authoritative_dnssec"]["record_storage_and_serving"],
             "disabled"

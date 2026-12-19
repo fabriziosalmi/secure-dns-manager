@@ -1969,31 +1969,20 @@ fn build_query_with_edns(
     }
 }
 
-/// Generate a query ID. Prefers `getrandom`; on entropy-source failure falls
-/// back to a time/stack-address mix so we never panic the resolver hot path.
-/// The fallback is not cryptographically strong but is unpredictable enough
-/// to defeat off-path response spoofing for the window the entropy source
-/// remains unavailable. A single warn log is emitted on fallback.
+/// Generate a cryptographically random DNS transaction ID using `getrandom`.
+/// Fails closed if the OS CSPRNG cannot supply entropy after bounded retries,
+/// rather than emitting predictable transaction IDs vulnerable to spoofing.
 pub(crate) fn rand_id() -> u16 {
     let mut buf = [0u8; 2];
-    if getrandom::fill(&mut buf).is_ok() {
-        return u16::from_ne_bytes(buf);
+    for attempt in 0..3 {
+        if getrandom::fill(&mut buf).is_ok() {
+            return u16::from_ne_bytes(buf);
+        }
+        if attempt < 2 {
+            std::hint::spin_loop();
+        }
     }
-
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("getrandom unavailable; falling back to degraded query-ID source");
-    }
-
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let stack_addr = &buf as *const _ as usize as u32;
-    let mixed = nanos ^ stack_addr;
-    (mixed as u16) ^ ((mixed >> 16) as u16)
+    panic!("OS CSPRNG must supply DNS query transaction ID (getrandom failed)");
 }
 
 #[cfg(test)]
