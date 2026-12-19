@@ -316,7 +316,7 @@ async fn exchange_dot_query(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::auth::{AuthEngine, ZoneCatalog};
     use crate::cache::CacheStore;
@@ -333,12 +333,12 @@ mod tests {
     use std::process::Command;
     use tokio::sync::{Semaphore, watch};
 
-    struct EphemeralPki {
-        dir: std::path::PathBuf,
-        ca_cert: std::path::PathBuf,
-        other_ca_cert: std::path::PathBuf,
-        server_cert: std::path::PathBuf,
-        server_key: std::path::PathBuf,
+    pub(in crate::resolver) struct EphemeralPki {
+        pub(in crate::resolver) dir: std::path::PathBuf,
+        pub(in crate::resolver) ca_cert: std::path::PathBuf,
+        pub(in crate::resolver) other_ca_cert: std::path::PathBuf,
+        pub(in crate::resolver) server_cert: std::path::PathBuf,
+        pub(in crate::resolver) server_key: std::path::PathBuf,
     }
 
     impl Drop for EphemeralPki {
@@ -347,7 +347,7 @@ mod tests {
         }
     }
 
-    fn generate_test_pki(san: &str) -> EphemeralPki {
+    pub(in crate::resolver) fn generate_test_pki(san: &str) -> EphemeralPki {
         let mut nonce = [0u8; 8];
         getrandom::fill(&mut nonce).unwrap();
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
