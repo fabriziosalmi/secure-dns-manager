@@ -277,7 +277,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     stale_answer_ttl,
                 )
             } else {
-                Resolver::with_forward_zones(
+                Resolver::try_with_forward_zones(
                     cache.clone(),
                     forwarders,
                     cfg.resolver.max_recursion_depth,
@@ -285,7 +285,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     cfg.resolver.qname_minimization,
                     stale_answer_ttl,
                     &cfg.resolver.forward_zones,
-                )
+                )?
             };
             if has_dot_forwarders {
                 info!(
