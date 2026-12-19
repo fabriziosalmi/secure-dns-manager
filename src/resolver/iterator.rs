@@ -459,7 +459,7 @@ fn cached_iteration_response(name: &DnsName, qtype: RecordType, entry: &CacheEnt
     use crate::protocol::opcode::Opcode;
     use crate::protocol::record::Question;
 
-    let authority = if entry.negative && crate::listener::minimal_keep_authority(true) {
+    let authority = if entry.negative && crate::protocol::minimal_keep_authority(true) {
         entry.authority_with_adjusted_ttl()
     } else {
         Vec::new()

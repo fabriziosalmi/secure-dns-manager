@@ -5,7 +5,6 @@ use crate::resolver::tcp_pool::TcpUpstreamPool;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::task::JoinSet;
 
 /// Forward a DNS query to the configured forwarders, failing over within
 /// `timeout`. A one-off TCP pool carries any truncated-answer retry.
@@ -72,27 +71,14 @@ pub(crate) async fn forward_with_tcp_pool(
     checking_disabled: bool,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    if forwarders.is_empty() {
-        anyhow::bail!("No forwarders configured");
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let attempt = timeout.min(super::UPSTREAM_ATTEMPT_TIMEOUT);
-    let mut exchanges = JoinSet::new();
-    let mut next = 0usize;
-    let mut next_start = tokio::time::Instant::now();
-    let mut last_error = None;
-    let mut error_response = None;
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if next < forwarders.len() && (exchanges.is_empty() || now >= next_start) {
-            let server = forwarders[next];
-            next += 1;
-            next_start = now + attempt;
+    super::hedged_upstream_query(
+        "Forwarder",
+        forwarders,
+        timeout,
+        move |server, remaining| {
             let name = question_name.clone();
             let tcp_pool = tcp_pool.clone();
-            let remaining = deadline.saturating_duration_since(now);
-            exchanges.spawn(async move {
+            async move {
                 let result = query_forwarder(
                     &name,
                     question_type,
@@ -105,41 +91,10 @@ pub(crate) async fn forward_with_tcp_pool(
                 )
                 .await;
                 (server, result)
-            });
-        }
-        if exchanges.is_empty() {
-            break;
-        }
-        tokio::select! {
-            joined = exchanges.join_next() => {
-                let Some(joined) = joined else { break };
-                match joined {
-                    Ok((_, Ok(response))) if matches!(response.rcode_value(), 0 | 3) => {
-                        // Dropping the JoinSet aborts the other exchanges.
-                        return Ok(response);
-                    }
-                    Ok((server, Ok(response))) => {
-                        tracing::debug!(%server, rcode = response.rcode_value(), "Forwarder answered with an error; trying the next one");
-                        error_response.get_or_insert(response);
-                    }
-                    Ok((server, Err(error))) => {
-                        tracing::debug!(%server, %error, "Forwarder query failed");
-                        last_error = Some(error);
-                    }
-                    Err(error) => last_error = Some(anyhow::anyhow!("forwarder task failed: {error}")),
-                }
-                // Ask the next forwarder now rather than at the hedge time.
-                next_start = tokio::time::Instant::now();
             }
-            () = tokio::time::sleep_until(next_start), if next < forwarders.len() && !exchanges.is_empty() => {}
-            () = tokio::time::sleep_until(deadline) => break,
-        }
-    }
-
-    if let Some(response) = error_response {
-        return Ok(response);
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Forwarder query timed out")))
+        },
+    )
+    .await
 }
 
 async fn retry_truncated_response(

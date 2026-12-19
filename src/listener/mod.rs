@@ -671,17 +671,6 @@ pub(crate) fn log_query(src: SocketAddr, query: &[u8], response: &[u8], transpor
 /// RFC 1035 §2.3.4.
 const LEGACY_UDP_LIMIT: usize = 512;
 
-/// Apply `minimal-responses` semantics (matches Unbound's default): stub
-/// resolvers never use the authority/additional sections on positive
-/// answers, so shipping them just eats UDP budget and makes truncation
-/// more likely. Keep authority only when the client needs SOA for
-/// negative caching (RFC 2308). Drop additional unconditionally —
-/// clients that want glue can re-query for it.
-#[inline]
-pub(crate) fn minimal_keep_authority(is_negative: bool) -> bool {
-    is_negative
-}
-
 /// RFC 6891 §9: BADVERS is extended RCODE 16. Low 4 bits (0) go in the
 /// header rcode; high 8 bits (1) go in the OPT TTL's extended-rcode byte.
 const BADVERS_EXTENDED_RCODE_HI: u8 = 1;
@@ -1466,7 +1455,7 @@ fn encode_cached_wire(
     qclass: RecordClass,
     keep_dnssec_records: bool,
 ) -> crate::cache::entry::CachedWire {
-    let keep_authority = minimal_keep_authority(entry.negative);
+    let keep_authority = crate::protocol::minimal_keep_authority(entry.negative);
     let is_dnssec_record = |record: &crate::protocol::record::ResourceRecord| {
         crate::cache::entry::is_dnssec_authentication_type(record.rtype) && record.rtype != qtype
     };
