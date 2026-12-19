@@ -6,6 +6,26 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-19
+
+### Added
+- **Per-Domain Encrypted Forward Zones (`#83`)**:
+  - Extended `[[resolver.forward_zones]]` (`ForwardZoneConfig`) with `dot_forwarders` (RFC 7858), `doh_forwarders` (RFC 8484), and `doq_forwarders` (RFC 9250) with fail-closed validation requiring exactly one transport kind per zone (rejects empty zones, mixed transports, invalid zone names, and malformed plaintext IPs).
+  - Added fail-closed `Resolver::try_with_forward_zones(...)` and unified `forward_to_zone_target(...)` used for both normal queries and `fetch_dnssec_material` so DNSSEC lookups for an encrypted forward zone never leak over plaintext UDP.
+- **Linux Landlock Confinement (`#84`)**:
+  - Added zero-dependency Linux Landlock ABI v1+ exec/write confinement via direct `SYS_landlock_*` syscalls (`src/security/sandbox.rs`, `src/server.rs`) after `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE=0`. Blocks `execve` and all writes/deletes/node-creation outside explicitly allowlisted runtime directories (`pidfile`, `dnssec_trust_anchor_state_file`, `authoritative.dnssec.key_directory`, and `query_log_file`) while keeping reads permitted for zero-downtime `SIGHUP` certificate, zone, RPZ, and CA reloads. Degrades cleanly on kernels `< 5.13`.
+- **CertMate Integration Guide (`#84`)**:
+  - Added `docs/certmate-integration.md` documenting multi-cert SNI configuration (`sni_certs` across DoT, DoH, and DoQ), atomic deploy hook (`install` + `mv -f` + `SIGHUP`), `openssl s_client` verification, and Prometheus `rdns_dot_cert_not_after_timestamp_seconds` monitoring.
+
+### Fixed
+- **Wave 8A/8B Security Hardening (`#82`)**:
+  - Evict failed pooled DoQ QUIC connections on stream I/O errors matched by `stable_id()` so concurrent fresh connections are never evicted (`W1`).
+  - Reject control characters (`c.is_control()`) in `validate_doh_path()` and enforce an explicit 5s `.connect_timeout` on the DoH upstream client (`W2`).
+  - Skip `durable_store_write_failure_does_not_publish_candidate_or_revoke_anchor` explicitly when running as `root` (`geteuid() == 0`), where Linux bypasses mode `0o500` (`W4`).
+
+### Docs
+- Synchronized `README.md` and `docs/api.md` with DoH/DoQ upstream forwarding and multi-cert SNI (`#81`), and updated `docs/ROADMAP.md` with Wave 8A-8C (`#82`).
+
 ## [2.6.0] - 2026-12-18
 
 ### Added
