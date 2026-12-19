@@ -595,6 +595,7 @@ mod inner {
                 | RecordType::ISDN
                 | RecordType::RT
                 | RecordType::CAA
+                | RecordType::DNAME
                 | RecordType::Unknown(_)
         ) || trimmed.starts_with("\\#")
         {

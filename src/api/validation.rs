@@ -55,6 +55,7 @@ pub(super) fn validate_record(
             | RecordType::TXT
             | RecordType::HINFO
             | RecordType::SRV
+            | RecordType::DNAME
             | RecordType::CAA
             | RecordType::DS
             | RecordType::DNSKEY
