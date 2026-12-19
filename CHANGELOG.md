@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-19
+
+### Added
+- **Configurable listener connection ceilings (`#96`)**: Added `limits.tcp_max_connections` (default `512`), `limits.doh_max_connections` (default `256`), and `limits.doq_max_connections` (default `256`), validated in `1..=65535` and wired via `serve_listener_with_max_connections`.
+- **Dedicated `RecordType::DNAME` variant (`#97`)**: Added `RecordType::DNAME` (code `39`, RFC 6672) and replaced all 44 `RecordType::Unknown(39)` sites across protocol, authoritative, API, database, and resolver code (including backend type validation matches).
+- **`--print-config` CLI flag (`#97`)**: Added `--print-config` backed by `Config::effective_config_json()`, emitting effective resolved configuration as JSON with database URI passwords redacted and only token environment variable names/roles exposed.
+- **Rust coverage workflow (`#98`)**: Added `.github/workflows/coverage.yml` using SHA-pinned actions and `cargo-llvm-cov 0.9.4` on Rust `1.98` to publish `lcov.info` on `main`, weekly schedule, and manual dispatch.
+
+### Changed
+- **Audit Hardening Wave 9 (`#95`)**: Extracted shared generic `hedged_upstream_query` failover helper across UDP/TCP, DoH, DoT, and DoQ forwarders (+3 unit tests), and moved `minimal_keep_authority` from `listener` into `protocol` to decouple core resolution from transport listeners.
+- **Tracked async zone import jobs (`#96`)**: Tracked spawned import tasks in `ApiState.import_tasks` (`Arc<Mutex<JoinSet<()>>>`) with reaping of completed handles and a 10s graceful shutdown drain before aborting remaining tasks.
+- **Dockerfile trust-store policy (`#98`)**: Documented why `ca-certificates` tracks Debian trixie security updates inside the `@sha256`-pinned base image.
+
 ## [2.7.1] - 2026-12-19
 
 ### Fixed
