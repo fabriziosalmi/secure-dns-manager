@@ -137,7 +137,7 @@ Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`
 
 Every capability is documented alongside its measured limits. Opt-in features fail closed by default, and unsupported options return explicit protocol or API status codes surfaced transparently by `GET /api/v1/capabilities`.
 
-| Area | Verified in v2.6.0 | Current Caveats / Intentionally Out of Scope |
+| Area | Verified in v2.7.0 | Current Caveats / Intentionally Out of Scope |
 | --- | --- | --- |
 | **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, RFC 6672 DNAME (§2.3/§2.4/§3.3), RFC 8659 CAA (§4.2/§4.3), RFC 9471 glue truncation, RFC 2308/9077 negative SOA/NSEC/NSEC3 TTLs, opt-in RFC 5936 AXFR, RFC 1995 IXFR (bounded serial journal + AXFR fallback), RFC 1996 inbound/outbound NOTIFY, RFC 8945 TSIG (`HMAC-SHA256`/`384`/`512`), secondary/slave zones (`[[authoritative.secondary_zones]]` with inbound AXFR/IXFR, SOA timers, and NOTIFY wakeup), and opt-in TSIG-authenticated RFC 2136 Dynamic DNS Updates (`allow_update` per-zone ACL) | Zone transfers and RFC 2136 Dynamic DNS UPDATE default to disabled fail-closed (`NOTIMP`) until explicitly enabled per zone. |
 | **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or plaintext/DoT/DoH/DoQ upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (honestly reported disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64, RFC 7873/9018 DNS Cookies, RFC 8914 EDE, RFC 7828 TCP keepalive, RFC 5001 NSID, opt-in RFC 7871 EDNS Client Subnet (ECS) | Forwarding mode disables QNAME minimization and surfaces the effective state explicitly in `GET /api/v1/capabilities`. |
@@ -204,8 +204,8 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 Or pull signed multi-arch OCI images directly from GHCR:
 
 ```sh
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.6.0
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.6.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.7.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.7.0
 ```
 
 ### 3. Build from Source (Rust)
