@@ -44,18 +44,30 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<std::net::TcpListener> {
     Ok(socket.into())
 }
 
-/// Serve DNS over TCP on a listener from [`bind`].
+/// Serve DNS over TCP on a listener from [`bind`] using the default ceiling.
+#[cfg(test)]
 pub async fn serve_listener(
     listener: std::net::TcpListener,
     ctx: StreamContext,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_listener_with_max_connections(listener, ctx, shutdown, MAX_TCP_CONNECTIONS).await
+}
+
+/// Serve DNS over TCP on a listener from [`bind`] with a configurable ceiling.
+pub async fn serve_listener_with_max_connections(
+    listener: std::net::TcpListener,
+    ctx: StreamContext,
+    mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
+) -> anyhow::Result<()> {
+    let max_connections = max_connections.max(1);
     let addr = listener.local_addr()?;
     let listener = TcpListener::from_std(listener)?;
-    let semaphore = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let semaphore = Arc::new(Semaphore::new(max_connections));
     let ctx = Arc::new(ctx);
     let mut connections = JoinSet::new();
-    tracing::info!(%addr, max_connections = MAX_TCP_CONNECTIONS, "TCP listener bound");
+    tracing::info!(%addr, max_connections, "TCP listener bound");
 
     loop {
         let accepted = tokio::select! {

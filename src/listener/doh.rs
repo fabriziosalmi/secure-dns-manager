@@ -95,14 +95,36 @@ struct DohConnectionState {
     path: Arc<str>,
 }
 
-/// Serve DNS-over-HTTPS (RFC 8484) on a listener from [`bind`].
+/// Serve DNS-over-HTTPS (RFC 8484) on a listener from [`bind`] using the default ceiling.
+#[cfg(test)]
 pub async fn serve_listener(
     listener: std::net::TcpListener,
     acceptor: impl Into<ReloadableTlsAcceptor>,
     path: String,
     ctx: StreamContext,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    serve_listener_with_max_connections(
+        listener,
+        acceptor,
+        path,
+        ctx,
+        shutdown,
+        MAX_DOH_CONNECTIONS,
+    )
+    .await
+}
+
+/// Serve DNS-over-HTTPS (RFC 8484) on a listener from [`bind`] with a configurable ceiling.
+pub async fn serve_listener_with_max_connections(
+    listener: std::net::TcpListener,
+    acceptor: impl Into<ReloadableTlsAcceptor>,
+    path: String,
+    ctx: StreamContext,
+    mut shutdown: watch::Receiver<bool>,
+    max_connections: usize,
+) -> anyhow::Result<()> {
+    let max_connections = max_connections.max(1);
     let acceptor = acceptor.into();
     let listener = TcpListener::from_std(listener)?;
     let addr = listener.local_addr()?;
@@ -111,10 +133,10 @@ pub async fn serve_listener(
     } else {
         path
     });
-    tracing::info!(%addr, path = %path, "DNS-over-HTTPS listener bound");
+    tracing::info!(%addr, path = %path, max_connections, "DNS-over-HTTPS listener bound");
 
     let ctx = Arc::new(ctx);
-    let semaphore = Arc::new(Semaphore::new(MAX_DOH_CONNECTIONS));
+    let semaphore = Arc::new(Semaphore::new(max_connections));
     let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
     let mut connections = JoinSet::new();
 
