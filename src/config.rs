@@ -62,6 +62,7 @@ impl ApiRole {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiTokenConfig {
     /// Stable principal label recorded in audit events (1..=64 safe ASCII chars).
     pub id: String,
@@ -69,6 +70,15 @@ pub struct ApiTokenConfig {
     pub role: ApiRole,
     /// Environment variable holding the bearer token secret (>= 32 bytes).
     pub token_env: String,
+    /// Optional Unix timestamp (seconds) after which this token is rejected with 401.
+    #[serde(default)]
+    pub expires_at_unix: Option<u64>,
+    /// When true, this token is immediately rejected with 401 without removing its entry.
+    #[serde(default)]
+    pub revoked: bool,
+    /// Optional zone allowlist restricting this token to the named zones (empty = global).
+    #[serde(default)]
+    pub zones: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
