@@ -191,13 +191,13 @@ fn rfc6672_substitution_overflow_is_yxdomain_with_the_dname() {
 /// an ordinary answer. Below the owner, QTYPE DNAME is substituted too.
 #[test]
 fn rfc6672_dname_query_at_the_owner_and_below_it() {
-    let at_owner = ask("d.example.com", RecordType::Unknown(39), false);
+    let at_owner = ask("d.example.com", RecordType::DNAME, false);
     assert_authoritative(&at_owner, Rcode::NoError);
     assert_eq!(
         answer_wire(&at_owner),
         vec![rr("d.example.com", DNAME, 600, &name("target.example.net"))]
     );
-    let below = ask("x.d.example.com", RecordType::Unknown(39), false);
+    let below = ask("x.d.example.com", RecordType::DNAME, false);
     assert_authoritative(&below, Rcode::NoError);
     assert_eq!(
         answer_wire(&below),

@@ -32,6 +32,10 @@ struct Args {
     /// Validate config and exit
     #[arg(long)]
     check_config: bool,
+
+    /// Print effective resolved configuration as JSON (with secrets redacted) and exit
+    #[arg(long)]
+    print_config: bool,
 }
 
 #[tokio::main]
@@ -42,6 +46,11 @@ async fn main() -> anyhow::Result<()> {
 
     if args.check_config {
         println!("Configuration OK");
+        return Ok(());
+    }
+
+    if args.print_config {
+        println!("{}", cfg.effective_config_json());
         return Ok(());
     }
 

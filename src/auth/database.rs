@@ -473,7 +473,7 @@ mod inner {
             "NSEC" => Ok(RecordType::NSEC),
             "NSEC3" => Ok(RecordType::NSEC3),
             "NSEC3PARAM" => Ok(RecordType::Unknown(51)),
-            "DNAME" => Ok(RecordType::Unknown(39)),
+            "DNAME" => Ok(RecordType::DNAME),
             "SSHFP" => Ok(RecordType::Unknown(44)),
             "TLSA" => Ok(RecordType::Unknown(52)),
             "SMIMEA" => Ok(RecordType::Unknown(53)),
@@ -538,7 +538,7 @@ mod inner {
             RecordType::Unknown(29) => "LOC".to_string(),
             RecordType::Unknown(35) => "NAPTR".to_string(),
             RecordType::Unknown(37) => "CERT".to_string(),
-            RecordType::Unknown(39) => "DNAME".to_string(),
+            RecordType::DNAME => "DNAME".to_string(),
             RecordType::Unknown(44) => "SSHFP".to_string(),
             RecordType::Unknown(51) => "NSEC3PARAM".to_string(),
             RecordType::Unknown(52) => "TLSA".to_string(),
@@ -595,6 +595,7 @@ mod inner {
                 | RecordType::ISDN
                 | RecordType::RT
                 | RecordType::CAA
+                | RecordType::DNAME
                 | RecordType::Unknown(_)
         ) || trimmed.starts_with("\\#")
         {
@@ -765,7 +766,7 @@ mod inner {
                 (RecordType::HINFO, "\"x86_64\" \"Linux\""),
                 (RecordType::CAA, "0 ISSUE \"ca.example\""),
                 (RecordType::Unknown(51), "1 0 12 a1b2"),
-                (RecordType::Unknown(39), "target.example.com."),
+                (RecordType::DNAME, "target.example.com."),
                 (
                     RecordType::Unknown(17),
                     "hostmaster.example.com. contact.example.com.",

@@ -30,7 +30,7 @@ pub(crate) const MAX_RECORDS_PER_RRSET: usize = 1_000;
 
 /// DNAME (RFC 6672) has no dedicated `RecordType` variant; its RDATA is the
 /// uncompressed target name.
-pub const DNAME: RecordType = RecordType::Unknown(39);
+pub const DNAME: RecordType = RecordType::DNAME;
 
 /// RFC 5155 §5 SHA-1, the only NSEC3 hash algorithm.
 const NSEC3_HASH_SHA1: u8 = 1;
