@@ -430,6 +430,24 @@ pub(super) async fn finalize_failed(
     Ok(())
 }
 
+/// Transition orphaned `running` or `cancellation_requested` jobs left behind
+/// by an abrupt process termination into `failed` on startup.
+pub(crate) async fn reconcile_interrupted_jobs(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        r#"UPDATE jobs
+           SET state = 'failed',
+               progress_message = 'job interrupted by process restart',
+               error_code = 'process_restarted',
+               error_message = 'job was still running when the server restarted',
+               completed_at = COALESCE(completed_at, NOW()),
+               updated_at = NOW()
+           WHERE state IN ('running', 'cancellation_requested')"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub(super) async fn list_jobs(
     State(state): State<ApiState>,
     ApiQuery(query): ApiQuery<JobListQuery>,

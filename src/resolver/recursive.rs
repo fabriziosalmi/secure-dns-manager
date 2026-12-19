@@ -795,7 +795,7 @@ impl Resolver {
     }
 
     /// Create a resolver with per-domain forward zones.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn with_forward_zones(
         cache: CacheStore,
         forwarders: Vec<SocketAddr>,

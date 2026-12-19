@@ -1183,6 +1183,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         services.spawn(async move {
+            match crate::api::jobs::reconcile_interrupted_jobs(&pool).await {
+                Ok(0) => {}
+                Ok(count) => {
+                    tracing::warn!(count, "reconciled interrupted async jobs after restart");
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to reconcile interrupted async jobs on startup");
+                }
+            }
             let result = crate::api::serve(
                 listener,
                 principals,
