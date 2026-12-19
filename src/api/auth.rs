@@ -7,6 +7,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use super::ApiState;
 use super::error::{ApiError, ErrorCode};
@@ -19,7 +20,7 @@ pub(crate) const MIN_API_TOKEN_BYTES: usize = 32;
 pub struct ApiPrincipal {
     pub id: Arc<str>,
     pub role: ApiRole,
-    secret: Arc<[u8]>,
+    secret: Arc<Zeroizing<Vec<u8>>>,
 }
 
 impl ApiPrincipal {
@@ -33,7 +34,7 @@ impl ApiPrincipal {
         Ok(Self {
             id: id.into(),
             role,
-            secret: Arc::from(secret.into_bytes()),
+            secret: Arc::new(Zeroizing::new(secret.into_bytes())),
         })
     }
 }

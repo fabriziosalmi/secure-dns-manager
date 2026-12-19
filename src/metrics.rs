@@ -164,6 +164,16 @@ fn escape_label_value(raw: &str) -> String {
     out
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NOTIFY_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Record an outbound RFC 1996 NOTIFY wakeup dropped because the bounded
+/// notification queue was full or closed.
+pub(crate) fn record_notify_dropped() {
+    NOTIFY_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Build Prometheus-format metrics string with strictly bounded label cardinality.
 pub(crate) fn build_metrics(
     cache: &CacheStore,
@@ -440,13 +450,18 @@ pub(crate) fn build_metrics(
 
     let _ = writeln!(
         out,
-        "\n# HELP rdns_process_start_time_seconds Start time of the process since unix epoch in seconds\n\
+        "\n# HELP rdns_notify_dropped_total Outbound RFC 1996 NOTIFY wakeups dropped due to full or closed queue\n\
+         # TYPE rdns_notify_dropped_total counter\n\
+         rdns_notify_dropped_total {}\n\
+         \n\
+         # HELP rdns_process_start_time_seconds Start time of the process since unix epoch in seconds\n\
          # TYPE rdns_process_start_time_seconds gauge\n\
          rdns_process_start_time_seconds {:.3}\n\
          \n\
          # HELP rdns_info rDNS server information\n\
          # TYPE rdns_info gauge\n\
          rdns_info{{version=\"{}\"}} 1",
+        NOTIFY_DROPPED_TOTAL.load(Ordering::Relaxed),
         identity.started_at_unix_secs,
         env!("CARGO_PKG_VERSION"),
     );
