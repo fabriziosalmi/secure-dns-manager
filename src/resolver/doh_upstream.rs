@@ -58,24 +58,10 @@ impl DohUpstreamTarget {
         let name = server_name.trim();
         let _ = ServerName::try_from(name.to_string())
             .map_err(|_| anyhow::anyhow!("invalid DoH upstream TLS server_name '{server_name}'"))?;
-        validate_doh_path(path)?;
+        crate::config::validate_doh_path(path)?;
         let roots = super::dot_upstream::load_root_cert_store(ca_file)?;
         build_target(addr, name, path, roots)
     }
-}
-
-pub(crate) fn validate_doh_path(path: &str) -> anyhow::Result<()> {
-    if !path.starts_with('/')
-        || path.len() > 256
-        || path
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
-    {
-        anyhow::bail!(
-            "DoH path {path:?} must start with '/', be <= 256 bytes, and contain no whitespace, control characters, '?' or '#'"
-        );
-    }
-    Ok(())
 }
 
 fn build_target(
@@ -618,7 +604,7 @@ mod tests {
 
     #[test]
     fn validate_doh_path_rejects_control_characters() {
-        assert!(validate_doh_path("/dns-query").is_ok());
+        assert!(crate::config::validate_doh_path("/dns-query").is_ok());
         for bad in [
             "/dns\x00query",
             "/dns\rquery",
@@ -631,7 +617,7 @@ mod tests {
             "dns-query",
         ] {
             assert!(
-                validate_doh_path(bad).is_err(),
+                crate::config::validate_doh_path(bad).is_err(),
                 "expected validate_doh_path({bad:?}) to reject invalid path"
             );
         }

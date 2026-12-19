@@ -589,10 +589,25 @@ impl DoqListenerConfig {
     }
 }
 
+/// Validate an RFC 8484 DoH HTTP path template (shared by listener and
+/// upstream forwarder configs and runtime target construction).
+pub(crate) fn validate_doh_path(path: &str) -> anyhow::Result<()> {
+    if !path.starts_with('/')
+        || path.len() > 256
+        || path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+    {
+        anyhow::bail!(
+            "DoH path {path:?} must start with '/', be <= 256 bytes, and contain no whitespace, control characters, '?' or '#'"
+        );
+    }
+    Ok(())
+}
+
 impl DohListenerConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        crate::resolver::doh_upstream::validate_doh_path(&self.path)
-            .map_err(|e| anyhow::anyhow!("listeners.doh.path {e}"))?;
+        validate_doh_path(&self.path).map_err(|e| anyhow::anyhow!("listeners.doh.path {e}"))?;
         validate_sni_certs("listeners.doh", &self.sni_certs)?;
         Ok(())
     }
@@ -835,7 +850,7 @@ impl DohForwarderConfig {
                 self.server_name
             )
         })?;
-        crate::resolver::doh_upstream::validate_doh_path(&self.path)?;
+        validate_doh_path(&self.path)?;
         Ok(())
     }
 }
