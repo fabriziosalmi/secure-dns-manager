@@ -15,12 +15,15 @@ use super::request_id;
 
 pub(crate) const MIN_API_TOKEN_BYTES: usize = 32;
 
-/// Resolved bearer token bound to a principal label and role.
+/// Resolved bearer token bound to a principal label, role, lifetime, and optional zone scope.
 #[derive(Clone)]
 pub struct ApiPrincipal {
     pub id: Arc<str>,
     pub role: ApiRole,
     secret: Arc<Zeroizing<Vec<u8>>>,
+    pub expires_at_unix: Option<u64>,
+    pub revoked: bool,
+    pub allowed_zones: Arc<[Arc<str>]>,
 }
 
 impl ApiPrincipal {
@@ -35,8 +38,76 @@ impl ApiPrincipal {
             id: id.into(),
             role,
             secret: Arc::new(Zeroizing::new(secret.into_bytes())),
+            expires_at_unix: None,
+            revoked: false,
+            allowed_zones: Arc::from([]),
         })
     }
+
+    /// Attach optional expiration, revocation flag, and per-zone scope allowlist.
+    pub fn with_policy(
+        mut self,
+        expires_at_unix: Option<u64>,
+        revoked: bool,
+        zones: &[String],
+    ) -> Self {
+        self.expires_at_unix = expires_at_unix;
+        self.revoked = revoked;
+        self.allowed_zones = zones
+            .iter()
+            .map(|z| normalize_zone_scope(z))
+            .filter(|z| !z.is_empty())
+            .map(Arc::from)
+            .collect::<Vec<_>>()
+            .into();
+        self
+    }
+
+    fn is_expired_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
+    }
+
+    fn allows_path(&self, path: &str) -> bool {
+        if self.allowed_zones.is_empty() {
+            return true;
+        }
+        if matches!(
+            path,
+            "/api/v1/health" | "/api/v1/capabilities" | "/api/v1/openapi.json"
+        ) {
+            return true;
+        }
+        let Some(zone) = extract_zone_from_path(path) else {
+            return false;
+        };
+        let normalized = normalize_zone_scope(zone);
+        self.allowed_zones
+            .iter()
+            .any(|allowed| allowed.as_ref() == normalized)
+    }
+}
+
+fn normalize_zone_scope(zone: &str) -> String {
+    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn extract_zone_from_path(path: &str) -> Option<&str> {
+    for prefix in ["/api/v1/zones/", "/api/v1/secondary-zones/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let zone = rest.split('/').next().unwrap_or("");
+            if !zone.is_empty() {
+                return Some(zone);
+            }
+        }
+    }
+    None
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Per-request authenticated context propagated to every management handler.
@@ -68,7 +139,36 @@ pub(super) async fn authorize(
     let matched = supplied.and_then(|value| match_principal(&state.principals, value));
     match matched {
         Some(principal) => {
-            if !role_allows_request(principal.role, request.method(), request.uri().path()) {
+            if principal.revoked || principal.is_expired_at(current_unix_secs()) {
+                tracing::warn!(
+                    target: "rdns::audit",
+                    request_id = %request_id,
+                    actor = %principal.id,
+                    outcome = "denied",
+                    revoked = principal.revoked,
+                    expired = principal.is_expired_at(current_unix_secs()),
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    "API token revoked or expired"
+                );
+                unauthorized(true).into_response()
+            } else if !principal.allows_path(request.uri().path()) {
+                super::audit::record_denied(
+                    &state.pool,
+                    &request_id,
+                    &principal.id,
+                    principal.role,
+                    request.method(),
+                    request.uri().path(),
+                )
+                .await;
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::Forbidden,
+                    "forbidden: token is not scoped for this resource",
+                )
+                .into_response()
+            } else if !role_allows_request(principal.role, request.method(), request.uri().path()) {
                 super::audit::record_denied(
                     &state.pool,
                     &request_id,
@@ -383,5 +483,27 @@ mod tests {
         assert_eq!(extract_bearer_token("Bearer "), (None, false));
         assert_eq!(extract_bearer_token("Bearer"), (None, false));
         assert_eq!(extract_bearer_token("Basic tok"), (None, false));
+    }
+
+    #[test]
+    fn principal_policy_enforces_expiry_revocation_and_zone_scope() {
+        let p = ApiPrincipal::new("zone-bot", ApiRole::Admin, "t".repeat(32))
+            .unwrap()
+            .with_policy(Some(1000), false, &["Example.COM.".to_string()]);
+        assert!(!p.is_expired_at(999));
+        assert!(p.is_expired_at(1000));
+        assert!(p.allows_path("/api/v1/zones/example.com/records"));
+        assert!(p.allows_path("/api/v1/zones/EXAMPLE.COM./export"));
+        assert!(p.allows_path("/api/v1/secondary-zones/example.com/refresh"));
+        assert!(p.allows_path("/api/v1/health"));
+        assert!(!p.allows_path("/api/v1/zones/other.example/records"));
+        assert!(!p.allows_path("/api/v1/zones"));
+        assert!(!p.allows_path("/api/v1/settings"));
+
+        let revoked = ApiPrincipal::new("revoked-bot", ApiRole::Admin, "r".repeat(32))
+            .unwrap()
+            .with_policy(None, true, &[]);
+        assert!(revoked.revoked);
+        assert!(revoked.allows_path("/api/v1/zones"));
     }
 }

@@ -112,6 +112,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             })?;
             principals.push(
                 crate::api::auth::ApiPrincipal::new(extra.id.as_str(), extra.role, secret)
+                    .map(|p| p.with_policy(extra.expires_at_unix, extra.revoked, &extra.zones))
                     .map_err(|err| {
                         anyhow::anyhow!(
                             "API token '{}' environment variable '{}' is invalid: {err}",
