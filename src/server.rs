@@ -910,7 +910,28 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Enter platform sandbox — fatal when explicitly enabled
     if cfg.security.sandbox {
-        crate::security::sandbox::enter_sandbox()?;
+        let mut writable_paths = Vec::new();
+        if let Some(parent) = cfg.server.pidfile.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            writable_paths.push(parent.to_path_buf());
+        }
+        if let Some(ref ta_file) = cfg.resolver.dnssec_trust_anchor_state_file
+            && let Some(parent) = ta_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            writable_paths.push(parent.to_path_buf());
+        }
+        if cfg.authoritative.dnssec.enabled {
+            writable_paths.push(cfg.authoritative.dnssec.key_directory.clone());
+        }
+        if let Some(ref log_file) = cfg.logging.query_log_file
+            && let Some(parent) = log_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            writable_paths.push(parent.to_path_buf());
+        }
+        crate::security::sandbox::enter_sandbox_with_writable_paths(&writable_paths)?;
     }
 
     // Spawn background resolver housekeeping tasks only after privileges are

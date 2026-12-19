@@ -115,6 +115,7 @@ export default defineConfig({
         text: 'Operations & Performance',
         items: [
           { text: 'Operations Guide', link: '/operations' },
+          { text: 'CertMate Integration', link: '/certmate-integration' },
           { text: 'Backup & Restore', link: '/backup-restore' },
           { text: 'Benchmarks', link: '/benchmarks' }
         ]
