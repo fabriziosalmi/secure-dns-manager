@@ -627,11 +627,18 @@ async fn run_async_import_job(
     {
         Ok(AsyncImportOutcome::Committed) => {}
         Ok(AsyncImportOutcome::CancelledBeforeCommit) => {
-            let _ = jobs::finalize_cancelled(&pool, &job_id, "cancelled before commit").await;
+            if let Err(finalize_err) =
+                jobs::finalize_cancelled(&pool, &job_id, "cancelled before commit").await
+            {
+                tracing::error!(job_id = %job_id, error = %finalize_err, "failed to finalize cancelled import job");
+            }
         }
         Err(err) => {
             let (code, message) = jobs::safe_terminal_error(&err);
-            let _ = jobs::finalize_failed(&pool, &job_id, &code, &message).await;
+            if let Err(finalize_err) = jobs::finalize_failed(&pool, &job_id, &code, &message).await
+            {
+                tracing::error!(job_id = %job_id, code = %code, error = %finalize_err, "failed to finalize failed import job");
+            }
         }
     }
 }

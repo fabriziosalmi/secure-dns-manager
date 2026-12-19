@@ -1138,6 +1138,21 @@ fn write_secure_key_bundle(path: &Path, bundle: &ZoneKeyBundle) -> anyhow::Resul
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
     }
+    #[cfg(unix)]
+    {
+        let dir = std::fs::File::open(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open DNSSEC key directory {} for fsync: {e}",
+                parent.display()
+            )
+        })?;
+        dir.sync_all().map_err(|e| {
+            anyhow::anyhow!(
+                "failed to fsync DNSSEC key directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
     Ok(())
 }
 

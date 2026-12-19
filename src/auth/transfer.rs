@@ -595,7 +595,10 @@ fn execute_transfer_or_notify(
     let sign_single = |mut resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
         if let Some(v) = verified {
             let mut signer = TsigResponseSigner::from_verified(v);
-            let _ = signer.sign_next(&mut resp);
+            if let Err(err) = signer.sign_next(&mut resp) {
+                tracing::error!(error = %err, "failed to TSIG-sign transfer/NOTIFY response; dropping unsigned frame");
+                return Vec::new();
+            }
         }
         vec![resp]
     };
@@ -829,8 +832,8 @@ pub async fn send_notify_udp(
     let packet = build_notify_packet(origin, id, tsig_key)?;
 
     let mut buf = [0u8; 512];
-    let mut last_err = anyhow::anyhow!("NOTIFY timed out");
-    for _ in 0..2 {
+    let mut last_err = anyhow::anyhow!("NOTIFY to {target} timed out");
+    for attempt in 0..2 {
         socket.send(&packet).await?;
         match tokio::time::timeout(NOTIFY_ATTEMPT_TIMEOUT, socket.recv(&mut buf)).await {
             Ok(Ok(n)) => {
@@ -841,9 +844,15 @@ pub async fn send_notify_udp(
                 {
                     return Ok(hdr.rcode);
                 }
+                last_err = anyhow::anyhow!(
+                    "NOTIFY to {target} received malformed or mismatched reply ({n} bytes)"
+                );
             }
             Ok(Err(e)) => last_err = e.into(),
             Err(_) => last_err = anyhow::anyhow!("NOTIFY to {target} timed out"),
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     Err(last_err)

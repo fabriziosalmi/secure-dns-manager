@@ -1813,7 +1813,10 @@ pub(crate) async fn handle_query_with_meta(
                         if !resp.is_empty() {
                             let mut signer =
                                 crate::protocol::tsig::TsigResponseSigner::from_verified(&verified);
-                            let _ = signer.sign_next(&mut resp);
+                            if let Err(err) = signer.sign_next(&mut resp) {
+                                tracing::error!(error = %err, "failed to TSIG-sign DNS response; dropping unsigned frame");
+                                return Vec::new();
+                            }
                         }
                         return resp;
                     }

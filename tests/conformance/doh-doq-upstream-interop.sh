@@ -262,7 +262,7 @@ key = "/etc/rdns/tls/rdns-doq.key"
 
 [authoritative]
 source = "zone-files"
-zone_dir = "/etc/rdns/zones"
+directory = "/etc/rdns/zones"
 TOML
 
 docker run -d --name "$RDNS_DOQ_UP" --network "$NETWORK" \
