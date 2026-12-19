@@ -6,6 +6,43 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-19
+
+### Fixed
+- **Audit Hardening Wave 1 (`#86`)**:
+  - Unified DoH path validation across listener and upstream configs, enforced `#[serde(deny_unknown_fields)]` across core config structs (fixing a latent `zone_dir` typo in `tests/conformance/doh-doq-upstream-interop.sh`).
+  - Failed closed on TSIG response signing failures across transfer, DDNS, and listener paths instead of returning unsigned frames.
+  - Logged database errors during `jobs::finalize_cancelled` / `jobs::finalize_failed`, logged `Full` / `Closed` drops on outbound NOTIFY wakeups, and logged body-buffering errors before returning generic HTTP 500 in idempotency middleware.
+  - Recorded descriptive errors on malformed/mismatched UDP NOTIFY replies with a 50 ms delay before retry.
+  - Added parent directory `sync_all()` after atomic rename of DNSSEC key bundles on Unix, and hardened `deploy/scripts/restore-postgres.sh` with `pg_restore --list` and `--single-transaction`.
+  - Aligned OpenAPI `info.version` with the crate version.
+- **Audit Hardening Wave 2 (`#87`)**:
+  - Opened `$INCLUDE` zone files with `O_NOFOLLOW | O_CLOEXEC` on Unix and checked `file.metadata()` on the open descriptor.
+  - Logged explicit warnings when `RDNS_UDP_BATCH` or `RDNS_UDP_WORKERS` are invalid, below minimum, or clamped.
+  - Parallelized outbound UDP NOTIFY fanout in `trigger_zone_notify` with `Semaphore(8)` while preserving deterministic target ordering.
+  - Embedded optional `RDNS_GIT_SHA` in `build.rs` (logged at startup without altering `--version`), added root `rust-toolchain.toml` (`1.98`), and updated `docs/ROADMAP.md` with Wave 9A-9C.
+- **Audit Hardening Wave 3 (`#88`)**:
+  - Offloaded dedicated query-log file writes onto a bounded non-blocking `sync_channel(4096)` drained by a dedicated `rdns-query-log` thread.
+  - Added Prometheus counter `rdns_notify_dropped_total` for dropped outbound NOTIFY wakeups.
+  - Wrapped `ApiPrincipal::secret` in `Arc<Zeroizing<Vec<u8>>>` using already-transitive `zeroize`.
+  - Added `npm audit --omit=dev --audit-level=high` for `ui/` and `docs/` in the CI `supply-chain` job.
+- **Audit Hardening Wave 4 (`#89`)**:
+  - Added `reconcile_interrupted_jobs` on API startup to transition orphaned `running` / `cancellation_requested` jobs to `failed` (`process_restarted`).
+  - Added `acquire_with_fallback` in `src/single_instance.rs` honoring `RDNS_LOCK_PATH`, then `<pidfile_dir>/rdns.lock`, then `/var/run/rdns.lock`.
+  - Gated test-only `Resolver::with_forward_zones` behind `#[cfg(test)]`, enabled `strip = "symbols"` in `[profile.release]`, and added a local HTTP `HEALTHCHECK` to `ui/Dockerfile`.
+- **Audit Hardening Wave 5 (`#90`)**:
+  - Added PostgreSQL `CHECK` constraints (`migrations/20261219000100_audit_domain_constraints.sql`) for `records.ttl`, `records.rclass`, `runtime_settings` mutual exclusivity, and `jobs.completed_at` consistency.
+  - Replaced the global `DDNS_WRITE_LOCK` mutex with a per-zone mutex map (`zone_write_lock`).
+- **Audit Hardening Wave 6 (`#91`)**:
+  - Moved `validate_doh_path` from `resolver::doh_upstream` into `src/config.rs` and added a baseline `deny.toml` license/source policy.
+
+### Changed
+- **Audit Hardening Wave 7 (`#92`)**:
+  - Replaced the 21 positional arguments of `capabilities::payload` with `&CapabilitiesInput<'_>` and removed `#[allow(clippy::too_many_arguments)]`.
+  - Removed the weak `nanos ^ stack_addr` fallback from `rand_id()`, retrying `getrandom::fill` up to 3 times and failing closed if the OS CSPRNG is unavailable.
+- **Audit Hardening Wave 8 (`#93`)**:
+  - Deduplicated `EphemeralPki` and `generate_test_pki` across `dot_upstream`, `doh_upstream`, and `doq_upstream` test modules (-238 net lines).
+
 ## [2.7.0] - 2026-12-19
 
 ### Added

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "rDNS Management API",
-    "version": "2.7.0",
+    "version": "2.7.1",
     "description": "Complete OpenAPI 3.1 contract for all implemented /api/v1 management routes in rdns-server (SPECS.md API-001, MGMT-021). Every route requires Bearer authentication and echoes X-Request-Id. Mutating routes require an admin role token, strong ETag preconditions where applicable, and write transactional append-only audit events."
   },
   "servers": [
