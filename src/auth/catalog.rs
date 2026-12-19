@@ -120,9 +120,11 @@ impl ZoneCatalog {
                 match tx.try_send(new.origin.clone()) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(origin)) => {
+                        crate::metrics::record_notify_dropped();
                         tracing::warn!(zone = %origin, "outbound NOTIFY queue is full; dropping wakeup");
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(origin)) => {
+                        crate::metrics::record_notify_dropped();
                         tracing::warn!(zone = %origin, "outbound NOTIFY queue is closed; dropping wakeup");
                     }
                 }
@@ -259,9 +261,11 @@ impl ZoneCatalog {
                 match tx.try_send(origin) {
                     Ok(()) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Full(origin)) => {
+                        crate::metrics::record_notify_dropped();
                         tracing::warn!(zone = %origin, "outbound NOTIFY queue is full during reload; dropping wakeup");
                     }
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(origin)) => {
+                        crate::metrics::record_notify_dropped();
                         tracing::warn!(zone = %origin, "outbound NOTIFY queue is closed during reload; dropping wakeup");
                     }
                 }

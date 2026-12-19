@@ -39,9 +39,12 @@ static QUERY_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Redact client IPs and QNAME subdomains in query logs by default (OPS-002).
 static QUERY_LOG_REDACT: AtomicBool = AtomicBool::new(true);
 
-/// Optional owner-only (`0600`) dedicated query-log file when
-/// `[logging].query_log_file` is configured.
-static QUERY_LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
+/// Optional owner-only (`0600`) dedicated query-log writer channel when
+/// `[logging].query_log_file` is configured. Uses a bounded non-blocking
+/// channel drained by a dedicated thread so DNS worker tasks never stall on
+/// disk I/O or a global mutex.
+const QUERY_LOG_QUEUE_CAPACITY: usize = 4096;
+static QUERY_LOG_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
     std::sync::OnceLock::new();
 
 /// Optional operator-configurable ceiling on a single query's resolution.
@@ -58,8 +61,25 @@ pub fn set_query_log_redact(enabled: bool) {
     QUERY_LOG_REDACT.store(enabled, Ordering::Relaxed);
 }
 
-pub fn set_query_log_file(file: std::fs::File) {
-    let _ = QUERY_LOG_FILE.set(std::sync::Mutex::new(file));
+pub fn set_query_log_file(mut file: std::fs::File) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(QUERY_LOG_QUEUE_CAPACITY);
+    if QUERY_LOG_TX.set(tx).is_err() {
+        return;
+    }
+    let spawn_res = std::thread::Builder::new()
+        .name("rdns-query-log".into())
+        .spawn(move || {
+            use std::io::Write;
+            while let Ok(line) = rx.recv() {
+                if let Err(err) = file.write_all(line.as_bytes()) {
+                    tracing::warn!(error = %err, "query log write failed");
+                }
+            }
+            let _ = file.flush();
+        });
+    if let Err(err) = spawn_res {
+        tracing::error!(error = %err, "failed to spawn dedicated query-log writer thread");
+    }
 }
 
 pub fn set_query_timeout_ms(ms: u64) {
@@ -619,22 +639,19 @@ pub(crate) fn log_query(src: SocketAddr, query: &[u8], response: &[u8], transpor
         name.to_dotted()
     };
 
-    if let Some(lock) = QUERY_LOG_FILE.get() {
-        if let Ok(mut file) = lock.lock() {
-            use std::io::Write;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let _ = writeln!(
-                file,
-                "{{\"ts\":{ts},\"client\":{:?},\"qname\":{:?},\"qtype\":{:?},\"rcode\":{rcode},\"transport\":{:?},\"redacted\":{redacted}}}",
-                client,
-                qname,
-                qtype.to_string(),
-                transport
-            );
-        }
+    if let Some(tx) = QUERY_LOG_TX.get() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let line = format!(
+            "{{\"ts\":{ts},\"client\":{:?},\"qname\":{:?},\"qtype\":{:?},\"rcode\":{rcode},\"transport\":{:?},\"redacted\":{redacted}}}\n",
+            client,
+            qname,
+            qtype.to_string(),
+            transport
+        );
+        let _ = tx.try_send(line);
         return;
     }
 

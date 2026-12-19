@@ -373,6 +373,10 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Node dependency advisory audit (ui & docs)
+        run: |
+          npm --prefix ui audit --omit=dev --audit-level=high
+          npm --prefix docs audit --omit=dev --audit-level=high
       - name: Secret scan (gitleaks)
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
