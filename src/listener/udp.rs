@@ -889,9 +889,14 @@ fn num_cpus() -> usize {
 /// size n, `None` = use the default batch size. Only consulted on Linux.
 #[cfg(target_os = "linux")]
 fn udp_batch_setting() -> Option<usize> {
-    std::env::var("RDNS_UDP_BATCH")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    let raw = std::env::var("RDNS_UDP_BATCH").ok()?;
+    match raw.parse::<usize>() {
+        Ok(n) => Some(n),
+        Err(err) => {
+            tracing::warn!(value = %raw, error = %err, "ignoring invalid RDNS_UDP_BATCH; using default");
+            None
+        }
+    }
 }
 
 /// Number of SO_REUSEPORT recv workers to spawn per UDP listen address.
@@ -906,11 +911,26 @@ fn udp_batch_setting() -> Option<usize> {
 /// `RDNS_UDP_WORKERS` to pin an exact count (e.g. to share a box with other
 /// services, or to match a specific core layout).
 fn udp_worker_count() -> usize {
-    if let Ok(v) = std::env::var("RDNS_UDP_WORKERS")
-        && let Ok(n) = v.parse::<usize>()
-        && n >= 1
-    {
-        return n.min(256);
+    if let Ok(v) = std::env::var("RDNS_UDP_WORKERS") {
+        match v.parse::<usize>() {
+            Ok(n) if n >= 1 => {
+                if n > 256 {
+                    tracing::warn!(
+                        requested = n,
+                        effective = 256,
+                        "clamping RDNS_UDP_WORKERS to maximum"
+                    );
+                    return 256;
+                }
+                return n;
+            }
+            Ok(n) => {
+                tracing::warn!(value = n, "ignoring RDNS_UDP_WORKERS < 1; using default");
+            }
+            Err(err) => {
+                tracing::warn!(value = %v, error = %err, "ignoring invalid RDNS_UDP_WORKERS; using default");
+            }
+        }
     }
     (num_cpus() * 3 / 4).clamp(2, 32)
 }

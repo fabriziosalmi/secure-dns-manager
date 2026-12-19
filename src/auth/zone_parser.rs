@@ -264,7 +264,15 @@ fn parse_zone_content(
                     message: "$INCLUDE resolves outside the zone directory".into(),
                 });
             }
-            let metadata = std::fs::metadata(&included_path)?;
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let file = open_opts.open(&included_path)?;
+            let metadata = file.metadata()?;
             let remaining = MAX_ZONE_FILE_BYTES.saturating_sub(build.total_file_bytes);
             if metadata.len() > remaining as u64 {
                 return Err(ParseError::Syntax {
@@ -278,8 +286,7 @@ fn parse_zone_content(
                     message: format!("recursive $INCLUDE cycle at '{}'", included_path.display()),
                 });
             }
-            let included_content =
-                read_bounded_text(std::fs::File::open(&included_path)?, remaining)?;
+            let included_content = read_bounded_text(file, remaining)?;
             let prior_origin = build.current_origin.clone();
             let prior_name = build.last_name.clone();
             if tokens.len() == 3 {

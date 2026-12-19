@@ -115,6 +115,15 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **Same-host GitHub Runner Baseline Check** (`benchmark.yml` run `50392298904` on `fb9a4c7`, `ubuntu-24.04`): `PASS PERF-005` against `ubuntu-24.04-v1.18.0.json` (`3000.0 QPS`, `0` lost packets, avg `0.038-0.068 ms`).
 - **Dedicated Proxmox LXC Test Host** (`ci-pdns-rust`, CT `420` on `opti7`, Ubuntu 24.04 x86_64): verified smoke benchmark (`3000.0 QPS`, `0` lost packets) and live `v2.6.0` OCI image smoke test.
 
+### Wave 9A: Encrypted Per-Domain Forward Zones (Completed)
+- **Per-Domain Encrypted `[[resolver.forward_zones]]`** (`src/config.rs`, `src/resolver/recursive.rs`, PR #83): supports `dot_forwarders`, `doh_forwarders`, and `doq_forwarders` with fail-closed single-transport validation and unified forwarding across both normal resolution and DNSSEC material fetches.
+
+### Wave 9B: Linux Landlock Runtime Confinement (Completed)
+- **Zero-Dependency Landlock ABI v1+ Sandbox** (`src/security/sandbox.rs`, `src/server.rs`, PR #84): enforces exec/write confinement on Linux alongside `NO_NEW_PRIVS` and non-dumpable process hardening.
+
+### Wave 9C: CertMate Integration Guide (Completed)
+- **Operator Integration Guide** (`docs/certmate-integration.md`, `docs/.vitepress/config.mts`, PR #84): documents ACME DNS-01 automation against the rDNS management API.
+
 ## Deployment profile parameters
 
 `SPECS.md` §15 defines `TBD-001` through `TBD-009` as deployment-specific operator targets (maximum zone/RR capacity profile, RPO/RTO objectives, dedicated-runner SLOs, and multi-tenant authorization scope). These parameters are set per production deployment profile rather than hardcoded globally.
