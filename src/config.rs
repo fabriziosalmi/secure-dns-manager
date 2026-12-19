@@ -72,6 +72,7 @@ pub struct ApiTokenConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -504,6 +505,7 @@ fn validate_sni_certs(section: &str, certs: &[TlsSniCertConfig]) -> anyhow::Resu
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsListenerConfig {
     pub addresses: Vec<SocketAddr>,
     pub cert: PathBuf,
@@ -589,24 +591,15 @@ impl DoqListenerConfig {
 
 impl DohListenerConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !self.path.starts_with('/')
-            || self.path.len() > 256
-            || self
-                .path
-                .chars()
-                .any(|c| c.is_whitespace() || c == '?' || c == '#')
-        {
-            anyhow::bail!(
-                "listeners.doh.path {:?} must start with '/', be <= 256 bytes, and contain no whitespace, '?' or '#'",
-                self.path
-            );
-        }
+        crate::resolver::doh_upstream::validate_doh_path(&self.path)
+            .map_err(|e| anyhow::anyhow!("listeners.doh.path {e}"))?;
         validate_sni_certs("listeners.doh", &self.sni_certs)?;
         Ok(())
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
@@ -679,6 +672,7 @@ impl Default for LimitsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
@@ -995,6 +989,7 @@ impl ForwardZoneConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthoritativeConfig {
     #[serde(default = "default_auth_source")]
     pub source: AuthSource,
@@ -1697,6 +1692,7 @@ pub const PUBLIC_RESOLVER_MAX_UDP_INFLIGHT: usize = 2048;
 pub const PUBLIC_RESOLVER_MAX_RECURSION_DEPTH: u8 = 20;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Deployment security profile (`"private"` default, or `"public_resolver"`).
     #[serde(default)]
@@ -1955,6 +1951,7 @@ impl SecurityConfig {
 
 /// Response Policy Zone configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpzConfig {
     /// When `true` (default), startup fails if any configured RPZ zone file
     /// cannot be read or contains malformed policy rules. Set `false` only to

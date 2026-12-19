@@ -237,7 +237,12 @@ pub(super) async fn enforce(
     let (resp_parts, resp_body) = response.into_parts();
     let resp_bytes = match axum::body::to_bytes(resp_body, MAX_STORED_RESPONSE_BYTES).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(error) => {
+            tracing::error!(
+                max_bytes = MAX_STORED_RESPONSE_BYTES,
+                error = %error,
+                "failed to buffer idempotent response body"
+            );
             return ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::Internal,

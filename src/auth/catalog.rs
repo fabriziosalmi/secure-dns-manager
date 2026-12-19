@@ -117,7 +117,15 @@ impl ZoneCatalog {
             if super::transfer::serial_gt(new.soa.serial, prev.soa.serial)
                 && let Some(tx) = self.notify_tx.read().as_ref()
             {
-                let _ = tx.try_send(new.origin.clone());
+                match tx.try_send(new.origin.clone()) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(origin)) => {
+                        tracing::warn!(zone = %origin, "outbound NOTIFY queue is full; dropping wakeup");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(origin)) => {
+                        tracing::warn!(zone = %origin, "outbound NOTIFY queue is closed; dropping wakeup");
+                    }
+                }
             }
         }
     }
@@ -248,7 +256,15 @@ impl ZoneCatalog {
         }
         if let Some(tx) = self.notify_tx.read().as_ref() {
             for (_, origin) in changed {
-                let _ = tx.try_send(origin);
+                match tx.try_send(origin) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(origin)) => {
+                        tracing::warn!(zone = %origin, "outbound NOTIFY queue is full during reload; dropping wakeup");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(origin)) => {
+                        tracing::warn!(zone = %origin, "outbound NOTIFY queue is closed during reload; dropping wakeup");
+                    }
+                }
             }
         }
         tracing::info!(zones = count, dir = %dir.display(), "Atomically reloaded zone files");

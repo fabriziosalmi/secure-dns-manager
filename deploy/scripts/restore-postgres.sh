@@ -57,5 +57,6 @@ fi
   $sha_cmd -c "$(basename "$hash_file")"
 )
 
-pg_restore --exit-on-error --no-owner --no-acl --dbname="$target_db" "$dump_file"
+pg_restore --list "$dump_file" >/dev/null
+pg_restore --single-transaction --exit-on-error --no-owner --no-acl --dbname="$target_db" "$dump_file"
 echo "restore verified and completed into database: $target_db"

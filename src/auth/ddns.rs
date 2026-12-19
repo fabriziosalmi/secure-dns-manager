@@ -164,7 +164,10 @@ fn build_update_response(
     .encode();
     if let Some(v) = verified_tsig {
         let mut signer = TsigResponseSigner::from_verified(v);
-        let _ = signer.sign_next(&mut wire);
+        if let Err(err) = signer.sign_next(&mut wire) {
+            tracing::error!(error = %err, "failed to TSIG-sign RFC 2136 UPDATE response; dropping unsigned frame");
+            return Vec::new();
+        }
     }
     wire
 }
