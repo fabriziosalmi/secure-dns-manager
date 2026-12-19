@@ -319,68 +319,6 @@ impl EdnsConfig {
         }
         Ok(())
     }
-
-    pub fn build_runtime(&self) -> anyhow::Result<crate::protocol::edns::EdnsRuntime> {
-        self.validate()?;
-        let resolve_secret = |configured: Option<&str>,
-                              env_fallback: &str,
-                              field: &str|
-         -> anyhow::Result<Option<[u8; 16]>> {
-            let raw = match configured {
-                Some(val) if val.starts_with("env:") => {
-                    let var = &val[4..];
-                    Some(std::env::var(var).map_err(|_| {
-                        anyhow::anyhow!("{field} references unset environment variable '{var}'")
-                    })?)
-                }
-                Some(val) => Some(val.to_string()),
-                None => std::env::var(env_fallback)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty()),
-            };
-            match raw {
-                Some(hex) => crate::protocol::cookie::CookieEngine::parse_hex_secret(&hex)
-                    .map(Some)
-                    .map_err(|e| anyhow::anyhow!("{field}: {e}")),
-                None => Ok(None),
-            }
-        };
-
-        let primary = resolve_secret(
-            self.cookie_secret.as_deref(),
-            "RDNS_COOKIE_SECRET",
-            "edns.cookie_secret",
-        )?;
-        let previous = resolve_secret(
-            self.cookie_previous_secret.as_deref(),
-            "RDNS_COOKIE_PREVIOUS_SECRET",
-            "edns.cookie_previous_secret",
-        )?;
-        let cookie_engine = match primary {
-            Some(secret) => crate::protocol::cookie::CookieEngine::new(secret, previous),
-            None => {
-                let mut engine = crate::protocol::cookie::CookieEngine::random();
-                if let Some(prev) = previous {
-                    let mut secret = [0u8; 16];
-                    getrandom::fill(&mut secret).expect("OS CSPRNG must supply DNS cookie secret");
-                    engine = crate::protocol::cookie::CookieEngine::new(secret, Some(prev));
-                }
-                engine
-            }
-        };
-
-        let mut rt = crate::protocol::edns::EdnsRuntime::from_config(self.udp_payload_size);
-        rt.cookies_enabled = self.cookies_enabled;
-        rt.cookies_require_valid = self.cookies_require_valid;
-        rt.cookie_engine = cookie_engine;
-        rt.nsid = self.nsid.as_ref().map(|s| s.as_bytes().to_vec());
-        rt.tcp_keepalive_enabled = self.tcp_keepalive_enabled;
-        rt.extended_dns_errors = self.extended_dns_errors;
-        rt.ecs_enabled = self.ecs_enabled;
-        rt.ecs_ipv4_prefix_len = self.ecs_ipv4_prefix_len;
-        rt.ecs_ipv6_prefix_len = self.ecs_ipv6_prefix_len;
-        Ok(rt)
-    }
 }
 
 fn default_edns_udp_payload_size() -> u16 {
@@ -981,27 +919,19 @@ pub struct ForwardZoneConfig {
     pub doq_forwarders: Vec<DoqForwarderConfig>,
 }
 
+/// Mutually exclusive validated transport selection for a [`ForwardZoneConfig`].
+#[derive(Debug, Clone, Copy)]
+pub enum ForwardZoneTransport<'a> {
+    Plain(&'a [String]),
+    Dot(&'a [DotForwarderConfig]),
+    Doh(&'a [DohForwarderConfig]),
+    Doq(&'a [DoqForwarderConfig]),
+}
+
 impl ForwardZoneConfig {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            anyhow::bail!("resolver.forward_zones[].name must not be empty");
-        }
-        crate::protocol::name::DnsName::from_str(name).map_err(|e| {
-            anyhow::anyhow!(
-                "resolver.forward_zones[].name {:?} is invalid: {e}",
-                self.name
-            )
-        })?;
-        for target in &self.dot_forwarders {
-            target.validate()?;
-        }
-        for target in &self.doh_forwarders {
-            target.validate()?;
-        }
-        for target in &self.doq_forwarders {
-            target.validate()?;
-        }
+    /// Resolve the single configured transport variant, failing closed when
+    /// none or more than one transport list is populated.
+    pub fn transport(&self) -> anyhow::Result<ForwardZoneTransport<'_>> {
         let configured_kinds = usize::from(!self.forwarders.is_empty())
             + usize::from(!self.dot_forwarders.is_empty())
             + usize::from(!self.doh_forwarders.is_empty())
@@ -1018,16 +948,57 @@ impl ForwardZoneConfig {
                 self.name
             );
         }
-        for server in &self.forwarders {
-            let trimmed = server.trim();
-            if trimmed.parse::<SocketAddr>().is_err()
-                && trimmed.parse::<std::net::IpAddr>().is_err()
-            {
-                anyhow::bail!(
-                    "resolver.forward_zones[{}].forwarders address {:?} is not a valid IP or IP:port",
-                    self.name,
-                    server
-                );
+        if !self.doq_forwarders.is_empty() {
+            Ok(ForwardZoneTransport::Doq(&self.doq_forwarders))
+        } else if !self.doh_forwarders.is_empty() {
+            Ok(ForwardZoneTransport::Doh(&self.doh_forwarders))
+        } else if !self.dot_forwarders.is_empty() {
+            Ok(ForwardZoneTransport::Dot(&self.dot_forwarders))
+        } else {
+            Ok(ForwardZoneTransport::Plain(&self.forwarders))
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            anyhow::bail!("resolver.forward_zones[].name must not be empty");
+        }
+        crate::protocol::name::DnsName::from_str(name).map_err(|e| {
+            anyhow::anyhow!(
+                "resolver.forward_zones[].name {:?} is invalid: {e}",
+                self.name
+            )
+        })?;
+        match self.transport()? {
+            ForwardZoneTransport::Doq(targets) => {
+                for target in targets {
+                    target.validate()?;
+                }
+            }
+            ForwardZoneTransport::Doh(targets) => {
+                for target in targets {
+                    target.validate()?;
+                }
+            }
+            ForwardZoneTransport::Dot(targets) => {
+                for target in targets {
+                    target.validate()?;
+                }
+            }
+            ForwardZoneTransport::Plain(servers) => {
+                for server in servers {
+                    let trimmed = server.trim();
+                    if trimmed.parse::<SocketAddr>().is_err()
+                        && trimmed.parse::<std::net::IpAddr>().is_err()
+                    {
+                        anyhow::bail!(
+                            "resolver.forward_zones[{}].forwarders address {:?} is not a valid IP or IP:port",
+                            self.name,
+                            server
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -1190,7 +1161,7 @@ impl Default for AuthoritativeDnssecConfig {
     }
 }
 
-fn decode_hex_salt(hex: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn decode_hex_salt(hex: &str) -> anyhow::Result<Vec<u8>> {
     let trimmed = hex.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -1256,43 +1227,6 @@ impl AuthoritativeDnssecConfig {
                 .map_err(|e| anyhow::anyhow!("authoritative.dnssec.zones {:?}: {e}", z))?;
         }
         Ok(())
-    }
-
-    pub fn build_signer(
-        &self,
-    ) -> anyhow::Result<Option<std::sync::Arc<crate::auth::signer::OnlineDnssecSigner>>> {
-        self.validate()?;
-        if !self.enabled {
-            return Ok(None);
-        }
-        let algorithm = crate::auth::signer::SigningAlgorithm::parse(&self.algorithm)
-            .expect("validated algorithm");
-        let denial = match self.denial.trim().to_ascii_lowercase().as_str() {
-            "nsec" => crate::auth::signer::DenialMode::Nsec,
-            _ => crate::auth::signer::DenialMode::Nsec3 {
-                salt: decode_hex_salt(&self.nsec3_salt_hex)?,
-                iterations: self.nsec3_iterations,
-                opt_out: self.nsec3_opt_out,
-            },
-        };
-        let mut zones = std::collections::HashSet::with_capacity(self.zones.len());
-        for z in &self.zones {
-            let origin = crate::protocol::name::DnsName::from_str(z)?;
-            zones.insert(origin.to_dotted().to_ascii_lowercase());
-        }
-        let signer =
-            crate::auth::signer::OnlineDnssecSigner::new(crate::auth::signer::SigningPolicy {
-                key_directory: self.key_directory.clone(),
-                algorithm,
-                denial,
-                signature_validity_secs: self.signature_validity_secs,
-                inception_offset_secs: self.inception_offset_secs,
-                resign_before_expiry_secs: self.resign_before_expiry_secs,
-                dnskey_ttl: self.dnskey_ttl,
-                publish_cds: self.publish_cds,
-                zones,
-            })?;
-        Ok(Some(std::sync::Arc::new(signer)))
     }
 }
 
@@ -2986,7 +2920,7 @@ mod resolver_config_tests {
         assert!(!dbg.contains(&"a".repeat(16)));
         assert!(!dbg.contains(&"b".repeat(16)));
         assert!(dbg.contains("[REDACTED]"));
-        let rt = valid.build_runtime().unwrap();
+        let rt = crate::server::build_edns_runtime(&valid).unwrap();
         assert!(rt.cookies_require_valid);
         assert_eq!(rt.nsid.as_deref(), Some(b"rdns-edge-01".as_slice()));
 
