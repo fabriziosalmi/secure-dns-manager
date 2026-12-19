@@ -1,0 +1,55 @@
+# Measures Rust unit-test code coverage with cargo-llvm-cov and uploads the
+# LCOV report as an artifact. Runs on push to main, weekly, and manually so
+# pull-request CI latency stays bounded.
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: rust-coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+      CARGO_LLVM_COV_VERSION: "0.9.4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} with llvm-tools
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component llvm-tools-preview
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-cov-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-cov-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Install cargo-llvm-cov ${{ env.CARGO_LLVM_COV_VERSION }}
+        run: |
+          if ! command -v cargo-llvm-cov >/dev/null 2>&1 || [ "$(cargo llvm-cov --version | awk '{print $2}')" != "$CARGO_LLVM_COV_VERSION" ]; then
+            cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+          fi
+      - name: Generate LCOV coverage report
+        run: cargo llvm-cov --all-features --locked --lcov --output-path lcov.info
+      - name: Upload LCOV artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov-info
+          path: lcov.info
+          retention-days: 30
