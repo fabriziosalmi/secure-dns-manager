@@ -103,6 +103,18 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **REST API & OpenAPI 3.1** (`src/api/dnssec_transfers.rs`, `spec/openapi/api-v1.openapi.json`, `34` operations): enriched `GET /api/v1/zones/{zone}/transfers` with `allow_update` (RFC 2136 DDNS CIDR ACL) and `ddns_enabled`, and added `GET /api/v1/secondary-zones` and `POST /api/v1/secondary-zones/{zone}/refresh` (admin RBAC + atomic PostgreSQL audit event + immediate AXFR/IXFR pull wakeup; TSIG key names only, never secrets).
 - **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones secondary-list|secondary-refresh`, MCP (`dns_list_secondary_zones`, `dns_refresh_secondary_zone`, `33` tools), and `ZoneDnssecTransfersPanel` (DDNS ACL badge/CIDRs + secondary zone primaries and refresh button, IT/EN i18n), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
 
+### Wave 8A: RFC 8484 DoH & RFC 9250 DoQ Upstream Forwarding (Completed)
+- **DoH Upstream** (`src/resolver/doh_upstream.rs`, `[[resolver.doh_forwarders]]`): HTTP/2 + HTTP/1.1 POST `application/dns-message` via `reqwest` (`http2` feature enabled), Message ID `0`, pinned `resolve()` IP:port, `redirect::Policy::none()`, `no_proxy()`, 5s connect timeout, 65,535-byte response cap, strict PKIX CA + SNI/SAN verification, connection pooling, and hedged failover.
+- **DoQ Upstream** (`src/resolver/doq_upstream.rs`, `[[resolver.doq_forwarders]]`): QUIC / TLS 1.3 via `quinn`, ALPN `"doq"`, 0-RTT disabled, Message ID `0` per RFC 9250 §4.2.1, 2-octet big-endian framing, multiplexed connection pooling with stale-connection eviction and single reconnect, strict PKIX CA + SNI/SAN verification, and hedged failover.
+- **CI Interop Gate** (`tests/conformance/doh-doq-upstream-interop.sh`, CI `interop-conformance`): offline Docker suite verifying `rDNS -> BIND 9.20.30` DoH and `rDNS -> rDNS` DoQ including wrong-SNI `SERVFAIL` break-tests.
+
+### Wave 8B: Multi-cert TLS SNI Selection on DoT, DoH, and DoQ (Completed)
+- **Per-host SNI Certificates** (`src/config.rs`, `src/listener/tls.rs`, `src/listener/doq.rs`, `src/server.rs`): added `TlsSniCertConfig` and optional `sni_certs` on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with lowercase/trailing-dot normalization, RFC 6125 exact and single-label wildcard (`*.example.com`) matching, `MultiCertSniResolver`, leaf `notBefore`/`notAfter` checks across all loaded certs, earliest-expiry metric tracking, and atomic fail-closed hot reloads.
+
+### Wave 8C: Reproducible Linux Benchmark Verification (Completed)
+- **Same-host GitHub Runner Baseline Check** (`benchmark.yml` run `50392298904` on `fb9a4c7`, `ubuntu-24.04`): `PASS PERF-005` against `ubuntu-24.04-v1.18.0.json` (`3000.0 QPS`, `0` lost packets, avg `0.038-0.068 ms`).
+- **Dedicated Proxmox LXC Test Host** (`ci-pdns-rust`, CT `420` on `opti7`, Ubuntu 24.04 x86_64): verified smoke benchmark (`3000.0 QPS`, `0` lost packets) and live `v2.6.0` OCI image smoke test.
+
 ## Deployment profile parameters
 
 `SPECS.md` §15 defines `TBD-001` through `TBD-009` as deployment-specific operator targets (maximum zone/RR capacity profile, RPO/RTO objectives, dedicated-runner SLOs, and multi-tenant authorization scope). These parameters are set per production deployment profile rather than hardcoded globally.

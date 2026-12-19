@@ -119,6 +119,17 @@ impl DoqUpstreamTarget {
         guard.connection = Some(conn.clone());
         Ok(conn)
     }
+
+    /// Evict a specific pooled connection after a stream I/O failure without
+    /// disturbing a newer connection established concurrently by another task.
+    async fn evict_connection(&self, failed: &quinn::Connection) {
+        let mut guard = self.pool.lock().await;
+        if let Some(ref current) = guard.connection
+            && current.stable_id() == failed.stable_id()
+        {
+            guard.connection = None;
+        }
+    }
 }
 
 fn build_target(
@@ -279,36 +290,44 @@ async fn exchange_doq_query(
     tokio::time::timeout(timeout, async {
         // Try pooled connection first; if opening a stream fails on a stale
         // connection, reconnect once cleanly inside the same timeout budget.
-        let conn = target.get_connection(false).await?;
-        let (mut send, mut recv) = match conn.open_bi().await {
+        let mut active_conn = target.get_connection(false).await?;
+        let (mut send, mut recv) = match active_conn.open_bi().await {
             Ok(streams) => streams,
             Err(_) => {
+                target.evict_connection(&active_conn).await;
                 let fresh = target.get_connection(true).await?;
-                fresh.open_bi().await.map_err(|e| {
+                active_conn = fresh;
+                active_conn.open_bi().await.map_err(|e| {
                     anyhow::anyhow!("DoQ open_bi on {} failed after reconnect: {e}", target.addr)
                 })?
             }
         };
 
-        send.write_all(&frame)
-            .await
-            .map_err(|e| anyhow::anyhow!("DoQ write to {} failed: {e}", target.addr))?;
-        send.finish()
-            .map_err(|e| anyhow::anyhow!("DoQ stream finish to {} failed: {e}", target.addr))?;
+        if let Err(e) = send.write_all(&frame).await {
+            target.evict_connection(&active_conn).await;
+            anyhow::bail!("DoQ write to {} failed: {e}", target.addr);
+        }
+        if let Err(e) = send.finish() {
+            target.evict_connection(&active_conn).await;
+            anyhow::bail!("DoQ stream finish to {} failed: {e}", target.addr);
+        }
 
         let mut len_buf = [0u8; 2];
-        recv.read_exact(&mut len_buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("DoQ length read from {} failed: {e}", target.addr))?;
+        if let Err(e) = recv.read_exact(&mut len_buf).await {
+            target.evict_connection(&active_conn).await;
+            anyhow::bail!("DoQ length read from {} failed: {e}", target.addr);
+        }
         let resp_len = u16::from_be_bytes(len_buf) as usize;
         if resp_len == 0 {
+            target.evict_connection(&active_conn).await;
             anyhow::bail!("DoQ upstream {} sent empty 0-byte DNS frame", target.addr);
         }
 
         let mut resp_buf = vec![0u8; resp_len];
-        recv.read_exact(&mut resp_buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("DoQ body read from {} failed: {e}", target.addr))?;
+        if let Err(e) = recv.read_exact(&mut resp_buf).await {
+            target.evict_connection(&active_conn).await;
+            anyhow::bail!("DoQ body read from {} failed: {e}", target.addr);
+        }
 
         let response = Message::decode(&resp_buf)?;
         if !super::forwarder::response_matches_query(&response, &query) {

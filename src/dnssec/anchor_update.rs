@@ -2044,6 +2044,13 @@ mod tests {
             .await
             .unwrap();
 
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!(
+                "skipping durable_store_write_failure permission check: running as root bypasses mode 0o500"
+            );
+            let _ = fs::remove_dir_all(&directory);
+            return;
+        }
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
         assert!(matches!(
             store
