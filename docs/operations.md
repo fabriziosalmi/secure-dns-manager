@@ -88,9 +88,9 @@ The parity runner prints per-surface evidence for the tested fixture and removes
 
 The propagation bound is in the [API reference](api): within 2 seconds on a local or LAN database. An invalid database snapshot leaves the previous valid answer served.
 
-## Database Roles and Migrations
+## Database roles and migrations
 
-rDNS uses three PostgreSQL roles. The serving process never applies migrations and never holds DDL rights.
+The database uses three PostgreSQL roles. The serving process never applies migrations and never holds DDL rights.
 
 | Role | Secret | Used by | Rights |
 | --- | --- | --- | --- |
@@ -117,7 +117,7 @@ The audit trail is append-only at two levels: `rdns_app` has no `UPDATE`, `DELET
 
 Docker Compose runs these steps as the one-shot services `db-init` and `rdns-migrate`; `rdns` starts only after both completed successfully. The Helm chart runs step 2 as a `pre-install,pre-upgrade` hook Job from `migrations.existingSecret`; step 1 needs superuser access to the external database and stays an operator task. For systemd and FreeBSD rc.d, run steps 1 and 2 before `systemctl start rdns` or `service rdns start`, and again before starting an upgraded binary.
 
-## Production Deployment and Hardening Checklist
+## Production deployment and hardening checklist
 
 - **Kubernetes / Helm (`deploy/helm/rdns/`)**:
   - Supply `RDNS_DATABASE_URL` (role `rdns_app`) and `RDNS_API_TOKEN` (>= 32 random bytes) through an external Secret (`existingSecret`), never in `values.yaml`.
@@ -131,7 +131,7 @@ Docker Compose runs these steps as the one-shot services `db-init` and `rdns-mig
 - **Docker Compose (`docker-compose.yml`)**:
   - Keep all images pinned by `@sha256:` digest, `cap_drop: [ALL]`, `read_only: true`, `no-new-privileges:true`, explicit `mem_limit`/`pids_limit`, and loopback-only published ports unless explicitly placed behind network ACLs and TLS.
 
-## Runtime Controls Added in v2.7.1–v2.7.3
+## Runtime controls added in v2.7.1 to v2.7.3
 
 - **Effective config inspection (`--print-config`)**: run `rdns -c /etc/rdns/rdns.toml --print-config` to emit the resolved effective configuration as JSON with database URI passwords redacted (`<redacted>`) and API token entries limited to env var names, IDs, and roles.
 - **Singleton lock path (`RDNS_LOCK_PATH`)**: overrides the default singleton lockfile path; otherwise `rdns` tries `<pidfile_dir>/rdns.lock` and falls back to `/var/run/rdns.lock`.
@@ -143,7 +143,6 @@ Docker Compose runs these steps as the one-shot services `db-init` and `rdns-mig
 
 - [REST API and validation](api.md)
 - [OpenAPI 3.1 contract](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/api-v1.openapi.json)
-- [CLI and MCP setup](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/README.md#management-interfaces)
+- [MCP adapter setup](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/mcp/README.md)
 - [System requirements and release gates](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/SPECS.md)
-- [Current DNS conformance ledger](RFC_COMPLIANCE.md)
-- [Engineering roadmap](ROADMAP.md)
+- [RFC conformance](RFC_COMPLIANCE.md)

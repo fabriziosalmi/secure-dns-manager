@@ -19,7 +19,7 @@ Measured via `.github/workflows/benchmark.yml` (run `#49536193880`, `--reject-de
 | `recursive-miss-fwd` (`rdns`) | 2,999.99 | 0.0100 | 0.131 | 0.195 | 0.303 | 3 / 3 |
 | `recursive-miss-fwd` (`Unbound`) | 2,999.99 | 0.0014 | 0.089 | 0.143 | 0.255 | 3 / 3 |
 
-## DNS/TCP Low-Latency Framing (`TCP_NODELAY` + Single-Write Coalescing)
+## DNS over TCP framing (`TCP_NODELAY` and single-write)
 
 Measured with `bench/reproducible/run.py` on an isolated Docker network (`authoritative-tcp`, 3,000 QPS offered cap, 3 x 10s repetitions, 32 clients, 2 threads):
 
@@ -34,10 +34,10 @@ Root cause: `src/listener/tcp.rs` and `src/listener/tls.rs` previously left `TCP
 
 Note: developer-machine runs are not release SLOs; see `PERF-004` and `PERF-005` in `SPECS.md`.
 
-## Reproducible In-Container Benchmark
+## Reproducible in-container benchmark
 
 The versioned harness in `bench/reproducible` builds
-the exact source commit, starts authoritative rDNS, recursive rDNS, and Unbound
+the exact source commit, starts authoritative `rdns`, recursive `rdns`, and Unbound
 on an isolated Docker network, validates response flags and A data, then runs
 paired cache-hit and forwarded-miss profiles with `dnsperf`. The fixture has no
 external DNS route. Any response loss or non-NOERROR response rejects the
@@ -60,9 +60,9 @@ sample is rejected.
 ### Reproducible saturation curve
 
 Pass `--saturation-qps-caps` to add a load curve to the fixed-load gate. Each
-repetition measures all six profiles (authoritative UDP/TCP, rDNS and Unbound
-cache hit, rDNS and Unbound forwarded miss) at every offered-load level. QPS
-levels are sorted, then rotated/reversed across repetitions; rDNS/Unbound
+repetition measures all six profiles (authoritative UDP/TCP, `rdns` and Unbound
+cache hit, `rdns` and Unbound forwarded miss) at every offered-load level. QPS
+levels are sorted, then rotated/reversed across repetitions; `rdns`/Unbound
 measurement order alternates. Forwarded-miss peers receive the same unique
 QNAME corpus at each level. The runner requires 10% more unique names than
 `max(qps caps) × duration`, preventing a miss sample from silently turning
@@ -111,20 +111,20 @@ five-second samples, three repetitions, and five offered-load levels (3k, 6k,
 12k, 18k, 24k QPS). It measured all six profiles for 90 saturation samples;
 the 20 fixed-load/warm-up samples also completed. All 150 manifest artifacts
 were independently checked for file size and SHA-256, with no missing or
-mismatched artifact. The rDNS and Unbound forwarded-miss profiles used the
+mismatched artifact. The `rdns` and Unbound forwarded-miss profiles used the
 same QNAME workload hash within each repetition and load level.
 
-At 3k, 12k, and 18k QPS all six profiles were lossless. At 6k, one rDNS
+At 3k, 12k, and 18k QPS all six profiles were lossless. At 6k, one `rdns`
 forwarded-miss repetition lost 237 of 89,992 queries (0.790% for that sample;
 0.263% across the three repetitions); all other profiles were lossless. At
-24k, authoritative UDP/TCP and rDNS cache-hit remained lossless. Unbound
-cache-hit lost 972/359,986 queries (0.270%), rDNS forwarded miss lost
+24k, authoritative UDP/TCP and `rdns` cache-hit remained lossless. Unbound
+cache-hit lost 972/359,986 queries (0.270%), `rdns` forwarded miss lost
 4,067/359,917 (1.130%), and Unbound forwarded miss lost 231/359,907 (0.064%).
 All completed answers were NOERROR. The isolated losses at 6k and 24k, with
 lossless samples at 12k and 18k, make the observed curve non-monotonic; these
 short samples do not identify a stable saturation knee. This is one build on
 one Apple M4 host, not a capacity claim, SLO, or cross-build comparison.
-The resource capture also reports the rDNS container at its configured 1-GiB
+The resource capture also reports the `rdns` container at its configured 1-GiB
 memory limit during recursive saturation: 3/9 cache-hit observations at 3k
 and 10/11 forwarded-miss observations at 24k reached the cap. CPU samples
 reached 157.29% of the two-CPU container allocation. The next run must validate
@@ -180,14 +180,14 @@ p50/p95/p99 latency in milliseconds was:
 | --- | ---: | ---: | ---: |
 | Authoritative UDP | 0.043 | 0.191 | 0.543 |
 | Authoritative TCP | 10.751 | 12.031 | 13.055 |
-| rDNS recursive cache hit | 0.069 | 0.127 | 0.207 |
+| `rdns` recursive cache hit | 0.069 | 0.127 | 0.207 |
 | Unbound recursive cache hit | 0.037 | 0.095 | 0.623 |
-| rDNS forwarded cache miss | 0.227 | 0.487 | 0.799 |
+| `rdns` forwarded cache miss | 0.227 | 0.487 | 0.799 |
 | Unbound forwarded cache miss | 0.105 | 0.351 | 0.799 |
 
 These are local measurements under 2-CPU/1-GiB service and load-generator
 container limits on an Apple M4/16-GiB laptop, with Docker 29.8.2 ARM64, Rust
-1.99.0, dnsperf 2.14.0-5, and Unbound 1.26.2. The runner sampled the rDNS
+1.99.0, dnsperf 2.14.0-5, and Unbound 1.26.2. The runner sampled the `rdns`
 container at a maximum 24.09% CPU and 288.3 MiB memory during forwarded-miss
 profiles. This fixed-load run establishes neither capacity nor saturation,
 an SLO, or a product comparison. This table is historical 3,000-QPS latency
@@ -242,11 +242,11 @@ Run the capture-tool regression suite with:
 python3 -m unittest bench/test_capture.py
 ```
 
-## Historical Cached-Query Comparison (rDNS v1.17.17)
+## Historical cached-query comparison (upstream rDNS v1.17.17)
 
 Archived results compare rDNS v1.17.17 with Unbound 1.19 on the same 24-core AMD64 Linux host (10-second runs, medians of 3, cached workload). Because the binary digest and exact source commit were not retained, these numbers are historical context and do not establish current-build performance.
 
-### Throughput (QPS) and Average Latency
+### Throughput (QPS) and average latency
 
 | Clients | rDNS QPS | Unbound QPS | rDNS Avg Latency | Unbound Avg Latency |
 |---|---|---|---|---|
@@ -255,14 +255,14 @@ Archived results compare rDNS v1.17.17 with Unbound 1.19 on the same 24-core AMD
 | 200 | 605,527 | 615,914 | 107 us | 74 us |
 | 500 | 565,544 | 609,617 | 116 us | 79 us |
 
-### Historical Environment
+### Historical environment
 
 - **CPU / RAM / OS**: 24 cores (AMD64), 32 GB RAM, Linux 6.6.87 (WSL2)
 - **rDNS**: v1.17.17, release build (`LTO fat`, `codegen-units=1`, `target-cpu=native`)
 - **Unbound**: 1.19 (`num-threads: 24`, `so-reuseport: yes`, `module-config: iterator`)
 - **Workload / Tool**: 100 unique cached queries (A, AAAA, MX, NS, TXT, NXDOMAIN); `dnsperf`, 12 sender threads, 10s runs, medians of 3
 
-### Historical Optimization Notes
+### Historical optimization notes
 
 - **v1 -> v2 (+216%)**: Tokio task per query with multiplexed upstream UDP socket.
 - **v2 -> v3**: Sync fast-path for cache hits, authoritative answers, and RPZ blocks with direct wire encode and TTL patching.

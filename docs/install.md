@@ -1,8 +1,8 @@
 # Installation
 
-Secure DNS Manager builds on the `rDNS` Rust DNS engine (`rdns`, `rdns-control`, and `rdns-admin` binaries) and ships as pre-built Linux `x86_64`/`aarch64` release archives, multi-arch GHCR OCI images, a hardened Kubernetes Helm chart, and a Docker Compose stack with PostgreSQL and the React UI.
+Secure DNS Manager ships three binaries, `rdns` (the DNS server), `rdns-control` (local control socket) and `rdns-admin` (API client), as pre-built Linux `x86_64`/`aarch64` release archives, multi-arch GHCR OCI images, a hardened Kubernetes Helm chart, and a Docker Compose stack with PostgreSQL and the React UI.
 
-## Quick Start
+## Quick start
 
 ::: code-group
 
@@ -115,7 +115,7 @@ cargo install --path . --locked
 
 FreeBSD builds enter Capsicum capability mode automatically when `security.sandbox = true`.
 
-## Minimal Configuration
+## Minimal configuration
 
 Copy `rdns.toml.example` and adjust for your deployment profile. Example forwarder configuration:
 

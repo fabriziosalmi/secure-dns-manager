@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { withBase } from 'vitepress'
+import { useData, withBase } from 'vitepress'
+
+const { theme } = useData()
 </script>
 
 <template>
@@ -7,12 +9,9 @@ import { withBase } from 'vitepress'
     <section class="sdm-hero">
       <div class="sdm-container">
         <div class="sdm-hero-inner">
-          <a
-            class="sdm-eyebrow"
-            href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.7.3"
-          >
+          <a class="sdm-eyebrow" :href="theme.releaseUrl">
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v2.7.3 · Rust · MIT license</span>
+            <span>v{{ theme.version }} · Rust · MIT license</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
@@ -491,9 +490,7 @@ import { withBase } from 'vitepress'
         </div>
 
         <div class="sdm-install-links">
-          <a :href="withBase('/compare')">Compare with Unbound, BIND, PowerDNS &amp; CoreDNS</a>
-          <a :href="withBase('/RFC_COMPLIANCE')">RFC Compliance Matrix</a>
-          <a :href="withBase('/ROADMAP')">Roadmap</a>
+          <a :href="withBase('/RFC_COMPLIANCE')">RFC conformance</a>
         </div>
       </div>
     </section>

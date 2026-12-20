@@ -1,12 +1,12 @@
 # TLS certificates for DoT, DoH and DoQ
 
-Use [CertMate](https://github.com/fabriziosalmi/certmate) to issue, renew, and deploy TLS certificates for rDNS across **DoT (RFC 7858)**, **DoH (RFC 8484)**, and **DoQ (RFC 9250)** listeners, and reload them without restarting the server. CertMate is a certificate manager by the same author; any tool that writes PEM files works the same way.
+Use [CertMate](https://github.com/fabriziosalmi/certmate) to issue, renew, and deploy TLS certificates for the **DoT (RFC 7858)**, **DoH (RFC 8484)**, and **DoQ (RFC 9250)** listeners, and reload them without restarting the server. CertMate is a certificate manager by the same author; any tool that writes PEM files works the same way.
 
-## Why this works cleanly with rDNS
+## How reloads work
 
-- rDNS supports per-hostname TLS SNI certificate selection (`sni_certs`) on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with exact hostnames and single-label wildcards (`*.example.com`, RFC 6125).
+- `rdns` supports per-hostname TLS SNI certificate selection (`sni_certs`) on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with exact hostnames and single-label wildcards (`*.example.com`, RFC 6125).
 - On `SIGHUP` (or `rdns-control reload-tls`), the server re-reads the default certificate and every configured `sni_certs` entry, validates `notBefore` and `notAfter` on every leaf certificate, and swaps atomically. If any renewed certificate is missing, corrupt, or expired, reload fails closed and keeps serving the last-known-good certificates.
-- Reads remain permitted under Linux Landlock confinement (`[security].sandbox = true`), so `SIGHUP` certificate reloads keep working without restarting rDNS.
+- Reads remain permitted under Linux Landlock confinement (`[security].sandbox = true`), so `SIGHUP` certificate reloads keep working without restarting `rdns`.
 
 ## 1. Multi-cert SNI configuration
 
@@ -54,7 +54,7 @@ Ensure private keys are readable only by root and the `rdns` service group (`064
 
 ## 2. Atomic deploy hook after CertMate renewal
 
-Write renewed files to a temporary path and rename atomically into place so rDNS never observes a half-written PEM file, then trigger `SIGHUP`:
+Write renewed files to a temporary path and rename atomically into place so `rdns` never observes a half-written PEM file, then trigger `SIGHUP`:
 
 ```bash
 #!/usr/bin/env bash

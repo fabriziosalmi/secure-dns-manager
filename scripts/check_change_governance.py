@@ -68,13 +68,13 @@ def main() -> int:
 
     # Verify VAL-001 product-owner live acceptance walkthrough record tied to a
     # 40-hex candidate build hash.
-    val001_path = ROOT / "docs/val-001-walkthrough.md"
+    val001_path = ROOT / "spec/evidence/val-001-walkthrough.md"
     if not val001_path.is_file():
-        errors.append("missing docs/val-001-walkthrough.md (VAL-001)")
+        errors.append("missing spec/evidence/val-001-walkthrough.md (VAL-001)")
     else:
         val001_text = val001_path.read_text(encoding="utf-8")
         if not re.search(r"`[0-9a-f]{40}`", val001_text):
-            errors.append("docs/val-001-walkthrough.md must record a 40-hex candidate build hash (VAL-001)")
+            errors.append("spec/evidence/val-001-walkthrough.md must record a 40-hex candidate build hash (VAL-001)")
         for required_marker in (
             "Product Owner",
             "Token entry and authentication",
@@ -88,7 +88,7 @@ def main() -> int:
         ):
             if required_marker not in val001_text:
                 errors.append(
-                    f"docs/val-001-walkthrough.md missing required VAL-001 section/marker: {required_marker!r}"
+                    f"spec/evidence/val-001-walkthrough.md missing required VAL-001 section/marker: {required_marker!r}"
                 )
 
     if errors:

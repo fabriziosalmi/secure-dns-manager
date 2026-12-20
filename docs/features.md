@@ -2,7 +2,7 @@
 
 This page lists what the server does and where each feature stops. `GET /api/v1/capabilities` reports which features a running server has enabled.
 
-## Recursive Resolver
+## Recursive resolver
 
 Iterative resolution from root hints (with authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming and automatic fallback), CNAME chain following, and configurable recursion depth. Iterative upstream queries use bounded cold-cache QNAME minimization (RFC 9156); forwarding mode passes the original question to configured forwarders. Active resolution mode (`iterative` vs `forwarder`) is reported by `GET /api/v1/capabilities`.
 
@@ -16,7 +16,7 @@ qname_minimization = true
 max_recursion_depth = 30
 ```
 
-## Authoritative Server
+## Authoritative server
 
 Serve zones from RFC 1035 zone files or from a PostgreSQL backend. PostgreSQL `LISTEN/NOTIFY` drives hot zone reloads without restart, backed by periodic revision reconciliation as a recovery path.
 
@@ -45,7 +45,7 @@ key = "/etc/rdns/tls/key.pem"
 ```
 
 
-## Four-Surface Management Plane
+## Management: one API, four clients
 
 All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 3.1 in `spec/openapi/api-v1.openapi.json`), strong `ETag` / `If-Match` optimistic concurrency, admin-only `Idempotency-Key` safe write retries (24-hour retention), exact-target delete confirmation (`confirm`), and append-only SHA-256 hash-chained PostgreSQL audit logging:
 
@@ -54,7 +54,7 @@ All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 
 - **MCP server (`mcp/rdns_mcp.py`)**: stdio JSON-RPC adapter with strict input schema enforcement and single-send write retry safety.
 - **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, cache flush and query diagnostics panels, keyboard/focus management, and automated axe-core checks for the WCAG 2.2 A and AA rules.
 
-## RPZ Filtering
+## RPZ filtering
 
 Block, drop, pass through, or redirect domains via Response Policy Zones (QNAME exact and wildcard triggers). Startup fails closed by default (`fail_closed = true`) so malformed or missing policy files abort startup instead of running unprotected; reloads validate every file before swapping live state. Matching precedence (`precedence = "exact_first"` default or `"first_zone"`) and optional per-zone action overrides (`action_override = "nxdomain" | "nodata" | "passthru" | "drop"`) are explicitly configurable.
 
@@ -73,7 +73,7 @@ file = "/etc/rdns/rpz/blocklist.rpz"
 
 DNS cookies (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) and TCP keepalive (RFC 7828) are on by default. NSID (RFC 5001) and EDNS Client Subnet (RFC 7871) are off by default; with ECS enabled the server validates the option and answers with scope 0, so the cache is not split by client subnet.
 
-## Sharded Cache with Serve-Stale
+## Sharded cache with serve-stale
 
 256-shard concurrent cache built on `parking_lot::RwLock`. Cache hits take read locks only. Supports negative caching (RFC 2308), TTL upper-bound clamping (received TTLs are never raised), and RFC 8767 serve-stale.
 
@@ -86,7 +86,7 @@ stale_max_ttl = 86400
 stale_answer_ttl = 30
 ```
 
-## Security Hardening & Rate Limiting
+## Security hardening and rate limiting
 
 - Sharded Response Rate Limiting (RRL) with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions.
 - Per-source concurrent TCP/DoT stream cap (`tcp_max_connections_per_ip`, aggregated by IPv4 host and IPv6 `/64` prefix) inside a shared 768-connection process budget.
@@ -103,13 +103,13 @@ user = "rdns"
 group = "rdns"
 ```
 
-## Observability & Control CLI
+## Observability and control CLI
 
 - Bounded-cardinality Prometheus `/metrics` (`GET` and `HEAD` only; `405` on other methods).
 - Opt-in redacted query logging (`query_log = false` by default, IPv4 `/24` and IPv6 `/48` client redaction, owner-only `0600` log file, bounded retention).
 - Local Unix-socket control CLI (`rdns-control stats`, `flush-cache`, `flush-name`).
 
-## Architecture Domain Boundaries
+## Architecture boundaries
 
 Module dependency boundaries are enforced in CI by `scripts/check_architecture_boundaries.py` (`ARCH-005`):
 

@@ -1,6 +1,6 @@
 # PostgreSQL backup and restore
 
-rDNS stores authoritative zone state in PostgreSQL. Back up the database with
+Secure DNS Manager stores authoritative zone state in PostgreSQL. Back up the database with
 PostgreSQL's native consistent dump tools; do not export database credentials,
 API tokens, container environment, or unrelated host configuration into a DNS
 data backup. Treat zone contents as sensitive operational data and encrypt backup
@@ -79,7 +79,7 @@ pg_restore --exit-on-error --no-owner --no-acl --dbname=rdns_restore "$backup_fi
 
 After restore, run `deploy/db-init.sql` against the restored database and then
 `rdns --migrate-only` (see above). Verify the expected schema migration level and representative
-zone metadata and record rows. Start the intended rDNS build against the restored
+zone metadata and record rows. Start the intended `rdns` build against the restored
 database in an isolated network. Confirm the management API returns the expected
 zone and records, then query the restored authoritative DNS listener and compare
 answers with the expected owner, type, class, TTL, and RDATA. Confirm logs contain
@@ -93,7 +93,7 @@ creates a committed fixture, dumps the isolated database in PostgreSQL custom
 format, writes and verifies a SHA-256 sidecar, checks that the dump contains
 neither the API token nor database password, and restores the dump into a
 separately initialized disposable PostgreSQL container, runs `deploy/db-init.sql`
-on it, starts the same rDNS image against it as `rdns_app`, and verifies the
+on it, starts the same `rdns` image against it as `rdns_app`, and verifies the
 fixture through authenticated REST and an authoritative UDP answer. All containers, volumes,
 backup files, temporary credentials, and host ports are cleaned by the runner.
 The same run creates an intentionally conflicting schema, confirms that

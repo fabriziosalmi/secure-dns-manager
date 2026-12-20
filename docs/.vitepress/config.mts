@@ -1,4 +1,13 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vitepress'
+
+// The released version is the [package] version in Cargo.toml; nothing on the
+// site repeats it by hand.
+const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8')
+const version = /^\[package\][^[]*?^version\s*=\s*"([^"]+)"/ms.exec(cargoToml)?.[1]
+if (!version) throw new Error('docs: no [package] version in Cargo.toml')
+const releaseUrl = `https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v${version}`
+const repoUrl = 'https://github.com/fabriziosalmi/secure-dns-manager'
 
 const siteUrl = 'https://fabriziosalmi.github.io/secure-dns-manager/'
 const ogImage = `${siteUrl}og-card.svg`
@@ -11,7 +20,7 @@ const softwareLdJson = JSON.stringify({
   name: 'Secure DNS Manager',
   applicationCategory: 'NetworkApplication',
   operatingSystem: 'Linux, FreeBSD, macOS, Kubernetes',
-  softwareVersion: '2.7.3',
+  softwareVersion: version,
   license: 'https://opensource.org/licenses/MIT',
   url: siteUrl,
   codeRepository: 'https://github.com/fabriziosalmi/secure-dns-manager',
@@ -35,8 +44,6 @@ export default defineConfig({
   base: '/secure-dns-manager/',
   cleanUrls: true,
   ignoreDeadLinks: false,
-  // Internal evidence records: kept in the repository, not published.
-  srcExclude: ['DNSSEC_REQUIREMENT_RECONCILIATION.md', 'RELEASE_EVIDENCE.md', 'val-001-walkthrough.md'],
   appearance: true,
   lastUpdated: true,
   sitemap: {
@@ -97,41 +104,47 @@ export default defineConfig({
       { text: 'Features', link: '/features' },
       { text: 'API', link: '/api' },
       { text: 'Operations', link: '/operations' },
-      { text: 'Benchmarks', link: '/benchmarks' },
       {
-        text: 'v2.7.3',
-        link: 'https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.7.3'
+        text: `v${version}`,
+        link: releaseUrl
       }
     ],
     sidebar: [
       {
-        text: 'Getting Started',
+        text: 'Get started',
         items: [
           { text: 'Installation', link: '/install' },
-          { text: 'Features & Limits', link: '/features' },
-          { text: 'Use Cases', link: '/use-cases' },
-          { text: 'Comparison', link: '/compare' }
+          { text: 'Configuration examples', link: '/use-cases' },
+          { text: 'Features and limits', link: '/features' }
         ]
       },
       {
-        text: 'Operations & Performance',
+        text: 'Operate',
         items: [
-          { text: 'Operations Guide', link: '/operations' },
-          { text: 'CertMate Integration', link: '/certmate-integration' },
-          { text: 'Backup & Restore', link: '/backup-restore' },
-          { text: 'Benchmarks', link: '/benchmarks' }
+          { text: 'Operations', link: '/operations' },
+          { text: 'Backup and restore', link: '/backup-restore' },
+          { text: 'TLS certificates', link: '/certmate-integration' }
         ]
       },
       {
-        text: 'Reference & Compliance',
+        text: 'Reference',
         items: [
-          { text: 'Management API (v1)', link: '/api' },
-          { text: 'Record Type Support', link: '/RECORD_TYPE_SUPPORT' },
-          { text: 'RFC Compliance', link: '/RFC_COMPLIANCE' },
-          { text: 'Roadmap', link: '/ROADMAP' }
+          { text: 'Management API', link: '/api' },
+          { text: 'Record types', link: '/RECORD_TYPE_SUPPORT' },
+          { text: 'RFC conformance', link: '/RFC_COMPLIANCE' }
+        ]
+      },
+      {
+        text: 'Project',
+        items: [
+          { text: 'Benchmarks', link: '/benchmarks' },
+          { text: 'Changelog', link: `${repoUrl}/blob/main/CHANGELOG.md` },
+          { text: 'Security policy', link: `${repoUrl}/blob/main/SECURITY.md` }
         ]
       }
     ],
+    version,
+    releaseUrl,
     editLink: {
       pattern: 'https://github.com/fabriziosalmi/secure-dns-manager/edit/main/docs/:path',
       text: 'Edit this page on GitHub'
@@ -140,7 +153,7 @@ export default defineConfig({
       { icon: 'github', link: 'https://github.com/fabriziosalmi/secure-dns-manager' }
     ],
     footer: {
-      message: 'Released under the MIT License. Built on the rDNS Rust engine.',
+      message: 'Released under the MIT License. Derived from the rDNS project by ZerosAndOnesLLC.',
       copyright: 'Secure DNS Manager by Fabrizio Salmi'
     }
   }

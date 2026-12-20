@@ -1,8 +1,8 @@
-# Use Cases
+# Configuration examples
 
 The DNS server is one binary, `rdns`, configured by one TOML file. The management API needs PostgreSQL, and the web UI is a separate container. The examples below show common deployment shapes; test capacity and availability on your own hardware.
 
-## Self-Hosted Homelab Resolver
+## Self-hosted caching resolver
 
 Run a local caching resolver with upstream forwarders and serve-stale resilience:
 
@@ -22,7 +22,22 @@ max_bytes = 268_435_456
 serve_stale = true
 ```
 
-## Network-Wide Ad and Tracker Blocking
+Leave `forwarders` empty to resolve iteratively from the root hints. With `dnssec = true`, forwarders must return DNSSEC records (`RRSIG`, `DNSKEY`, `DS`), or recursive answers fail with `SERVFAIL`; at startup `rdns` checks that each forwarder, or two root servers in iterative mode, returns the signed root `DNSKEY` RRset. RFC 5011 trust-anchor refresh is opt-in: set `dnssec_trust_anchor_state_file` under `[resolver]` to a file in a directory that exists and only the service user can write.
+
+## Authoritative zones from RFC 1035 files
+
+```toml
+[server]
+mode = "authoritative"
+
+[authoritative]
+source = "zone-files"
+directory = "/etc/rdns/zones"
+```
+
+`rdns-control reload-zones` reloads the files atomically; the management API needs the PostgreSQL source.
+
+## Network-wide ad and tracker blocking
 
 Block or rewrite names with Response Policy Zones. QNAME triggers, exact and wildcard, are supported; IP and name-server triggers are not.
 
@@ -36,7 +51,7 @@ name = "rpz.malware"
 file = "/etc/rdns/rpz/malware.rpz"
 ```
 
-## PostgreSQL-Backed Authoritative DNS with Management API
+## PostgreSQL-backed authoritative DNS with the management API
 
 Manage authoritative zones through REST, `rdns-admin`, MCP, or the Web UI, with `LISTEN/NOTIFY` hot reloads and periodic revision reconciliation:
 
@@ -56,7 +71,7 @@ address = "127.0.0.1:8080"
 token_env = "RDNS_API_TOKEN"
 ```
 
-## Multi-Instance Authoritative or Resolver Topology
+## Behind a load balancer or virtual IP
 
 Bind explicit physical or virtual IP addresses behind a load balancer or keepalived VIP after verifying health checks (`GET /api/v1/health`), failover behavior, and capacity for your environment:
 
