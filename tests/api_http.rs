@@ -136,6 +136,58 @@ secret = "env:RDNS_TEST_DDNS_SECRET"
     start_listening_with(true, &transfer).await
 }
 
+/// `start_with_ddns` with online signing (NSEC3 with no salt and no extra
+/// iterations, the defaults) and keys in a fresh directory.
+async fn start_with_signed_ddns() -> (Api, u16) {
+    let keys = std::env::temp_dir().join(unique("ddns-keys"));
+    let transfer = format!(
+        r#"
+[authoritative.transfer]
+enabled = true
+allow_update = ["127.0.0.1/32"]
+require_tsig = true
+allowed_tsig_keys = ["{DDNS_KEY_NAME}"]
+
+[[authoritative.transfer.tsig_keys]]
+name = "{DDNS_KEY_NAME}"
+algorithm = "hmac-sha256"
+secret = "env:RDNS_TEST_DDNS_SECRET"
+
+[authoritative.dnssec]
+enabled = true
+key_directory = "{keys}"
+"#,
+        keys = keys.display()
+    );
+    start_listening_with(true, &transfer).await
+}
+
+/// The RFC 5155 hashed owner label of `name` with no salt and no extra
+/// iterations: base32hex of SHA-1 over the canonical wire form.
+fn nsec3_label(name: &str) -> String {
+    use sha1::Digest;
+    let mut wire = Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+        wire.push(label.len() as u8);
+        wire.extend(label.to_ascii_lowercase().bytes());
+    }
+    wire.push(0);
+    let digest = sha1::Sha1::digest(&wire);
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut bits = 0u32;
+    let mut held = 0u32;
+    let mut out = String::new();
+    for byte in digest {
+        bits = (bits << 8) | u32::from(byte);
+        held += 8;
+        while held >= 5 {
+            held -= 5;
+            out.push(ALPHABET[((bits >> held) & 31) as usize] as char);
+        }
+    }
+    out
+}
+
 async fn start_listening_with(dns: bool, authoritative_extra: &str) -> (Api, u16) {
     for _ in 0..3 {
         let dns_port = if dns {
@@ -10926,5 +10978,57 @@ async fn a_cname_update_next_to_other_data_is_ignored_as_rfc_2136_requires() {
             .iter()
             .any(|(name, rtype, _)| name == &host && rtype == "CNAME"),
         "no CNAME row was stored"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_dynamic_update_whose_zone_cannot_be_signed_answers_servfail_and_changes_nothing() {
+    let (api, port) = start_with_signed_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-sign").await;
+    wait_for_dns(port, &zone, 48, true).await;
+    let serial_before = soa_serial_on_wire(port, &zone);
+    // The NSEC3 record of the apex lives at this owner once the zone is
+    // signed. A CNAME there is valid in the unsigned zone, but the signed
+    // zone would hold a CNAME beside an NSEC3 (RFC 2181 §10.1), so signing
+    // fails and the update must not be stored (RFC 2136 §3.5).
+    let owner = format!("{}.{zone}", nsec3_label(&zone));
+    let target = rdns_server::protocol::name::DnsName::from_str(&format!("ns1.{zone}")).unwrap();
+    let mut cname = Vec::new();
+    target.encode(&mut cname);
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&owner, 5, 1, 300, &cname)]),
+        2,
+        "an update that cannot be signed answers SERVFAIL"
+    );
+    assert!(
+        !api_records(&api, &zone)
+            .await
+            .iter()
+            .any(|(name, _, _)| name == &owner),
+        "nothing was stored"
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE zone_name=$1 AND actor_role='ddns'",
+    )
+    .bind(&zone)
+    .fetch_one(&admin_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        events, 0,
+        "no audit event for an update that was not stored"
+    );
+    assert_eq!(soa_serial_on_wire(port, &zone), serial_before);
+    // The zone still takes an update it can sign.
+    let host = format!("dyn.{zone}");
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 61])]),
+        0
+    );
+    wait_for_dns(port, &host, 1, true).await;
+    assert_eq!(
+        soa_serial_on_wire(port, &zone),
+        serial_before.wrapping_add(1)
     );
 }

@@ -684,15 +684,13 @@ fn prepare_update(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use crate::auth::catalog::ZoneCatalog;
-    use crate::auth::transfer::ZoneTransferRule;
-    use crate::auth::zone_parser::parse_zone_str;
-    use crate::protocol::tsig::{TsigAlgorithm, TsigKey, TsigKeyRing, sign_request};
+    use crate::auth::transfer::{TransferPolicy, ZoneTransferRule};
+    use crate::protocol::tsig::TsigKeyRing;
     use crate::security::acl::RecursionAcl;
     use std::collections::HashMap;
-    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
     /// Applies plans to the in-memory catalog, one update at a time: the
@@ -721,12 +719,65 @@ mod tests {
         }
     }
 
-    fn with_memory_store(engine: AuthEngine, catalog: &ZoneCatalog) -> AuthEngine {
+    pub(crate) fn with_memory_store(engine: AuthEngine, catalog: &ZoneCatalog) -> AuthEngine {
         engine.with_update_store(Arc::new(MemoryUpdateStore {
             catalog: catalog.clone(),
             lock: tokio::sync::Mutex::new(()),
         }))
     }
+
+    /// An engine over `catalog` that accepts unsigned updates from
+    /// 127.0.0.1 and applies them to `catalog`.
+    pub(crate) fn engine_accepting_updates_from_loopback(catalog: &ZoneCatalog) -> AuthEngine {
+        let policy = Arc::new(TransferPolicy::new(
+            true,
+            TsigKeyRing::new(),
+            ZoneTransferRule {
+                allow_transfer: RecursionAcl::from_cidrs(&[]),
+                allow_notify: RecursionAcl::from_cidrs(&[]),
+                allow_update: RecursionAcl::from_cidrs(&["127.0.0.1/32".into()]),
+                also_notify: Vec::new(),
+                allowed_tsig_keys: Vec::new(),
+                require_tsig: false,
+                notify_tsig_key: None,
+            },
+            HashMap::new(),
+        ));
+        with_memory_store(
+            AuthEngine::new(catalog.clone()).with_transfer_policy(policy),
+            catalog,
+        )
+    }
+
+    /// An unsigned UPDATE for `zone` that adds `owner` A `ipv4` (TTL 300).
+    pub(crate) fn add_a_update(id: u16, zone: &str, owner: &str, ipv4: [u8; 4]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&id.to_be_bytes());
+        // QR=0, OPCODE=5 (UPDATE); ZOCOUNT=1, PRCOUNT=0, UPCOUNT=1, ADCOUNT=0.
+        wire.extend_from_slice(&[0x28, 0x00, 0, 1, 0, 0, 0, 1, 0, 0]);
+        DnsName::from_str(zone).unwrap().encode(&mut wire);
+        wire.extend_from_slice(&[0, 6, 0, 1]);
+        DnsName::from_str(owner).unwrap().encode(&mut wire);
+        wire.extend_from_slice(&[0, 1, 0, 1]);
+        wire.extend_from_slice(&300u32.to_be_bytes());
+        wire.extend_from_slice(&4u16.to_be_bytes());
+        wire.extend_from_slice(&ipv4);
+        wire
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{engine_accepting_updates_from_loopback, with_memory_store};
+    use super::*;
+    use crate::auth::catalog::ZoneCatalog;
+    use crate::auth::transfer::ZoneTransferRule;
+    use crate::auth::zone_parser::parse_zone_str;
+    use crate::protocol::tsig::{TsigAlgorithm, TsigKey, TsigKeyRing, sign_request};
+    use crate::security::acl::RecursionAcl;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
 
     async fn send(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) -> Rcode {
         let reply = handle_update(wire, client_ip, auth)
@@ -1009,24 +1060,7 @@ mod tests {
     fn acl_engine(origin: &DnsName, zone_text: &str) -> (AuthEngine, ZoneCatalog) {
         let catalog = ZoneCatalog::new();
         catalog.insert(parse_zone_str(zone_text, origin).unwrap());
-        let policy = Arc::new(TransferPolicy::new(
-            true,
-            TsigKeyRing::new(),
-            ZoneTransferRule {
-                allow_transfer: RecursionAcl::from_cidrs(&[]),
-                allow_notify: RecursionAcl::from_cidrs(&[]),
-                allow_update: RecursionAcl::from_cidrs(&["127.0.0.1/32".into()]),
-                also_notify: Vec::new(),
-                allowed_tsig_keys: Vec::new(),
-                require_tsig: false,
-                notify_tsig_key: None,
-            },
-            HashMap::new(),
-        ));
-        let engine = with_memory_store(
-            AuthEngine::new(catalog.clone()).with_transfer_policy(policy),
-            &catalog,
-        );
+        let engine = engine_accepting_updates_from_loopback(&catalog);
         (engine, catalog)
     }
 
