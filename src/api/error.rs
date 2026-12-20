@@ -152,6 +152,8 @@ error_codes! {
     SrvTargetMissingAddress => "srv_target_missing_address",
     /// 409: the zone management revision cannot advance further.
     ZoneRevisionExhausted => "zone_revision_exhausted",
+    /// 409: online DNSSEC signing refuses the zone as the change would leave it.
+    ZoneSigningFailed => "zone_signing_failed",
     /// 409: the import cannot be applied in this mode.
     ImportConflict => "import_conflict",
     /// 428: a required precondition header is absent.

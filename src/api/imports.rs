@@ -467,12 +467,14 @@ pub(super) async fn apply_import(
         let expected_plan_hash = preview.plan_hash.clone();
         let preview_id_owned = supplied_preview_id.to_string();
         let mode = query.mode;
+        let auth = state.auth.clone();
         let mut tasks = state.import_tasks.lock().await;
         // Reap finished handles so the set never grows without bound.
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
             run_async_import_job(
                 pool,
+                auth,
                 worker_ctx,
                 job_id,
                 mode,
@@ -566,6 +568,7 @@ pub(super) async fn apply_import(
         },
     )
     .await?;
+    super::records::ensure_zone_signable(&mut tx, state.auth.as_ref(), &zone.name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     let result = ImportResult {
         schema_version: 1,
@@ -599,6 +602,7 @@ pub(super) async fn apply_import(
 #[allow(clippy::too_many_arguments)]
 async fn run_async_import_job(
     pool: sqlx::PgPool,
+    auth: Option<crate::auth::AuthEngine>,
     ctx: RequestContext,
     job_id: String,
     mode: ImportMode,
@@ -619,6 +623,7 @@ async fn run_async_import_job(
 
     match execute_async_import_tx(
         &pool,
+        auth.as_ref(),
         &ctx,
         &job_id,
         mode,
@@ -655,6 +660,7 @@ enum AsyncImportOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn execute_async_import_tx(
     pool: &sqlx::PgPool,
+    auth: Option<&crate::auth::AuthEngine>,
     ctx: &RequestContext,
     job_id: &str,
     mode: ImportMode,
@@ -759,6 +765,7 @@ async fn execute_async_import_tx(
     // requested before we reached the commit boundary, roll back the zone
     // mutation and report `cancelled`; otherwise commit both atomically as
     // `succeeded`.
+    super::records::ensure_zone_signable(&mut tx, auth, &zone.name).await?;
     let should_commit =
         jobs::commit_or_detect_cancel_tx(&mut tx, job_id, &result_json, "zone import committed")
             .await?;
