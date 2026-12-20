@@ -652,10 +652,8 @@ tests = [
   "listener::tcp::shutdown_tests::answers_all_pipelined_dns_tcp_queries_on_the_same_connection",
   "listener::tcp::shutdown_tests::rejects_zero_length_and_recovers_after_short_dns_tcp_messages",
   "listener::udp::shutdown_tests::oversized_authoritative_referral_sets_udp_tc_and_tcp_returns_all_glue",
-  "resolver::iterator::tests::resolver_upstream_interop_retries_truncated_answers_over_shared_tcp",
   "resolver::tcp_pool::tests::consecutive_shared_stream_resets_retry_concurrent_batch_and_recover",
   "resolver::tcp_pool::tests::enforces_per_connection_in_flight_limit_and_reuses_released_capacity",
-  "resolver::tcp_pool::tests::enforces_process_wide_in_flight_limit_across_pools",
   "resolver::tcp_pool::tests::late_response_after_timeout_cannot_match_reused_original_id",
   "resolver::tcp_pool::tests::partial_response_timeout_at_every_frame_offset_retries_concurrent_siblings",
   "resolver::tcp_pool::tests::partial_upstream_frame_timeout_closes_stream_and_retries_sibling",
@@ -696,8 +694,12 @@ tests = [
   "protocol::message::tests::malformed_message_corpus_never_panics_decoder",
   "resolver::forwarder::tests::forwarder_accepts_upstream_rr_failing_zone_admission_and_rejects_misplaced_opt",
 ]
+harness = [
+  { suite = "interop", pass = "PASS cargo-test resolver::iterator::tests::resolver_upstream_interop_retries_truncated_answers_over_shared_tcp" },
+  { suite = "interop", pass = "PASS cargo-test resolver::tcp_pool::tests::enforces_process_wide_in_flight_limit_across_pools" },
+]
 gaps = '''
-Verified as written: 47 in-process cargo tests cover RFC 7766 §§5, 6.2.1-6.2.4, 7, 8 and RFC 1035 §§4.2.1-4.2.2 (UDP/TCP transport parity, connection reuse, pipelining, unique/retired message IDs, response reordering and QNAME/QCLASS/QTYPE matching, teardown/EOF/reset retries across frame offsets, fragmented 2-octet framing, per-source/process concurrency limits, malformed-message fuzz corpus, QR=1 silent drop, RA bit discipline, and explicit per-mode authoritative/resolver/both UDP+TCP negative-input, truncation, and partial-frame timeout matrix), backed by continuous CI interoperability against pinned BIND 9 (tests/conformance/recursive-tcp-bind-interop.sh and tests/conformance/authoritative-tcp-listener-max-frame.sh in .github/workflows/ci.yml).'''
+Verified as written: 45 in-process cargo tests, plus the `interop` suite (tests/interop/run.sh: the iterative resolver against BIND 9 and the process-wide limit of 1024 in-flight upstream TCP queries), cover RFC 7766 §§5, 6.2.1-6.2.4, 7, 8 and RFC 1035 §§4.2.1-4.2.2 (UDP/TCP transport parity, connection reuse, pipelining, unique/retired message IDs, response reordering and QNAME/QCLASS/QTYPE matching, teardown/EOF/reset retries across frame offsets, fragmented 2-octet framing, per-source/process concurrency limits, malformed-message fuzz corpus, QR=1 silent drop, RA bit discipline, and explicit per-mode authoritative/resolver/both UDP+TCP negative-input, truncation, and partial-frame timeout matrix), backed by continuous CI interoperability against pinned BIND 9 (tests/conformance/recursive-tcp-bind-interop.sh and tests/conformance/authoritative-tcp-listener-max-frame.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "WIRE-002"
