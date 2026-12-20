@@ -150,10 +150,132 @@ mod inner {
             self.sync_health.clone()
         }
 
-        /// Run database migrations.
-        pub async fn migrate(&self) -> anyhow::Result<()> {
-            sqlx::migrate!("./migrations").run(&self.pool).await?;
+        /// Apply pending database migrations using a dedicated connection.
+        pub async fn run_migrations(connection_string: &str) -> anyhow::Result<()> {
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(Duration::from_secs(10))
+                .connect(connection_string)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to connect to database for migrations: {}",
+                        sanitize_db_error(&e.to_string())
+                    )
+                })?;
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to apply database migrations: {}",
+                        sanitize_db_error(&e.to_string())
+                    )
+                })?;
+
+            pool.close().await;
             tracing::info!("Database migrations applied");
+            Ok(())
+        }
+
+        /// Verify that all embedded migrations have been applied to the database.
+        ///
+        /// Verifies that `_sqlx_migrations` exists and contains an entry for every
+        /// embedded migration with matching checksum and success = true.
+        ///
+        /// If any migration is pending or has a mismatched checksum, returns an error
+        /// directing the operator to run `rdns --migrate-only` with `RDNS_MIGRATE_DATABASE_URL`.
+        pub async fn verify_migrations(&self) -> anyhow::Result<()> {
+            let table_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public' AND table_name = '_sqlx_migrations'
+                )",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to check _sqlx_migrations table: {}",
+                    sanitize_db_error(&e.to_string())
+                )
+            })?;
+
+            if !table_exists {
+                anyhow::bail!(
+                    "database migrations are pending: _sqlx_migrations table does not exist. Run 'rdns --migrate-only' with RDNS_MIGRATE_DATABASE_URL before starting the server."
+                );
+            }
+
+            #[derive(sqlx::FromRow)]
+            struct MigrationRecord {
+                version: i64,
+                checksum: Vec<u8>,
+                success: bool,
+            }
+
+            let applied = sqlx::query_as::<_, MigrationRecord>(
+                "SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to query _sqlx_migrations: {}",
+                    sanitize_db_error(&e.to_string())
+                )
+            })?;
+
+            let applied_map: std::collections::HashMap<i64, (Vec<u8>, bool)> = applied
+                .into_iter()
+                .map(|r| (r.version, (r.checksum, r.success)))
+                .collect();
+
+            let migrator = sqlx::migrate!("./migrations");
+            let embedded_versions: std::collections::HashSet<i64> =
+                migrator.iter().map(|m| m.version).collect();
+
+            // An applied migration this binary does not embed means the schema is
+            // newer than the binary. Report the lowest such version, so the message
+            // does not depend on hash order.
+            if let Some(version) = applied_map
+                .keys()
+                .filter(|version| !embedded_versions.contains(version))
+                .min()
+            {
+                anyhow::bail!(
+                    "database schema is newer than this binary: migration version {} is applied in the database but not embedded in this binary. Upgrade the binary before starting the server.",
+                    version
+                );
+            }
+
+            for migration in migrator.iter() {
+                match applied_map.get(&migration.version) {
+                    Some((checksum, success)) => {
+                        if !*success {
+                            anyhow::bail!(
+                                "database migration {} is marked as failed. Run 'rdns --migrate-only' with RDNS_MIGRATE_DATABASE_URL before starting the server.",
+                                migration.version
+                            );
+                        }
+                        if checksum.as_slice() != migration.checksum.as_ref() {
+                            anyhow::bail!(
+                                "database migration {} checksum mismatch. Run 'rdns --migrate-only' with RDNS_MIGRATE_DATABASE_URL before starting the server.",
+                                migration.version
+                            );
+                        }
+                    }
+                    None => {
+                        anyhow::bail!(
+                            "database migration {} is pending. Run 'rdns --migrate-only' with RDNS_MIGRATE_DATABASE_URL before starting the server.",
+                            migration.version
+                        );
+                    }
+                }
+            }
+
+            tracing::info!("Database migrations verified (all embedded migrations applied)");
             Ok(())
         }
 
@@ -681,9 +803,61 @@ mod inner {
         }
     }
 
+    pub async fn run_migrations(connection_string: &str) -> anyhow::Result<()> {
+        DatabaseBackend::run_migrations(connection_string).await
+    }
+
+    fn sanitize_db_error(msg: &str) -> String {
+        let mut result = String::with_capacity(msg.len());
+        let mut rest = msg;
+        loop {
+            let next_match = [
+                ("postgresql://", "postgresql://[redacted]"),
+                ("postgres://", "postgres://[redacted]"),
+            ]
+            .into_iter()
+            .filter_map(|(scheme, replacement)| {
+                rest.find(scheme)
+                    .map(|idx| (idx, scheme.len(), replacement))
+            })
+            .min_by_key(|(idx, _, _)| *idx);
+
+            match next_match {
+                Some((start, _scheme_len, replacement)) => {
+                    result.push_str(&rest[..start]);
+                    let url_rest = &rest[start..];
+                    let end = url_rest
+                        .find(|c: char| {
+                            c.is_whitespace() || c == '\'' || c == '"' || c == ';' || c == ','
+                        })
+                        .unwrap_or(url_rest.len());
+                    result.push_str(replacement);
+                    rest = &url_rest[end..];
+                }
+                None => {
+                    result.push_str(rest);
+                    break;
+                }
+            }
+        }
+        result
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sanitize_db_error_redacts_multiple_urls_and_both_schemes() {
+            let msg = "failed to connect to postgres://app_user:secret_pass1@db1.internal:5432/rdns_db and postgresql://migrate_user:secret_pass2@db2.internal:5432/rdns_db; check network";
+            let sanitized = sanitize_db_error(msg);
+            assert_eq!(
+                sanitized,
+                "failed to connect to postgres://[redacted] and postgresql://[redacted]; check network"
+            );
+            assert!(!sanitized.contains("secret_pass1"));
+            assert!(!sanitized.contains("secret_pass2"));
+        }
 
         #[test]
         fn postgres_rdata_parser_accepts_dnssec_and_generic_records() {
@@ -954,5 +1128,5 @@ mod inner {
 #[cfg(feature = "postgres")]
 pub use inner::{
     DatabaseBackend, DatabaseSyncHealth, DatabaseSyncSnapshot, ZoneLoadStatus,
-    canonical_rtype_name, parse_rclass, parse_rdata_str, parse_rtype,
+    canonical_rtype_name, parse_rclass, parse_rdata_str, parse_rtype, run_migrations,
 };

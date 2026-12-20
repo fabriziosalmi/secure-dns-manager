@@ -36,11 +36,33 @@ struct Args {
     /// Print effective resolved configuration as JSON (with secrets redacted) and exit
     #[arg(long)]
     print_config: bool,
+
+    /// Run pending database migrations and exit
+    #[arg(long)]
+    migrate_only: bool,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    if args.migrate_only {
+        #[cfg(feature = "postgres")]
+        {
+            let url = std::env::var("RDNS_MIGRATE_DATABASE_URL").map_err(|_| {
+                anyhow::anyhow!(
+                    "RDNS_MIGRATE_DATABASE_URL is not set; specify connection URL for migrations"
+                )
+            })?;
+            crate::auth::database::run_migrations(&url).await?;
+            println!("Database migrations applied successfully");
+            return Ok(());
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            anyhow::bail!("rdns was compiled without postgres support");
+        }
+    }
 
     let cfg = config::Config::load(&args.config)?;
 

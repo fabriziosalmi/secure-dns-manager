@@ -6,6 +6,15 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **Breaking: the server connects as a least-privilege role and never migrates (SEC-006).** `rdns` no longer applies migrations at startup. Before any listener binds, it compares the embedded migrations with `_sqlx_migrations` and exits non-zero, naming `rdns --migrate-only` and `RDNS_MIGRATE_DATABASE_URL`, when a migration is pending, failed, has another checksum, or when the schema is newer than the binary. The new `rdns --migrate-only` applies migrations from `RDNS_MIGRATE_DATABASE_URL` and exits. The idempotent `deploy/db-init.sql`, run as the bootstrap superuser, creates the roles `rdns_migrate` (owns the schema) and `rdns_app` (serving role: data access only, no DDL, no temporary tables), resets their attributes, removes their role memberships, moves ownership of existing objects to `rdns_migrate` and sets the rights. Databases created by the old single-superuser layout are upgraded in place.
+  - Docker Compose: `.env` needs `RDNS_MIGRATE_PASSWORD` and `RDNS_APP_PASSWORD`; the one-shot services `db-init` and `rdns-migrate` run before `rdns`, and only `db-init` receives `POSTGRES_PASSWORD`.
+  - Helm: a `pre-install,pre-upgrade` hook Job runs `rdns --migrate-only` from the new Secret `migrations.existingSecret` (`RDNS_MIGRATE_DATABASE_URL`); `RDNS_DATABASE_URL` must use `rdns_app`. Run `deploy/db-init.sql` on the external database first.
+  - systemd and FreeBSD: run `deploy/db-init.sql` and `rdns --migrate-only` before starting a new binary. See [Database Roles and Migrations](docs/operations.md#database-roles-and-migrations).
+
+### Security
+- **The audit trail is append-only against the serving process (SEC-007, OPS-005).** In the shipped Compose stack the server connected as the bootstrap superuser, which owned `audit_events` and could `TRUNCATE` the table (the row trigger does not fire on `TRUNCATE`), disable its triggers, or run `COPY ... TO PROGRAM`. `rdns_app` now holds only `SELECT, INSERT` on `audit_events` and `SELECT` on `_sqlx_migrations`, and migration `20261220000100` adds a `BEFORE TRUNCATE` trigger that rejects `TRUNCATE` even for the owner.
+
 ## [2.7.3] - 2026-12-20
 
 ### Added

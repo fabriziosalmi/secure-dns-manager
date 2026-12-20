@@ -99,9 +99,13 @@ PY
 # and is bind-mounted read-only into the unprivileged non-root rdns container.
 chmod 0644 "$config_file"
 db_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+app_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+migrate_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
 api_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 {
   printf 'RDNS_PARITY_DB_PASSWORD=%s\n' "$db_password"
+  printf 'RDNS_PARITY_APP_PASSWORD=%s\n' "$app_password"
+  printf 'RDNS_PARITY_MIGRATE_PASSWORD=%s\n' "$migrate_password"
   printf 'RDNS_PARITY_API_TOKEN=%s\n' "$api_token"
   printf 'RDNS_PARITY_CONFIG_PATH=%s\n' "$config_file"
   printf 'RDNS_PARITY_API_PORT=%s\n' "$api_port"
@@ -110,7 +114,7 @@ api_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
   printf 'RDNS_PARITY_RESTORE_API_PORT=%s\n' "$restore_api_port"
   printf 'RDNS_PARITY_RESTORE_DNS_PORT=%s\n' "$restore_dns_port"
 } > "$env_file"
-unset db_password api_token
+unset db_password app_password migrate_password api_token
 
 cargo build --locked --manifest-path "$repo_root/Cargo.toml" --bin rdns-admin
 

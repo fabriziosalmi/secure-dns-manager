@@ -15,7 +15,8 @@ git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
 cp .env.example .env
-# Set 32-byte random secrets for POSTGRES_PASSWORD and RDNS_API_TOKEN
+# Set 32-byte random secrets for POSTGRES_PASSWORD, RDNS_MIGRATE_PASSWORD,
+# RDNS_APP_PASSWORD and RDNS_API_TOKEN
 
 docker compose up --build -d
 dig @127.0.0.1 example.com
@@ -25,12 +26,16 @@ dig @127.0.0.1 example.com
 git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
+# Prepare the roles first: psql as superuser -f deploy/db-init.sql
 kubectl create secret generic rdns-secrets \
-  --from-literal=RDNS_DATABASE_URL='postgres://...' \
+  --from-literal=RDNS_DATABASE_URL='postgres://rdns_app:...@db:5432/rdns' \
   --from-literal=RDNS_API_TOKEN="$(openssl rand -hex 32)"
+kubectl create secret generic rdns-migrate-secrets \
+  --from-literal=RDNS_MIGRATE_DATABASE_URL='postgres://rdns_migrate:...@db:5432/rdns'
 
 helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
-  --set existingSecret=rdns-secrets
+  --set existingSecret=rdns-secrets \
+  --set migrations.existingSecret=rdns-migrate-secrets
 ```
 
 ```sh [GHCR OCI Images]

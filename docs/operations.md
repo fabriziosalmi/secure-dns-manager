@@ -86,10 +86,40 @@ The parity runner prints per-surface evidence for the tested fixture and removes
 
 On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack observed 821 ms from suppressed notification to the new authoritative UDP answer, 393 ms from forced listener-session termination to a post-reconnect answer, and 4,412 ms from repaired database data to the recovered answer. The same run confirmed that an invalid database snapshot left the previous valid answer served. These timings are a single sample from an uncommitted working tree; the runner enforces a nine-second recovery bound, and neither the sample nor that test bound is a production SLA.
 
+## Database Roles and Migrations
+
+rDNS uses three PostgreSQL roles. The serving process never applies migrations and never holds DDL rights.
+
+| Role | Secret | Used by | Rights |
+| --- | --- | --- | --- |
+| Bootstrap superuser (`POSTGRES_USER`, `rdns` in Compose) | `POSTGRES_PASSWORD` | `deploy/db-init.sql` only | Superuser; no runtime service holds it |
+| `rdns_migrate` | `RDNS_MIGRATE_PASSWORD` (`RDNS_MIGRATE_DATABASE_URL`) | `rdns --migrate-only` | Owns every object in schema `public`; `USAGE, CREATE` on schema `public`; `CONNECT` on the database |
+| `rdns_app` | `RDNS_APP_PASSWORD` (`RDNS_DATABASE_URL`) | the `rdns` server | `SELECT, INSERT, UPDATE, DELETE` on data tables; `SELECT, INSERT` on `audit_events`; `SELECT` on `_sqlx_migrations`; `USAGE, SELECT, UPDATE` on sequences; no `CREATE`, no temporary tables, no role memberships |
+
+Both roles are `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`. `PUBLIC` holds no right on the database and no `CREATE` on schema `public`.
+
+The audit trail is append-only at two levels: `rdns_app` has no `UPDATE`, `DELETE` or `TRUNCATE` right on `audit_events` and, not being the owner, cannot disable its triggers; the triggers reject `UPDATE`, `DELETE` and `TRUNCATE` even for the owner. A superuser can still change any table: keep the bootstrap credential out of every runtime service.
+
+**Order on every deployment and upgrade:**
+
+1. Run `deploy/db-init.sql` with `psql` as the bootstrap superuser. It is idempotent: it creates missing roles, resets their attributes and passwords, removes any role membership they hold, moves ownership of existing objects to `rdns_migrate`, and sets the rights above, so a database created by the old single-role layout is upgraded in place and rights added by hand are taken back. The passwords are read from the environment with `\getenv`, never from the command line:
+
+   ```sh
+   RDNS_APP_PASSWORD=... RDNS_MIGRATE_PASSWORD=... \
+     psql -h <host> -U <superuser> -d rdns -v ON_ERROR_STOP=1 -f deploy/db-init.sql
+   ```
+
+   Set the variables from your secret manager or a root-owned file with mode 0600 rather than typing them in a shell.
+2. Run `RDNS_MIGRATE_DATABASE_URL=postgres://rdns_migrate:...@<host>:5432/rdns rdns --migrate-only`. It reads only `RDNS_MIGRATE_DATABASE_URL` (not the TOML file), applies pending migrations, prints `Database migrations applied successfully` and exits 0; on any error it exits non-zero with database URLs redacted. A second run is a no-op.
+3. Start `rdns` with `RDNS_DATABASE_URL` for `rdns_app`. Before any listener binds, it compares the embedded migrations with `_sqlx_migrations` and exits non-zero, naming `rdns --migrate-only` and `RDNS_MIGRATE_DATABASE_URL`, when a migration is pending, failed or has another checksum. It also refuses a schema newer than the binary (an applied version it does not embed), for example after a binary rollback.
+
+Docker Compose runs these steps as the one-shot services `db-init` and `rdns-migrate`; `rdns` starts only after both completed successfully. The Helm chart runs step 2 as a `pre-install,pre-upgrade` hook Job from `migrations.existingSecret`; step 1 needs superuser access to the external database and stays an operator task. For systemd and FreeBSD rc.d, run steps 1 and 2 before `systemctl start rdns` or `service rdns start`, and again before starting an upgraded binary.
+
 ## Production Deployment and Hardening Checklist
 
 - **Kubernetes / Helm (`deploy/helm/rdns/`)**:
-  - Supply `RDNS_DATABASE_URL` and `RDNS_API_TOKEN` (>= 32 random bytes) through an external Secret (`existingSecret`), never in `values.yaml`.
+  - Supply `RDNS_DATABASE_URL` (role `rdns_app`) and `RDNS_API_TOKEN` (>= 32 random bytes) through an external Secret (`existingSecret`), never in `values.yaml`.
+  - Supply `RDNS_MIGRATE_DATABASE_URL` (role `rdns_migrate`) through a second Secret (`migrations.existingSecret`); only the migration hook Job mounts it. Prepare the roles with `deploy/db-init.sql` first (see [Database Roles and Migrations](#database-roles-and-migrations)).
   - Keep default pod/container security settings: `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, and `automountServiceAccountToken: false`.
   - Pin `image.digest` (`sha256:...`) from the GHCR release image and verify its SLSA provenance attestation (`gh attestation verify`).
   - Keep `podDisruptionBudget.enabled: true` and `networkPolicy.enabled: true` with explicit pod/namespace selectors for API (8080) and metrics (9153); terminate TLS in front of the Management API.

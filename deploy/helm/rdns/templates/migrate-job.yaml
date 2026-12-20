@@ -1,0 +1,50 @@
+{{- if .Values.migrations.enabled }}
+{{- /*
+The server never migrates (it only verifies the schema at startup), so the
+schema owner role applies pending migrations in this Job before every install
+and upgrade. The pod carries its own name label, so the Services, the
+NetworkPolicy and the PodDisruptionBudget of the server never select it.
+*/}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rdns.fullname" . }}-migrate
+  labels:
+    {{- include "rdns.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "rdns.name" . }}-migrate
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      # Hooks run before the chart's ServiceAccount exists; the Job needs no API access.
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "rdns.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--migrate-only"
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: RDNS_MIGRATE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "migrations.existingSecret must reference a Kubernetes Secret containing RDNS_MIGRATE_DATABASE_URL" .Values.migrations.existingSecret }}
+                  key: RDNS_MIGRATE_DATABASE_URL
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+{{- end }}

@@ -30,6 +30,56 @@ services:
       timeout: 3s
       retries: 20
 
+  db-init:
+    image: postgres:17-alpine@sha256:562a6e0a66b5136bc28bef5944bbc2ddddf8ea0058d4016b96cee63f2edaf143
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    mem_limit: 64m
+    pids_limit: 16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: rdns
+      PGUSER: rdns
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      RDNS_APP_PASSWORD: ${RDNS_APP_PASSWORD:?Set RDNS_APP_PASSWORD in .env}
+      RDNS_MIGRATE_PASSWORD: ${RDNS_MIGRATE_PASSWORD:?Set RDNS_MIGRATE_PASSWORD in .env}
+    volumes:
+      - ./deploy/db-init.sql:/docker-entrypoint-initdb.d/db-init.sql:ro
+    command: ["psql", "-f", "/docker-entrypoint-initdb.d/db-init.sql"]
+
+  rdns-migrate:
+    build: .
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /var/run/rdns:mode=1777
+      - /tmp
+    mem_limit: 256m
+    pids_limit: 32
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      RDNS_MIGRATE_DATABASE_URL: postgres://rdns_migrate:${RDNS_MIGRATE_PASSWORD:?Set RDNS_MIGRATE_PASSWORD in .env}@postgres:5432/rdns
+    command: ["--migrate-only", "-c", "/etc/rdns/rdns.toml"]
+    volumes:
+      - ./deploy/rdns.toml:/etc/rdns/rdns.toml:ro
+
   rdns:
     build: .
     restart: unless-stopped
@@ -44,10 +94,10 @@ services:
     mem_limit: ${RDNS_MEM_LIMIT:-1g}
     pids_limit: 64
     depends_on:
-      postgres:
-        condition: service_healthy
+      rdns-migrate:
+        condition: service_completed_successfully
     environment:
-      RDNS_DATABASE_URL: postgres://rdns:${POSTGRES_PASSWORD}@postgres:5432/rdns
+      RDNS_DATABASE_URL: postgres://rdns_app:${RDNS_APP_PASSWORD:?Set RDNS_APP_PASSWORD in .env}@postgres:5432/rdns
       RDNS_API_TOKEN: ${RDNS_API_TOKEN:?Set RDNS_API_TOKEN in .env}
     command: ["-c", "/etc/rdns/rdns.toml"]
     volumes:

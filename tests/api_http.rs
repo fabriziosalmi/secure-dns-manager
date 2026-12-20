@@ -6,6 +6,7 @@
 
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::AssertSqlSafe;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -34,6 +35,42 @@ fn database_url() -> String {
     std::env::var("RDNS_TEST_DATABASE_URL").expect(
         "RDNS_TEST_DATABASE_URL must point at a disposable PostgreSQL; run tests/api/run.sh",
     )
+}
+
+/// Every role URL is required: a missing variable fails the test instead of
+/// silently skipping it or falling back to another role.
+fn required_env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set; run tests/api/run.sh"))
+}
+
+/// The bootstrap superuser, used only to create databases and run db-init.sql.
+fn admin_database_url() -> String {
+    required_env("RDNS_TEST_ADMIN_DATABASE_URL")
+}
+
+/// The schema owner role `rdns_migrate`.
+fn migrate_database_url() -> String {
+    required_env("RDNS_TEST_MIGRATE_DATABASE_URL")
+}
+
+fn test_app_password() -> String {
+    required_env("RDNS_TEST_APP_PASSWORD")
+}
+
+fn test_migrate_password() -> String {
+    required_env("RDNS_TEST_MIGRATE_PASSWORD")
+}
+
+async fn migrate_pool() -> sqlx::PgPool {
+    sqlx::PgPool::connect(&migrate_database_url())
+        .await
+        .expect("connect as rdns_migrate")
+}
+
+async fn admin_pool() -> sqlx::PgPool {
+    sqlx::PgPool::connect(&admin_database_url())
+        .await
+        .expect("connect as the bootstrap superuser")
 }
 
 fn unique(prefix: &str) -> String {
@@ -574,7 +611,7 @@ async fn a_database_failure_is_reported_without_database_details() {
     let api = start().await;
     let zone = format!("{}.example.", unique("dbfail"));
     api.create_zone(&zone).await;
-    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let pool = migrate_pool().await;
     sqlx::query("ALTER TABLE records RENAME TO records_unavailable")
         .execute(&pool)
         .await
@@ -1026,7 +1063,7 @@ async fn failed_or_stale_imports_change_neither_serial_revision_nor_records() {
 
     // A database failure in the middle of the write: the three existing
     // records are deleted and 50 inserted before the last insert fails.
-    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let pool = migrate_pool().await;
     for statement in [
         "CREATE FUNCTION rdns_test_fail_import() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
          IF NEW.rdata LIKE '%inject-db-failure%' THEN RAISE EXCEPTION 'injected failure'; END IF; \
@@ -4274,10 +4311,11 @@ async fn t3_rrset_limit_exceeded_on_put_record() {
 async fn t1_srv_target_validation_row_read_count() {
     let api = start().await;
     let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let ddl_pool = admin_pool().await;
 
     // Ensure pg_stat_statements extension is available
     sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -4330,12 +4368,14 @@ async fn t1_srv_target_validation_row_read_count() {
         .await
         .unwrap();
 
+    let ddl_pool = admin_pool().await;
+
     sqlx::query("ALTER TABLE records DISABLE TRIGGER records_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
     sqlx::query("ALTER TABLE zones DISABLE TRIGGER zones_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -4352,7 +4392,7 @@ async fn t1_srv_target_validation_row_read_count() {
     .unwrap();
 
     sqlx::query("VACUUM (ANALYZE) records")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -4361,7 +4401,7 @@ async fn t1_srv_target_validation_row_read_count() {
 
     // Reset pg_stat_statements synchronously right before the API call
     sqlx::query("SELECT pg_stat_statements_reset()")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -4399,11 +4439,11 @@ async fn t1_srv_target_validation_row_read_count() {
     .unwrap();
 
     sqlx::query("ALTER TABLE records ENABLE TRIGGER records_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
     sqlx::query("ALTER TABLE zones ENABLE TRIGGER zones_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -4879,7 +4919,7 @@ async fn t3_srv_target_validation_oracle() {
     let mut rng = SimpleRng::new(seed);
 
     let api = start().await;
-    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let _pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
 
     let zone = format!("{}.example.", unique("srvt3"));
     api.create_zone(&zone).await;
@@ -4957,12 +4997,13 @@ async fn t3_srv_target_validation_oracle() {
     let child_srv_id = reply.body["id"].as_i64().unwrap();
 
     // Disable triggers during T3 loop so background daemon does not reload 500 times
+    let ddl_pool = migrate_pool().await;
     sqlx::query("ALTER TABLE records DISABLE TRIGGER records_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
     sqlx::query("ALTER TABLE zones DISABLE TRIGGER zones_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
 
@@ -5238,14 +5279,1090 @@ async fn t3_srv_target_validation_oracle() {
         }
     }
 
+    let ddl_pool = migrate_pool().await;
     sqlx::query("ALTER TABLE records ENABLE TRIGGER records_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
     sqlx::query("ALTER TABLE zones ENABLE TRIGGER zones_change_trigger")
-        .execute(&pool)
+        .execute(&ddl_pool)
         .await
         .unwrap();
+}
+
+/// Upper bound for any `rdns` process a test expects to exit by itself.
+const RDNS_EXIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Run `cmd` to completion, but never wait longer than `limit`.
+///
+/// On timeout the child is killed and the test fails naming `what` and `why`,
+/// so a broken startup check fails the test instead of hanging the harness.
+fn output_within(
+    cmd: &mut Command,
+    limit: Duration,
+    what: &str,
+    why: &str,
+) -> std::process::Output {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rdns");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll rdns") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not exit within {} s: {why}", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::process::Output {
+        status,
+        stdout: out_reader.join().unwrap(),
+        stderr: err_reader.join().unwrap(),
+    }
+}
+
+/// Kills the wrapped `rdns` process when the test ends, also on panic.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn run_db_init_sql(pool: &sqlx::PgPool, app_pwd: &str, mig_pwd: &str) -> anyhow::Result<()> {
+    let script = include_str!("../deploy/db-init.sql");
+    let mut sql_buf = String::new();
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('\\') {
+            continue;
+        }
+        sql_buf.push_str(line);
+        sql_buf.push('\n');
+    }
+    let sql_buf = sql_buf
+        .replace(":'app_pwd'", &format!("'{app_pwd}'"))
+        .replace(":'mig_pwd'", &format!("'{mig_pwd}'"));
+
+    sqlx::raw_sql(AssertSqlSafe(sql_buf)).execute(pool).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t1_rdns_app_role_is_not_superuser_and_cannot_create_tables() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+
+    // 1. SELECT rolsuper FROM pg_roles WHERE rolname = current_user is false
+    let rolsuper: bool =
+        sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        !rolsuper,
+        "current_user must not be a superuser (rolsuper must be false)"
+    );
+
+    let current_user: String = sqlx::query_scalar("SELECT current_user")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        current_user, "rdns_app",
+        "runtime database user must be rdns_app"
+    );
+
+    // 2. CREATE TABLE x (i int) fails with permission denied
+    let result = sqlx::query("CREATE TABLE x (i int)").execute(&pool).await;
+    assert!(
+        result.is_err(),
+        "rdns_app must not have CREATE privilege on schema public"
+    );
+    let err_str = result.unwrap_err().to_string();
+    assert!(
+        err_str.contains("permission denied") || err_str.contains("insufficient_privilege"),
+        "expected permission denied error, got: {err_str}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t2_startup_fails_before_binding_on_pending_migration() {
+    let admin_pool = admin_pool().await;
+
+    let app_pwd = test_app_password();
+    let mig_pwd = test_migrate_password();
+    let db_name = format!("rdns_t2_{}", unique("t2"));
+
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let base_admin_url = admin_database_url();
+    let prefix = base_admin_url.rsplit_once('/').unwrap().0;
+    let t2_admin_url = format!("{prefix}/{db_name}");
+    let t2_admin_pool = sqlx::PgPool::connect(&t2_admin_url).await.unwrap();
+
+    run_db_init_sql(&t2_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+
+    let api_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let dir = std::env::temp_dir().join(format!("rdns-t2-{}", unique("dir")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "nobody"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = ["127.0.0.1:{dns_port}"]
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[api]
+enabled = true
+address = "127.0.0.1:{api_port}"
+token_env = "RDNS_TEST_API_TOKEN"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = false
+
+[logging]
+level = "info"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+        dir = dir.display()
+    );
+    std::fs::write(dir.join("rdns.toml"), config).unwrap();
+
+    let app_base = database_url().rsplit_once('/').unwrap().0.to_string();
+    let t2_app_url = format!("{app_base}/{db_name}");
+
+    let output = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("-c")
+            .arg(dir.join("rdns.toml"))
+            .env("RDNS_DATABASE_URL", &t2_app_url)
+            .env("RDNS_TEST_API_TOKEN", TOKEN)
+            .env("RDNS_LOCK_PATH", dir.join("rdns.lock")),
+        RDNS_EXIT_LIMIT,
+        "rdns",
+        "the startup check did not fire",
+    );
+
+    let combined_output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        !output.status.success(),
+        "rdns must exit non-zero when database migrations are pending, output: {combined_output}"
+    );
+
+    assert!(
+        combined_output.contains("--migrate-only"),
+        "output must name '--migrate-only', output: {combined_output}"
+    );
+    assert!(
+        combined_output.contains("RDNS_MIGRATE_DATABASE_URL"),
+        "output must name 'RDNS_MIGRATE_DATABASE_URL', output: {combined_output}"
+    );
+
+    assert!(
+        !combined_output.contains("postgres://"),
+        "output must not contain database connection URL, output: {combined_output}"
+    );
+    assert!(
+        !combined_output.contains(&app_pwd),
+        "output must not contain application password, output: {combined_output}"
+    );
+    assert!(
+        !combined_output.contains(&mig_pwd),
+        "output must not contain migration password, output: {combined_output}"
+    );
+
+    let table_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'",
+    )
+    .fetch_one(&t2_admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        table_count, 0,
+        "schema in public must remain unchanged (0 tables)"
+    );
+
+    let probe_connect = std::net::TcpStream::connect(format!("127.0.0.1:{api_port}"));
+    assert!(probe_connect.is_err(), "listener must not have been bound");
+
+    drop(t2_admin_pool);
+    let _ = sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t3_migrate_only_applies_migrations_and_verifies_default_privileges() {
+    let admin_pool = admin_pool().await;
+
+    let app_pwd = test_app_password();
+    let mig_pwd = test_migrate_password();
+    let db_name = format!("rdns_t3_{}", unique("t3"));
+
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let base_admin_url = admin_database_url();
+    let prefix = base_admin_url.rsplit_once('/').unwrap().0;
+    let t3_admin_url = format!("{prefix}/{db_name}");
+    let t3_admin_pool = sqlx::PgPool::connect(&t3_admin_url).await.unwrap();
+
+    run_db_init_sql(&t3_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+
+    let mig_base = migrate_database_url()
+        .rsplit_once('/')
+        .unwrap()
+        .0
+        .to_string();
+    let t3_migrate_url = format!("{mig_base}/{db_name}");
+    let app_base = database_url().rsplit_once('/').unwrap().0.to_string();
+    let t3_app_url = format!("{app_base}/{db_name}");
+
+    let run1 = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t3_migrate_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        run1.status.success(),
+        "first --migrate-only run must exit 0, stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    let run2 = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t3_migrate_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        run2.status.success(),
+        "second --migrate-only run must exit 0, stderr: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+
+    let app_pool = sqlx::PgPool::connect(&t3_app_url).await.unwrap();
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&app_pool)
+        .await
+        .unwrap();
+    assert!(
+        count > 0,
+        "_sqlx_migrations must contain applied migrations"
+    );
+
+    let (zone_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO zones (name, soa_mname, soa_rname, revision, active) \
+         VALUES ('fresh.example.', 'ns1.example.', 'hostmaster.example.', 1, true) RETURNING id",
+    )
+    .fetch_one(&app_pool)
+    .await
+    .unwrap();
+
+    let fetched_rev: i64 = sqlx::query_scalar("SELECT revision FROM zones WHERE id = $1")
+        .bind(zone_id)
+        .fetch_one(&app_pool)
+        .await
+        .unwrap();
+    assert_eq!(fetched_rev, 1);
+
+    sqlx::query("UPDATE zones SET revision = 2 WHERE id = $1")
+        .bind(zone_id)
+        .execute(&app_pool)
+        .await
+        .unwrap();
+
+    let (rec_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, 'fresh.example.', 'SOA', 'IN', 3600, 'ns1 hostmaster 1 7200 3600 1209600 300', true) \
+         RETURNING id",
+    )
+    .bind(zone_id)
+    .fetch_one(&app_pool)
+    .await
+    .unwrap();
+
+    let fetched_ttl: i32 = sqlx::query_scalar("SELECT ttl FROM records WHERE id = $1")
+        .bind(rec_id)
+        .fetch_one(&app_pool)
+        .await
+        .unwrap();
+    assert_eq!(fetched_ttl, 3600);
+
+    sqlx::query("UPDATE records SET ttl = 1800 WHERE id = $1")
+        .bind(rec_id)
+        .execute(&app_pool)
+        .await
+        .unwrap();
+
+    sqlx::query("DELETE FROM records WHERE id = $1")
+        .bind(rec_id)
+        .execute(&app_pool)
+        .await
+        .unwrap();
+
+    sqlx::query("DELETE FROM zones WHERE id = $1")
+        .bind(zone_id)
+        .execute(&app_pool)
+        .await
+        .unwrap();
+
+    drop(app_pool);
+    drop(t3_admin_pool);
+    let _ = sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t4_upgrade_database_from_superuser_to_separated_roles() {
+    let admin_pool = admin_pool().await;
+
+    let app_pwd = test_app_password();
+    let mig_pwd = test_migrate_password();
+    let db_name = format!("rdns_t4_{}", unique("t4"));
+
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let base_admin_url = admin_database_url();
+    let prefix = base_admin_url.rsplit_once('/').unwrap().0;
+    let t4_admin_url = format!("{prefix}/{db_name}");
+    let t4_admin_pool = sqlx::PgPool::connect(&t4_admin_url).await.unwrap();
+
+    // 1. Build database in OLD LAYOUT: migrations applied by bootstrap superuser
+    let mig_init = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t4_admin_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        mig_init.status.success(),
+        "bootstrap superuser migrations must succeed"
+    );
+
+    let (zone_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO zones (name, soa_mname, soa_rname, revision, active) \
+         VALUES ('upgrade.example.', 'ns1.upgrade.example.', 'hostmaster.upgrade.example.', 1, true) RETURNING id",
+    )
+    .fetch_one(&t4_admin_pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, 'upgrade.example.', 'NS', 'IN', 3600, 'ns1.upgrade.example.', true)",
+    )
+    .bind(zone_id)
+    .execute(&t4_admin_pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) \
+         VALUES ($1, 'upgrade.example.', 'A', 'IN', 300, '192.0.2.42', true)",
+    )
+    .bind(zone_id)
+    .execute(&t4_admin_pool)
+    .await
+    .unwrap();
+
+    let old_owner: String = sqlx::query_scalar(
+        "SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'zones'",
+    )
+    .fetch_one(&t4_admin_pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        old_owner, "rdns_migrate",
+        "old layout must not be owned by rdns_migrate"
+    );
+
+    // 2. Run db-init.sql to upgrade roles, ownership, and grants
+    run_db_init_sql(&t4_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+
+    // 3. Run --migrate-only
+    let mig_base = migrate_database_url()
+        .rsplit_once('/')
+        .unwrap()
+        .0
+        .to_string();
+    let t4_migrate_url = format!("{mig_base}/{db_name}");
+    let app_base = database_url().rsplit_once('/').unwrap().0.to_string();
+    let t4_app_url = format!("{app_base}/{db_name}");
+
+    let mig_run = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t4_migrate_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        mig_run.status.success(),
+        "--migrate-only on upgraded db must succeed"
+    );
+
+    // 4. Verify every object in public is owned by rdns_migrate
+    let table_owners: Vec<(String, String)> =
+        sqlx::query_as("SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_all(&t4_admin_pool)
+            .await
+            .unwrap();
+    for (tbl, owner) in table_owners {
+        assert_eq!(
+            owner, "rdns_migrate",
+            "table {tbl} must be owned by rdns_migrate"
+        );
+    }
+
+    let seq_owners: Vec<(String, String)> = sqlx::query_as(
+        "SELECT sequencename, sequenceowner FROM pg_sequences WHERE schemaname = 'public'",
+    )
+    .fetch_all(&t4_admin_pool)
+    .await
+    .unwrap();
+    for (seq, owner) in seq_owners {
+        assert_eq!(
+            owner, "rdns_migrate",
+            "sequence {seq} must be owned by rdns_migrate"
+        );
+    }
+
+    // 5. Start rdns as rdns_app against the upgraded database
+    let api_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let dir = std::env::temp_dir().join(format!("rdns-t4-{}", unique("dir")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "nobody"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = ["127.0.0.1:{dns_port}"]
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[api]
+enabled = true
+address = "127.0.0.1:{api_port}"
+token_env = "RDNS_TEST_API_TOKEN"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = false
+
+[logging]
+level = "info"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+        dir = dir.display()
+    );
+    std::fs::write(dir.join("rdns.toml"), config).unwrap();
+
+    let log_file = std::fs::File::create(dir.join("rdns.log")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rdns"));
+    cmd.arg("-c")
+        .arg(dir.join("rdns.toml"))
+        .env("RDNS_DATABASE_URL", &t4_app_url)
+        .env("RDNS_TEST_API_TOKEN", TOKEN)
+        .env("RDNS_LOCK_PATH", dir.join("rdns.lock"))
+        .stdout(log_file.try_clone().unwrap())
+        .stderr(log_file);
+    let mut child = KillOnDrop(cmd.spawn().unwrap());
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{api_port}");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut healthy = false;
+    while Instant::now() < deadline && child.0.try_wait().unwrap().is_none() {
+        if let Ok(res) = client
+            .get(format!("{base}/api/v1/health"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            && res.status().is_success()
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(healthy, "upgraded rdns server did not become healthy");
+
+    // 6. The zone is served and editable through the API
+    let get_zone = client
+        .get(format!("{base}/api/v1/zones/upgrade.example"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_zone.status(), StatusCode::OK);
+    let zone_body: Value = get_zone.json().await.unwrap();
+    let z_etag = zone_body["etag"].as_str().unwrap().to_string();
+
+    let post_rec = client
+        .post(format!("{base}/api/v1/zones/upgrade.example/records"))
+        .bearer_auth(TOKEN)
+        .header("If-Match", &z_etag)
+        .json(&json!({
+            "name": "new.upgrade.example.",
+            "rtype": "A",
+            "rclass": "IN",
+            "ttl": 300,
+            "rdata": "192.0.2.142",
+            "active": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_rec.status(), StatusCode::CREATED);
+
+    drop(child);
+
+    // 7. Run db-init.sql again: nothing changes
+    run_db_init_sql(&t4_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+
+    let table_owners_after: Vec<(String, String)> =
+        sqlx::query_as("SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_all(&t4_admin_pool)
+            .await
+            .unwrap();
+    for (tbl, owner) in table_owners_after {
+        assert_eq!(
+            owner, "rdns_migrate",
+            "table {tbl} must still be owned by rdns_migrate after rerun"
+        );
+    }
+
+    drop(t4_admin_pool);
+    let _ = sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t6_startup_fails_before_binding_on_newer_schema_migration() {
+    let admin_pool = admin_pool().await;
+
+    let app_pwd = test_app_password();
+    let mig_pwd = test_migrate_password();
+    let db_name = format!("rdns_t6_{}", unique("t6"));
+
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let admin_base = admin_database_url().rsplit_once('/').unwrap().0.to_string();
+    let t6_admin_url = format!("{admin_base}/{db_name}");
+    let t6_admin_pool = sqlx::PgPool::connect(&t6_admin_url).await.unwrap();
+
+    run_db_init_sql(&t6_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+
+    let mig_base = migrate_database_url()
+        .rsplit_once('/')
+        .unwrap()
+        .0
+        .to_string();
+    let t6_migrate_url = format!("{mig_base}/{db_name}");
+
+    // Apply all current migrations using rdns --migrate-only
+    let mig_run = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t6_migrate_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        mig_run.status.success(),
+        "--migrate-only run must exit 0, stderr: {}",
+        String::from_utf8_lossy(&mig_run.stderr)
+    );
+
+    // As rdns_migrate, insert a fake future migration row with higher version
+    let t6_migrate_pool = sqlx::PgPool::connect(&t6_migrate_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time) \
+         VALUES (99991231235959, 'future_migration', now(), true, E'\\x01020304', 10)",
+    )
+    .execute(&t6_migrate_pool)
+    .await
+    .unwrap();
+
+    let api_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let dir = std::env::temp_dir().join(format!("rdns-t6-{}", unique("dir")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "nobody"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = ["127.0.0.1:{dns_port}"]
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+
+[api]
+enabled = true
+address = "127.0.0.1:{api_port}"
+token_env = "RDNS_TEST_API_TOKEN"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = false
+
+[logging]
+level = "info"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+        dir = dir.display()
+    );
+    std::fs::write(dir.join("rdns.toml"), config).unwrap();
+
+    let app_base = database_url().rsplit_once('/').unwrap().0.to_string();
+    let t6_app_url = format!("{app_base}/{db_name}");
+
+    let output = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("-c")
+            .arg(dir.join("rdns.toml"))
+            .env("RDNS_DATABASE_URL", &t6_app_url)
+            .env("RDNS_TEST_API_TOKEN", TOKEN)
+            .env("RDNS_LOCK_PATH", dir.join("rdns.lock")),
+        RDNS_EXIT_LIMIT,
+        "rdns",
+        "the startup check did not fire",
+    );
+
+    let combined_output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        !output.status.success(),
+        "rdns must exit non-zero when database schema has unknown/newer migration, output: {combined_output}"
+    );
+
+    assert!(
+        combined_output.contains("99991231235959"),
+        "output must name the newer migration version, output: {combined_output}"
+    );
+    assert!(
+        combined_output.contains("database schema is newer than this binary"),
+        "output must state database schema is newer than this binary, output: {combined_output}"
+    );
+
+    assert!(
+        !combined_output.contains("postgres://"),
+        "output must not contain postgres:// URL, output: {combined_output}"
+    );
+    assert!(
+        !combined_output.contains("postgresql://"),
+        "output must not contain postgresql:// URL, output: {combined_output}"
+    );
+    assert!(
+        !combined_output.contains(&app_pwd),
+        "output must not contain application password, output: {combined_output}"
+    );
+
+    drop(t6_admin_pool);
+    drop(t6_migrate_pool);
+    let _ = sqlx::query(AssertSqlSafe(format!("DROP DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Privileges of both roles and the protections of the audit trail, as one
+/// deterministic snapshot: tables, sequences, database, schema, role attributes,
+/// role memberships, default privileges and triggers.
+async fn privilege_snapshot(pool: &sqlx::PgPool) -> Vec<String> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT 'rel|' || c.relname || '|' || c.relowner::regrole::text || '|' || coalesce(c.relacl::text, '') \
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'S') \
+         UNION ALL SELECT 'db|' || coalesce(datacl::text, '') FROM pg_database WHERE datname = current_database() \
+         UNION ALL SELECT 'schema|' || coalesce(nspacl::text, '') FROM pg_namespace WHERE nspname = 'public' \
+         UNION ALL SELECT 'role|' || rolname || '|' || concat_ws(',', rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, rolcanlogin) \
+           FROM pg_roles WHERE rolname IN ('rdns_app', 'rdns_migrate') \
+         UNION ALL SELECT 'member|' || roleid::regrole::text || '|' || member::regrole::text \
+           FROM pg_auth_members WHERE member::regrole::text IN ('rdns_app', 'rdns_migrate') \
+         UNION ALL SELECT 'defacl|' || defaclobjtype::text || '|' || defaclrole::regrole::text || '|' || defaclacl::text FROM pg_default_acl \
+         UNION ALL SELECT 'trig|' || tgname || '|' || tgrelid::regclass::text || '|' || tgenabled::text FROM pg_trigger WHERE NOT tgisinternal \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("privilege snapshot");
+    assert!(
+        rows.iter().any(|r| r.starts_with("rel|audit_events|"))
+            && rows.iter().any(|r| r.starts_with("role|rdns_app|")),
+        "privilege snapshot is missing the audit table or the serving role: {rows:?}"
+    );
+    rows
+}
+
+/// Assert that `sql`, run on `pool`, fails with `sqlstate` and a message
+/// containing `needle`.
+async fn assert_denied(pool: &sqlx::PgPool, sql: &'static str, sqlstate: &str, needle: &str) {
+    match sqlx::raw_sql(sql).execute(pool).await {
+        Ok(_) => panic!("`{sql}` must fail, but it succeeded"),
+        Err(sqlx::Error::Database(e)) => {
+            assert_eq!(
+                e.code().as_deref(),
+                Some(sqlstate),
+                "`{sql}` failed with the wrong SQLSTATE: {}",
+                e.message()
+            );
+            assert!(
+                e.message().contains(needle),
+                "`{sql}` failed with an unexpected message: {}",
+                e.message()
+            );
+        }
+        Err(other) => panic!("`{sql}` failed outside the database: {other}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL; run with tests/api/run.sh"]
+async fn t7_serving_role_cannot_rewrite_the_audit_trail_or_the_migration_ledger() {
+    let admin_pool = admin_pool().await;
+    let app_pwd = test_app_password();
+    let mig_pwd = test_migrate_password();
+    let db_name = format!("rdns_t7_{}", unique("t7"));
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    let prefix = |url: String| url.rsplit_once('/').unwrap().0.to_string();
+    let t7_admin_url = format!("{}/{db_name}", prefix(admin_database_url()));
+    let t7_migrate_url = format!("{}/{db_name}", prefix(migrate_database_url()));
+    let t7_app_url = format!("{}/{db_name}", prefix(database_url()));
+    let t7_admin_pool = sqlx::PgPool::connect(&t7_admin_url).await.unwrap();
+
+    // A fresh database prepared only by db-init.sql and rdns --migrate-only.
+    run_db_init_sql(&t7_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+    let migrated = output_within(
+        Command::new(env!("CARGO_BIN_EXE_rdns"))
+            .arg("--migrate-only")
+            .env("RDNS_MIGRATE_DATABASE_URL", &t7_migrate_url),
+        RDNS_EXIT_LIMIT,
+        "rdns --migrate-only",
+        "the migration run is stuck",
+    );
+    assert!(
+        migrated.status.success(),
+        "--migrate-only must exit 0, stderr: {}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+
+    let app = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&t7_app_url)
+        .await
+        .unwrap();
+    let who: (String, bool) = sqlx::query_as(
+        "SELECT current_user::text, rolsuper FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&app)
+    .await
+    .unwrap();
+    assert_eq!(who, ("rdns_app".to_string(), false));
+
+    // The serving role appends to and reads the audit trail ...
+    sqlx::raw_sql(
+        "INSERT INTO audit_events (request_id, actor, actor_role, action, resource_type, resource_name, zone_name) \
+         VALUES ('t7', 'admin', 'admin', 'zone.create', 'zone', 't7.example.', 't7.example.')",
+    )
+    .execute(&app)
+    .await
+    .expect("rdns_app must append to audit_events");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    // ... and cannot rewrite, empty, or unprotect it.
+    assert_denied(
+        &app,
+        "UPDATE audit_events SET actor = 'forged'",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    assert_denied(
+        &app,
+        "DELETE FROM audit_events",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    assert_denied(&app, "TRUNCATE audit_events", "42501", "permission denied").await;
+    assert_denied(
+        &app,
+        "ALTER TABLE audit_events DISABLE TRIGGER audit_events_no_update_delete",
+        "42501",
+        "must be owner",
+    )
+    .await;
+    assert_denied(
+        &app,
+        "SET session_replication_role = replica",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    // The migration ledger is read-only for the serving role.
+    assert_denied(
+        &app,
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (1, 'forged', true, '\\x00', 0)",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    assert_denied(
+        &app,
+        "DELETE FROM _sqlx_migrations",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    // No DDL, no temporary tables, no server programs.
+    assert_denied(
+        &app,
+        "CREATE TABLE t7 (i int)",
+        "42501",
+        "permission denied",
+    )
+    .await;
+    assert_denied(
+        &app,
+        "CREATE TEMP TABLE t7 (i int)",
+        "42501",
+        "temporary tables",
+    )
+    .await;
+    assert_denied(
+        &app,
+        "COPY (SELECT 1) TO PROGRAM 'true'",
+        "42501",
+        "external program",
+    )
+    .await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+        .fetch_one(&app)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "the audit trail must be unchanged");
+
+    // Even the owner cannot empty the audit trail: TRUNCATE has its own trigger.
+    let owner = sqlx::PgPool::connect(&t7_migrate_url).await.unwrap();
+    assert_denied(&owner, "TRUNCATE audit_events", "P0001", "append-only").await;
+
+    // A second db-init.sql run changes nothing.
+    let before = privilege_snapshot(&t7_admin_pool).await;
+    run_db_init_sql(&t7_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+    assert_eq!(
+        privilege_snapshot(&t7_admin_pool).await,
+        before,
+        "a second db-init.sql run must not change any privilege"
+    );
+
+    // Rights added by hand are taken back by the next db-init.sql run. The role
+    // changes are cluster-wide, so the restore runs before any assertion can fail.
+    sqlx::raw_sql(
+        "ALTER ROLE rdns_app CREATEDB BYPASSRLS; \
+         GRANT rdns_migrate TO rdns_app; \
+         DROP ROLE IF EXISTS rdns_t7_granter; \
+         CREATE ROLE rdns_t7_granter NOLOGIN; \
+         GRANT pg_execute_server_program TO rdns_t7_granter WITH ADMIN OPTION; \
+         GRANT pg_execute_server_program TO rdns_app GRANTED BY rdns_t7_granter; \
+         GRANT UPDATE, TRUNCATE ON audit_events TO rdns_app; \
+         GRANT INSERT ON _sqlx_migrations TO rdns_app; \
+         GRANT CREATE ON SCHEMA public TO rdns_app",
+    )
+    .execute(&t7_admin_pool)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT TEMPORARY ON DATABASE \"{db_name}\" TO PUBLIC"
+    )))
+    .execute(&t7_admin_pool)
+    .await
+    .unwrap();
+    let tampered = privilege_snapshot(&t7_admin_pool).await;
+    run_db_init_sql(&t7_admin_pool, &app_pwd, &mig_pwd)
+        .await
+        .unwrap();
+    let restored = privilege_snapshot(&t7_admin_pool).await;
+    sqlx::raw_sql(
+        "REVOKE pg_execute_server_program FROM rdns_t7_granter CASCADE; \
+         DROP ROLE rdns_t7_granter",
+    )
+    .execute(&t7_admin_pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        tampered, before,
+        "the tampering step must change the snapshot, or this test proves nothing"
+    );
+    assert_eq!(
+        restored, before,
+        "db-init.sql must take back every right added by hand"
+    );
+
+    app.close().await;
+    owner.close().await;
+    t7_admin_pool.close().await;
+    let _ = sqlx::query(AssertSqlSafe(format!(
+        "DROP DATABASE \"{db_name}\" WITH (FORCE)"
+    )))
+    .execute(&admin_pool)
+    .await;
 }
 
 #[tokio::test]
@@ -5451,12 +6568,9 @@ async fn audit_events_record_committed_mutations_reject_updates_and_honor_readon
     assert_eq!(items2[1]["request_id"], "audit-create-1");
     assert!(page2["next_cursor"].is_null());
 
-    // Append-only guarantee: PostgreSQL trigger must reject UPDATE and DELETE on audit_events.
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url())
-        .await
-        .unwrap();
+    // Append-only guarantee: the serving role holds no UPDATE or DELETE right
+    // (t7), and the trigger rejects them even for the table owner.
+    let pool = migrate_pool().await;
     let audit_id = items2[1]["id"].as_i64().unwrap();
     let upd_err = sqlx::query("UPDATE audit_events SET actor = 'tampered' WHERE id = $1")
         .bind(audit_id)

@@ -125,7 +125,7 @@ sequenceDiagram
 Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`rdns`, `rdns-control`, and `rdns-admin` binaries) and builds an enterprise control, security, and release platform around it:
 
 - **Hardened multi-surface control plane:** constant-time `>=32`-byte multi-token Bearer authentication (`admin` and `readonly` roles), live `GET /api/v1/openapi.json`, explicit 9-feature status reporting in `GET /api/v1/capabilities`, strong `If-Match`/`If-None-Match` concurrency, `Idempotency-Key` safe retries (24-hour retention), and strict unknown-field rejection across REST, CLI, React UI, and MCP (with MCP 2025-03-26 annotations and typed `structuredContent`).
-- **Tamper-evident audit trail:** transactional PostgreSQL `audit_events` protected by an append-only database trigger and a serialized SHA-256 hash chain, verifiable live via `GET /api/v1/audit/verify`, `rdns-admin audit verify`, and MCP `dns_verify_audit_chain`.
+- **Tamper-evident audit trail:** transactional PostgreSQL `audit_events` protected by append-only triggers (`UPDATE`, `DELETE`, `TRUNCATE`), a serving role without rights to change or empty it, and a serialized SHA-256 hash chain, verifiable live via `GET /api/v1/audit/verify`, `rdns-admin audit verify`, and MCP `dns_verify_audit_chain`.
 - **Authenticated production operations:** admin-only recursive cache flush (`POST /api/v1/cache/flush`) and bounded local-engine DNS diagnostics (`POST /api/v1/diagnostics/query`) across all four surfaces, plus hardened PostgreSQL backup and restore scripts (`deploy/scripts/`).
 - **Network and policy hardening:** authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming with compiled-in hint fallback; RPZ fail-closed startup with configurable `precedence` (`exact_first` / `first_zone`) and per-zone `action_override`; IPv6 `/64`-aggregated TCP/DoT stream caps inside a shared 768-connection budget; symlink-safe `O_NOFOLLOW` PID files; and post-privilege-drop background task startup.
 - **Attested enterprise supply chain:** SHA-pinned GitHub Actions publishing Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance attestations, and a hardened Kubernetes Helm chart (`deploy/helm/rdns/`).
@@ -172,14 +172,16 @@ Official dedicated Linux baseline measured via [`.github/workflows/benchmark.yml
 
 ### 1. Docker Compose (PostgreSQL + rDNS + React UI)
 
-Create `.env` with two separate random 32-byte secrets (never commit `.env`):
+Create `.env` with four separate random 32-byte secrets (never commit `.env`). The stack runs `deploy/db-init.sql` and `rdns --migrate-only` as one-shot services before the server, which connects as the least-privilege role `rdns_app` ([database roles](docs/operations.md#database-roles-and-migrations)):
 
 ```sh
 git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
 cp .env.example .env
-openssl rand -hex 32  # set as POSTGRES_PASSWORD
+openssl rand -hex 32  # set as POSTGRES_PASSWORD (bootstrap superuser, db-init only)
+openssl rand -hex 32  # set as RDNS_MIGRATE_PASSWORD (schema owner rdns_migrate)
+openssl rand -hex 32  # set as RDNS_APP_PASSWORD (serving role rdns_app)
 openssl rand -hex 32  # set as RDNS_API_TOKEN
 
 docker compose up --build -d
@@ -193,12 +195,17 @@ Open [http://127.0.0.1:8081](http://127.0.0.1:8081) and sign in with `RDNS_API_T
 ### 2. Kubernetes (Hardened Helm Chart)
 
 ```sh
+# Prepare the roles once on the external database (and before each upgrade):
+#   psql as superuser -f deploy/db-init.sql  (see docs/operations.md)
 kubectl create secret generic rdns-secrets \
-  --from-literal=RDNS_DATABASE_URL='postgres://...' \
+  --from-literal=RDNS_DATABASE_URL='postgres://rdns_app:...@db:5432/rdns' \
   --from-literal=RDNS_API_TOKEN="$(openssl rand -hex 32)"
+kubectl create secret generic rdns-migrate-secrets \
+  --from-literal=RDNS_MIGRATE_DATABASE_URL='postgres://rdns_migrate:...@db:5432/rdns'
 
 helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
-  --set existingSecret=rdns-secrets
+  --set existingSecret=rdns-secrets \
+  --set migrations.existingSecret=rdns-migrate-secrets
 ```
 
 Or pull signed multi-arch OCI images directly from GHCR:

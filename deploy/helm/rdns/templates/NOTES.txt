@@ -5,4 +5,9 @@ Services:
   - Management API (HTTP 8080, terminate TLS before external exposure): {{ include "rdns.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.apiService.port }}
   - Prometheus Metrics (HTTP 9153): {{ include "rdns.fullname" . }}-metrics.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.metricsService.port }}
 
-Verify credentials Secret '{{ .Values.existingSecret }}' contains RDNS_DATABASE_URL and RDNS_API_TOKEN (>= 32 bytes).
+Verify credentials Secret '{{ .Values.existingSecret }}' contains RDNS_DATABASE_URL (role rdns_app) and RDNS_API_TOKEN (>= 32 bytes).
+{{- if .Values.migrations.enabled }}
+Migrations ran in the hook Job {{ include "rdns.fullname" . }}-migrate from Secret '{{ .Values.migrations.existingSecret }}' (RDNS_MIGRATE_DATABASE_URL, role rdns_migrate).
+{{- else }}
+migrations.enabled is false: run `rdns --migrate-only` as rdns_migrate before every upgrade, or the server refuses to start.
+{{- end }}
