@@ -2923,6 +2923,11 @@ try {
   await verDialog.getByLabel('Text').fill('ver001=live');
   await verDialog.getByRole('button', { name: 'Save record' }).click();
   await verDialog.waitFor({ state: 'detached' });
+  // The dialog closes before the listing is read again. Wait for the TXT row,
+  // so the search below must remove a row that is shown: otherwise the wait
+  // for it to detach passes before the reload lands, and the reload then
+  // shows it under a search whose debounce has not fired yet.
+  await page.getByRole('row').filter({ hasText: uiTxtName }).waitFor();
 
   const verSearch = page.getByPlaceholder('Search name, type, class, or value…');
   await verSearch.fill('ver001-web');
