@@ -579,7 +579,7 @@ async fn handle_doq_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthEngine, ZoneCatalog};
+    use crate::auth::ZoneCatalog;
     use crate::cache::CacheStore;
     use crate::listener::PerSourceStreamLimiter;
     use crate::protocol::edns::{EdnsOpt, EdnsOption, opt_code};
@@ -732,7 +732,11 @@ mod tests {
         let ctx = StreamContext {
             cache: CacheStore::new(100, 60, 3600, 300),
             resolver: None,
-            auth: Some(AuthEngine::new(catalog)),
+            // Updates are enabled for 127.0.0.1 and would reach the store
+            // through the UDP, TCP and DoT path; DoQ must not apply them.
+            auth: Some(
+                crate::auth::ddns::test_support::engine_accepting_updates_from_loopback(&catalog),
+            ),
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
             acl: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
@@ -850,6 +854,25 @@ mod tests {
                 "RFC 9250 §5.5.2 forbids edns-tcp-keepalive over DoQ"
             );
         }
+
+        // 1b. An RFC 2136 UPDATE over DoQ is not implemented and changes
+        // nothing, also when the zone accepts updates from this client.
+        let update = crate::auth::ddns::test_support::add_a_update(
+            0,
+            "doq.test.",
+            "dyn.doq.test.",
+            [192, 0, 2, 6],
+        );
+        let update_reply = Message::decode(&doq_exchange(&conn, &update).await.unwrap()).unwrap();
+        assert_eq!(update_reply.header.opcode, Opcode::Update);
+        assert_eq!(update_reply.header.rcode, Rcode::NotImp);
+        let after = build_a_query("dyn.doq.test.", 0, false);
+        let after_reply = Message::decode(&doq_exchange(&conn, &after).await.unwrap()).unwrap();
+        assert_eq!(
+            after_reply.header.rcode,
+            Rcode::NxDomain,
+            "an UPDATE over DoQ must not change the zone"
+        );
 
         // 2. Concurrent multiplexed streams on the same QUIC connection.
         let q1 = build_a_query("www.doq.test.", 0, false);

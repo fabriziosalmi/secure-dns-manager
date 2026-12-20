@@ -1773,6 +1773,39 @@ pub(crate) async fn handle_query_observed(
 
 /// Process a single DNS query with transport metadata for RFC 7873/9018 DNS
 /// Cookies, RFC 5001 NSID, RFC 7828 `edns-tcp-keepalive`, and RFC 8914 EDE.
+/// The entry point of the UDP, TCP and DoT listeners: an RFC 2136 UPDATE goes
+/// to the update path, which stores it before it answers; anything else is
+/// a query. DoH and DoQ call `handle_query_with_meta` and answer UPDATE with
+/// NOTIMP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_update_or_query(
+    buf: &[u8],
+    cache: &CacheStore,
+    resolver: &Option<Resolver>,
+    auth: &Option<AuthEngine>,
+    rpz: &RpzEngine,
+    recursion_allowed: bool,
+    telemetry: Option<&MetricsRegistry>,
+    meta: ClientRequestMeta,
+) -> Vec<u8> {
+    if let (Some(engine), Some(client_ip)) = (auth.as_ref(), meta.client_ip)
+        && let Some(reply) = crate::auth::ddns::handle_update(buf, client_ip, engine).await
+    {
+        return reply;
+    }
+    handle_query_with_meta(
+        buf,
+        cache,
+        resolver,
+        auth,
+        rpz,
+        recursion_allowed,
+        telemetry,
+        meta,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_query_with_meta(
     buf: &[u8],

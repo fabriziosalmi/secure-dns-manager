@@ -19,6 +19,7 @@ pub struct AuthEngine {
     transfer_policy: Arc<TransferPolicy>,
     secondary_zones: Arc<Vec<SecondaryZoneSpec>>,
     secondary_notify_tx: Option<tokio::sync::mpsc::Sender<DnsName>>,
+    update_store: Option<Arc<dyn super::ddns::UpdateStore>>,
 }
 
 /// Result of an authoritative query.
@@ -69,7 +70,18 @@ impl AuthEngine {
             transfer_policy: Arc::new(TransferPolicy::disabled()),
             secondary_zones: Arc::new(Vec::new()),
             secondary_notify_tx: None,
+            update_store: None,
         }
+    }
+
+    /// Store RFC 2136 updates here before they are acknowledged (RFC 2136 §3.5).
+    pub fn with_update_store(mut self, store: Arc<dyn super::ddns::UpdateStore>) -> Self {
+        self.update_store = Some(store);
+        self
+    }
+
+    pub fn update_store(&self) -> Option<&Arc<dyn super::ddns::UpdateStore>> {
+        self.update_store.as_ref()
     }
 
     pub fn with_transfer_policy(mut self, policy: Arc<TransferPolicy>) -> Self {

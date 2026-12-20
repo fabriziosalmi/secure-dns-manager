@@ -519,7 +519,7 @@ async fn handle_doh_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AuthEngine, ZoneCatalog};
+    use crate::auth::ZoneCatalog;
     use crate::cache::CacheStore;
     use crate::listener::PerSourceStreamLimiter;
     use crate::protocol::edns::{EdnsOpt, EdnsOption, opt_code};
@@ -714,7 +714,11 @@ mod tests {
         let ctx = StreamContext {
             cache: CacheStore::new(100, 60, 3600, 300),
             resolver: None,
-            auth: Some(AuthEngine::new(catalog)),
+            // Updates are enabled for 127.0.0.1 and would reach the store
+            // through the UDP, TCP and DoT path; DoH must not apply them.
+            auth: Some(
+                crate::auth::ddns::test_support::engine_accepting_updates_from_loopback(&catalog),
+            ),
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
             acl: RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
@@ -778,6 +782,35 @@ mod tests {
                 .iter()
                 .any(|o| o.code == opt_code::TCP_KEEPALIVE),
             "edns-tcp-keepalive must never be emitted over DoH"
+        );
+
+        // 1b. An RFC 2136 UPDATE over DoH is not implemented and changes
+        // nothing, also when the zone accepts updates from this client.
+        let update = crate::auth::ddns::test_support::add_a_update(
+            0x0d05,
+            "doh.test.",
+            "dyn.doh.test.",
+            [192, 0, 2, 5],
+        );
+        let resp_update = client
+            .post(format!("{base_url}/dns-query"))
+            .header("content-type", "application/dns-message")
+            .body(update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_update.status(), StatusCode::OK);
+        let parsed_update = Message::decode(&resp_update.bytes().await.unwrap()).unwrap();
+        assert_eq!(parsed_update.header.opcode, Opcode::Update);
+        assert_eq!(parsed_update.header.rcode, Rcode::NotImp);
+        let doh_zone = catalog
+            .find_zone(&DnsName::from_str("doh.test.").unwrap())
+            .unwrap();
+        assert!(
+            doh_zone
+                .lookup(&DnsName::from_str("dyn.doh.test.").unwrap(), RecordType::A)
+                .is_none(),
+            "an UPDATE over DoH must not change the zone"
         );
 
         // 2. GET /dns-query?dns=<base64url-no-pad>

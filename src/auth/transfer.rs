@@ -363,9 +363,6 @@ fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
     if header.opcode == Opcode::Notify {
         return Some((Opcode::Notify, 0));
     }
-    if header.opcode == Opcode::Update {
-        return Some((Opcode::Update, 0));
-    }
     if header.opcode != Opcode::Query || header.qd_count == 0 {
         return None;
     }
@@ -559,6 +556,32 @@ pub fn handle_udp_transfer_or_notify(
     frames.into_iter().next()
 }
 
+/// Split the TSIG off a request and verify it (RFC 8945 §5.2). Returns the
+/// request header, the message without its TSIG and the verified key, or the
+/// reply to send instead: NOTAUTH with the TSIG error, FORMERR for a
+/// malformed TSIG, or nothing (an empty reply) when the header is unreadable.
+pub(super) fn verify_request_tsig(
+    wire: &[u8],
+    policy: &TransferPolicy,
+) -> Result<(Header, Vec<u8>, Option<VerifiedTsig>), Vec<u8>> {
+    let raw_header = Header::decode(wire).map_err(|_| Vec::new())?;
+    match extract_tsig(wire) {
+        Ok(Some(extracted)) => match verify_request(&extracted, &policy.keyring) {
+            Ok(verified) => Ok((raw_header, extracted.unsigned_message, Some(verified))),
+            Err(tsig_err) => {
+                let q = Message::decode(&extracted.unsigned_message)
+                    .ok()
+                    .and_then(|m| m.questions.into_iter().next());
+                let mut resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+                let _ = append_tsig_error_response(&mut resp, &tsig_err, &policy.keyring);
+                Err(resp)
+            }
+        },
+        Ok(None) => Ok((raw_header, wire.to_vec(), None)),
+        Err(_) => Err(build_error_frame(&raw_header, None, Rcode::FormErr, false)),
+    }
+}
+
 fn execute_transfer_or_notify(
     wire: &[u8],
     client_ip: IpAddr,
@@ -568,28 +591,11 @@ fn execute_transfer_or_notify(
     qtype: u16,
     is_udp: bool,
 ) -> Vec<Vec<u8>> {
-    let raw_header = match Header::decode(wire) {
-        Ok(h) => h,
-        Err(_) => return Vec::new(),
-    };
-
     // 1. Extract and cryptographically verify TSIG if present (RFC 8945 §5.2).
-    let (unsigned_wire, verified_tsig): (Vec<u8>, Option<VerifiedTsig>) = match extract_tsig(wire) {
-        Ok(Some(extracted)) => match verify_request(&extracted, &policy.keyring) {
-            Ok(verified) => (extracted.unsigned_message, Some(verified)),
-            Err(tsig_err) => {
-                let q = Message::decode(&extracted.unsigned_message)
-                    .ok()
-                    .and_then(|m| m.questions.into_iter().next());
-                let mut resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
-                let _ = append_tsig_error_response(&mut resp, &tsig_err, &policy.keyring);
-                return vec![resp];
-            }
-        },
-        Ok(None) => (wire.to_vec(), None),
-        Err(_) => {
-            return vec![build_error_frame(&raw_header, None, Rcode::FormErr, false)];
-        }
+    let (raw_header, unsigned_wire, verified_tsig) = match verify_request_tsig(wire, policy) {
+        Ok(verified) => verified,
+        Err(reply) if reply.is_empty() => return Vec::new(),
+        Err(reply) => return vec![reply],
     };
 
     let sign_single = |mut resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
@@ -602,19 +608,6 @@ fn execute_transfer_or_notify(
         }
         vec![resp]
     };
-
-    // 1b. Dispatch RFC 2136 Dynamic DNS Update (uses its own wire decoder so
-    //     RDLENGTH=0 prerequisite/deletion RRs are parsed per RFC 2136 §2.4-2.5).
-    if opcode == Opcode::Update {
-        return vec![super::ddns::execute_rfc2136_update(
-            &raw_header,
-            &unsigned_wire,
-            client_ip,
-            auth,
-            policy,
-            verified_tsig.as_ref(),
-        )];
-    }
 
     // 2. Decode unsigned DNS message and validate question section.
     let msg = match Message::decode(&unsigned_wire) {

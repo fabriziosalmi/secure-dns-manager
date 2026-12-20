@@ -3811,9 +3811,11 @@
           },
           "actor_role": {
             "type": "string",
+            "description": "The role of an API principal, or ddns for an RFC 2136 update, whose actor is tsig:<key name> or ip:<client address>.",
             "enum": [
               "admin",
-              "readonly"
+              "readonly",
+              "ddns"
             ]
           },
           "action": {

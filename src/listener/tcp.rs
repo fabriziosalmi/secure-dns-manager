@@ -206,7 +206,7 @@ async fn handle_connection_inner(
         };
         let mut response = match tokio::time::timeout(
             super::effective_query_timeout(TCP_QUERY_TIMEOUT),
-            super::handle_query_with_meta(
+            super::handle_update_or_query(
                 &buf,
                 &ctx.cache,
                 &ctx.resolver,

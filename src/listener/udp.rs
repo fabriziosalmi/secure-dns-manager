@@ -336,7 +336,7 @@ async fn recv_loop(
             let _permit = permit;
             let mut resp = match tokio::time::timeout(
                 super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                super::handle_query_with_meta(
+                super::handle_update_or_query(
                     &query_data,
                     &ctx.cache,
                     &ctx.resolver,
@@ -505,7 +505,7 @@ async fn recv_loop_batched(
                 let _permit = permit;
                 let mut resp = match tokio::time::timeout(
                     super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                    super::handle_query_with_meta(
+                    super::handle_update_or_query(
                         &query_data,
                         &ctx.cache,
                         &ctx.resolver,
@@ -655,6 +655,10 @@ fn try_handle_sync_with_meta(
     if let Some(auth) = ctx.auth.as_ref()
         && auth.transfer_policy().is_enabled()
     {
+        // An RFC 2136 UPDATE is stored before it is answered: async path.
+        if crate::auth::ddns::is_update(buf) {
+            return None;
+        }
         if let Some(client_ip) = meta.client_ip
             && let Some(resp) = crate::auth::transfer::handle_udp_transfer_or_notify(
                 buf,

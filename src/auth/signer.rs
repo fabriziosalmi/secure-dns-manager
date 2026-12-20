@@ -1647,6 +1647,51 @@ mod tests {
     }
 
     #[test]
+    fn catalog_check_signing_reports_a_zone_the_signer_cannot_sign() {
+        let key_dir = TempKeyDir::new();
+        let signer = Arc::new(
+            OnlineDnssecSigner::new(SigningPolicy {
+                key_directory: key_dir.0.clone(),
+                algorithm: SigningAlgorithm::Ed25519,
+                denial: DenialMode::Nsec,
+                signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+                inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+                resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+                dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                publish_cds: false,
+                zones: HashSet::new(),
+            })
+            .unwrap(),
+        );
+        let zone = unsigned_sample_zone();
+        let unsigned = ZoneCatalog::new();
+        assert!(
+            unsigned.check_signing(&zone).is_ok(),
+            "without a signer there is nothing to fail"
+        );
+        let catalog = ZoneCatalog::new();
+        catalog.set_signer(signer);
+        // A key directory it cannot write: the zone's first keys cannot be stored.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        assert!(catalog.check_signing(&zone).is_err());
+        assert!(
+            catalog.find_zone(&zone.origin).is_none(),
+            "a dry run publishes nothing"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(catalog.check_signing(&zone).is_ok());
+        assert!(catalog.find_zone(&zone.origin).is_none());
+    }
+
+    #[test]
     fn catalog_auto_signs_on_insert_and_refreshes_expiring_signatures() {
         let origin = DnsName::from_str("signed.test.").unwrap();
         let key_dir = TempKeyDir::new();
