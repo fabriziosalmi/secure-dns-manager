@@ -6,6 +6,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **The requirements gate runs the two WIRE-001 tests that `cargo test` skips.** The new `interop` suite (`tests/interop/run.sh`, `requirements_gate.py run --harness interop`) runs the iterative resolver against a pinned BIND 9 server in Docker and the process-wide limit of 1024 in-flight upstream TCP queries, which must run alone, and prints a `PASS cargo-test` line only for a test that ran and passed. The ledger cites those lines, so `run` no longer reports both tests as not run. The `interop-conformance` CI job runs the same suite, so the in-flight limit test now runs in CI as well.
+
 ## [3.0.0] - 2026-12-20
 
 ### Changed

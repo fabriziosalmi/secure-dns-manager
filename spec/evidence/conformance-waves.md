@@ -15,6 +15,7 @@ python3 scripts/requirements_gate.py check    # ledger matches SPECS.md, named t
 python3 scripts/requirements_gate.py run      # runs named tests, writes target/requirements-evidence/<commit>/
 python3 scripts/requirements_gate.py run --harness api      # also the API over HTTP against PostgreSQL (Docker)
 python3 scripts/requirements_gate.py run --harness parity   # also the Docker parity suite
+python3 scripts/requirements_gate.py run --harness interop  # also the WIRE-001 BIND interop and in-flight limit tests (Docker)
 python3 scripts/requirements_gate.py status   # per-layer counts (table below)
 ```
 

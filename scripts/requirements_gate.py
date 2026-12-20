@@ -56,6 +56,9 @@ HARNESS_SUITES = {
     "evidence": ["python3", "scripts/requirements_gate.py", "evidence-index"],
     "governance": ["python3", "scripts/check_change_governance.py"],
     "iana": ["python3", "scripts/check_iana_dns_types.py"],
+    # WIRE-001 tests that plain cargo runs skip: BIND 9 interop (Docker) and
+    # the process-wide in-flight limit, which must run alone.
+    "interop": ["bash", "tests/interop/run.sh"],
     "openapi": ["sh", "tests/openapi/run.sh"],
     "parity": ["sh", "tests/parity/run.sh"],
     # The built UI in a browser against a mocked API: layout, keyboard,
