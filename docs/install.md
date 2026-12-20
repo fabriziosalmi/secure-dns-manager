@@ -45,13 +45,13 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 # https://github.com/fabriziosalmi/secure-dns-manager/releases
 
 # Or pull the multi-arch OCI images from GHCR:
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.7.3
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.7.3
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:3.0.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:3.0.0
 
 # Each archive, SHA256SUMS and image has a SLSA build provenance attestation:
 sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify SHA256SUMS --owner fabriziosalmi
-gh attestation verify oci://ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.7.3 --owner fabriziosalmi
+gh attestation verify oci://ghcr.io/fabriziosalmi/secure-dns-manager/rdns:3.0.0 --owner fabriziosalmi
 ```
 
 ```sh [Linux (systemd)]

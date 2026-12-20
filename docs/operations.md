@@ -125,7 +125,7 @@ Docker Compose runs these steps as the one-shot services `db-init` and `rdns-mig
 
 - **Kubernetes / Helm (`deploy/helm/rdns/`)**:
   - Supply `RDNS_DATABASE_URL` (role `rdns_app`) and `RDNS_API_TOKEN` (>= 32 random bytes) through an external Secret (`existingSecret`), never in `values.yaml`.
-  - Supply `RDNS_MIGRATE_DATABASE_URL` (role `rdns_migrate`) through a second Secret (`migrations.existingSecret`); only the migration hook Job mounts it. Prepare the roles with `deploy/db-init.sql` first (see [Database Roles and Migrations](#database-roles-and-migrations)).
+  - Supply `RDNS_MIGRATE_DATABASE_URL` (role `rdns_migrate`) through a second Secret (`migrations.existingSecret`); only the migration hook Job mounts it. Prepare the roles with `deploy/db-init.sql` first (see [Database roles and migrations](#database-roles-and-migrations)).
   - Keep default pod/container security settings: `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, and `automountServiceAccountToken: false`.
   - Pin `image.digest` (`sha256:...`) from the GHCR release image and verify its SLSA provenance attestation (`gh attestation verify`).
   - Keep `podDisruptionBudget.enabled: true` and `networkPolicy.enabled: true` with explicit pod/namespace selectors for API (8080) and metrics (9153); terminate TLS in front of the Management API.

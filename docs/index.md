@@ -40,8 +40,8 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 ```
 
 ```sh [GHCR OCI Images]
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.7.3
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:2.7.3
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:3.0.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:3.0.0
 ```
 
 ```sh [Linux (systemd)]
