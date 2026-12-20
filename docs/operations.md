@@ -99,6 +99,14 @@ On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack obser
 - **Docker Compose (`docker-compose.yml`)**:
   - Keep all images pinned by `@sha256:` digest, `cap_drop: [ALL]`, `read_only: true`, `no-new-privileges:true`, explicit `mem_limit`/`pids_limit`, and loopback-only published ports unless explicitly placed behind network ACLs and TLS.
 
+## Runtime Controls Added in v2.7.1–v2.7.3
+
+- **Effective config inspection (`--print-config`)**: run `rdns -c /etc/rdns/rdns.toml --print-config` to emit the resolved effective configuration as JSON with database URI passwords redacted (`<redacted>`) and API token entries limited to env var names, IDs, and roles.
+- **Singleton lock path (`RDNS_LOCK_PATH`)**: overrides the default singleton lockfile path; otherwise `rdns` tries `<pidfile_dir>/rdns.lock` and falls back to `/var/run/rdns.lock`.
+- **Configurable listener ceilings (`[limits]`)**: `tcp_max_connections` (default `512`), `doh_max_connections` (default `256`), and `doq_max_connections` (default `256`), each validated in `1..=65535`.
+- **Optional DNSSEC key encryption at rest (`RDNS_DNSSEC_KEY_ENCRYPTION_KEY`)**: accepts a 64-hex-character (32-byte) AES-256 key to encrypt persisted authoritative DNSSEC key bundles (`rdns-encrypted-key-bundle-v1`, AES-256-GCM with per-write 12-byte CSPRNG nonce and zone-bound AAD). Legacy plaintext bundles remain readable for migration.
+- **Continuous verification workflows**: `.github/workflows/coverage.yml` publishes LCOV coverage (`cargo-llvm-cov 0.9.4`) on `main`, weekly schedule, and manual dispatch; `.github/workflows/sanitizers.yml` runs targeted concurrent unit tests under nightly ThreadSanitizer weekly and on manual dispatch.
+
 ## Related contracts
 
 - [REST API and validation](api.md)
