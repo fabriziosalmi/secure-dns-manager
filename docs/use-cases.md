@@ -1,6 +1,6 @@
 # Use Cases
 
-rDNS ships as one binary with one TOML configuration file. The examples below illustrate common deployment shapes; capacity and availability claims require deployment-specific testing.
+The DNS server is one binary, `rdns`, configured by one TOML file. The management API needs PostgreSQL, and the web UI is a separate container. The examples below show common deployment shapes; test capacity and availability on your own hardware.
 
 ## Self-Hosted Homelab Resolver
 
@@ -24,7 +24,7 @@ serve_stale = true
 
 ## Network-Wide Ad and Tracker Blocking
 
-Apply standards-compliant Response Policy Zones (QNAME triggers) across your network:
+Block or rewrite names with Response Policy Zones. QNAME triggers, exact and wildcard, are supported; IP and name-server triggers are not.
 
 ```toml
 [[rpz.zones]]

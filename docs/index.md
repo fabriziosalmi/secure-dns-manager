@@ -1,8 +1,8 @@
 ---
 layout: home
 title: Secure DNS Manager
-titleTemplate: Enterprise Rust DNS Platform
-description: Enterprise authoritative and recursive DNS platform in Rust (built on rDNS) with a PostgreSQL control plane, REST/CLI/MCP/React UI parity, hash-chained audit logging, and SLSA-attested releases.
+titleTemplate: Rust DNS server with one management API
+description: Authoritative and recursive DNS server in Rust, managed through one REST API, with a CLI, an MCP adapter, a web UI and a hash-chained audit log.
 ---
 
 <HomeLanding>

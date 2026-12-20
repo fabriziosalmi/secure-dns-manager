@@ -1,8 +1,8 @@
 <div align="center">
   <img src="docs/public/logo.svg" alt="Secure DNS Manager logo" width="56" height="56" />
   <h1>Secure DNS Manager</h1>
-  <p><strong>Enterprise authoritative and recursive DNS platform in Rust (built on rDNS)</strong></p>
-  <p>PostgreSQL control plane, four-surface management parity (REST, CLI, MCP, React UI), SHA-256 hash-chained audit logging, and SLSA-attested releases.</p>
+  <p><strong>Authoritative and recursive DNS server in Rust, managed through one REST API</strong></p>
+  <p>Zones in files or PostgreSQL. REST API, CLI, MCP adapter and web UI. Hash-chained audit log. Releases with SLSA build provenance. MIT licensed.</p>
 
   <p>
     <a href="https://github.com/fabriziosalmi/secure-dns-manager/releases"><img src="https://img.shields.io/github/v/release/fabriziosalmi/secure-dns-manager?style=flat-square&color=2563eb&label=release" alt="Latest release" /></a>
@@ -10,7 +10,6 @@
     <a href="https://fabriziosalmi.github.io/secure-dns-manager/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-2563eb?style=flat-square" alt="Documentation" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20edition-0f172a?style=flat-square&logo=rust" alt="Rust 2024 edition" /></a>
-    <a href="spec/requirements.toml"><img src="https://img.shields.io/badge/specs%20verified-124%2F141-2563eb?style=flat-square" alt="Verified specs" /></a>
   </p>
 
   <p>
@@ -30,7 +29,7 @@
 1. [At a Glance](#at-a-glance)
 2. [Architecture](#architecture)
 3. [What Secure DNS Manager Adds on Top of rDNS](#what-secure-dns-manager-adds-on-top-of-rdns)
-4. [Capabilities and Explicit Scope (v1.x)](#capabilities-and-explicit-scope-v1x)
+4. [Capabilities and limits](#capabilities-and-limits)
 5. [Measured Performance](#measured-performance)
 6. [Quick Start](#quick-start)
 7. [Management Interfaces (REST, CLI, MCP, Web UI)](#management-interfaces)
@@ -48,9 +47,9 @@
 | **DNS Data Plane** | Asynchronous Rust (`rDNS` core): UDP, TCP, DNS-over-TLS (`rustls`), RFC 1035 zone files or PostgreSQL snapshots, 256-shard serve-stale cache, RFC 8109 root priming, RFC 9156 QNAME minimization, DNS64, fail-closed RPZ |
 | **Control Plane** | Single versioned OpenAPI 3.1 REST API (`/api/v1`) shared by React Web UI, `rdns-admin` CLI, and stdio MCP server; PostgreSQL credentials stay isolated on the server |
 | **Security & Audit** | Constant-time `>=32`-byte multi-token RBAC (`admin` / `readonly`), strong `ETag` concurrency, admin-only `Idempotency-Key` retries (24h), append-only SHA-256 hash-chained PostgreSQL audit trail, sharded RRL, IPv6 `/64` TCP/DoT stream caps |
-| **Measured Baseline** | `0.043 ms` auth-TCP p50 (`0.077 ms` p99), `15.8 MiB` authority peak `VmHWM`, `18/18` lossless samples at `3,000 QPS` offered cap on dedicated Linux `ubuntu-24.04` |
+| **Measured Baseline** | `0.043 ms` auth-TCP p50 (`0.077 ms` p99), `15.8 MiB` authority peak `VmHWM`, `18/18` lossless samples at `3,000 QPS` offered cap on a GitHub-hosted `ubuntu-24.04` runner, version 1.18.0 |
 | **Distribution** | SHA-pinned release pipeline: Linux `x86_64`/`aarch64` tarballs, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance, hardened Helm chart (`deploy/helm/rdns/`) |
-| **Verification Ledger** | `141 / 141` verified (`100%`; 0 `implemented-unverified`, 0 `planned`, 0 waivers) in [`spec/requirements.toml`](spec/requirements.toml), all 9 layers at `100%` (Architecture, L1 Wire, L2 Authoritative, L3 Resolver, L4 Management, Security, Operations, Performance, Release & Process), BIND 9 / Unbound / Knot CI interop, four-surface live parity suite (`tests/parity/run.sh`), live `VAL-001` walkthrough ([`docs/val-001-walkthrough.md`](docs/val-001-walkthrough.md)) |
+| **Verification Ledger** | Every requirement in [`SPECS.md`](SPECS.md) has an entry in [`spec/requirements.toml`](spec/requirements.toml) naming the tests or harness checks that prove it; [`scripts/requirements_gate.py`](scripts/requirements_gate.py) runs them. Interoperability with BIND 9, Unbound and Knot runs in CI |
 
 ---
 
@@ -63,7 +62,7 @@ The DNS query path answers strictly from memory with zero database calls. All ma
 ```mermaid
 flowchart TB
     subgraph clients["DNS Clients"]
-        dns_q["UDP / TCP / DoT (853)"]
+        dns_q["UDP / TCP / DoT / DoH / DoQ"]
     end
 
     subgraph dataplane["rDNS Memory-Safe Data Plane (Zero DB Calls on Query Path)"]
@@ -77,7 +76,7 @@ flowchart TB
     end
 
     subgraph surfaces["Four Management Surfaces (Single API Contract)"]
-        ui["React Web UI (WCAG 2.2 AA)"]
+        ui["React Web UI"]
         cli["rdns-admin CLI (JSON)"]
         mcp["stdio MCP Server (2025-03-26)"]
         ext["Automation / CI"]
@@ -116,32 +115,32 @@ sequenceDiagram
     A-->>C: 200 / 201 JSON + ETag + X-Request-Id
 ```
 
-> **Enforced module isolation (`ARCH-005`):** [`scripts/check_architecture_boundaries.py`](scripts/check_architecture_boundaries.py) enforces strict dependency boundaries in CI across 10 domains (`protocol`, `dnssec`, `cache`, `rpz`, `resolver`, `listener`, `auth_core`, `cli`, `mcp`, `ui`), guaranteeing that query listeners never depend on SQL drivers and management clients never connect directly to PostgreSQL.
+> **Enforced module isolation (`ARCH-005`):** [`scripts/check_architecture_boundaries.py`](scripts/check_architecture_boundaries.py) enforces strict dependency boundaries in CI across 10 domains (`protocol`, `dnssec`, `cache`, `rpz`, `resolver`, `listener`, `auth_core`, `cli`, `mcp`, `ui`): CI fails if query-path code imports a SQL driver or a management client opens a PostgreSQL connection.
 
 ---
 
 ## What Secure DNS Manager Adds on Top of rDNS
 
-Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`rdns`, `rdns-control`, and `rdns-admin` binaries) and builds an enterprise control, security, and release platform around it:
+Secure DNS Manager preserves the asynchronous Rust DNS data plane from `rDNS` (`rdns`, `rdns-control`, and `rdns-admin` binaries) and adds a management, security and release layer around it:
 
-- **Hardened multi-surface control plane:** constant-time `>=32`-byte multi-token Bearer authentication (`admin` and `readonly` roles), live `GET /api/v1/openapi.json`, explicit 9-feature status reporting in `GET /api/v1/capabilities`, strong `If-Match`/`If-None-Match` concurrency, `Idempotency-Key` safe retries (24-hour retention), and strict unknown-field rejection across REST, CLI, React UI, and MCP (with MCP 2025-03-26 annotations and typed `structuredContent`).
+- **Hardened multi-surface control plane:** constant-time `>=32`-byte multi-token Bearer authentication (`admin` and `readonly` roles), live `GET /api/v1/openapi.json`, per-feature status in `GET /api/v1/capabilities`, strong `If-Match`/`If-None-Match` concurrency, `Idempotency-Key` safe retries (24-hour retention), and strict unknown-field rejection across REST, CLI, React UI, and MCP (with MCP tool annotations and typed `structuredContent`).
 - **Tamper-evident audit trail:** transactional PostgreSQL `audit_events` protected by append-only triggers (`UPDATE`, `DELETE`, `TRUNCATE`), a serving role without rights to change or empty it, and a serialized SHA-256 hash chain, verifiable live via `GET /api/v1/audit/verify`, `rdns-admin audit verify`, and MCP `dns_verify_audit_chain`.
 - **Authenticated production operations:** admin-only recursive cache flush (`POST /api/v1/cache/flush`) and bounded local-engine DNS diagnostics (`POST /api/v1/diagnostics/query`) across all four surfaces, plus hardened PostgreSQL backup and restore scripts (`deploy/scripts/`).
 - **Network and policy hardening:** authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming with compiled-in hint fallback; RPZ fail-closed startup with configurable `precedence` (`exact_first` / `first_zone`) and per-zone `action_override`; IPv6 `/64`-aggregated TCP/DoT stream caps inside a shared 768-connection budget; symlink-safe `O_NOFOLLOW` PID files; and post-privilege-drop background task startup.
-- **Attested enterprise supply chain:** SHA-pinned GitHub Actions publishing Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance attestations, and a hardened Kubernetes Helm chart (`deploy/helm/rdns/`).
+- **Attested supply chain:** SHA-pinned GitHub Actions publishing Linux `x86_64`/`aarch64` binaries, multi-arch GHCR OCI images, `SHA256SUMS`, CycloneDX SBOMs, SLSA build provenance attestations, and a hardened Kubernetes Helm chart (`deploy/helm/rdns/`).
 - **Evidence-driven governance:** machine-checked requirement ledger (`scripts/requirements_gate.py`), PR and waiver governance (`scripts/check_change_governance.py`), cross-surface anti-drift parity checks, and reproducible Linux benchmarks.
 
 ---
 
-## Capabilities and Explicit Scope (v2.5)
+## Capabilities and limits
 
 Every capability is documented alongside its measured limits. Opt-in features fail closed by default, and unsupported options return explicit protocol or API status codes surfaced transparently by `GET /api/v1/capabilities`.
 
 | Area | Verified in v2.7.3 | Current Caveats / Intentionally Out of Scope |
 | --- | --- | --- |
 | **Authoritative DNS** | RFC 1035 zone files, PostgreSQL snapshots with `LISTEN/NOTIFY` hot reload (measured propagation bound `<= 2,000 ms` max / `<= 1,000 ms` p95), 43 UI-managed RR types (all 31 `RR-005` codecs verified) + RFC 3597 generic path, IDNA RFC 5890/5891 A-label profile, RFC 6672 DNAME (§2.3/§2.4/§3.3), RFC 8659 CAA (§4.2/§4.3), RFC 9471 glue truncation, RFC 2308/9077 negative SOA/NSEC/NSEC3 TTLs, opt-in RFC 5936 AXFR, RFC 1995 IXFR (bounded serial journal + AXFR fallback), RFC 1996 inbound/outbound NOTIFY, RFC 8945 TSIG (`HMAC-SHA256`/`384`/`512`), secondary/slave zones (`[[authoritative.secondary_zones]]` with inbound AXFR/IXFR, SOA timers, and NOTIFY wakeup), and opt-in TSIG-authenticated RFC 2136 Dynamic DNS Updates (`allow_update` per-zone ACL) | Zone transfers and RFC 2136 Dynamic DNS UPDATE default to disabled fail-closed (`NOTIMP`) until explicitly enabled per zone. |
-| **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or plaintext/DoT/DoH/DoQ upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (honestly reported disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64, RFC 7873/9018 DNS Cookies, RFC 8914 EDE, RFC 7828 TCP keepalive, RFC 5001 NSID, opt-in RFC 7871 EDNS Client Subnet (ECS) | Forwarding mode disables QNAME minimization and surfaces the effective state explicitly in `GET /api/v1/capabilities`. |
-| **Management & Operations** | Four-surface parity across REST (`34` OpenAPI 3.1 operations), CLI (`rdns-admin`), MCP (`33` stdlib-only tools), and React UI (WCAG 2.2 AA): zones, records, online DNSSEC, transfers, secondary zones, and DDNS operations, export/import, persistent async jobs with commit-boundary cancellation (`MGMT-015/027`), schema-driven runtime settings & redacted secret management (`MGMT-018/028`, `SEC-011`), cache flush, diagnostics, and SHA-256 hash-chained audit | Single-tenant RBAC (`admin` / `readonly` bearer tokens); multi-tenant SSO/delegation is outside the current baseline. |
+| **Recursive Resolver** | Iterative resolution from root hints (RFC 8109 startup priming) or plaintext/DoT/DoH/DoQ upstream forwarders, RFC 9156 QNAME minimization + RFC 8020 NXDOMAIN cut (reported as disabled in forwarding mode), RFC 5011 trust-anchor rollover, NSEC/NSEC3/Opt-Out denial proofs, adversarial Bogus/Indeterminate fail-closed DNSSEC validation (BIND 9 / Unbound / Knot CI interop), 256-shard serve-stale cache, DNS64, RFC 7873/9018 DNS Cookies, RFC 8914 EDE, RFC 7828 TCP keepalive, RFC 5001 NSID, opt-in RFC 7871 EDNS Client Subnet (ECS) | Forwarding mode disables QNAME minimization and surfaces the effective state explicitly in `GET /api/v1/capabilities`. |
+| **Management & Operations** | Four-surface parity across REST (`34` OpenAPI 3.1 operations), CLI (`rdns-admin`), MCP (`33` stdlib-only tools), and React UI: zones, records, online DNSSEC, transfers, secondary zones, and DDNS operations, export/import, persistent async jobs with commit-boundary cancellation (`MGMT-015/027`), schema-driven runtime settings & redacted secret management (`MGMT-018/028`, `SEC-011`), cache flush, diagnostics, and SHA-256 hash-chained audit | Single-tenant RBAC (`admin` / `readonly` bearer tokens); multi-tenant SSO/delegation is outside the current baseline. |
 | **Transports** | UDP, TCP (`TCP_NODELAY` + single-write framing), DNS-over-TLS listener & strict-PKIX upstream forwarding (RFC 7858, ALPN `"dot"`, hot-reload), DNS-over-HTTPS listener & strict-PKIX upstream forwarding (RFC 8484, HTTP/2 `h2` + HTTP/1.1 auto-negotiation, `GET`/`POST` `/dns-query`, `application/dns-message`, `Cache-Control: max-age`, hot-reload, verified with BIND 9.20.30 `dig +https` / `+https-get` and DoH upstream interop), DNS-over-QUIC listener & strict-PKIX upstream forwarding (RFC 9250, QUIC/TLS 1.3, ALPN `"doq"`, 0-RTT disabled, hot-reload, verified with Knot DNS 3.6.3 `kdig +quic` and DoQ upstream interop), multi-cert TLS SNI selection (`sni_certs`, exact + single-label wildcard RFC 6125) on DoT/DoH/DoQ | At most one encrypted global forwarder transport (`dot_forwarders`, `doh_forwarders`, or `doq_forwarders`) can be active at a time. |
 | **DNSSEC Authoritative** | Pre-signed `DS`, `DNSKEY`, `RRSIG`, `NSEC`, `NSEC3`, `NSEC3PARAM` serving plus opt-in online zone signing (`[authoritative.dnssec]`): Ed25519 (alg 15) & ECDSA P-256/SHA-256 (alg 13), persistent `0600` KSK/ZSK key store, NSEC/NSEC3/Opt-Out synthesis, DS export (SHA-256/SHA-384), RFC 7344/8078 KSK-signed `CDS`/`CDNSKEY` publication (`publish_cds`), RFC 6781 ZSK pre-publish & KSK double-signature rollover, and periodic re-signing | Online signing is opt-in (disabled by default); HSM/PKCS#11 hardware offloading is not implemented. |
 | **Policy & Sandboxing** | Fail-closed RPZ (exact + wildcard, precedence, per-zone overrides), sharded UDP RRL with `TC=1` slip, IPv6 `/64` stream caps, FreeBSD Capsicum, Linux `PR_SET_NO_NEW_PRIVS` + non-dumpable + Landlock ABI v1+ exec/write confinement | Linux Landlock restricts exec/writes outside configured runtime dirs (no seccomp syscall filter); macOS implements no OS sandbox. |
@@ -152,7 +151,7 @@ See [`docs/RFC_COMPLIANCE.md`](docs/RFC_COMPLIANCE.md), [`docs/RECORD_TYPE_SUPPO
 
 ## Measured Performance
 
-Official dedicated Linux baseline measured via [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) (`ubuntu-24.04`, `2 vCPU`, `1 GiB RAM` per container, isolated RFC 2544 Docker network, 3 x 10s repetitions, 32 clients, 2 sender threads, 3,000 QPS offered cap, clean commit `6cd9eb4`, **18/18 lossless**, 0% loss, 100% `NOERROR`):
+Fixed-load baseline for version 1.18.0, measured on a GitHub-hosted runner via [`.github/workflows/benchmark.yml`](.github/workflows/benchmark.yml) (`ubuntu-24.04`, `2 vCPU`, `1 GiB RAM` per container, isolated RFC 2544 Docker network, 3 x 10s repetitions, 32 clients, 2 sender threads, 3,000 QPS offered cap, clean commit `6cd9eb4`, **18/18 lossless**, 0% loss, 100% `NOERROR`):
 
 | Profile / Target | Median QPS | p50 (ms) | p95 (ms) | p99 (ms) | Lossless |
 | --- | ---: | ---: | ---: | ---: | :---: |
@@ -208,7 +207,7 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
   --set migrations.existingSecret=rdns-migrate-secrets
 ```
 
-Or pull signed multi-arch OCI images directly from GHCR:
+Or pull the multi-arch OCI images from GHCR. Each image has a SLSA build provenance attestation:
 
 ```sh
 docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:2.7.3
@@ -374,7 +373,7 @@ directory = "/etc/rdns/zones"
 
 - **Unix control socket:** `rdns-control stats`, `rdns-control flush-cache`, `rdns-control flush-name example.com`.
 - **Prometheus metrics:** bounded-cardinality `/metrics` endpoint (`GET`/`HEAD` only); restrict access via network policy.
-- **PostgreSQL backup & restore:** fail-closed scripts in [`deploy/scripts/backup-postgres.sh`](deploy/scripts/backup-postgres.sh) and [`deploy/scripts/restore-postgres.sh`](deploy/scripts/restore-postgres.sh) with checksums and post-restore audit verification; see [`docs/backup-restore.md`](docs/backup-restore.md).
+- **PostgreSQL backup & restore:** fail-closed scripts in [`deploy/scripts/backup-postgres.sh`](deploy/scripts/backup-postgres.sh) and [`deploy/scripts/restore-postgres.sh`](deploy/scripts/restore-postgres.sh) that write and check a SHA-256 sidecar file; see [`docs/backup-restore.md`](docs/backup-restore.md).
 - **Platform packaging:**
   - **Kubernetes / Helm:** [`deploy/helm/rdns/`](deploy/helm/rdns/) (`runAsNonRoot`, `readOnlyRootFilesystem`, `RuntimeDefault` seccomp, `capabilities.drop: [ALL]`, `PodDisruptionBudget`, default-deny API/metrics `NetworkPolicy`).
   - **OCI images:** `ghcr.io/fabriziosalmi/secure-dns-manager/{rdns,ui}` (`linux/amd64`, `linux/arm64`) or `docker build -t secure-dns-manager .`.
@@ -400,6 +399,6 @@ directory = "/etc/rdns/zones"
 
 ## Lineage and License
 
-Secure DNS Manager originated from the MIT-licensed [rDNS](https://github.com/ZerosAndOnesLLC/rDNS) project and retains the `rdns`, `rdns-control`, and `rdns-admin` binary names for operational compatibility. It extends that Rust DNS engine with the enterprise security hardening, four-surface control plane, audit hash-chaining, idempotency, diagnostics, release attestation, Kubernetes packaging, and verification governance documented in this repository.
+Secure DNS Manager originated from the MIT-licensed [rDNS](https://github.com/ZerosAndOnesLLC/rDNS) project and retains the `rdns`, `rdns-control`, and `rdns-admin` binary names for operational compatibility. It extends that Rust DNS engine with the security hardening, four-surface control plane, audit hash-chaining, idempotency, diagnostics, release attestation, Kubernetes packaging, and verification governance documented in this repository.
 
 Licensed under the [MIT License](LICENSE).

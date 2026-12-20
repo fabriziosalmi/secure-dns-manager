@@ -20,11 +20,13 @@ This matrix describes the implemented management contract. It separates operatio
 | Delete record | `DELETE /api/v1/zones/{zone}/records/{record_id}` | Exact record named in confirmation | `records delete`; explicit confirmation | `dns_delete_record`; ID confirmation | Admin role and current ETag required |
 | Zone export (JSON v1) | `GET /api/v1/zones/{zone}/export` | Download canonical JSON v1 export | `zones export` | `dns_export_zone` | Snapshot read under `REPEATABLE READ, READ ONLY`; 1 MiB response cap |
 | Zone import preview/apply (JSON v1) | `POST /api/v1/imports/validate`, `POST /api/v1/imports` | Import review/apply flow | `zones import --validate`, `zones import` | `dns_validate_import`, `dns_start_import` | Preview is read-only (`readonly` or `admin`); apply requires `admin`, `X-Import-Plan`, and `If-Match`/`If-None-Match` (max 1 MiB, 10,000 records) |
-| Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters; per-zone stats are not implemented |
+| Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters. Server-wide and per-zone inventory and query counters: `GET /api/v1/stats` and `GET /api/v1/zones/{zone}/stats` (`rdns-admin stats`, `stats --zone`) |
 | Audit events | `GET /api/v1/audit` | Audit log page with zone/actor/action filters and cursor paging | `audit list` (`--zone`, `--actor`, `--action`, `--limit`, `--cursor`, `--all`) | `dns_list_audit_events` | Append-only PostgreSQL `audit_events` written transactionally on mutations; read-only across all four surfaces |
 | Theme and language | Not applicable | System/light/dark and Italian/English | Not applicable | Not applicable | Browser-local preferences, not server settings |
 | Read-only demo | Not applicable | Yes | Not applicable | Not applicable | Synthetic data; no network writes; not live-operation evidence |
-| Server-wide settings, async jobs, cache flush API | Not implemented | Not implemented | Not implemented | Not implemented | Planned capabilities (`MGMT-015`, `MGMT-018`, `MGMT-020`) |
+| Cache flush | `POST /api/v1/cache/flush` | Analytics page | `cache flush` | `dns_flush_cache` | Admin only and audited; flushes the whole recursive cache or one name |
+| Asynchronous imports | `POST /api/v1/imports?async=true`, `GET /api/v1/jobs`, `GET` and `DELETE /api/v1/jobs/{job_id}` | Import page | `jobs list`, `jobs get`, `jobs cancel` | `dns_list_jobs`, `dns_get_job`, `dns_cancel_job` | Cancellation does not undo a job that has already committed |
+| Runtime settings | `GET` and `PATCH /api/v1/settings` | Settings page | `settings get`, `settings set` | `dns_get_settings`, `dns_update_settings` | Admin only for changes; secrets are reported as set or unset, never returned |
 
 ## Shared write rules
 
@@ -84,7 +86,7 @@ The following suites cover parts of this matrix:
 
 The parity runner prints per-surface evidence for the tested fixture and removes its temporary Compose resources on exit. The exact runtime environment, tested revision, and output must accompany release acceptance; this sampled matrix does not replace the broader release gates in [`SPECS.md`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/SPECS.md).
 
-On 2026-10-27, one OrbStack run against the disposable PostgreSQL 17 stack observed 821 ms from suppressed notification to the new authoritative UDP answer, 393 ms from forced listener-session termination to a post-reconnect answer, and 4,412 ms from repaired database data to the recovered answer. The same run confirmed that an invalid database snapshot left the previous valid answer served. These timings are a single sample from an uncommitted working tree; the runner enforces a nine-second recovery bound, and neither the sample nor that test bound is a production SLA.
+The propagation bound is in the [API reference](api): within 2 seconds on a local or LAN database. An invalid database snapshot leaves the previous valid answer served.
 
 ## Database Roles and Migrations
 
@@ -125,7 +127,7 @@ Docker Compose runs these steps as the one-shot services `db-init` and `rdns-mig
   - Keep `podDisruptionBudget.enabled: true` and `networkPolicy.enabled: true` with explicit pod/namespace selectors for API (8080) and metrics (9153); terminate TLS in front of the Management API.
 - **Linux systemd (`dist/rdns.service`)**:
   - Run as dedicated `rdns:rdns` user with `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`.
-  - Keep `/etc/rdns/rdns.toml` free of inline credentials and pass secrets through root-owned `EnvironmentFile` (`0600`).
+  - Keep `/etc/rdns/rdns.toml` free of inline credentials and pass secrets through an `EnvironmentFile=` line added to the unit, pointing to a root-owned file with mode `0600` (the shipped unit has none).
 - **Docker Compose (`docker-compose.yml`)**:
   - Keep all images pinned by `@sha256:` digest, `cap_drop: [ALL]`, `read_only: true`, `no-new-privileges:true`, explicit `mem_limit`/`pids_limit`, and loopback-only published ports unless explicitly placed behind network ACLs and TLS.
 

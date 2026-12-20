@@ -1,8 +1,6 @@
 # Managed record-type support inventory
 
-**Source inspection:** commit `b465f53d69a07f6dc2d57bd82adc447144d914be` plus the current UI type-code fix
-**Date:** 2026-10-27  
-**Purpose:** inventory advertised managed record editors and currently recorded cross-surface evidence. The registry source is pinned separately; this file is not an RFC-conformance claim.
+**Purpose:** inventory of the advertised managed record editors and currently recorded cross-surface evidence. The registry source is pinned separately; this file is not an RFC-conformance claim.
 
 ## Reading this inventory
 
@@ -65,14 +63,14 @@
 | SOA | Managed through zone create/update fields; omitted from ordinary record CRUD. |
 | Class | API accepts IN only for managed zones. CH and HS parsing in the protocol model does not imply managed-zone support. |
 | Numeric type codes | RFC 3597 generic RDATA is accepted for RFC 6895 data-type ranges 1-127 and 256-61439, plus private-use 65280-65534 by explicit local policy. Codes 0 and OPT/41, QTYPE/meta range 128-255, reserved range 61440-65279, and code 65535 are rejected. The pinned checker classifies every IANA row by code-space role and separately by lifecycle flags, validating sentinels for obsolete, deprecated, experimental, temporary, and not-recommended assignments. Obsolete, deprecated, experimental, and temporary assignments inside the data ranges remain eligible for opaque RFC 3597 storage/serving; this does not claim typed RDATA semantics. SPF (TYPE 99) is marked not recommended for SPF version 1 by RFC 7208, while its generic DNS data-type status remains distinct. |
-| Import/export | Implemented and verified across REST, CLI, MCP, and UI (atomic preview/apply, sync and async jobs, RFC 1035 zonefile and JSON formats, zero-loss canonicalization reporting). |
+| Import/export | Import and export use this project's JSON document (`secure-dns-manager.zone-export` version 1) across REST, CLI, MCP and UI, with preview, atomic apply, optional asynchronous jobs and canonicalization notices. BIND master files cannot be imported through the API. |
 | IANA inventory | Pinned XML snapshot and deterministic offline generator/checker are present. The checker verifies snapshot hash/date, normalized registry output, code-space category and lifecycle sentinels, and that each UI-advertised mnemonic and numeric code maps across UI, API/PostgreSQL, Rust wire maps, master-file parser, CLI, and MCP paths. It does not auto-enable types. |
 
 The pinned RR TYPE registry contains 110 entries as of 2026-10-16. It includes temporary assignments `DELEGPARAM` (54) and `DELEG` (61440), neither of which is advertised by the UI. `DELEGPARAM` lies in a data-type range and can be stored/served as opaque RFC 3597 data; `DELEG` lies in the future-reserved range and is rejected by zone-data policy even while its IANA assignment is temporary. The checker keeps code-space category separate from lifecycle; independent semantics and interoperability remain outside this inventory.
 
-## Current verification addendum (2026-10-28)
+## Registry check
 
-This addendum supersedes the 2026-10-27 source snapshot above. The UI advertises 43 managed types. The offline IANA checker verifies all 43 mnemonic/numeric mappings across UI, API/PostgreSQL, Rust wire maps, master-file parser, CLI, and MCP; this exposed and now guards the legacy DNSSEC type-bitmap codes for WKS, MD, MF, MB, MG, MR, and MINFO. The isolated `tests/parity/run.sh` run on 2026-10-28 passed create/read/update/deactivate/delete for all 43 types through authenticated UI, REST, CLI, and MCP, with authoritative wire verification. It also passed cross-surface SOA updates, optimistic concurrency, restart persistence for DNSSEC records, backup/restore into fresh PostgreSQL, migration rollback, resource limits, and graceful TCP shutdown. Specific RFC 1183/1876/7477 vectors and additional-section behavior are recorded in the rows above. CSYNC management/serving does not implement the parental-agent synchronization procedure. This parity gate does not establish full RFC 1183/1876/7477 or DNS/DNSSEC conformance; P0-A and P0-B remain open. See the RFC ledger and roadmap for remaining scope.
+The UI offers 43 managed types. `scripts/check_iana_dns_types.py` checks each mnemonic and numeric code against the pinned IANA registry in `spec/iana/`, across the UI, the API and PostgreSQL mapping, the Rust wire maps, the zone-file parser, the CLI and the MCP adapter.
 
 ## Required next work
 

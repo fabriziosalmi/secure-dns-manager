@@ -1,5 +1,5 @@
 [Unit]
-Description=rDNS - High-Performance DNS Server
+Description=Secure DNS Manager DNS server (rdns)
 After=network.target
 Wants=network-online.target
 
@@ -18,6 +18,9 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
+# Creates /run/rdns (also /var/run/rdns) for the pidfile and control socket;
+# without it the ReadWritePaths entry below fails with 226/NAMESPACE
+RuntimeDirectory=rdns
 ReadWritePaths=/var/run/rdns
 ReadOnlyPaths=/etc/rdns
 

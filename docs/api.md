@@ -23,8 +23,11 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | Method | Path | Result |
 |---|---|---|
 | `GET` | `/api/v1/capabilities` | Server/API versions, mode, `resolution_mode` (`iterative`, `forwarder`, or `none`), and effective independent listener/upstream transport state |
+| `GET` | `/api/v1/openapi.json` | The OpenAPI 3.1 document of this API |
 | `GET` | `/api/v1/health` | Authenticated readiness: `status`, `process`, `database` and configured `warnings`. 200 when PostgreSQL answers; 503 with `status` and `database` set to `unavailable` when it does not. Error details are logged, not returned. |
 | `GET` | `/api/v1/runtime/stats` | Point-in-time snapshot of bounded cache and UDP listener counters with process boot identity |
+| `GET` | `/api/v1/stats` | Server-wide inventory and authoritative query counters |
+| `GET` | `/api/v1/zones/{zone}/stats` | Inventory and authoritative query counters for one zone |
 | `POST` | `/api/v1/cache/flush` | Flush the entire recursive cache (`{}`) or one canonical DNS name (`{"name":"..."}`); requires `admin` role and writes a transactional `cache.flush` audit event |
 | `POST` | `/api/v1/diagnostics/query` | Run a controlled DNS diagnostic query against the local server engine (`name`, optional `rtype`, optional `dnssec_ok`); allowed for `readonly` and `admin`, never queries arbitrary caller-supplied targets |
 | `GET` | `/api/v1/audit` | Paginated append-only management audit events (reverse chronological order, filterable by `zone`, `actor`, `action`) with SHA-256 chain hashes (`prev_hash`, `event_hash`) |
@@ -33,6 +36,12 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `POST` | `/api/v1/zones` | Create a zone |
 | `GET` | `/api/v1/zones/{zone}` | Read a zone |
 | `GET` | `/api/v1/zones/{zone}/export` | Export one consistent, versioned JSON zone snapshot |
+| `GET` | `/api/v1/zones/{zone}/dnssec` | Online signing state, public keys (active, published, retired) and exported DS records |
+| `POST` | `/api/v1/zones/{zone}/dnssec/actions` | Run a signing action: `resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover` or `purge_retired` |
+| `GET` | `/api/v1/zones/{zone}/transfers` | Transfer ACLs, NOTIFY targets, TSIG key names (never secrets) and IXFR journal status |
+| `POST` | `/api/v1/zones/{zone}/transfers/notify` | Send NOTIFY for the zone to its configured secondaries |
+| `GET` | `/api/v1/secondary-zones` | Configured secondary zones and their synchronization status |
+| `POST` | `/api/v1/secondary-zones/{zone}/refresh` | Refresh a secondary zone from its primaries now |
 | `POST` | `/api/v1/imports/validate?mode=create\|replace` | Side-effect-free canonical JSON import validation and diff |
 | `POST` | `/api/v1/imports?mode=create\|replace[&async=true]` | Apply a previously reviewed, revision-bound import plan synchronously (`200`/`201`) or as an asynchronous job (`202 Accepted`) |
 | `GET` | `/api/v1/jobs` | List asynchronous jobs (optional `state` filter and `limit`), with explicit retention window (`retention_days`) |
@@ -44,6 +53,7 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `DELETE` | `/api/v1/zones/{zone}?confirm={zone}` | Delete zone and its records (requires exact-target confirmation) |
 | `GET` | `/api/v1/zones/{zone}/records` | One page of a zone's records (see Pagination) |
 | `POST` | `/api/v1/zones/{zone}/records` | Create a record |
+| `GET` | `/api/v1/zones/{zone}/records/{id}` | Read one record |
 | `PUT` | `/api/v1/zones/{zone}/records/{id}` | Replace the supplied record fields |
 | `DELETE` | `/api/v1/zones/{zone}/records/{id}?confirm={id}` | Delete a record (requires exact-target confirmation) |
 
@@ -81,7 +91,7 @@ A leading `-` (`-name`, `-type`, `-ttl`, `-active`) sorts descending: every comp
 
 ### Retries
 
-Reads (`GET`) and import previews (`POST /api/v1/imports/validate`) are idempotent and may be retried. Writes are not retried automatically by the web UI, `rdns-admin` or the MCP adapter, and the API does not accept an idempotency key. Every write is conditional instead: writes to an existing zone carry `If-Match`, a create import carries `If-None-Match: *`, and zone creation fails on an existing name. Replaying a write that was already applied therefore returns `412`, `409` or `404` and changes nothing. After an unknown outcome, such as a timeout or a dropped connection, read the zone again and decide from its current state.
+Reads (`GET`) and import previews (`POST /api/v1/imports/validate`) are idempotent and may be retried. The web UI, `rdns-admin` and the MCP adapter never retry a write on their own. An admin write may carry an `Idempotency-Key` header of 1 to 128 visible ASCII characters: the server keeps the response for 24 hours and replays it for the same key and payload, and the same key with a different payload returns `409 idempotency_key_conflict`. The header has no effect on `readonly` requests. Every write is also conditional: writes to an existing zone carry `If-Match`, a create import carries `If-None-Match: *`, and zone creation fails on an existing name. Replaying a write that was already applied therefore returns `412`, `409` or `404` and changes nothing. After an unknown outcome, such as a timeout or a dropped connection, read the zone again and decide from its current state.
 
 `GET /api/v1/zones/{zone}/export` returns the `secure-dns-manager.zone-export` version 1 JSON document used by the UI export. Zone metadata and all records, including inactive records, are read in one PostgreSQL repeatable-read snapshot. Records are ordered by case-folded owner, owner, type, class, TTL, RDATA, then active state. The response carries the snapshot revision in `ETag`; the document omits database IDs, revisions, ETags, and secrets. Exports larger than 1 MiB return `413` without returning a partial document. The schema is documented in [the MGMT-016 OpenAPI fragment](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-016-zone-export.openapi.json).
 
@@ -91,7 +101,7 @@ The first supported importer accepts only the version 1 `secure-dns-manager.zone
 
 Call `POST /api/v1/imports/validate?mode=create` to preview creation of a new zone or `...?mode=replace` to preview synchronizing an existing zone. Validation reads a consistent PostgreSQL snapshot and performs no writes. The response includes all record creates/updates/deletes, SOA changes, warnings, conflicts, the target's base ETag, effective SOA serial, and a `plan_hash`.
 
-Applying the reviewed plan requires posting the same document and mode to `/api/v1/imports`. For `create`, send `If-None-Match: *`; the server rejects a name that already exists. For `replace`, send `If-Match` with the exact `base_etag` from the preview. Both modes must include `X-Import-Plan` with the preview's `plan_hash`. The server locks and rereads the zone, recomputes the plan, and rejects stale revisions or changed plans before any write. Apply is atomic per zone. A no-op preserves the revision and serial. Creation preserves the source SOA serial; a changed replacement advances the local serial once under RFC 1982, while the preview shows the source and effective serial. Replacing a zone is a destructive synchronize operation: records absent from the document are deleted. Within one owner, type, class and canonical RDATA, a document record first matches a stored record in the same active state (unchanged, or a TTL update); a document record left without one takes a remaining stored record of the other state, which is an update of its state, or is created; every stored record left over is deleted. The preview and the apply compute this one plan.
+Applying the reviewed plan requires posting the same document and mode to `/api/v1/imports`. For `create`, send `If-None-Match: *`; the server rejects a name that already exists. For `replace`, send `If-Match` with the exact `base_etag` from the preview. Both modes must include `X-Import-Plan` with the preview's `plan_hash` and `X-Import-Preview-Id` with the preview's `preview_id`. A preview ID can be used once and expires after 15 minutes; an unknown, used or expired ID returns `412`. The server locks and rereads the zone, recomputes the plan, and rejects stale revisions or changed plans before any write. Apply is atomic per zone. A no-op preserves the revision and serial. Creation preserves the source SOA serial; a changed replacement advances the local serial once under RFC 1982, while the preview shows the source and effective serial. Replacing a zone is a destructive synchronize operation: records absent from the document are deleted. Within one owner, type, class and canonical RDATA, a document record first matches a stored record in the same active state (unchanged, or a TTL update); a document record left without one takes a remaining stored record of the other state, which is an update of its state, or is created; every stored record left over is deleted. The preview and the apply compute this one plan.
 
 The import OpenAPI fragment is [MGMT-013/014](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-013-014-import.openapi.json). The BIND master-file grammar profile, including `$INCLUDE` and `$GENERATE` behavior, remains future work and is not advertised as supported.
 
@@ -137,24 +147,26 @@ Examples:
 
 TXT RDATA is one or more [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035.html#section-3.3.14) character-strings of at most 255 octets each, written as quoted strings separated by spaces, with the [§5.1](https://www.rfc-editor.org/rfc/rfc1035.html#section-5.1) escapes `\"`, `\\` and `\DDD`. A value longer than 255 octets, such as a DKIM key, is split into several strings; SPF and DKIM verifiers join them without spaces. A single word without spaces or escapes may be sent unquoted. Unquoted text with several words is rejected because it is ambiguous: a zone file reads `v=spf1 mx -all` as three strings, while earlier API versions stored it as one. The API stores and returns the canonical form: every string quoted, one space between strings, printable ASCII as is except `"` and `\`, and every other octet as `\DDD`. Rows stored before this rule (for example unquoted text) keep the one string they were served as, and are returned, exported and accepted back in the canonical form of that string. RFC 3597 `\#` input is stored as given. The zone-file parser, the API and the PostgreSQL loader share one parser: text the API accepts gives the same wire RDATA on all three paths.
 
-Active CNAME records cannot coexist with other active record types at the same owner. Record changes and deletes advance the 32-bit SOA serial, then commit transactionally. PostgreSQL notifications trigger immediate catalog reloads; after listener subscription/reconnection and every five seconds, the server also reconciles persisted zone revisions. The cadence is implemented, but its end-to-end propagation bound has not yet been measured against a disposable PostgreSQL instance.
+Active CNAME records cannot coexist with other active record types at the same owner. Record changes and deletes advance the 32-bit SOA serial, then commit transactionally. PostgreSQL notifications trigger immediate catalog reloads; after listener subscription/reconnection and every five seconds, the server also reconciles persisted zone revisions. On a local or LAN database, a committed change reaches DNS answers within 2 seconds, and within 1 second at the 95th percentile; the API test suite measures this over 10 consecutive changes.
 
 ## Status codes
 
 - `200`: read or update completed.
 - `201`: zone or record created.
+- `202`: asynchronous import accepted; follow the `Location` header to its job.
 - `204`: delete completed.
 - `400`: invalid name, RDATA, TTL, SOA value, record scope, query parameter, path parameter or JSON syntax.
 - `401`: missing or invalid bearer token.
+- `403`: the token is `readonly` and the request writes, or the token is not scoped to this zone.
 - `404`: zone, record or route not found.
 - `405`: the route does not accept the method.
 - `409`: duplicate zone or record, invalid activation/serving state, RRset/CNAME conflict, or an import mode that conflicts with zone existence or serving constraints.
-- `412`: stale or weak `If-Match` ETag, a changed import plan, or a record listing whose zone changed between pages.
 - `408`: the body of an authenticated request did not arrive in full within 30 seconds.
+- `412`: stale or weak `If-Match` ETag, a changed import plan, an unknown, used or expired import preview ID, or a record listing whose zone changed between pages.
 - `413`: request, import, import preview, or zone export exceeds its documented byte/record limit.
 - `415`: a JSON body without `Content-Type: application/json`.
 - `422`: a well-formed JSON body with an unknown field, a missing field or a value of the wrong type.
-- `428`: missing `If-Match` for a write to an existing zone, `If-None-Match: *` for a create import, or `X-Import-Plan` for an import.
+- `428`: missing `If-Match` for a write to an existing zone, `If-None-Match: *` for a create import, or `X-Import-Plan` or `X-Import-Preview-Id` for an import.
 - `500`: the operation failed on the server, such as a database failure.
 - `503`: the API is at its in-flight request limit, or (`GET /health` only) the database does not answer.
 
@@ -299,7 +311,7 @@ The web UI pins each write to the ETag of the version the operator was shown: th
 - **Catalog propagation bound (`ARCH-002`, release parameter)**: committed zone/record mutations and imports propagate from PostgreSQL `COMMIT` (via `LISTEN/NOTIFY` with periodic reconciliation fallback) to live authoritative DNS wire visibility within **`<= 2,000 ms` max (`<= 1,000 ms` p95)** on local/LAN PostgreSQL deployments.
 - **Transactional atomicity (`ARCH-003`)**: every mutation and multi-record import executes inside one PostgreSQL transaction pinned to the expected zone revision (`If-Match` ETag). Concurrent writers racing on the same ETag serialize cleanly (one commits, one receives `412`); failed transactions leave both PostgreSQL and the served catalog at the prior committed revision.
 - **Last-known-good serving (`ARCH-004`)**: failed zone-file reloads (syntax errors, broken `$INCLUDE`), invalid PostgreSQL snapshots breaking serving invariants, and rejected imports never unload or corrupt the active catalog; the previous valid zone snapshot continues answering until repaired.
-- **Dynamic update disabled fail-closed (`AUTH-007`)**: RFC 2136 `Opcode::Update` is rejected with `NOTIMP` across UDP, TCP, and DoT without mutating zone state or SOA serials, and unrecognized dynamic-update config keys are rejected at startup.
+- **Dynamic updates (`AUTH-007`)**: off by default, when RFC 2136 UPDATE messages receive `NOTIMP` over UDP, TCP and DoT and change nothing. With `[authoritative.transfer]` enabled, a zone accepts updates only from its `allow_update` networks, and with an allowed TSIG key when `require_tsig` or `allowed_tsig_keys` is set; any other update is refused.
 
 ## Resolver DNSSEC validation and QNAME minimization capabilities (`REC-005`, `REC-006`)
 

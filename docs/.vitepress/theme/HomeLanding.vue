@@ -12,16 +12,17 @@ import { withBase } from 'vitepress'
             href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.7.3"
           >
             <span class="sdm-eyebrow-dot" aria-hidden="true"></span>
-            <span>v2.7.3 · Rust · MIT · 141/141 Specs Verified</span>
+            <span>v2.7.3 · Rust · MIT license</span>
           </a>
           <h1 class="sdm-hero-title">
             Authoritative &amp; Recursive DNS,
             <span class="sdm-hero-accent">Engineered for Production.</span>
           </h1>
           <p class="sdm-hero-lead">
-            Secure DNS Manager builds on the <strong>rDNS</strong> Rust engine with a PostgreSQL
-            control plane, four-surface management parity (OpenAPI 3.1 REST, CLI, stdio MCP, and
-            WCAG 2.2 AA React UI), tamper-evident SHA-256 audit logging, and SLSA-attested releases.
+            Secure DNS Manager serves zones from RFC 1035 files or PostgreSQL and resolves iteratively or through
+            forwarders over UDP, TCP, DoT, DoH and DoQ. The web UI, the <code>rdns-admin</code> CLI
+            and the MCP adapter all use the same REST API, and every committed change writes a
+            hash-chained audit row in the same transaction.
           </p>
           <div class="sdm-hero-actions">
             <a class="sdm-btn sdm-btn-primary" :href="withBase('/install')">Quick Start</a>
@@ -35,26 +36,22 @@ import { withBase } from 'vitepress'
           </div>
         </div>
 
-        <div class="sdm-stats-grid" aria-label="Verified engineering metrics">
+        <div class="sdm-stats-grid" aria-label="Scope">
           <div class="sdm-stat">
-            <div class="sdm-stat-value">0.043 ms</div>
-            <div class="sdm-stat-label">Authoritative TCP p50</div>
-            <div class="sdm-stat-meta">0.077 ms p99 · Linux ubuntu-24.04</div>
+            <div class="sdm-stat-value">DoT/DoH/DoQ</div>
+            <div class="sdm-stat-label">Plus UDP and TCP, as listeners and forwarders</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">15.8 MiB</div>
-            <div class="sdm-stat-label">Authority peak VmHWM</div>
-            <div class="sdm-stat-meta">12.9 MiB cgroup · 18/18 lossless</div>
+            <div class="sdm-stat-value">43 types</div>
+            <div class="sdm-stat-label">Record types managed in the UI, API, CLI and MCP</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">141 / 141</div>
-            <div class="sdm-stat-label">Verified specifications</div>
-            <div class="sdm-stat-meta">100% verified · all 9 layers at 100%</div>
+            <div class="sdm-stat-value">DNSSEC</div>
+            <div class="sdm-stat-label">Validation; opt-in online signing</div>
           </div>
           <div class="sdm-stat">
-            <div class="sdm-stat-value">4 Surfaces</div>
-            <div class="sdm-stat-label">REST · CLI · MCP · React UI</div>
-            <div class="sdm-stat-meta">43 managed RR types · 1 contract</div>
+            <div class="sdm-stat-value">OCI · Helm</div>
+            <div class="sdm-stat-label">Multi-arch images, Kubernetes chart, Linux archives</div>
           </div>
         </div>
       </div>
@@ -65,43 +62,23 @@ import { withBase } from 'vitepress'
         <div class="sdm-release-card">
           <div class="sdm-release-top">
             <div class="sdm-release-heading">
-              <span class="sdm-badge">LATEST · v2.7.3</span>
-              <span class="sdm-release-title">
-                Full Protocol Conformance: DoH, DoT Upstream, AXFR/IXFR/NOTIFY/TSIG &amp; Online DNSSEC Signing
-              </span>
+              <span class="sdm-badge">v2.7.3</span>
+              <span class="sdm-release-title">New in 2.7.3</span>
             </div>
             <a
               class="sdm-release-link"
               href="https://github.com/fabriziosalmi/secure-dns-manager/releases/tag/v2.7.3"
             >
-              Release notes &amp; artifacts
+              Release notes and artifacts
             </a>
           </div>
           <ul class="sdm-release-list">
             <li>
-              <strong>Encrypted Transports (RFC 7858 &amp; RFC 8484):</strong>
-              strict-PKIX DNS-over-TLS upstream forwarding (<code>[[resolver.dot_forwarders]]</code>)
-              with hedged failover and ALPN <code>"dot"</code>, plus an HTTPS DNS-over-HTTPS
-              listener (<code>[listeners.doh]</code>) serving <code>GET</code>/<code>POST</code>
-              <code>application/dns-message</code> with <code>Cache-Control: max-age</code> and hot certificate reload.
+              DNSSEC key bundles can be encrypted at rest with AES-256-GCM
+              (<code>RDNS_DNSSEC_KEY_ENCRYPTION_KEY</code>).
             </li>
-            <li>
-              <strong>Zone Transfers, NOTIFY &amp; TSIG (RFC 5936 / 1995 / 1996 / 8945):</strong>
-              opt-in fail-closed <code>[authoritative.transfer]</code> with multi-message TCP/DoT
-              AXFR, bounded serial-journal IXFR with automatic AXFR fallback, inbound/outbound
-              NOTIFY, and <code>HMAC-SHA256</code>/<code>384</code>/<code>512</code> TSIG chaining.
-            </li>
-            <li>
-              <strong>Online Authoritative DNSSEC Signing (RFC 4035 / 5155 / 6781):</strong>
-              opt-in <code>[authoritative.dnssec]</code> supporting Ed25519 (alg 15) and ECDSA
-              P-256 (alg 13), persistent <code>0600</code> KSK/ZSK key bundles, NSEC/NSEC3/Opt-Out
-              synthesis, DS export, RFC 6781 rollover, and scheduled periodic re-signing.
-            </li>
-            <li>
-              <strong>EDNS Conformance &amp; 141/141 Baseline:</strong> RFC 7873/9018 DNS Cookies,
-              RFC 8914 Extended DNS Errors, RFC 7828 TCP keepalive, RFC 5001 NSID, RFC 6672 DNAME,
-              RFC 8659 CAA, and all <code>141 / 141</code> specification requirements verified.
-            </li>
+            <li>API tokens accept an expiry time, a revoked flag and a list of zones they may access.</li>
+            <li>A ThreadSanitizer workflow runs selected concurrent tests every week.</li>
           </ul>
         </div>
       </div>
@@ -111,11 +88,7 @@ import { withBase } from 'vitepress'
       <div class="sdm-container">
         <div class="sdm-section-head">
           <span class="sdm-kicker">Core Capabilities</span>
-          <h2 class="sdm-section-title">Memory-safe DNS core with zero operational guesswork</h2>
-          <p class="sdm-section-sub">
-            Every feature is documented alongside its measured limits and verified in isolated CI
-            pipelines before release.
-          </p>
+          <h2 class="sdm-section-title">What it does</h2>
         </div>
 
         <div class="sdm-card-grid">
@@ -141,8 +114,9 @@ import { withBase } from 'vitepress'
             <p class="sdm-card-body">
               Serve RFC 1035 zone files or PostgreSQL zones with hot
               <code>LISTEN/NOTIFY</code> reloads, authenticated RFC 8109 root priming, RFC 9156
-              QNAME minimization, 256-shard serve-stale cache, and <code>rustls</code>
-              DNS-over-TLS.
+              QNAME minimization, a 256-shard serve-stale cache, and DoT, DoH and DoQ on
+              <code>rustls</code>. Opt-in zone transfers, NOTIFY, TSIG, dynamic updates and online
+              DNSSEC signing.
             </p>
           </article>
 
@@ -165,10 +139,10 @@ import { withBase } from 'vitepress'
                 <path d="M7 7h.01M7 17h.01" />
               </svg>
             </div>
-            <h3 class="sdm-card-title">Four-Surface Management Parity</h3>
+            <h3 class="sdm-card-title">One API, four clients</h3>
             <p class="sdm-card-body">
               Versioned OpenAPI 3.1 REST API, <code>rdns-admin</code> CLI, stdio MCP server, and
-              WCAG 2.2 AA React UI share strong <code>ETag</code> concurrency, admin-only
+              React UI share strong <code>ETag</code> concurrency, admin-only
               <code>Idempotency-Key</code> retries, cache flush, and local query diagnostics.
             </p>
           </article>
@@ -243,7 +217,7 @@ import { withBase } from 'vitepress'
                 <path d="M3.3 7l8.7 5 8.7-5M12 22V12" />
               </svg>
             </div>
-            <h3 class="sdm-card-title">Attested Enterprise Supply Chain</h3>
+            <h3 class="sdm-card-title">Releases</h3>
             <p class="sdm-card-body">
               SHA-pinned GitHub Actions publishing native Linux <code>x86_64</code>/<code
                 >aarch64</code
@@ -274,8 +248,8 @@ import { withBase } from 'vitepress'
             <h3 class="sdm-card-title">Reproducible Linux Benchmarks</h3>
             <p class="sdm-card-body">
               Isolated RFC 2544 Docker <code>dnsperf</code> harness with binary provenance,
-              <code>VmHWM</code> memory sampling, interleaved Unbound control runs, and
-              control-normalized cross-cloud regression checks.
+              <code>VmHWM</code> memory sampling, interleaved Unbound control runs, and regression
+              checks against a baseline from the same runner OS and architecture.
             </p>
           </article>
         </div>
@@ -286,10 +260,11 @@ import { withBase } from 'vitepress'
       <div class="sdm-container">
         <div class="sdm-section-head">
           <span class="sdm-kicker">Architecture</span>
-          <h2 class="sdm-section-title">One contract, four surfaces, strict 10-domain isolation</h2>
+          <h2 class="sdm-section-title">One API for every client, checked module boundaries</h2>
           <p class="sdm-section-sub">
-            The query data path answers strictly from memory with zero database calls. All
-            management clients talk exclusively to the authenticated REST API, enforced in CI by
+            The listener, resolver, cache and protocol code cannot import the database driver, so
+            queries are answered from memory. The CLI, the MCP adapter and the UI use only the REST
+            API. CI checks these ten boundaries with
             <code>check_architecture_boundaries.py</code>.
           </p>
         </div>
@@ -316,14 +291,14 @@ import { withBase } from 'vitepress'
               <div class="sdm-surface-tag">SURFACE 03 · AGENTS</div>
               <div class="sdm-surface-name">stdio MCP Server</div>
               <div class="sdm-surface-desc">
-                MCP 2025-03-26 annotations, strict schemas, single-send write safety, typed outputs.
+                MCP protocol 2024-11-05 to 2025-11-25, strict schemas, no automatic write retry, typed outputs.
               </div>
             </div>
             <div class="sdm-surface-card">
               <div class="sdm-surface-tag">SURFACE 04 · WEB</div>
               <div class="sdm-surface-name">React Web Console</div>
               <div class="sdm-surface-desc">
-                WCAG 2.2 AA audited, English/Italian UI, 43 record editors, cache &amp; diagnostics
+                Automated axe-core accessibility checks, English/Italian UI, 43 record editors, cache &amp; diagnostics
                 panels.
               </div>
             </div>
@@ -340,7 +315,7 @@ import { withBase } from 'vitepress'
           </div>
 
           <div class="sdm-arch-layer sdm-arch-layer-core">
-            <div class="sdm-arch-layer-title">rDNS Memory-Safe Engine (UDP / TCP / DoT)</div>
+            <div class="sdm-arch-layer-title">DNS engine (UDP, TCP, DoT, DoH, DoQ)</div>
             <div class="sdm-arch-layer-meta">
               Zero DB calls on query path · TCP_NODELAY single-write · 256-shard cache · RRL · RPZ ·
               DNSSEC
@@ -354,7 +329,7 @@ import { withBase } from 'vitepress'
       <div class="sdm-container">
         <div class="sdm-section-head">
           <span class="sdm-kicker">Measured Performance</span>
-          <h2 class="sdm-section-title">Dedicated Linux baseline (18/18 lossless)</h2>
+          <h2 class="sdm-section-title">Fixed-load baseline, version 1.18.0 (18/18 lossless)</h2>
           <p class="sdm-section-sub">
             Measured on GitHub-hosted Linux <code>ubuntu-24.04</code> (<code>2 vCPU</code>,
             <code>1 GiB RAM</code> per container, isolated RFC 2544 Docker network, 3 x 10s
@@ -465,52 +440,51 @@ import { withBase } from 'vitepress'
     <section class="sdm-section sdm-section-alt sdm-section-last">
       <div class="sdm-container">
         <div class="sdm-section-head">
-          <span class="sdm-kicker">Transparent Boundaries</span>
-          <h2 class="sdm-section-title">What is verified today vs explicitly out of scope</h2>
+          <span class="sdm-kicker">Limits</span>
+          <h2 class="sdm-section-title">Off by default, and not supported</h2>
           <p class="sdm-section-sub">
-            Unsupported features return explicit status codes and are reported transparently by
-            <code>GET /api/v1/capabilities</code>.
+            <code>GET /api/v1/capabilities</code> reports which transports and roles a running
+            server has enabled.
           </p>
         </div>
 
         <div class="sdm-scope-grid">
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-ok">VERIFIED IN v2.0.0</span>
+            <span class="sdm-scope-pill sdm-scope-pill-ok">Off until configured</span>
             <ul class="sdm-scope-list">
               <li>
-                <strong>Authoritative &amp; Recursive DNS:</strong> UDP, TCP, DoT
-                (<code>rustls</code>), PostgreSQL <code>LISTEN/NOTIFY</code> hot reload, root
-                priming, QNAME minimization, DNS64, serve-stale.
+                <strong>Transfers and updates:</strong> AXFR, IXFR, NOTIFY and RFC 2136 UPDATE
+                answer <code>NOTIMP</code> until <code>[authoritative.transfer]</code> is enabled.
               </li>
               <li>
-                <strong>Policy &amp; Defense:</strong> Fail-closed RPZ with precedence and per-zone
-                overrides, sharded RRL, IPv6 <code>/64</code> stream caps, Capsicum and Linux
-                process hardening.
+                <strong>DNSSEC signing:</strong> online signing is opt-in per zone, with Ed25519
+                (algorithm 15) or ECDSA P-256 (algorithm 13).
               </li>
               <li>
-                <strong>Management &amp; Compliance:</strong> REST/CLI/MCP/UI parity over 43 RR
-                types, strong ETag, Idempotency-Key, SHA-256 hash-chained audit, backup/restore
-                scripts, Helm chart, SLSA + SBOM.
+                <strong>EDNS options:</strong> NSID and Client Subnet are off; Client Subnet answers
+                with scope 0.
               </li>
             </ul>
           </div>
 
           <div class="sdm-scope-card">
-            <span class="sdm-scope-pill sdm-scope-pill-out">INTENTIONALLY OUT OF SCOPE (v2.0)</span>
+            <span class="sdm-scope-pill sdm-scope-pill-out">Not supported</span>
             <ul class="sdm-scope-list">
               <li>
-                <strong>Legacy Zone Transfers &amp; Dynamic Updates:</strong> AXFR/IXFR, DNS NOTIFY,
-                and RFC 2136 DNS UPDATE return <code>NOTIMP</code> and cannot mutate zones.
+                <strong>DNS:</strong> class IN only. RPZ matches QNAME triggers only. One encrypted
+                forwarder transport at a time. The validator is not a complete validating resolver.
               </li>
               <li>
-                <strong>Online DNSSEC Signing:</strong> Pre-signed DS/DNSKEY/RRSIG/NSEC/NSEC3
-                records are stored and served; automated online signing and key rollover are not
-                implemented.
+                <strong>Keys:</strong> no HSM or PKCS#11. Signing keys are files in a private key
+                directory, optionally encrypted with AES-256-GCM.
               </li>
               <li>
-                <strong>Additional Transports:</strong> DNS-over-HTTPS (RFC 8484) and DNS-over-QUIC
-                (RFC 9250) are reported as <code>unsupported</code> in
-                <code>/api/v1/capabilities</code>.
+                <strong>Management:</strong> two roles, admin and readonly, with optional per-zone
+                token scope. Import accepts the JSON export format, not BIND master files.
+              </li>
+              <li>
+                <strong>Sandbox:</strong> Landlock on Linux 5.13 and later, Capsicum on FreeBSD, no
+                seccomp filter, no sandbox on macOS.
               </li>
             </ul>
           </div>

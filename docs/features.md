@@ -1,6 +1,6 @@
-# Features and Current Limits
+# Features and limits
 
-Secure DNS Manager builds on the `rDNS` Rust DNS engine and combines recursive resolution, authoritative zones, and hardened four-surface management tooling in one platform, with verified capabilities and explicit boundaries documented side by side.
+This page lists what the server does and where each feature stops. `GET /api/v1/capabilities` reports which features a running server has enabled.
 
 ## Recursive Resolver
 
@@ -20,8 +20,10 @@ max_recursion_depth = 30
 
 Serve zones from RFC 1035 zone files or from a PostgreSQL backend. PostgreSQL `LISTEN/NOTIFY` drives hot zone reloads without restart, backed by periodic revision reconciliation as a recovery path.
 
-- **Not implemented in v1.x:** AXFR/IXFR secondary transfers, DNS NOTIFY, and DNS UPDATE (RFC 2136). Those opcodes or QTYPEs receive `NOTIMP` and cannot mutate zones.
-- **DNSSEC data:** DS, DNSKEY, RRSIG, NSEC, and NSEC3 records can be stored and served as pre-signed zone data. Online zone signing and KSK/ZSK key rollover are not implemented.
+- **Zone transfers and NOTIFY:** off by default; AXFR, IXFR and NOTIFY then receive `NOTIMP`. With `[authoritative.transfer]` `enabled = true`, the server serves AXFR (RFC 5936) over TCP and DoT, and IXFR (RFC 1995) from a bounded in-memory journal with AXFR fallback, to the networks in `allow_transfer`. It sends NOTIFY (RFC 1996) to `also_notify` and accepts it from `allow_notify`. TSIG (RFC 8945) supports HMAC-SHA256, HMAC-SHA384 and HMAC-SHA512; `require_tsig` makes it mandatory.
+- **Secondary zones:** `[[authoritative.secondary_zones]]` pulls a zone from its primaries with SOA refresh and AXFR or IXFR, optionally with a TSIG key.
+- **Dynamic updates (RFC 2136):** accepted only from the networks in `allow_update`, and with an allowed TSIG key when `require_tsig` or `allowed_tsig_keys` is set. Prerequisites are checked before any change, the update is applied atomically and the SOA serial advances.
+- **DNSSEC signing:** off by default. With `[authoritative.dnssec]` `enabled = true`, zones are signed online with Ed25519 (algorithm 15, the default) or ECDSA P-256 (algorithm 13), with NSEC3 (the default) or NSEC denial. The server publishes CDS and CDNSKEY, re-signs before signatures expire, and supports pre-publish ZSK and double-signature KSK rollovers. Pre-signed DS, DNSKEY, RRSIG, NSEC and NSEC3 records can also be stored and served as they are.
 
 ```toml
 [authoritative]
@@ -31,9 +33,9 @@ source = "database"
 connection = "env:RDNS_DATABASE_URL"
 ```
 
-## DNS-over-TLS (DoT)
+## Encrypted transports
 
-RFC 7858 encrypted DNS on port 853 using `rustls` (no OpenSSL dependency), with `TCP_NODELAY` and single-write RFC 7766 framing.
+Listeners for DNS over TLS (RFC 7858), DNS over HTTPS (RFC 8484, HTTP/1.1 and HTTP/2, `GET` and `POST`) and DNS over QUIC (RFC 9250), built on `rustls` with no OpenSSL dependency. Each listener can select a certificate per server name (`sni_certs`) and reloads its certificates on `SIGHUP` or `rdns-control reload-tls`. The resolver can forward over DoT, DoH or DoQ (`dot_forwarders`, `doh_forwarders`, `doq_forwarders`) with certificate and name verification; one encrypted forwarder transport can be configured at a time.
 
 ```toml
 [listeners.tls]
@@ -42,7 +44,6 @@ cert = "/etc/rdns/tls/cert.pem"
 key = "/etc/rdns/tls/key.pem"
 ```
 
-DoH (RFC 8484) and DoQ (RFC 9250) are currently not implemented and are explicitly reported as `unsupported` in `GET /api/v1/capabilities`.
 
 ## Four-Surface Management Plane
 
@@ -51,7 +52,7 @@ All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 
 - **REST API**: authenticated JSON endpoints with constant-time multi-token RBAC (`admin` and `readonly` roles), `POST /api/v1/cache/flush`, `POST /api/v1/diagnostics/query`, `GET /api/v1/audit/verify`, machine-readable error codes, and `X-Request-Id` correlation.
 - **CLI (`rdns-admin`)**: scriptable JSON CLI for zones, records, imports, exports, capabilities, health, runtime stats, cache flush, query diagnostics, and audit log/chain verification.
 - **MCP server (`mcp/rdns_mcp.py`)**: stdio JSON-RPC adapter with strict input schema enforcement and single-send write retry safety.
-- **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, cache flush and query diagnostics panels, keyboard/focus management, and automated WCAG 2.2 AA audit coverage.
+- **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, cache flush and query diagnostics panels, keyboard/focus management, and automated axe-core checks for the WCAG 2.2 A and AA rules.
 
 ## RPZ Filtering
 
@@ -67,6 +68,10 @@ name = "rpz.local"
 file = "/etc/rdns/rpz/blocklist.rpz"
 # Optional: action_override = "drop"
 ```
+
+## EDNS
+
+DNS cookies (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) and TCP keepalive (RFC 7828) are on by default. NSID (RFC 5001) and EDNS Client Subnet (RFC 7871) are off by default; with ECS enabled the server validates the option and answers with scope 0, so the cache is not split by client subnet.
 
 ## Sharded Cache with Serve-Stale
 
@@ -85,7 +90,7 @@ stale_answer_ttl = 30
 
 - Sharded Response Rate Limiting (RRL) with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions.
 - Per-source concurrent TCP/DoT stream cap (`tcp_max_connections_per_ip`, aggregated by IPv4 host and IPv6 `/64` prefix) inside a shared 768-connection process budget.
-- Privilege dropping after socket bind, symlink-safe `O_NOFOLLOW` PID file creation, post-drop background task startup, and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS` and `PR_SET_DUMPABLE=0` (no seccomp or Landlock); no OS sandbox on macOS.
+- Privilege dropping after socket bind, symlink-safe `O_NOFOLLOW` PID file creation, post-drop background task startup, and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0` and, on kernels 5.13 and later, a Landlock ruleset that denies `execve` and filesystem writes outside the configured runtime paths (there is no seccomp filter); no OS sandbox on macOS.
 - Fail-closed startup validation for API tokens (minimum 32 bytes), non-loopback metrics opt-in, and single-instance filesystem lock.
 
 ```toml
