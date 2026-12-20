@@ -18,9 +18,9 @@ python3 scripts/requirements_gate.py run --harness parity   # also the Docker pa
 python3 scripts/requirements_gate.py status   # per-layer counts (table below)
 ```
 
-## Baseline status (`v2.0.0`, increment `B3`)
+## Ledger status
 
-All four release gates (`P0-A`, `P0-B`, `P0-C`, `P0-D`) are **closed** with `141 / 141` (`100.0%`) requirements verified, `0` unverified, `0` planned, and `0` waivers:
+The requirement ledger, `spec/requirements.toml`, records the state below. `python3 scripts/requirements_gate.py status` prints it, and `requirements_gate.py run` runs the tests and harness checks each entry names:
 
 | Layer | Total | verified | implemented-unverified | planned | proposed | waived | rejected | unassessed | With evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -55,7 +55,7 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 ### Wave 2: Protocol Edge Cases, CI Interop Promotion & Fuzz Gate (Completed)
 - **RFC 6672 DNAME §2.3 and §3.3**: refuse non-apex NS coexistence and wildcard DNAME owners across zone-file loading, API CRUD, and zone import.
 - **RFC 8659 CAA §4.2 and §4.3**: enforce property-value syntax for `issue`, `issuewild`, and `iodef` while keeping extension tags forward-compatible.
-- **CI conformance and fuzz gates**: promote offline BIND 9.20.30 and Unbound 1.26.2 suites (`dot-interop`, `dns64`, `rfc9460`, `rfc2782`, `rfc1035-wks`) into `interop-conformance`, and gate all three `fuzz/` targets in CI (`RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked`).
+- **CI conformance and fuzz gates**: promote offline BIND 9.20.30 and Unbound 1.26.2 suites (`dot-interop`, `dns64`, `rfc9460`, `rfc2782`, `rfc1035-wks`) into `interop-conformance`, and compile all three `fuzz/` targets in CI (`RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked`); fuzzing runs are local.
 
 ### Wave 3: Encrypted Transports Completeness (Completed)
 - **RFC 7858 DNS-over-TLS Upstream**: encrypted forwarding (`[[resolver.dot_forwarders]]`) with strict PKIX CA and SNI/SAN hostname verification, ALPN `"dot"`, optional custom `ca_file`, hedged failover, and RFC 5452 response matching without silent plaintext fallback.
@@ -77,7 +77,7 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 
 ### Wave 5B: Four-Surface Operational Parity for DNSSEC Signing & Transfers (Completed)
 - **REST API & OpenAPI 3.1** (`src/api/dnssec_transfers.rs`, `spec/openapi/api-v1.openapi.json`): `GET /api/v1/zones/{zone}/dnssec`, `POST /api/v1/zones/{zone}/dnssec/actions` (`resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover`, `purge_retired`), `GET /api/v1/zones/{zone}/transfers`, and `POST /api/v1/zones/{zone}/transfers/notify` with admin RBAC, PostgreSQL audit logging, and strict `SEC-011` redaction (never exposing private keys or TSIG secrets).
-- **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones dnssec|dnssec-action|transfers|notify`, MCP (`dns_get_zone_dnssec`, `dns_run_zone_dnssec_action`, `dns_get_zone_transfers`, `dns_trigger_zone_notify`), and the `ZoneDetail` UI (`ZoneDnssecTransfersPanel`, IT/EN i18n, WCAG 2.2 AA), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
+- **CLI, MCP, and Web UI parity**: exposed in `rdns-admin zones dnssec|dnssec-action|transfers|notify`, MCP (`dns_get_zone_dnssec`, `dns_run_zone_dnssec_action`, `dns_get_zone_transfers`, `dns_trigger_zone_notify`), and the `ZoneDetail` UI (`ZoneDnssecTransfersPanel`, IT/EN i18n, automated axe-core checks), gated by `tests/openapi/check_api_v1.py` and `tests/openapi/check_surface_parity.py`.
 
 ### Wave 6A: Secondary/Slave Authoritative Zones (Completed)
 - **Inbound AXFR/IXFR, SOA Timers, and NOTIFY Wakeup** (`src/auth/secondary.rs`, `[[authoritative.secondary_zones]]`): pulls zones from configured primaries using RFC 5936 AXFR (cold start) and RFC 1995 IXFR (with automatic AXFR fallback), enforces RFC 8945 TSIG (including §5.3.1 chained multi-message verification), tracks RFC 1035 SOA `refresh`/`retry`/`expire` eviction, and wakes immediately on authenticated RFC 1996 inbound `NOTIFY`.
@@ -112,8 +112,7 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **Per-host SNI Certificates** (`src/config.rs`, `src/listener/tls.rs`, `src/listener/doq.rs`, `src/server.rs`): added `TlsSniCertConfig` and optional `sni_certs` on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with lowercase/trailing-dot normalization, RFC 6125 exact and single-label wildcard (`*.example.com`) matching, `MultiCertSniResolver`, leaf `notBefore`/`notAfter` checks across all loaded certs, earliest-expiry metric tracking, and atomic fail-closed hot reloads.
 
 ### Wave 8C: Reproducible Linux Benchmark Verification (Completed)
-- **Same-host GitHub Runner Baseline Check** (`benchmark.yml` run `50392298904` on `fb9a4c7`, `ubuntu-24.04`): `PASS PERF-005` against `ubuntu-24.04-v1.18.0.json` (`3000.0 QPS`, `0` lost packets, avg `0.038-0.068 ms`).
-- **Dedicated Proxmox LXC Test Host** (`ci-pdns-rust`, CT `420` on `opti7`, Ubuntu 24.04 x86_64): verified smoke benchmark (`3000.0 QPS`, `0` lost packets) and live `v2.6.0` OCI image smoke test.
+- **Regression check on a GitHub-hosted runner** (`benchmark.yml` run `50392298904` on `fb9a4c7`, `ubuntu-24.04`): `PASS PERF-005` against `ubuntu-24.04-v1.18.0.json` (`3000.0 QPS`, `0` lost packets, avg `0.038-0.068 ms`).
 
 ### Wave 9A: Encrypted Per-Domain Forward Zones (Completed)
 - **Per-Domain Encrypted `[[resolver.forward_zones]]`** (`src/config.rs`, `src/resolver/recursive.rs`, PR #83): supports `dot_forwarders`, `doh_forwarders`, and `doq_forwarders` with fail-closed single-transport validation and unified forwarding across both normal resolution and DNSSEC material fetches.
@@ -122,7 +121,7 @@ With the `v2.0.0` (`B3`) baseline complete, engineering focuses on closing the r
 - **Zero-Dependency Landlock ABI v1+ Sandbox** (`src/security/sandbox.rs`, `src/server.rs`, PR #84): enforces exec/write confinement on Linux alongside `NO_NEW_PRIVS` and non-dumpable process hardening.
 
 ### Wave 9C: CertMate Integration Guide (Completed)
-- **Operator Integration Guide** (`docs/certmate-integration.md`, `docs/.vitepress/config.mts`, PR #84): documents ACME DNS-01 automation against the rDNS management API.
+- **Operator Integration Guide** (`docs/certmate-integration.md`, `docs/.vitepress/config.mts`, PR #84): documents deploying certificates issued by CertMate to the DoT, DoH and DoQ listeners, with per-name certificate selection and reload without restart.
 
 ## Deployment profile parameters
 

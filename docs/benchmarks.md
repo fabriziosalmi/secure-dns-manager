@@ -1,6 +1,6 @@
 # Benchmarks
 
-## Official Dedicated Linux Baseline (v1.18.0 / `6cd9eb4`, 18/18 Lossless)
+## Fixed-load baseline, version 1.18.0 (`6cd9eb4`, GitHub-hosted runner, 18/18 lossless)
 
 Measured via `.github/workflows/benchmark.yml` (run `#49536193880`, `--reject-developer-host`, `--profile-set all`, `--duration 10`, `--repetitions 3`, 32 clients, 2 sender threads, 3,000 QPS offered cap) on an isolated Docker RFC 2544 network (`2 vCPU`, `1 GiB RAM` per container) running on GitHub-hosted Linux `ubuntu-24.04` (`x86_64`, kernel `7.0.0-1018-aws`):
 
@@ -23,12 +23,12 @@ Measured via `.github/workflows/benchmark.yml` (run `#49536193880`, `--reject-de
 
 Measured with `bench/reproducible/run.py` on an isolated Docker network (`authoritative-tcp`, 3,000 QPS offered cap, 3 x 10s repetitions, 32 clients, 2 threads):
 
-| Metric (`authoritative-tcp`) | Before (`1e79c2e`, laptop) | After (`f2730fd`, laptop) | Dedicated Linux (`6cd9eb4`) |
-|---|---|---|---|
-| p50 latency | 10.751 ms | 0.211 ms (-98.0%, 51x) | **0.043 ms** (250x faster) |
-| p95 latency | 12.031 ms | 2.367 ms | **0.069 ms** |
-| p99 latency | 12.799 ms | 2.367 ms (rep2) | **0.077 ms** |
-| Completed QPS median | 2,988.07 QPS | 2,999.88 QPS (`qps_stdev = 0.040`) | **3,000.00 QPS** (`qps_stdev = 0.030`, 0% loss) |
+| Metric (`authoritative-tcp`) | Before (`1e79c2e`, laptop) | After (`f2730fd`, same laptop) |
+|---|---|---|
+| p50 latency | 10.751 ms | 0.211 ms (-98.0%) |
+| p95 latency | 12.031 ms | 2.367 ms |
+| p99 latency | 12.799 ms | 2.367 ms (rep2) |
+| Completed QPS median | 2,988.07 QPS | 2,999.88 QPS (`qps_stdev = 0.040`) |
 
 Root cause: `src/listener/tcp.rs` and `src/listener/tls.rs` previously left `TCP_NODELAY` disabled and issued two separate writes per RFC 7766 DNS message (2-byte length prefix, then payload), triggering Nagle + Delayed ACK stalls (~10 ms/query). Coalescing prefix and payload into one write and enabling `TCP_NODELAY` eliminated the stall.
 
@@ -135,8 +135,8 @@ Manifest: `bench/results/runs/20261029T050518Z-5f02659fb022/manifest.json`,
 SHA-256 `cc5f8472db26262115772790db8b8dbab81f66ab846047b1695301f99a9195b9`;
 binary SHA-256
 `9665608582cab045c6f1e2bab1229ea3612fc71d62d9f90ef941610ba5516191`.
-P0-D remains open pending longer/repeated stable saturation characterization,
-paired cross-build measurements, and a CI/release benchmark policy.
+Saturation, paired cross-build measurements and a release benchmark policy are
+not characterized here.
 
 The latest exact-source gate run is clean commit
 `8cce0317a3f8162315edf48de90b3186af6aaee4` at an offered 10,000 QPS. All 18
@@ -163,9 +163,7 @@ limiter state. The failed runs are retained and remain evidence of the old
 build's failure.
 
 This fixed-load result does not characterize saturation, prove capacity or an
-SLO, or establish a product comparison. P0-D remains open pending controlled
-saturation characterization, paired cross-build comparisons on the same
-runner, and a CI/release benchmark policy.
+SLO, or establish a product comparison.
 
 The earlier 3,000-QPS baseline was measured on clean commit
 `8083aea117b557d6b831b7b01d177bd13e82374a`; all 18 samples passed
@@ -196,7 +194,7 @@ an SLO, or a product comparison. This table is historical 3,000-QPS latency
 evidence and is not a paired comparison with the 10,000-QPS run above. Earlier
 failed runs at 5,000, 8,000 and 10,000 QPS on commit `8e17fe2...` are retained
 under their respective run directories; the 10,000-QPS failure exposed the RRL
-issue fixed by `e1e9df9`. P0-D remains open as described above.
+issue fixed by `e1e9df9`.
 
 ## Historical comparison and one-off capture
 

@@ -20,7 +20,7 @@ enum Command {
     Stats,
     /// Rebuild RPZ policy zones from disk
     ReloadRpz,
-    /// Reload DNS-over-TLS certificate and key from disk
+    /// Reload the DoT, DoH and DoQ certificates and keys from disk
     ReloadTls,
     /// Atomically reload file-backed authoritative zones from disk
     ReloadZones,

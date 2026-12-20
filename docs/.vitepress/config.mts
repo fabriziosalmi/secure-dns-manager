@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 const siteUrl = 'https://fabriziosalmi.github.io/secure-dns-manager/'
 const ogImage = `${siteUrl}og-card.svg`
 const description =
-  'Enterprise authoritative and recursive DNS platform in Rust (built on rDNS) with a PostgreSQL control plane, REST/CLI/MCP/React UI parity, hash-chained audit logging, and SLSA-attested releases.'
+  'Authoritative and recursive DNS server in Rust, managed through one REST API, with a CLI, an MCP adapter, a web UI and a hash-chained audit log.'
 
 const softwareLdJson = JSON.stringify({
   '@context': 'https://schema.org',
@@ -35,6 +35,8 @@ export default defineConfig({
   base: '/secure-dns-manager/',
   cleanUrls: true,
   ignoreDeadLinks: false,
+  // Internal evidence records: kept in the repository, not published.
+  srcExclude: ['DNSSEC_REQUIREMENT_RECONCILIATION.md', 'RELEASE_EVIDENCE.md', 'val-001-walkthrough.md'],
   appearance: true,
   lastUpdated: true,
   sitemap: {
@@ -65,11 +67,11 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#2563eb' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'Secure DNS Manager' }],
-    ['meta', { property: 'og:title', content: 'Secure DNS Manager | Enterprise Rust DNS Platform' }],
+    ['meta', { property: 'og:title', content: 'Secure DNS Manager | Rust DNS server with one management API' }],
     ['meta', { property: 'og:description', content: description }],
     ['meta', { property: 'og:image', content: ogImage }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:title', content: 'Secure DNS Manager | Enterprise Rust DNS Platform' }],
+    ['meta', { name: 'twitter:title', content: 'Secure DNS Manager | Rust DNS server with one management API' }],
     ['meta', { name: 'twitter:description', content: description }],
     ['meta', { name: 'twitter:image', content: ogImage }],
     ['script', { type: 'application/ld+json' }, softwareLdJson]
@@ -126,9 +128,6 @@ export default defineConfig({
           { text: 'Management API (v1)', link: '/api' },
           { text: 'Record Type Support', link: '/RECORD_TYPE_SUPPORT' },
           { text: 'RFC Compliance', link: '/RFC_COMPLIANCE' },
-          { text: 'DNSSEC Reconciliation', link: '/DNSSEC_REQUIREMENT_RECONCILIATION' },
-          { text: 'Release Evidence', link: '/RELEASE_EVIDENCE' },
-          { text: 'VAL-001 Walkthrough', link: '/val-001-walkthrough' },
           { text: 'Roadmap', link: '/ROADMAP' }
         ]
       }

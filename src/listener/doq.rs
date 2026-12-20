@@ -93,7 +93,7 @@ fn build_quinn_server_config(
 /// Lock-free hot-reloadable QUIC server configuration for DoQ listeners.
 ///
 /// Re-reads and validates the TLS certificate/key pair on `SIGHUP` or
-/// `rdns-control reload`, then atomically swaps the `quinn::ServerConfig` on
+/// `rdns-control reload-tls`, then atomically swaps the `quinn::ServerConfig` on
 /// every bound DoQ endpoint via `Endpoint::set_server_config`. Existing QUIC
 /// connections finish cleanly on the previous certificate while new handshakes
 /// immediately use the reloaded certificate.
