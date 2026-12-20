@@ -14,6 +14,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Fixed
 - **The test for the 503 `database_unavailable` log no longer fails when its binary runs on 10 or more test threads**, as with the default on a 10-core Mac. tracing-core 0.1.36 caches each callsite's interest for the whole process: while the test's scoped subscriber was the only registered dispatcher, a callsite first reached on another test thread cached `never` and the event the test waits for was dropped. A second, inert dispatcher alive for the whole process keeps the interest computed over every registered dispatcher.
+- **The process tests start as root on Debian and Ubuntu.** The configs of the spawned servers named the group `nobody`, which those systems call `nogroup`, so a server started as root refused to run because it could not drop privileges (`Group 'nobody' not found`). The tests now use the primary group of `nobody` as the system resolves it.
 
 ### Security
 - **The audit trail is append-only against the serving process (SEC-007, OPS-005).** In the shipped Compose stack the server connected as the bootstrap superuser, which owned `audit_events` and could `TRUNCATE` the table (the row trigger does not fire on `TRUNCATE`), disable its triggers, or run `COPY ... TO PROGRAM`. `rdns_app` now holds only `SELECT, INSERT` on `audit_events` and `SELECT` on `_sqlx_migrations`, and migration `20261220000100` adds a `BEFORE TRUNCATE` trigger that rejects `TRUNCATE` even for the owner.
