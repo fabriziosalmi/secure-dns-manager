@@ -233,5 +233,7 @@ extended_dns_errors = true
 # Opt-in RFC 7871 EDNS Client Subnet (ECS) validation and global-scope (SCOPE=0)
 # replies. Disabled by default for client privacy.
 ecs_enabled = false
+# Accepted and range-checked, but not used yet: rdns sends no ECS upstream, so
+# there is no outbound prefix to shorten.
 ecs_ipv4_prefix_len = 24
 ecs_ipv6_prefix_len = 56
