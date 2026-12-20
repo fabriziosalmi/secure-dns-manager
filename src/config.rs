@@ -239,11 +239,13 @@ pub struct EdnsConfig {
     #[serde(default)]
     pub ecs_enabled: bool,
 
-    /// Maximum IPv4 prefix length preserved for ECS privacy clamping (0..=32, default 24).
+    /// Maximum IPv4 prefix length for outbound ECS (0..=32, default 24). Not used yet:
+    /// no ECS is sent upstream.
     #[serde(default = "default_ecs_ipv4_prefix_len")]
     pub ecs_ipv4_prefix_len: u8,
 
-    /// Maximum IPv6 prefix length preserved for ECS privacy clamping (0..=128, default 56).
+    /// Maximum IPv6 prefix length for outbound ECS (0..=128, default 56). Not used yet:
+    /// no ECS is sent upstream.
     #[serde(default = "default_ecs_ipv6_prefix_len")]
     pub ecs_ipv6_prefix_len: u8,
 }
