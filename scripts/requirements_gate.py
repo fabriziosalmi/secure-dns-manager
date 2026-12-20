@@ -327,6 +327,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def cargo_test_names(entries: list[dict[str, Any]]) -> list[str]:
+    """Every cargo test the ledger names, break tests included: `run` must
+    produce a result for each name that `requirement_results` checks."""
+    return sorted({name for entry in entries for name in [*entry.get("tests", []), *entry.get("break_tests", [])]})
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     ledger = load_ledger(args.ledger)
     spec_ids = [requirement.id for requirement in load_requirements(args.spec)]
@@ -336,7 +342,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
     entries = ledger["requirement"]
-    names = sorted({name for entry in entries for name in entry.get("tests", [])})
+    names = cargo_test_names(entries)
     commit = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain"))
     command = CARGO_TEST + ["--", "--exact", *names]
