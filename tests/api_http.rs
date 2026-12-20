@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "api-http-test-token-0123456789abcdef0123456789abcdef";
 const RO_TOKEN: &str = "api-http-readonly-token-fedcba9876543210fedcba9876543210";
+const DDNS_KEY_NAME: &str = "ddns-key.test.";
+/// Base64 of the 32 octets "0123456789abcdef0123456789abcdef".
+const DDNS_SECRET_B64: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
 struct Api {
     child: Child,
@@ -110,6 +113,30 @@ async fn start_with_dns() -> (Api, u16) {
 }
 
 async fn start_listening(dns: bool) -> (Api, u16) {
+    start_listening_with(dns, "").await
+}
+
+/// The API plus a UDP listener that accepts TSIG-signed RFC 2136 updates
+/// from 127.0.0.1 with the key `DDNS_KEY_NAME`.
+async fn start_with_ddns() -> (Api, u16) {
+    let transfer = format!(
+        r#"
+[authoritative.transfer]
+enabled = true
+allow_update = ["127.0.0.1/32"]
+require_tsig = true
+allowed_tsig_keys = ["{DDNS_KEY_NAME}"]
+
+[[authoritative.transfer.tsig_keys]]
+name = "{DDNS_KEY_NAME}"
+algorithm = "hmac-sha256"
+secret = "env:RDNS_TEST_DDNS_SECRET"
+"#
+    );
+    start_listening_with(true, &transfer).await
+}
+
+async fn start_listening_with(dns: bool, authoritative_extra: &str) -> (Api, u16) {
     for _ in 0..3 {
         let dns_port = if dns {
             std::net::UdpSocket::bind("127.0.0.1:0")
@@ -157,7 +184,7 @@ source = "database"
 
 [authoritative.database]
 connection = "env:RDNS_DATABASE_URL"
-
+{authoritative_extra}
 [api]
 enabled = true
 address = "127.0.0.1:{port}"
@@ -183,7 +210,8 @@ format = "text"
 sandbox = false
 "#,
             dir = dir.display(),
-            udp = udp
+            udp = udp,
+            authoritative_extra = authoritative_extra
         );
         std::fs::write(dir.join("rdns.toml"), config).unwrap();
         // rdns logs to stdout; both streams go to rdns.log, which a test
@@ -195,6 +223,7 @@ sandbox = false
             .env("RDNS_DATABASE_URL", database_url())
             .env("RDNS_TEST_API_TOKEN", TOKEN)
             .env("RDNS_TEST_RO_TOKEN", RO_TOKEN)
+            .env("RDNS_TEST_DDNS_SECRET", DDNS_SECRET_B64)
             .env("RDNS_LOCK_PATH", dir.join("rdns.lock"));
         let child = cmd
             .stdout(log.try_clone().unwrap())
@@ -10486,5 +10515,416 @@ async fn mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_se
 
     println!(
         "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2136 dynamic updates with `source = "database"` (RFC 2136 §3.5).
+// ---------------------------------------------------------------------------
+
+/// One RFC 2136 section entry: owner, TYPE, CLASS, TTL and RDATA.
+type UpdateRr<'a> = (&'a str, u16, u16, u32, &'a [u8]);
+
+/// Send one TSIG-signed RFC 2136 UPDATE over UDP and return the RCODE.
+fn ddns_update(port: u16, zone: &str, prerequisites: &[UpdateRr], updates: &[UpdateRr]) -> u8 {
+    use rdns_server::protocol::name::DnsName;
+    use rdns_server::protocol::tsig::{TsigKey, sign_request};
+    static NEXT_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x3100);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&id.to_be_bytes());
+    // QR=0, OPCODE=5 (UPDATE).
+    wire.extend_from_slice(&[0x28, 0x00]);
+    wire.extend_from_slice(&1u16.to_be_bytes());
+    wire.extend_from_slice(&(prerequisites.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&(updates.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&0u16.to_be_bytes());
+    DnsName::from_str(zone).unwrap().encode(&mut wire);
+    wire.extend_from_slice(&6u16.to_be_bytes());
+    wire.extend_from_slice(&1u16.to_be_bytes());
+    for &(owner, rtype, rclass, ttl, rdata) in prerequisites.iter().chain(updates) {
+        DnsName::from_str(owner).unwrap().encode(&mut wire);
+        wire.extend_from_slice(&rtype.to_be_bytes());
+        wire.extend_from_slice(&rclass.to_be_bytes());
+        wire.extend_from_slice(&ttl.to_be_bytes());
+        wire.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        wire.extend_from_slice(rdata);
+    }
+    let key = TsigKey::from_base64(DDNS_KEY_NAME, "hmac-sha256", DDNS_SECRET_B64).unwrap();
+    sign_request(&mut wire, &key).unwrap();
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.send_to(&wire, ("127.0.0.1", port)).unwrap();
+    let mut packet = vec![0; 65535];
+    let length = socket.recv(&mut packet).expect("no reply to the UPDATE");
+    assert!(length >= 12, "short UPDATE reply");
+    assert_eq!(u16::from_be_bytes([packet[0], packet[1]]), id);
+    assert_eq!(packet[2] & 0x78, 0x28, "the reply must carry OPCODE UPDATE");
+    packet[3] & 0x0f
+}
+
+/// Poll UDP until `name`/`qtype` answers (`present`) or has no answer.
+async fn wait_for_dns(port: u16, name: &str, qtype: u16, present: bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (answers, rcode, aa) = dns_answers(port, name, qtype);
+        let served = rcode == 0 && aa && !answers.is_empty();
+        if served == present {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} type {qtype}: expected present={present}, got rcode {rcode}, {} answers",
+            answers.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An active zone with an apex NS, served on `port`. Returns the zone name.
+async fn ddns_zone(api: &Api, port: u16, prefix: &str) -> String {
+    let zone = format!("{}.test.", unique(prefix));
+    let zone_path = zone.trim_end_matches('.');
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": format!("ns1.{zone}"),
+                "soa_rname": format!("hostmaster.{zone}")
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let ns = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({ "name": zone, "type": "NS", "ttl": 300, "rdata": format!("ns1.{zone}") })),
+            created.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(ns.status, StatusCode::CREATED, "{}", ns.text);
+    let active = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{zone_path}"),
+            Some(json!({ "active": true })),
+            ns.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.text);
+    wait_for_dns(port, &zone, 6, true).await;
+    zone
+}
+
+async fn zone_etag(api: &Api, zone: &str) -> String {
+    let reply = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    reply.etag.expect("zone reads carry an ETag")
+}
+
+/// Active (name, type, rdata) rows the management API lists for `zone`.
+async fn api_records(api: &Api, zone: &str) -> Vec<(String, String, String)> {
+    let reply = api
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/zones/{}/records?limit=500",
+                zone.trim_end_matches('.')
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    reply.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["active"] == json!(true))
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap().to_string(),
+                item["rtype"].as_str().unwrap().to_string(),
+                item["rdata"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn soa_serial_on_wire(port: u16, zone: &str) -> u32 {
+    let (answers, rcode, _) = dns_answers(port, zone, 6);
+    assert_eq!(rcode, 0);
+    let rdata = &answers[0].2;
+    // MNAME and RNAME are uncompressed only when not pointers; read past both.
+    fn skip_name(data: &[u8], mut offset: usize) -> usize {
+        loop {
+            let length = data[offset];
+            if length & 0xc0 == 0xc0 {
+                return offset + 2;
+            }
+            offset += 1 + usize::from(length);
+            if length == 0 {
+                return offset;
+            }
+        }
+    }
+    let after = skip_name(rdata, skip_name(rdata, 0));
+    u32::from_be_bytes([
+        rdata[after],
+        rdata[after + 1],
+        rdata[after + 2],
+        rdata[after + 3],
+    ])
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_dynamic_update_is_stored_in_postgresql_and_survives_a_restart() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-restart").await;
+    let host = format!("dyn.{zone}");
+    let rcode = ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 55])]);
+    assert_eq!(rcode, 0, "the UPDATE must succeed");
+    // The reply comes after the commit and the reload: no polling needed.
+    let (answers, rcode, _) = dns_answers(port, &host, 1);
+    assert_eq!((rcode, answers.len()), (0, 1), "served right after NOERROR");
+    assert!(
+        api_records(&api, &zone)
+            .await
+            .contains(&(host.clone(), "A".into(), "192.0.2.55".into())),
+        "the management API lists the updated record"
+    );
+    drop(api);
+
+    let (api, port) = start_with_ddns().await;
+    wait_for_dns(port, &zone, 6, true).await;
+    let (answers, rcode, aa) = dns_answers(port, &host, 1);
+    assert_eq!(
+        (rcode, aa, answers.len()),
+        (0, true, 1),
+        "the update must survive a restart"
+    );
+    assert_eq!(answers[0].2, vec![192, 0, 2, 55]);
+    drop(api);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_dynamic_update_survives_a_later_api_edit_and_shares_its_serial() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-apiedit").await;
+    let serial_before = soa_serial_on_wire(port, &zone);
+    let host = format!("dyn.{zone}");
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 56])]),
+        0
+    );
+    assert_eq!(
+        soa_serial_on_wire(port, &zone),
+        serial_before.wrapping_add(1),
+        "one update, one serial step"
+    );
+
+    let etag = zone_etag(&api, &zone).await;
+    let api_host = format!("api.{zone}");
+    let created = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+            Some(json!({ "name": api_host, "type": "A", "ttl": 300, "rdata": "192.0.2.57" })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    wait_for_dns(port, &api_host, 1, true).await;
+
+    let (answers, rcode, _) = dns_answers(port, &host, 1);
+    assert_eq!(
+        (rcode, answers.len()),
+        (0, 1),
+        "the API edit reloaded the zone from PostgreSQL and must keep the update"
+    );
+    assert_eq!(
+        soa_serial_on_wire(port, &zone),
+        serial_before.wrapping_add(2),
+        "the API continues from the serial the update stored"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_dynamic_update_records_one_committed_audit_event_with_its_key_and_client() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-audit").await;
+    let host = format!("dyn.{zone}");
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 58])]),
+        0
+    );
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<i64>, Value)>(
+        "SELECT actor, actor_role, action, outcome, zone_revision, detail FROM audit_events \
+         WHERE zone_name=$1 AND actor_role='ddns' ORDER BY id",
+    )
+    .bind(&zone)
+    .fetch_all(&admin_pool().await)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "exactly one event for one update: {rows:?}");
+    let (actor, _role, action, outcome, revision, detail) = &rows[0];
+    assert_eq!(actor, &format!("tsig:{DDNS_KEY_NAME}"));
+    assert_eq!(action, "zone.dynamic_update");
+    assert_eq!(outcome, "committed");
+    assert!(revision.is_some());
+    assert_eq!(detail["client_ip"], json!("127.0.0.1"));
+    assert_eq!(detail["added"], json!(1));
+    assert_eq!(detail["removed"], json!(0));
+    drop(api);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_dynamic_update_that_cannot_commit_answers_servfail_and_changes_nothing() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-servfail").await;
+    let host = format!("dyn.{zone}");
+    let admin = admin_pool().await;
+    let mut blocker = admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM zones WHERE name=$1 FOR UPDATE")
+        .bind(&zone)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let host_c = host.clone();
+    let zone_c = zone.clone();
+    let rcode = tokio::task::spawn_blocking(move || {
+        ddns_update(
+            port,
+            &zone_c,
+            &[],
+            &[(&host_c, 1, 1, 300, &[192, 0, 2, 59])],
+        )
+    })
+    .await
+    .unwrap();
+    let waited = started.elapsed();
+    blocker.rollback().await.unwrap();
+    assert_eq!(rcode, 2, "no commit, no NOERROR: SERVFAIL");
+    assert!(
+        waited < Duration::from_secs(3),
+        "answered within the UDP window: {waited:?}"
+    );
+    let (answers, _, _) = dns_answers(port, &host, 1);
+    assert!(answers.is_empty(), "nothing was applied in memory");
+    assert!(
+        !api_records(&api, &zone)
+            .await
+            .iter()
+            .any(|(name, _, _)| name == &host),
+        "nothing was stored"
+    );
+    // The same update succeeds once the zone is free again.
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 59])]),
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn concurrent_dynamic_updates_and_api_writes_lose_nothing() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-race").await;
+    let serial_before = soa_serial_on_wire(port, &zone);
+    let mut updates = Vec::new();
+    for i in 0u8..8 {
+        let zone = zone.clone();
+        updates.push(tokio::task::spawn_blocking(move || {
+            let host = format!("c{i}.{zone}");
+            ddns_update(
+                port,
+                &zone,
+                &[],
+                &[(&host, 1, 1, 300, &[192, 0, 2, 100 + i])],
+            )
+        }));
+    }
+    // One API write races the updates; a stale ETag is retried.
+    let api_host = format!("api.{zone}");
+    loop {
+        let etag = zone_etag(&api, &zone).await;
+        let created = api
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+                Some(json!({ "name": api_host, "type": "A", "ttl": 300, "rdata": "192.0.2.99" })),
+                Some(&etag),
+            )
+            .await;
+        if created.status == StatusCode::PRECONDITION_FAILED {
+            continue;
+        }
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+        break;
+    }
+    for update in updates {
+        assert_eq!(update.await.unwrap(), 0);
+    }
+    wait_for_dns(port, &api_host, 1, true).await;
+    for i in 0u8..8 {
+        wait_for_dns(port, &format!("c{i}.{zone}"), 1, true).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while soa_serial_on_wire(port, &zone) != serial_before.wrapping_add(9) {
+        assert!(Instant::now() < deadline, "nine writes, nine serial steps");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_cname_update_next_to_other_data_is_ignored_as_rfc_2136_requires() {
+    let (api, port) = start_with_ddns().await;
+    let zone = ddns_zone(&api, port, "ddns-cname").await;
+    let host = format!("host.{zone}");
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 1, 1, 300, &[192, 0, 2, 60])]),
+        0
+    );
+    // RFC 2136 §3.4.2.2: a CNAME update RR at a name with other data is ignored.
+    let target = rdns_server::protocol::name::DnsName::from_str(&format!("other.{zone}")).unwrap();
+    let mut cname = Vec::new();
+    target.encode(&mut cname);
+    assert_eq!(
+        ddns_update(port, &zone, &[], &[(&host, 5, 1, 300, &cname)]),
+        0
+    );
+    let (answers, _, _) = dns_answers(port, &host, 5);
+    assert!(
+        answers.iter().all(|(_, rtype, _)| *rtype != 5),
+        "the CNAME must not be added next to the A record"
+    );
+    let (answers, rcode, _) = dns_answers(port, &host, 1);
+    assert_eq!((rcode, answers.len()), (0, 1), "the A record stays");
+    assert!(
+        !api_records(&api, &zone)
+            .await
+            .iter()
+            .any(|(name, rtype, _)| name == &host && rtype == "CNAME"),
+        "no CNAME row was stored"
     );
 }

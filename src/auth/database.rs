@@ -386,12 +386,8 @@ mod inner {
             Ok(())
         }
 
-        /// Load a zone's records from the same repeatable-read snapshot as its metadata.
-        async fn load_zone(
-            &self,
-            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-            zone_row: &ZoneRow,
-        ) -> anyhow::Result<Zone> {
+        /// The zone a row describes, without its records.
+        fn empty_zone(zone_row: &ZoneRow) -> anyhow::Result<Zone> {
             let origin = DnsName::from_str(&zone_row.name)
                 .map_err(|e| anyhow::anyhow!("Invalid zone name '{}': {}", zone_row.name, e))?;
 
@@ -405,7 +401,71 @@ mod inner {
                 minimum: db_u32(zone_row.soa_minimum, "SOA minimum")?,
             };
 
-            let mut zone = Zone::new(origin, soa, db_u32(zone_row.soa_ttl.into(), "SOA TTL")?);
+            Ok(Zone::new(
+                origin,
+                soa,
+                db_u32(zone_row.soa_ttl.into(), "SOA TTL")?,
+            ))
+        }
+
+        /// Lock an active zone's row (`FOR UPDATE`, the lock every management
+        /// API write takes) and read the zone with the ids of its active
+        /// record rows. `None` when the zone is missing or inactive.
+        pub async fn lock_zone_for_update(
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            zone_name: &str,
+        ) -> anyhow::Result<Option<LockedZone>> {
+            let Some(row) = sqlx::query_as::<_, ZoneRow>(
+                "SELECT id, name, soa_mname, soa_rname, soa_serial, soa_refresh, \
+                 soa_retry, soa_expire, soa_minimum, soa_ttl, revision, active \
+                 FROM zones WHERE name = $1 FOR UPDATE",
+            )
+            .bind(zone_name)
+            .fetch_optional(&mut **tx)
+            .await?
+            else {
+                return Ok(None);
+            };
+            if !row.active {
+                return Ok(None);
+            }
+            let mut zone = Self::empty_zone(&row)?;
+            let records = sqlx::query_as::<_, IdRecordRow>(
+                "SELECT id, name, rtype, rclass, ttl, rdata \
+                 FROM records WHERE zone_id = $1 AND active = TRUE ORDER BY id",
+            )
+            .bind(row.id)
+            .fetch_all(&mut **tx)
+            .await?;
+            let mut rows = Vec::with_capacity(records.len());
+            for record in records {
+                let rr = parse_record_row(&RecordRow {
+                    name: record.name,
+                    rtype: record.rtype,
+                    rclass: record.rclass,
+                    ttl: record.ttl,
+                    rdata: record.rdata,
+                })?;
+                zone.add_record(rr.clone()).map_err(|error| {
+                    anyhow::anyhow!("invalid zone data in '{}': {error}", row.name)
+                })?;
+                rows.push((record.id, rr));
+            }
+            Ok(Some(LockedZone {
+                id: row.id,
+                revision: row.revision,
+                zone,
+                rows,
+            }))
+        }
+
+        /// Load a zone's records from the same repeatable-read snapshot as its metadata.
+        async fn load_zone(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            zone_row: &ZoneRow,
+        ) -> anyhow::Result<Zone> {
+            let mut zone = Self::empty_zone(zone_row)?;
 
             let records = sqlx::query_as::<_, RecordRow>(
                 "SELECT name, rtype, rclass, ttl, rdata \
@@ -530,6 +590,25 @@ mod inner {
         name: String,
         revision: i64,
         active: bool,
+    }
+
+    /// A zone read under its row lock for an RFC 2136 update.
+    pub struct LockedZone {
+        pub id: i64,
+        pub revision: i64,
+        pub zone: Zone,
+        /// Active record rows: database id and the record it holds.
+        pub rows: Vec<(i64, ResourceRecord)>,
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct IdRecordRow {
+        id: i64,
+        name: String,
+        rtype: String,
+        rclass: String,
+        ttl: i32,
+        rdata: String,
     }
 
     #[derive(sqlx::FromRow)]
@@ -1138,6 +1217,6 @@ mod inner {
 
 #[cfg(feature = "postgres")]
 pub use inner::{
-    DatabaseBackend, DatabaseSyncHealth, DatabaseSyncSnapshot, ZoneLoadStatus,
+    DatabaseBackend, DatabaseSyncHealth, DatabaseSyncSnapshot, LockedZone, ZoneLoadStatus,
     canonical_rtype_name, parse_rclass, parse_rdata_str, parse_rtype, run_migrations,
 };

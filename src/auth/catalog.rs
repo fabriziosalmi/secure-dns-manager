@@ -56,6 +56,18 @@ impl ZoneCatalog {
         Ok(true)
     }
 
+    /// Sign `zone` as a load would and discard the result: an error means
+    /// the zone could be stored but not served signed.
+    pub fn check_signing(&self, zone: &Zone) -> anyhow::Result<()> {
+        let Some(signer) = self.signer.read().clone() else {
+            return Ok(());
+        };
+        if !signer.should_sign(&zone.origin) {
+            return Ok(());
+        }
+        signer.sign_zone(zone).map(|_| ())
+    }
+
     fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
         let signer = self.signer.read().clone();
         let Some(signer) = signer else {

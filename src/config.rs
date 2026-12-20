@@ -2123,6 +2123,20 @@ impl AuthoritativeConfig {
             db.validate()?;
         }
         self.transfer.validate()?;
+        // RFC 2136 §3.5: an update is on stable storage before it is answered.
+        // Only PostgreSQL stores one; zone files are read, never written.
+        let updates_allowed = !self.transfer.allow_update.is_empty()
+            || self
+                .transfer
+                .zones
+                .iter()
+                .any(|zone| !zone.allow_update.is_empty());
+        if updates_allowed && self.source != AuthSource::Database {
+            anyhow::bail!(
+                "authoritative.transfer allow_update requires authoritative.source = \"database\": \
+                 RFC 2136 updates are stored in PostgreSQL before they are answered"
+            );
+        }
         self.dnssec.validate()?;
         let mut seen_secondary = std::collections::HashSet::new();
         let configured_tsig_names: std::collections::HashSet<String> = self
@@ -3302,6 +3316,41 @@ server_name = "dns.quad9.net"
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dynamic_updates_require_the_database_source_that_stores_them() {
+        let with_source = |source: &str, global: &str, zone: &str| {
+            format!(
+                r#"
+[server]
+mode = "authoritative"
+
+[authoritative]
+source = "{source}"
+
+[authoritative.transfer]
+enabled = true
+allow_update = [{global}]
+
+[[authoritative.transfer.zones]]
+zone = "example.test."
+allow_update = [{zone}]
+"#
+            )
+        };
+        let validate = |toml: String| toml::from_str::<super::Config>(&toml).unwrap().validate();
+        for (global, zone) in [(r#""10.0.0.0/8""#, ""), ("", r#""10.0.0.0/8""#)] {
+            let error = validate(with_source("zone-files", global, zone))
+                .expect_err("zone files cannot store an update before the reply")
+                .to_string();
+            assert!(
+                error.contains("allow_update") && error.contains("source = \"database\""),
+                "{error}"
+            );
+            assert!(validate(with_source("database", global, zone)).is_ok());
+        }
+        assert!(validate(with_source("zone-files", "", "")).is_ok());
     }
 
     #[test]

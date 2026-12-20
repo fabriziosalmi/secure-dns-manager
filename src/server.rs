@@ -675,7 +675,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     }
                 }));
             }
+            #[cfg(feature = "postgres")]
+            let update_store = database_backend.clone().map(|backend| {
+                std::sync::Arc::new(crate::api::PgUpdateStore::new(backend, catalog.clone()))
+                    as std::sync::Arc<dyn crate::auth::ddns::UpdateStore>
+            });
             let mut engine = AuthEngine::new(catalog).with_transfer_policy(transfer_policy);
+            #[cfg(feature = "postgres")]
+            if let Some(store) = update_store {
+                engine = engine.with_update_store(store);
+            }
             if let Some(sec_tx) = secondary_notify_tx {
                 engine = engine.with_secondary_zones(secondary_specs_for_engine, sec_tx);
             }

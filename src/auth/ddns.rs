@@ -6,9 +6,14 @@
 //! - Prerequisite Section (`PRCOUNT`): `YXDOMAIN`, `NXDOMAIN`, `YXRRSET`, `NXRRSET`
 //! - Update Section (`UPCOUNT`): add RR, delete specific RR, delete RRset, delete
 //!   all RRsets at owner (preserving apex `SOA` and apex `NS`), `NOTZONE` check
-//! - Atomic rebuild via `Zone::add_record`, automatic SOA serial increment, and
-//!   publication via `ZoneCatalog::insert` (triggering online DNSSEC re-sign,
-//!   IXFR delta journaling, and outbound RFC 1996 `NOTIFY`).
+//! - RFC 2136 §3.4.2.2 CNAME rules and the RFC 6672 DNAME rules: an update RR
+//!   that would break them is ignored, as RFC 2136 ignores a conflicting CNAME
+//! - Automatic SOA serial increment (RFC 2136 §3.6)
+//!
+//! [`plan_update`] evaluates an update against a zone without side effects.
+//! An [`UpdateStore`] applies the plan to stable storage before the reply is
+//! sent (RFC 2136 §3.5): with `source = "database"` that is one PostgreSQL
+//! transaction. A server without a store answers NOTIMP.
 
 use super::engine::AuthEngine;
 use super::transfer::{TransferPolicy, serial_gt, zone_non_soa_records_sorted};
@@ -20,7 +25,9 @@ use crate::protocol::rdata::RData;
 use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
 use crate::protocol::tsig::{TsigResponseSigner, VerifiedTsig};
 use crate::protocol::{Opcode, Rcode};
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 
 /// RFC 2136 CLASS = NONE (254).
 const CLASS_NONE: u16 = 254;
@@ -261,163 +268,116 @@ fn evaluate_prerequisites(zone: &Zone, prereqs: &[UpdateRr]) -> Result<(), Rcode
     Ok(())
 }
 
-/// Per-zone serializer for RFC 2136 read-modify-write mutations so concurrent
-/// UPDATE requests against the same zone never lose updates or collide on SOA
-/// serial increments, while updates to independent zones proceed in parallel.
-fn zone_write_lock(origin: &DnsName) -> std::sync::Arc<parking_lot::Mutex<()>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock};
-    static LOCKS: OnceLock<parking_lot::Mutex<HashMap<DnsName, Arc<parking_lot::Mutex<()>>>>> =
-        OnceLock::new();
-    let map = LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
-    let mut guard = map.lock();
-    Arc::clone(
-        guard
-            .entry(origin.clone())
-            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
-    )
-}
-
-/// Execute an authenticated RFC 2136 Dynamic DNS Update against `auth`.
-pub fn execute_rfc2136_update(
-    raw_header: &Header,
-    unsigned_wire: &[u8],
-    client_ip: IpAddr,
-    auth: Option<&AuthEngine>,
-    policy: &TransferPolicy,
-    verified_tsig: Option<&VerifiedTsig>,
-) -> Vec<u8> {
-    let parsed = match parse_rfc2136_update(unsigned_wire) {
-        Ok(p) => p,
-        Err(rcode) => return build_update_response(raw_header, None, rcode, verified_tsig),
-    };
-
-    let Some(auth) = auth else {
-        return build_update_response(
-            &parsed.header,
-            Some(&parsed.zone),
-            Rcode::NotAuth,
-            verified_tsig,
-        );
-    };
-
-    let zone_lock = zone_write_lock(&parsed.zone.name);
-    let _ddns_guard = zone_lock.lock();
-
-    let Some(zone) = auth
-        .catalog()
-        .find_zone(&parsed.zone.name)
-        .filter(|z| z.origin == parsed.zone.name && z.rclass == parsed.zone.qclass)
-    else {
-        return build_update_response(
-            &parsed.header,
-            Some(&parsed.zone),
-            Rcode::NotAuth,
-            verified_tsig,
-        );
-    };
-
-    // RFC 2136 §3.1: never locally mutate a secondary/slave zone via DDNS.
-    if auth
-        .secondary_zones()
-        .iter()
-        .any(|s| s.origin == zone.origin)
-    {
-        tracing::warn!(
-            zone = %zone.origin,
-            %client_ip,
-            "Refused RFC 2136 UPDATE targeting a secondary/slave zone"
-        );
-        return build_update_response(
-            &parsed.header,
-            Some(&parsed.zone),
-            Rcode::Refused,
-            verified_tsig,
-        );
-    }
-
-    let rule = policy.rule_for(&zone.origin);
-    let verified_key = verified_tsig.map(|v| &v.key);
-    if !rule.authorizes_update(client_ip, verified_key) {
-        tracing::warn!(
-            zone = %zone.origin,
-            %client_ip,
-            "Refused unauthorized RFC 2136 UPDATE request"
-        );
-        return build_update_response(
-            &parsed.header,
-            Some(&parsed.zone),
-            Rcode::Refused,
-            verified_tsig,
-        );
-    }
-
-    // 1. Evaluate all prerequisites atomically before any mutation (RFC 2136 §3.2).
-    if let Err(rcode) = evaluate_prerequisites(&zone, &parsed.prerequisites) {
-        return build_update_response(&parsed.header, Some(&parsed.zone), rcode, verified_tsig);
-    }
-
-    // 2. Prescan all update records for zone containment and syntax (RFC 2136 §3.4.1).
+/// RFC 2136 §3.4.1: every update RR is inside the zone and well formed for
+/// its CLASS before anything is applied.
+fn prescan_updates(zone: &Zone, updates: &[UpdateRr]) -> Result<(), Rcode> {
     let zclass_raw = u16::from(zone.rclass);
-    for up in &parsed.updates {
+    for up in updates {
         if !up.name.is_subdomain_of(&zone.origin) {
-            return build_update_response(
-                &parsed.header,
-                Some(&parsed.zone),
-                Rcode::NotZone,
-                verified_tsig,
-            );
+            return Err(Rcode::NotZone);
         }
         let rtype_raw = u16::from(up.rtype);
-        if up.rclass_raw == zclass_raw {
+        let well_formed = if up.rclass_raw == zclass_raw {
             // RFC 2136 §3.4.1.2 & RFC 6895: reject ANY, meta/query, and reserved RRTYPEs on add.
-            if rtype_raw == TYPE_ANY || !up.rtype.is_zone_data_type() || up.rdlength == 0 {
-                return build_update_response(
-                    &parsed.header,
-                    Some(&parsed.zone),
-                    Rcode::FormErr,
-                    verified_tsig,
-                );
-            }
+            rtype_raw != TYPE_ANY && up.rtype.is_zone_data_type() && up.rdlength != 0
         } else if up.rclass_raw == CLASS_ANY {
-            if up.ttl != 0
-                || up.rdlength != 0
-                || (rtype_raw != TYPE_ANY && !up.rtype.is_zone_data_type())
-            {
-                return build_update_response(
-                    &parsed.header,
-                    Some(&parsed.zone),
-                    Rcode::FormErr,
-                    verified_tsig,
-                );
-            }
+            up.ttl == 0
+                && up.rdlength == 0
+                && (rtype_raw == TYPE_ANY || up.rtype.is_zone_data_type())
         } else if up.rclass_raw == CLASS_NONE {
-            if up.ttl != 0 || rtype_raw == TYPE_ANY || !up.rtype.is_zone_data_type() {
-                return build_update_response(
-                    &parsed.header,
-                    Some(&parsed.zone),
-                    Rcode::FormErr,
-                    verified_tsig,
-                );
-            }
+            up.ttl == 0 && rtype_raw != TYPE_ANY && up.rtype.is_zone_data_type()
         } else {
-            return build_update_response(
-                &parsed.header,
-                Some(&parsed.zone),
-                Rcode::FormErr,
-                verified_tsig,
-            );
+            false
+        };
+        if !well_formed {
+            return Err(Rcode::FormErr);
         }
     }
+    Ok(())
+}
+
+/// DNSSEC records RFC 4035 §2.5 places at every signed owner, also beside a
+/// CNAME (the same exemption as `Zone::validate_cname_owners`).
+fn is_owner_dnssec_type(rtype: RecordType) -> bool {
+    matches!(rtype, RecordType::RRSIG | RecordType::NSEC)
+}
+
+/// Why adding an RR of `rtype` at `owner` would break the CNAME (RFC 2136
+/// §3.4.2.2, RFC 2181 §10.1) or DNAME (RFC 6672) rules of the working zone,
+/// if it would. RFC 2136 ignores such an update RR; the rest of the update
+/// is applied. An existing CNAME or DNAME at `owner` is replaced, not a
+/// conflict, so it is not counted here.
+fn add_conflict(
+    working: &[ResourceRecord],
+    origin: &DnsName,
+    owner: &DnsName,
+    rtype: RecordType,
+) -> Option<&'static str> {
+    let at_owner = |pred: &dyn Fn(RecordType) -> bool| {
+        working
+            .iter()
+            .any(|record| record.name == *owner && pred(record.rtype))
+    };
+    if rtype == RecordType::CNAME {
+        if owner == origin {
+            return Some("a CNAME cannot be added at the zone apex");
+        }
+        if at_owner(&|t| t != RecordType::CNAME && !is_owner_dnssec_type(t)) {
+            return Some("a CNAME cannot be added beside other data (RFC 2136 section 3.4.2.2)");
+        }
+    } else if !is_owner_dnssec_type(rtype) && at_owner(&|t| t == RecordType::CNAME) {
+        return Some("data cannot be added beside a CNAME (RFC 2136 section 3.4.2.2)");
+    }
+    let hashed_or_signature = matches!(rtype, RecordType::NSEC3 | RecordType::RRSIG);
+    if !hashed_or_signature
+        && working.iter().any(|record| {
+            record.rtype == RecordType::DNAME
+                && record.name != *owner
+                && owner.is_subdomain_of(&record.name)
+        })
+    {
+        return Some("data cannot be added below a DNAME (RFC 6672 section 2.4)");
+    }
+    if rtype == RecordType::DNAME {
+        if owner.labels().first().is_some_and(|label| label == "*") {
+            return Some("a wildcard owner cannot hold a DNAME (RFC 6672 section 3.3)");
+        }
+        if owner != origin && at_owner(&|t| t == RecordType::NS) {
+            return Some("a DNAME cannot be added beside a non-apex NS (RFC 6672 section 2.3)");
+        }
+        if working.iter().any(|record| {
+            record.name != *owner
+                && record.name.is_subdomain_of(owner)
+                && !matches!(record.rtype, RecordType::NSEC3 | RecordType::RRSIG)
+        }) {
+            return Some("a DNAME cannot be added above existing data (RFC 6672 section 2.4)");
+        }
+    }
+    if rtype == RecordType::NS && owner != origin && at_owner(&|t| t == RecordType::DNAME) {
+        return Some("a non-apex NS cannot be added beside a DNAME (RFC 6672 section 2.3)");
+    }
+    None
+}
+
+/// Evaluate `update` against `zone` without side effects (RFC 2136 §3.2 to
+/// §3.6). `Ok(None)` means the update changes nothing; `Ok(Some(zone))` is
+/// the complete next version of the zone, with the SOA serial already
+/// advanced, which the loader would accept (`Zone::validate_for_serving`).
+pub fn plan_update(zone: &Zone, update: &PreparedUpdate) -> Result<Option<Zone>, Rcode> {
+    // 1. Evaluate all prerequisites atomically before any mutation (RFC 2136 §3.2).
+    evaluate_prerequisites(zone, &update.prerequisites)?;
+    // 2. Prescan all update records for zone containment and syntax (RFC 2136 §3.4.1).
+    prescan_updates(zone, &update.updates)?;
 
     // 3. Apply updates to a working copy of non-SOA records + SOA (RFC 2136 §3.4.2).
-    let mut working = zone_non_soa_records_sorted(&zone);
+    let zclass_raw = u16::from(zone.rclass);
+    let mut working = zone_non_soa_records_sorted(zone);
     let mut new_soa = zone.soa.clone();
     let mut new_soa_ttl = zone.soa_ttl;
     let mut explicit_soa_update = false;
     let mut mutated = false;
 
-    for up in &parsed.updates {
+    for up in &update.updates {
         let rtype_raw = u16::from(up.rtype);
         if up.rclass_raw == zclass_raw {
             // Add RR (RFC 2136 §3.4.2.2).
@@ -436,19 +396,37 @@ pub fn execute_rfc2136_update(
                 }
                 continue;
             }
+            if let Some(reason) = add_conflict(&working, &zone.origin, &up.name, up.rtype) {
+                tracing::info!(
+                    zone = %zone.origin,
+                    owner = %up.name,
+                    rtype = ?up.rtype,
+                    reason,
+                    "Ignored an RFC 2136 update RR"
+                );
+                continue;
+            }
+            let singleton = matches!(up.rtype, RecordType::CNAME | RecordType::DNAME);
             let duplicate = working
                 .iter()
                 .any(|r| r.name == up.name && r.rtype == up.rtype && r.rdata == *rdata);
-            if !duplicate {
-                // Keep RRset TTL consistent for existing non-RRSIG RRsets (RFC 2181 §5.2).
-                for existing in &mut working {
-                    if existing.name == up.name
-                        && existing.rtype == up.rtype
-                        && up.rtype != RecordType::RRSIG
-                    {
-                        existing.ttl = up.ttl;
-                    }
+            if singleton && !duplicate {
+                // One CNAME or DNAME per owner: the update RR replaces it.
+                working.retain(|r| !(r.name == up.name && r.rtype == up.rtype));
+            }
+            // RFC 2136 §3.4.2.2 replaces a duplicate RR with the update RR,
+            // and RFC 2181 §5.2 gives the whole RRset one TTL.
+            for existing in &mut working {
+                if existing.name == up.name
+                    && existing.rtype == up.rtype
+                    && up.rtype != RecordType::RRSIG
+                    && existing.ttl != up.ttl
+                {
+                    existing.ttl = up.ttl;
+                    mutated = true;
                 }
+            }
+            if !duplicate {
                 working.push(ResourceRecord {
                     name: up.name.clone(),
                     rtype: up.rtype,
@@ -510,12 +488,7 @@ pub fn execute_rfc2136_update(
     }
 
     if !mutated {
-        return build_update_response(
-            &parsed.header,
-            Some(&parsed.zone),
-            Rcode::NoError,
-            verified_tsig,
-        );
+        return Ok(None);
     }
 
     // 4. Auto-increment SOA serial if not explicitly updated (RFC 2136 §3.6).
@@ -523,8 +496,8 @@ pub fn execute_rfc2136_update(
         new_soa.serial = new_soa.serial.wrapping_add(1);
     }
 
-    // 5. Rebuild candidate Zone atomically via `Zone::add_record` so every serving
-    //    invariant (CNAME exclusivity, DNAME rules, record limits) is enforced.
+    // 5. Rebuild the candidate zone and hold it to the loader's rules, so a
+    //    stored update can always be loaded again (ARCH-004).
     let mut candidate = Zone::new(zone.origin.clone(), new_soa, new_soa_ttl);
     for rr in working {
         if let Err(err) = candidate.add_record(rr) {
@@ -533,38 +506,188 @@ pub fn execute_rfc2136_update(
                 error = %err,
                 "RFC 2136 UPDATE rejected atomically by zone invariant check"
             );
-            return build_update_response(
-                &parsed.header,
-                Some(&parsed.zone),
-                Rcode::Refused,
-                verified_tsig,
-            );
+            return Err(Rcode::Refused);
         }
     }
+    if let Err(err) = candidate.validate_for_serving() {
+        tracing::warn!(
+            zone = %zone.origin,
+            error = %err,
+            "RFC 2136 UPDATE rejected: the updated zone would not load"
+        );
+        return Err(Rcode::Refused);
+    }
+    Ok(Some(candidate))
+}
 
-    let final_serial = candidate.soa.serial;
-    auth.catalog().insert(candidate);
-    tracing::info!(
-        zone = %zone.origin,
-        serial = final_serial,
-        %client_ip,
-        tsig = verified_key.map(|k| k.canonical_key_id()),
-        "Applied authenticated RFC 2136 Dynamic DNS Update"
-    );
+/// An authenticated, authorized RFC 2136 UPDATE for one primary zone of this
+/// server, ready to be planned against the zone's stored state.
+#[derive(Debug)]
+pub struct PreparedUpdate {
+    header: Header,
+    zone_question: Question,
+    prerequisites: Vec<UpdateRr>,
+    updates: Vec<UpdateRr>,
+    client_ip: IpAddr,
+    verified_tsig: Option<VerifiedTsig>,
+}
 
-    build_update_response(
-        &parsed.header,
-        Some(&parsed.zone),
-        Rcode::NoError,
+impl PreparedUpdate {
+    /// The zone the update names (RFC 2136 §2.3 Zone Section).
+    pub fn origin(&self) -> &DnsName {
+        &self.zone_question.name
+    }
+
+    pub fn client_ip(&self) -> IpAddr {
+        self.client_ip
+    }
+
+    /// Canonical name of the TSIG key that signed the update, if any.
+    pub fn tsig_key_name(&self) -> Option<String> {
+        self.verified_tsig
+            .as_ref()
+            .map(|verified| verified.key.canonical_key_id())
+    }
+
+    /// The UPDATE response with `rcode`, TSIG-signed when the request was.
+    pub fn respond(&self, rcode: Rcode) -> Vec<u8> {
+        build_update_response(
+            &self.header,
+            Some(&self.zone_question),
+            rcode,
+            self.verified_tsig.as_ref(),
+        )
+    }
+}
+
+/// The future an [`UpdateStore`] returns: the RCODE of the update.
+pub type UpdateFuture<'a> = Pin<Box<dyn Future<Output = Rcode> + Send + 'a>>;
+
+/// Applies a prepared update to stable storage (RFC 2136 §3.5) and makes it
+/// visible to queries. NOERROR means the update is stored; any failure to
+/// store it is SERVFAIL, and then nothing changed.
+pub trait UpdateStore: Send + Sync {
+    fn apply<'a>(&'a self, update: &'a PreparedUpdate) -> UpdateFuture<'a>;
+}
+
+/// True when `wire` is an RFC 2136 UPDATE request.
+pub fn is_update(wire: &[u8]) -> bool {
+    Header::decode(wire).is_ok_and(|header| !header.qr && header.opcode == Opcode::Update)
+}
+
+/// Answer an RFC 2136 UPDATE received over UDP, TCP or DoT. `None` when
+/// `wire` is not an UPDATE or zone transfers and updates are disabled, so
+/// the caller handles it as any other message.
+pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) -> Option<Vec<u8>> {
+    let policy = auth.transfer_policy();
+    if !policy.is_enabled() || !is_update(wire) {
+        return None;
+    }
+    let (raw_header, unsigned_wire, verified_tsig) =
+        match super::transfer::verify_request_tsig(wire, policy) {
+            Ok(verified) => verified,
+            Err(reply) => return Some(reply),
+        };
+    let prepared = match prepare_update(
+        &raw_header,
+        &unsigned_wire,
+        client_ip,
+        auth,
+        policy,
         verified_tsig,
-    )
+    ) {
+        Ok(prepared) => prepared,
+        Err(reply) => return Some(reply),
+    };
+    let Some(store) = auth.update_store() else {
+        tracing::warn!(
+            zone = %prepared.origin(),
+            %client_ip,
+            "Refused RFC 2136 UPDATE: this server has no store for updates"
+        );
+        return Some(prepared.respond(Rcode::NotImp));
+    };
+    let rcode = store.apply(&prepared).await;
+    Some(prepared.respond(rcode))
+}
+
+/// Parse an UPDATE and check that it targets a primary zone of this server
+/// and that the client may update it. The reply to send is the error.
+fn prepare_update(
+    raw_header: &Header,
+    unsigned_wire: &[u8],
+    client_ip: IpAddr,
+    auth: &AuthEngine,
+    policy: &TransferPolicy,
+    verified_tsig: Option<VerifiedTsig>,
+) -> Result<PreparedUpdate, Vec<u8>> {
+    let parsed = match parse_rfc2136_update(unsigned_wire) {
+        Ok(p) => p,
+        Err(rcode) => {
+            return Err(build_update_response(
+                raw_header,
+                None,
+                rcode,
+                verified_tsig.as_ref(),
+            ));
+        }
+    };
+    let refuse = |rcode: Rcode| {
+        build_update_response(
+            &parsed.header,
+            Some(&parsed.zone),
+            rcode,
+            verified_tsig.as_ref(),
+        )
+    };
+
+    let Some(zone) = auth
+        .catalog()
+        .find_zone(&parsed.zone.name)
+        .filter(|z| z.origin == parsed.zone.name && z.rclass == parsed.zone.qclass)
+    else {
+        return Err(refuse(Rcode::NotAuth));
+    };
+
+    // RFC 2136 §3.1: never locally mutate a secondary/slave zone via DDNS.
+    if auth
+        .secondary_zones()
+        .iter()
+        .any(|s| s.origin == zone.origin)
+    {
+        tracing::warn!(
+            zone = %zone.origin,
+            %client_ip,
+            "Refused RFC 2136 UPDATE targeting a secondary/slave zone"
+        );
+        return Err(refuse(Rcode::Refused));
+    }
+
+    let rule = policy.rule_for(&zone.origin);
+    if !rule.authorizes_update(client_ip, verified_tsig.as_ref().map(|v| &v.key)) {
+        tracing::warn!(
+            zone = %zone.origin,
+            %client_ip,
+            "Refused unauthorized RFC 2136 UPDATE request"
+        );
+        return Err(refuse(Rcode::Refused));
+    }
+
+    Ok(PreparedUpdate {
+        header: parsed.header,
+        zone_question: parsed.zone,
+        prerequisites: parsed.prerequisites,
+        updates: parsed.updates,
+        client_ip,
+        verified_tsig,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::catalog::ZoneCatalog;
-    use crate::auth::transfer::{ZoneTransferRule, handle_udp_transfer_or_notify};
+    use crate::auth::transfer::ZoneTransferRule;
     use crate::auth::zone_parser::parse_zone_str;
     use crate::protocol::tsig::{TsigAlgorithm, TsigKey, TsigKeyRing, sign_request};
     use crate::security::acl::RecursionAcl;
@@ -572,11 +695,54 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
 
+    /// Applies plans to the in-memory catalog, one update at a time: the
+    /// planning rules without PostgreSQL.
+    struct MemoryUpdateStore {
+        catalog: ZoneCatalog,
+        lock: tokio::sync::Mutex<()>,
+    }
+
+    impl UpdateStore for MemoryUpdateStore {
+        fn apply<'a>(&'a self, update: &'a PreparedUpdate) -> UpdateFuture<'a> {
+            Box::pin(async move {
+                let _guard = self.lock.lock().await;
+                let Some(zone) = self.catalog.find_zone(update.origin()) else {
+                    return Rcode::NotAuth;
+                };
+                match plan_update(&zone, update) {
+                    Ok(Some(candidate)) => {
+                        self.catalog.insert(candidate);
+                        Rcode::NoError
+                    }
+                    Ok(None) => Rcode::NoError,
+                    Err(rcode) => rcode,
+                }
+            })
+        }
+    }
+
+    fn with_memory_store(engine: AuthEngine, catalog: &ZoneCatalog) -> AuthEngine {
+        engine.with_update_store(Arc::new(MemoryUpdateStore {
+            catalog: catalog.clone(),
+            lock: tokio::sync::Mutex::new(()),
+        }))
+    }
+
+    async fn send(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) -> Rcode {
+        let reply = handle_update(wire, client_ip, auth)
+            .await
+            .expect("an UPDATE is handled when transfers are enabled");
+        Header::decode(&reply).unwrap().rcode
+    }
+
+    /// One raw RR: owner, TYPE, CLASS, TTL, RDATA.
+    type RawRr<'a> = (&'a str, u16, u16, u32, &'a [u8]);
+
     fn encode_raw_update(
         id: u16,
         zone_name: &str,
-        prereqs: &[(&str, u16, u16, u32, &[u8])],
-        updates: &[(&str, u16, u16, u32, &[u8])],
+        prereqs: &[RawRr<'_>],
+        updates: &[RawRr<'_>],
     ) -> Vec<u8> {
         let mut buf = Vec::new();
         let hdr = Header {
@@ -612,8 +778,8 @@ mod tests {
         buf
     }
 
-    #[test]
-    fn rfc2136_update_add_prereq_delete_and_security_break_tests() {
+    #[tokio::test]
+    async fn rfc2136_update_add_prereq_delete_and_security_break_tests() {
         let origin = DnsName::from_str("ddns.test.").unwrap();
         let zone = parse_zone_str(
             "$ORIGIN ddns.test.\n$TTL 300\n@ IN SOA ns1.ddns.test. hostmaster.ddns.test. 100 3600 600 86400 120\n@ IN NS ns1.ddns.test.\nns1 IN A 192.0.2.1\n",
@@ -647,7 +813,10 @@ mod tests {
 
         let catalog = ZoneCatalog::new();
         catalog.insert(zone);
-        let auth = AuthEngine::new(catalog.clone()).with_transfer_policy(policy.clone());
+        let auth = with_memory_store(
+            AuthEngine::new(catalog.clone()).with_transfer_policy(policy.clone()),
+            &catalog,
+        );
         let allowed_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let denied_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
@@ -658,16 +827,12 @@ mod tests {
             &[],
             &[("dyn.ddns.test.", 1, 1, 60, &[192, 0, 2, 55])],
         );
-        let resp =
-            handle_udp_transfer_or_notify(&unsigned, allowed_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::Refused);
+        assert_eq!(send(&unsigned, allowed_ip, &auth).await, Rcode::Refused);
 
         // 2. Break-test: TSIG-signed UPDATE from disallowed IP rejected with REFUSED.
         let mut signed_denied = unsigned.clone();
         sign_request(&mut signed_denied, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&signed_denied, denied_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::Refused);
+        assert_eq!(send(&signed_denied, denied_ip, &auth).await, Rcode::Refused);
 
         // 3. Valid TSIG-signed UPDATE with NXDOMAIN prerequisite adds dyn.ddns.test. A 192.0.2.55 and bumps serial.
         let mut add_req = encode_raw_update(
@@ -677,9 +842,7 @@ mod tests {
             &[("dyn.ddns.test.", 1, 1, 60, &[192, 0, 2, 55])],
         );
         sign_request(&mut add_req, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&add_req, allowed_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::NoError);
+        assert_eq!(send(&add_req, allowed_ip, &auth).await, Rcode::NoError);
         let z = catalog.find_zone(&origin).unwrap();
         assert_eq!(z.soa.serial, 101);
         assert!(
@@ -695,9 +858,7 @@ mod tests {
             &[("dyn.ddns.test.", 1, 1, 60, &[192, 0, 2, 56])],
         );
         sign_request(&mut dup_prereq, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&dup_prereq, allowed_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::YxDomain);
+        assert_eq!(send(&dup_prereq, allowed_ip, &auth).await, Rcode::YxDomain);
 
         // 5. Out-of-zone owner fails with NOTZONE.
         let mut notzone = encode_raw_update(
@@ -707,9 +868,7 @@ mod tests {
             &[("evil.other.test.", 1, 1, 60, &[192, 0, 2, 99])],
         );
         sign_request(&mut notzone, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&notzone, allowed_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::NotZone);
+        assert_eq!(send(&notzone, allowed_ip, &auth).await, Rcode::NotZone);
 
         // 6. Delete RRset with CLASS=ANY, RDLENGTH=0 removes dyn.ddns.test. and bumps serial to 102.
         let mut del_req = encode_raw_update(
@@ -719,9 +878,7 @@ mod tests {
             &[("dyn.ddns.test.", 1, CLASS_ANY, 0, &[])],
         );
         sign_request(&mut del_req, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&del_req, allowed_ip, Some(&auth), &policy).unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::NoError);
+        assert_eq!(send(&del_req, allowed_ip, &auth).await, Rcode::NoError);
         let z = catalog.find_zone(&origin).unwrap();
         assert_eq!(z.soa.serial, 102);
         assert!(
@@ -730,8 +887,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sec_audit_d1_d2_d3_ddns_rejects_meta_types_secondary_zones_and_serializes_concurrent_updates()
+    #[tokio::test]
+    async fn sec_audit_d1_d2_d3_ddns_rejects_meta_types_secondary_zones_and_serializes_concurrent_updates()
      {
         let origin = DnsName::from_str("ddns-sec.test.").unwrap();
         let catalog = ZoneCatalog::new();
@@ -767,8 +924,11 @@ mod tests {
         let allowed_ip: IpAddr = "127.0.0.1".parse().unwrap();
 
         // D1: Meta/query RRTYPEs (OPT=41, AXFR=252) MUST return FORMERR.
-        let auth = AuthEngine::new(catalog.clone())
-            .with_transfer_policy(std::sync::Arc::new(policy.clone()));
+        let auth = with_memory_store(
+            AuthEngine::new(catalog.clone())
+                .with_transfer_policy(std::sync::Arc::new(policy.clone())),
+            &catalog,
+        );
         for meta_type in [41u16, 252u16, 128u16] {
             let mut req = encode_raw_update(
                 10,
@@ -777,10 +937,8 @@ mod tests {
                 &[("bad.ddns-sec.test.", meta_type, 1, 60, &[1, 2, 3, 4])],
             );
             sign_request(&mut req, &key).unwrap();
-            let resp =
-                handle_udp_transfer_or_notify(&req, allowed_ip, Some(&auth), &policy).unwrap();
             assert_eq!(
-                Header::decode(&resp).unwrap().rcode,
+                send(&req, allowed_ip, &auth).await,
                 Rcode::FormErr,
                 "meta RRTYPE {meta_type} must be rejected with FORMERR"
             );
@@ -807,20 +965,18 @@ mod tests {
             &[("slave.ddns-sec.test.", 1, 1, 60, &[192, 0, 2, 11])],
         );
         sign_request(&mut sec_upd, &key).unwrap();
-        let resp =
-            handle_udp_transfer_or_notify(&sec_upd, allowed_ip, Some(&secondary_auth), &policy)
-                .unwrap();
-        assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::Refused);
+        assert_eq!(
+            send(&sec_upd, allowed_ip, &secondary_auth).await,
+            Rcode::Refused
+        );
 
-        // D3: Concurrent updates from multiple threads MUST NOT lose any record or serial bump.
+        // D3: Concurrent updates MUST NOT lose any record or serial bump.
         let auth = std::sync::Arc::new(auth);
-        let policy = std::sync::Arc::new(policy);
-        let mut threads = Vec::new();
+        let mut tasks = Vec::new();
         for i in 0u8..8 {
             let auth_c = auth.clone();
-            let policy_c = policy.clone();
             let key_c = key.clone();
-            threads.push(std::thread::spawn(move || {
+            tasks.push(tokio::spawn(async move {
                 let host = format!("c{i}.ddns-sec.test.");
                 let mut req = encode_raw_update(
                     100 + u16::from(i),
@@ -829,14 +985,11 @@ mod tests {
                     &[(&host, 1, 1, 60, &[192, 0, 2, 100 + i])],
                 );
                 sign_request(&mut req, &key_c).unwrap();
-                let resp =
-                    handle_udp_transfer_or_notify(&req, allowed_ip, Some(&auth_c), &policy_c)
-                        .unwrap();
-                assert_eq!(Header::decode(&resp).unwrap().rcode, Rcode::NoError);
+                assert_eq!(send(&req, allowed_ip, &auth_c).await, Rcode::NoError);
             }));
         }
-        for t in threads {
-            t.join().unwrap();
+        for task in tasks {
+            task.await.unwrap();
         }
         let final_zone = catalog.find_zone(&origin).unwrap();
         assert_eq!(
@@ -850,5 +1003,260 @@ mod tests {
                 "concurrent update c{i} was lost!"
             );
         }
+    }
+
+    /// ACL-only updates from 127.0.0.1 against `zone_text`, applied in memory.
+    fn acl_engine(origin: &DnsName, zone_text: &str) -> (AuthEngine, ZoneCatalog) {
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parse_zone_str(zone_text, origin).unwrap());
+        let policy = Arc::new(TransferPolicy::new(
+            true,
+            TsigKeyRing::new(),
+            ZoneTransferRule {
+                allow_transfer: RecursionAcl::from_cidrs(&[]),
+                allow_notify: RecursionAcl::from_cidrs(&[]),
+                allow_update: RecursionAcl::from_cidrs(&["127.0.0.1/32".into()]),
+                also_notify: Vec::new(),
+                allowed_tsig_keys: Vec::new(),
+                require_tsig: false,
+                notify_tsig_key: None,
+            },
+            HashMap::new(),
+        ));
+        let engine = with_memory_store(
+            AuthEngine::new(catalog.clone()).with_transfer_policy(policy),
+            &catalog,
+        );
+        (engine, catalog)
+    }
+
+    fn name_rdata(name: &str) -> Vec<u8> {
+        let mut wire = Vec::new();
+        DnsName::from_str(name).unwrap().encode(&mut wire);
+        wire
+    }
+
+    fn rdatas(zone: &Zone, owner: &str, rtype: RecordType) -> Vec<RData> {
+        zone_rrset_records(zone, &DnsName::from_str(owner).unwrap(), rtype)
+    }
+
+    #[tokio::test]
+    async fn update_rrs_that_break_cname_or_dname_rules_are_ignored_and_the_rest_applies() {
+        let origin = DnsName::from_str("rules.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN rules.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 10 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nhost IN A 192.0.2.2\nalias IN CNAME host\n\
+             dn IN DNAME target.example.\ny.parent IN A 192.0.2.3\ndeleg IN NS ns.elsewhere.example.\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let cname_other = name_rdata("other.rules.test.");
+        let dname_new = name_rdata("moved.example.");
+        let cname_new = name_rdata("ns1.rules.test.");
+        let ns_any = name_rdata("ns.elsewhere.example.");
+        let update = encode_raw_update(
+            40,
+            "rules.test.",
+            &[],
+            &[
+                // RFC 2136 §3.4.2.2: CNAME beside other data, data beside a CNAME.
+                ("host.rules.test.", 5, 1, 300, &cname_other),
+                ("alias.rules.test.", 1, 1, 300, &[192, 0, 2, 9]),
+                ("rules.test.", 5, 1, 300, &cname_other),
+                // RFC 6672: below a DNAME, DNAME above data, wildcard, non-apex NS.
+                ("x.dn.rules.test.", 1, 1, 300, &[192, 0, 2, 10]),
+                ("parent.rules.test.", 39, 1, 300, &dname_new),
+                ("*.wild.rules.test.", 39, 1, 300, &dname_new),
+                ("deleg.rules.test.", 39, 1, 300, &dname_new),
+                ("dn.rules.test.", 2, 1, 300, &ns_any),
+                ("alias.rules.test.", 39, 1, 300, &dname_new),
+                // Applied: a new name, and the singleton replacements.
+                ("fresh.rules.test.", 1, 1, 300, &[192, 0, 2, 11]),
+                ("alias.rules.test.", 5, 1, 300, &cname_new),
+                ("dn.rules.test.", 39, 1, 300, &dname_new),
+            ],
+        );
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(
+            zone.soa.serial, 11,
+            "the applied part advances the serial once"
+        );
+        assert!(rdatas(&zone, "host.rules.test.", RecordType::CNAME).is_empty());
+        assert!(rdatas(&zone, "alias.rules.test.", RecordType::A).is_empty());
+        assert!(rdatas(&zone, "rules.test.", RecordType::CNAME).is_empty());
+        assert!(rdatas(&zone, "x.dn.rules.test.", RecordType::A).is_empty());
+        assert!(rdatas(&zone, "parent.rules.test.", RecordType::DNAME).is_empty());
+        assert!(rdatas(&zone, "*.wild.rules.test.", RecordType::DNAME).is_empty());
+        assert!(rdatas(&zone, "deleg.rules.test.", RecordType::DNAME).is_empty());
+        assert!(rdatas(&zone, "dn.rules.test.", RecordType::NS).is_empty());
+        assert!(rdatas(&zone, "alias.rules.test.", RecordType::DNAME).is_empty());
+        assert_eq!(rdatas(&zone, "fresh.rules.test.", RecordType::A).len(), 1);
+        assert_eq!(
+            rdatas(&zone, "alias.rules.test.", RecordType::CNAME),
+            vec![RData::CNAME(DnsName::from_str("ns1.rules.test.").unwrap())],
+            "a CNAME update RR replaces the CNAME"
+        );
+        assert_eq!(
+            rdatas(&zone, "dn.rules.test.", RecordType::DNAME),
+            vec![RData::decode(RecordType::DNAME, &dname_new, 0, dname_new.len()).unwrap()],
+            "a DNAME update RR replaces the DNAME"
+        );
+        zone.validate_for_serving()
+            .expect("the published zone keeps the loader's rules");
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_update_rr_replaces_the_ttl_of_its_rrset_and_a_no_op_keeps_the_serial() {
+        let origin = DnsName::from_str("ttl.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN ttl.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 50 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nweb IN A 192.0.2.5\nweb IN A 192.0.2.6\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let same = encode_raw_update(
+            50,
+            "ttl.test.",
+            &[],
+            &[("web.ttl.test.", 1, 1, 300, &[192, 0, 2, 5])],
+        );
+        assert_eq!(send(&same, ip, &auth).await, Rcode::NoError);
+        assert_eq!(
+            catalog.find_zone(&origin).unwrap().soa.serial,
+            50,
+            "an update that changes nothing is not a new version"
+        );
+        let longer = encode_raw_update(
+            51,
+            "ttl.test.",
+            &[],
+            &[("web.ttl.test.", 1, 1, 900, &[192, 0, 2, 5])],
+        );
+        assert_eq!(send(&longer, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(zone.soa.serial, 51);
+        let rrset = zone
+            .lookup(&DnsName::from_str("web.ttl.test.").unwrap(), RecordType::A)
+            .unwrap();
+        assert_eq!(rrset.records.len(), 2);
+        assert!(
+            rrset.records.iter().all(|record| record.ttl == 900),
+            "RFC 2136 §3.4.2.2 replaces the RR; RFC 2181 §5.2 gives the RRset one TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_without_a_store_is_not_implemented_and_changes_nothing() {
+        let origin = DnsName::from_str("nostore.test.").unwrap();
+        let zone_text = "$ORIGIN nostore.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 7 3600 600 86400 120\n\
+                         @ IN NS ns1\nns1 IN A 192.0.2.1\n";
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parse_zone_str(zone_text, &origin).unwrap());
+        // The ACL admits the client; only the store is missing.
+        let (with_store, _) = acl_engine(&origin, zone_text);
+        let auth = AuthEngine::new(catalog.clone())
+            .with_transfer_policy(Arc::new(with_store.transfer_policy().clone()));
+        let update = encode_raw_update(
+            60,
+            "nostore.test.",
+            &[],
+            &[("new.nostore.test.", 1, 1, 300, &[192, 0, 2, 70])],
+        );
+        assert_eq!(
+            send(&update, IpAddr::V4(Ipv4Addr::LOCALHOST), &auth).await,
+            Rcode::NotImp
+        );
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(zone.soa.serial, 7);
+        assert!(rdatas(&zone, "new.nostore.test.", RecordType::A).is_empty());
+    }
+
+    #[tokio::test]
+    async fn zone_section_prerequisite_failures_and_apex_protection_answer_as_rfc_2136_says() {
+        let origin = DnsName::from_str("pre.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN pre.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 100 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.5\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let add_x: &[RawRr<'_>] = &[("x.pre.test.", 1, 1, 300, &[192, 0, 2, 77])];
+
+        // §3.1.1: ZTYPE other than SOA is FORMERR, a zone not served here NOTAUTH.
+        let mut wrong_ztype = encode_raw_update(70, "pre.test.", &[], add_x);
+        let ztype_at = HEADER_SIZE + DnsName::from_str("pre.test.").unwrap().wire_len();
+        wrong_ztype[ztype_at..ztype_at + 2].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(send(&wrong_ztype, ip, &auth).await, Rcode::FormErr);
+        let other_zone = encode_raw_update(
+            71,
+            "other.test.",
+            &[],
+            &[("x.other.test.", 1, 1, 300, &[192, 0, 2, 77])],
+        );
+        assert_eq!(send(&other_zone, ip, &auth).await, Rcode::NotAuth);
+
+        // §3.2: each failed prerequisite has its RCODE, and nothing is applied.
+        let cases: &[(&str, RawRr<'_>, Rcode)] = &[
+            (
+                "RRset exists",
+                ("www.pre.test.", 28, CLASS_ANY, 0, &[]),
+                Rcode::NxRrset,
+            ),
+            (
+                "RRset does not exist",
+                ("www.pre.test.", 1, CLASS_NONE, 0, &[]),
+                Rcode::YxRrset,
+            ),
+            (
+                "name in use",
+                ("missing.pre.test.", TYPE_ANY, CLASS_ANY, 0, &[]),
+                Rcode::NxDomain,
+            ),
+            (
+                "TTL not zero",
+                ("www.pre.test.", 1, CLASS_ANY, 5, &[]),
+                Rcode::FormErr,
+            ),
+            (
+                "value-dependent RRset",
+                ("www.pre.test.", 1, 1, 0, &[192, 0, 2, 9]),
+                Rcode::NxRrset,
+            ),
+            (
+                "outside the zone",
+                ("www.other.test.", 1, CLASS_ANY, 0, &[]),
+                Rcode::NotZone,
+            ),
+        ];
+        for (index, (what, prerequisite, expected)) in cases.iter().enumerate() {
+            let update = encode_raw_update(80 + index as u16, "pre.test.", &[*prerequisite], add_x);
+            assert_eq!(send(&update, ip, &auth).await, *expected, "{what}");
+        }
+
+        // §3.4.2: an SOA with a serial that is not greater, a delete of the apex
+        // SOA or NS RRset, and a delete of the last apex NS are ignored.
+        let ns1 = name_rdata("ns1.pre.test.");
+        let mut stale_soa = name_rdata("ns1.pre.test.");
+        stale_soa.extend_from_slice(&name_rdata("hostmaster.pre.test."));
+        for value in [99u32, 3600, 600, 86400, 120] {
+            stale_soa.extend_from_slice(&value.to_be_bytes());
+        }
+        let protected = encode_raw_update(
+            90,
+            "pre.test.",
+            &[],
+            &[
+                ("pre.test.", 6, 1, 300, &stale_soa),
+                ("pre.test.", 6, CLASS_ANY, 0, &[]),
+                ("pre.test.", 2, CLASS_ANY, 0, &[]),
+                ("pre.test.", 2, CLASS_NONE, 0, &ns1),
+            ],
+        );
+        assert_eq!(send(&protected, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(zone.soa.serial, 100, "nothing changed, so no new serial");
+        assert_eq!(rdatas(&zone, "pre.test.", RecordType::NS).len(), 1);
+        assert!(rdatas(&zone, "x.pre.test.", RecordType::A).is_empty());
     }
 }

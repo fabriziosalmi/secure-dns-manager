@@ -197,6 +197,25 @@ pub(super) async fn record(
     ctx: &RequestContext,
     event: AuditEventRecord<'_>,
 ) -> Result<(), ApiError> {
+    record_as(
+        tx,
+        ctx.request_id.as_ref(),
+        ctx.principal_id.as_ref(),
+        ctx.role.as_str(),
+        event,
+    )
+    .await
+}
+
+/// [`record`] for an actor that is not an API principal, such as the TSIG
+/// key of an RFC 2136 update (`actor_role = "ddns"`).
+pub(super) async fn record_as(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request_id: &str,
+    actor: &str,
+    actor_role: &str,
+    event: AuditEventRecord<'_>,
+) -> Result<(), ApiError> {
     let detail = sanitize_detail(event.detail);
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(AUDIT_CHAIN_LOCK_ID)
@@ -214,9 +233,9 @@ pub(super) async fn record(
 
     let event_hash = compute_event_hash(
         &prev_hash,
-        ctx.request_id.as_ref(),
-        ctx.principal_id.as_ref(),
-        ctx.role.as_str(),
+        request_id,
+        actor,
+        actor_role,
         event.action,
         "committed",
         event.resource_type,
@@ -231,9 +250,9 @@ pub(super) async fn record(
          (request_id, actor, actor_role, action, outcome, resource_type, resource_name, zone_name, zone_revision, detail, prev_hash, event_hash) \
          VALUES ($1, $2, $3, $4, 'committed', $5, $6, $7, $8, $9, $10, $11)",
     )
-    .bind(ctx.request_id.as_ref())
-    .bind(ctx.principal_id.as_ref())
-    .bind(ctx.role.as_str())
+    .bind(request_id)
+    .bind(actor)
+    .bind(actor_role)
     .bind(event.action)
     .bind(event.resource_type)
     .bind(event.resource_name)
@@ -248,9 +267,9 @@ pub(super) async fn record(
 
     tracing::info!(
         target: "rdns::audit",
-        request_id = %ctx.request_id,
-        actor = %ctx.principal_id,
-        role = ctx.role.as_str(),
+        request_id = %request_id,
+        actor = %actor,
+        role = actor_role,
         action = event.action,
         outcome = "committed",
         resource_type = event.resource_type,
