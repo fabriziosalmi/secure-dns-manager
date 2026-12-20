@@ -37,6 +37,20 @@ fn database_url() -> String {
     )
 }
 
+/// The group the spawned server drops to when the tests run as root: the
+/// primary group of `nobody` as the system resolves it. It is `nobody` on
+/// macOS and `nogroup` on Debian and Ubuntu, where a fixed `group = "nobody"`
+/// makes a root server refuse to start (`Group 'nobody' not found`).
+fn primary_group_of_nobody() -> String {
+    let user = nix::unistd::User::from_name("nobody")
+        .expect("look up user nobody")
+        .expect("user nobody exists");
+    nix::unistd::Group::from_gid(user.gid)
+        .expect("look up the primary group of nobody")
+        .expect("the primary group of nobody exists")
+        .name
+}
+
 /// Every role URL is required: a missing variable fails the test instead of
 /// silently skipping it or falling back to another role.
 fn required_env(name: &str) -> String {
@@ -126,11 +140,12 @@ async fn start_listening(dns: bool) -> (Api, u16) {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let nobody_group = primary_group_of_nobody();
         let config = format!(
             r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]
@@ -5444,11 +5459,12 @@ async fn t2_startup_fails_before_binding_on_pending_migration() {
 
     let dir = std::env::temp_dir().join(format!("rdns-t2-{}", unique("dir")));
     std::fs::create_dir_all(&dir).unwrap();
+    let nobody_group = primary_group_of_nobody();
     let config = format!(
         r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]
@@ -5824,11 +5840,12 @@ async fn t4_upgrade_database_from_superuser_to_separated_roles() {
 
     let dir = std::env::temp_dir().join(format!("rdns-t4-{}", unique("dir")));
     std::fs::create_dir_all(&dir).unwrap();
+    let nobody_group = primary_group_of_nobody();
     let config = format!(
         r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]
@@ -6015,11 +6032,12 @@ async fn t6_startup_fails_before_binding_on_newer_schema_migration() {
 
     let dir = std::env::temp_dir().join(format!("rdns-t6-{}", unique("dir")));
     std::fs::create_dir_all(&dir).unwrap();
+    let nobody_group = primary_group_of_nobody();
     let config = format!(
         r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]
@@ -6794,11 +6812,12 @@ async fn start_with_dns_and_metrics() -> (Api, u16, u16) {
             NEXT_M.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let nobody_group = primary_group_of_nobody();
         let config = format!(
             r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]

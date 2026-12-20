@@ -96,10 +96,10 @@ def main() -> int:
             print(f"FAIL change governance: {err}", file=sys.stderr)
         return 1
 
-    print(
-        f"PASS CHG-001/CHG-002 change governance controls verified "
-        f"(version {version}, PR template, SECURITY.md, CHANGELOG.md, CI gates)"
-    )
+    # The PASS line is cited verbatim by spec/requirements.toml: keep it
+    # stable and print what varies (the version) on its own line.
+    print("PASS CHG-001/CHG-002 change governance controls verified")
+    print(f"change-governance: version {version}, PR template, SECURITY.md, CHANGELOG.md, CI gates")
     print("PASS VER-006 structured waiver gate enforces reason, risk, compensating_control, approver, expires_at, and release")
     print(
         "PASS VER-004 security break-test gate enforces negative test mapping on all verified SEC-* requirements"

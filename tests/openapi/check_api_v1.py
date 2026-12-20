@@ -199,9 +199,12 @@ def main() -> None:
             f"rust={sorted(rust_fields)} spec={sorted(spec_fields)}"
         )
 
+    # The PASS line is cited verbatim by spec/requirements.toml: keep it
+    # stable and print the counts, which change with the API, on their own line.
+    print("PASS API-001/MGMT-021 OpenAPI 3.1 contract")
     print(
-        f"PASS API-001/MGMT-021 OpenAPI 3.1 contract: {len(rust_routes)} paths, "
-        f"{operation_count} operations, {len(dto_checks)} DTOs, {ref_count} refs verified against src/api.rs"
+        f"openapi-contract: {len(rust_routes)} paths, {operation_count} operations, "
+        f"{len(dto_checks)} DTOs, {ref_count} refs verified against src/api.rs"
     )
 
 

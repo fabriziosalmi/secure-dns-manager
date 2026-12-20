@@ -81,6 +81,16 @@ try {
     headers: { 'If-None-Match': '*', 'X-Import-Plan': restPreview.data.plan_hash },
   });
 
+  // MGMT-013/014 create guard: a create without If-None-Match: * is refused
+  // with 428 before the preview is consumed, and creates nothing.
+  const unguarded = await request('/api/v1/imports?mode=create', {
+    method: 'POST', body: document, expected: 428,
+    headers: { 'X-Import-Plan': restPreview.data.plan_hash, 'X-Import-Preview-Id': restPreview.data.preview_id },
+  });
+  assert.equal(unguarded.data.code, 'precondition_required');
+  assert.equal(unguarded.data.params?.header, 'If-None-Match');
+  await request(zonePath, { expected: 404 });
+
   const created = await request('/api/v1/imports?mode=create', {
     method: 'POST', body: document, expected: 201,
     headers: {
@@ -91,6 +101,17 @@ try {
   });
   assert.equal(created.data.changed, true);
   assert.equal(created.data.effective_serial, 20);
+
+  // MGMT-013/014 create guard: create mode never overwrites an existing zone.
+  const recreated = await request('/api/v1/imports?mode=create', {
+    method: 'POST', body: document, expected: 409,
+    headers: {
+      'If-None-Match': '*',
+      'X-Import-Plan': restPreview.data.plan_hash,
+      'X-Import-Preview-Id': restPreview.data.preview_id,
+    },
+  });
+  assert.equal(recreated.data.code, 'zone_exists');
   const live = await request(zonePath);
   const etagBeforeNoop = live.etag;
   const noopPreview = await request('/api/v1/imports/validate?mode=replace', { method: 'POST', body: document });
@@ -147,6 +168,12 @@ try {
       'X-Import-Preview-Id': reviewed.data.preview_id,
     },
   });
+  // Every claim of this line is asserted above: no zone exists after the three
+  // previews (side-effect-free), equal plan hashes (REST/CLI/MCP parity), 428
+  // without If-None-Match and 409 zone_exists on an existing zone (create
+  // guard), unchanged ETag after a no-op, the reviewed apply counts, and 412
+  // for a stale revision.
+  console.log('PASS MGMT-013/014 side-effect-free preview and REST/CLI/MCP parity, create guard, no-op revision stability, reviewed apply and stale revision rejection');
 
   // RR-002 + RR-012 + IO-004 live cross-surface round-trip: SVCB/HTTPS RFC 9460 Appendix D
   // vectors + generic RFC 3597 TYPE65280 + CAA mixed-case tag across REST, CLI, and MCP.

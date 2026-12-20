@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from requirements_gate import (  # noqa: E402
+    cargo_test_names,
     check_ledger,
     harness_results,
     load_ledger,
@@ -182,6 +183,13 @@ class LedgerCheckTests(unittest.TestCase):
 
 
 class RunResultTests(unittest.TestCase):
+    def test_run_asks_cargo_for_every_test_and_break_test_once(self):
+        entries = [
+            {"id": "SEC-009", "state": "verified", "tests": ["a::tests::one"], "break_tests": ["b::tests::two"]},
+            {"id": "SEC-010", "state": "verified", "break_tests": ["a::tests::one", "c::tests::three"]},
+        ]
+        self.assertEqual(["a::tests::one", "b::tests::two", "c::tests::three"], cargo_test_names(entries))
+
     def test_a_failure_in_any_test_binary_fails_the_name(self):
         output = "test a::tests::one ... ok\ntest b::tests::two ... ok\ntest a::tests::one ... FAILED\n"
         self.assertEqual({"a::tests::one": "FAILED", "b::tests::two": "ok"}, parse_results(output))

@@ -824,6 +824,17 @@ mod error_contract_tests {
                 Ok(())
             }
         }
+        // tracing-core caches each callsite's Interest for the whole process.
+        // While exactly one dispatcher is registered (this test's scoped one),
+        // a callsite first hit on another test thread takes its Interest from
+        // that thread's default, which is no subscriber, and caches `never`:
+        // the event below is then dropped (tracing-core 0.1.36 callsite.rs,
+        // `has_just_one`). A second, inert dispatcher alive for the whole
+        // process keeps the Interest computed over every registered dispatcher.
+        static INERT_DISPATCH: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        INERT_DISPATCH
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
         let captured = Arc::new(Mutex::new(Vec::new()));
         let writer = LogCapture(captured.clone());
         let subscriber = tracing_subscriber::fmt()

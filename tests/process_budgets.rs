@@ -56,6 +56,20 @@ fn query(id: u16, name: &str, qtype: RecordType) -> Vec<u8> {
     .encode()
 }
 
+/// The group the spawned server drops to when the tests run as root: the
+/// primary group of `nobody` as the system resolves it. It is `nobody` on
+/// macOS and `nogroup` on Debian and Ubuntu, where a fixed `group = "nobody"`
+/// makes a root server refuse to start (`Group 'nobody' not found`).
+fn primary_group_of_nobody() -> String {
+    let user = nix::unistd::User::from_name("nobody")
+        .expect("look up user nobody")
+        .expect("user nobody exists");
+    nix::unistd::Group::from_gid(user.gid)
+        .expect("look up the primary group of nobody")
+        .expect("the primary group of nobody exists")
+        .name
+}
+
 /// The port is released before rdns binds it; a parallel process may take
 /// it, which `wait_ready` detects, and the caller then retries.
 fn unused_udp_port() -> SocketAddr {
@@ -113,11 +127,12 @@ fn start_resolver(
         .map(|address| format!("\"{address}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let nobody_group = primary_group_of_nobody();
     let config = format!(
         r#"[server]
 mode = "resolver"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [limits]
@@ -281,11 +296,12 @@ fn t5_startup_with_short_api_token_fails_before_listeners_bind() {
         .local_addr()
         .unwrap()
         .port();
+    let nobody_group = primary_group_of_nobody();
     let config = format!(
         r#"[server]
 mode = "authoritative"
 user = "nobody"
-group = "nobody"
+group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
 
 [listeners]
