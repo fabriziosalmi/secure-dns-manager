@@ -71,11 +71,3 @@ The pinned RR TYPE registry contains 110 entries as of 2026-10-16. It includes t
 ## Registry check
 
 The UI offers 43 managed types. `scripts/check_iana_dns_types.py` checks each mnemonic and numeric code against the pinned IANA registry in `spec/iana/`, across the UI, the API and PostgreSQL mapping, the Rust wire maps, the zone-file parser, the CLI and the MCP adapter.
-
-## Required next work
-
-1. Continue the open RFC/DNSSEC gates in `docs/RFC_COMPLIANCE.md` and `docs/ROADMAP.md`, keeping each result tied to a clean tested commit and exact fixture/profile.
-2. Close remaining semantic and interoperability gaps per record type; CRUD and wire parity alone do not establish the RR's full RFC behavior.
-3. Keep the IANA snapshot and generated registry facts pinned; review source/hash/date and compatibility impact before updating them.
-
-The source is the official [IANA DNS Parameters registry](https://www.iana.org/assignments/dns-parameters), last updated 2026-10-16 and retrieved 2026-10-27. `spec/iana/manifest.json` records the source URI, dates, and XML SHA-256. Run `python3 scripts/check_iana_dns_types.py` offline to detect stale generated registry data or a UI/API/IANA name/code mismatch. Updating the source requires reviewing the XML, manifest hash/date, generated diff, and compatibility impact before accepting the change.
