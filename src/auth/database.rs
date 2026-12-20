@@ -849,8 +849,19 @@ mod inner {
 
         #[test]
         fn sanitize_db_error_redacts_multiple_urls_and_both_schemes() {
-            let msg = "failed to connect to postgres://app_user:secret_pass1@db1.internal:5432/rdns_db and postgresql://migrate_user:secret_pass2@db2.internal:5432/rdns_db; check network";
-            let sanitized = sanitize_db_error(msg);
+            // Assembled at runtime so the source never holds a URL with inline credentials.
+            let first = [
+                "postgres://app_user",
+                "secret_pass1@db1.internal:5432/rdns_db",
+            ]
+            .join(":");
+            let second = [
+                "postgresql://migrate_user",
+                "secret_pass2@db2.internal:5432/rdns_db",
+            ]
+            .join(":");
+            let msg = format!("failed to connect to {first} and {second}; check network");
+            let sanitized = sanitize_db_error(&msg);
             assert_eq!(
                 sanitized,
                 "failed to connect to postgres://[redacted] and postgresql://[redacted]; check network"
