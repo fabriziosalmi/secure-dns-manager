@@ -1420,13 +1420,15 @@ tests = [
   "api::etag::tests::precondition_requires_the_exact_strong_zone_etag",
   "api::imports::tests::preview_hash_binds_mode_source_and_zone_revision_and_noop_keeps_local_serial",
   "tests::zone_import_cli_separates_preview_from_reviewed_apply",
-  "t1_zone_delete_requires_exact_confirmation",
-  "t2_record_delete_requires_exact_confirmation",
   "t3_cli_zone_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t3_cli_record_delete_race_pins_read_etag_and_fails_on_stale_revision",
   "t4_cli_delete_with_yes_and_explicit_if_match",
   "api::zones::tests::t7_zone_delete_confirmation_canonicalization",
-  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test t1_zone_delete_requires_exact_confirmation" },
+  { suite = "api", pass = "PASS cargo-test t2_record_delete_requires_exact_confirmation" },
+  { suite = "api", pass = "PASS cargo-test api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization" },
 ]
 note = "Code: migrations/20261215000100_import_previews.sql; src/api/etag.rs; src/api/imports.rs; src/api/zones.rs; src/api/records.rs; src/bin/rdns_admin.rs; mcp/rdns_mcp.py; ui/src/pages/Import.tsx. Non-cargo evidence: mcp/test_rdns_mcp.py; mcp/test_rdns_mcp_http.py; ui/src/pages/Import.test.tsx; tests/parity/import.mjs; ui/src/test/deleteConfirmation.test.ts."
 
@@ -1510,9 +1512,9 @@ state = "verified"
 tests = [
   "api::validation::tests::canonical_rdata_wire_bytes_normalize_dns_names",
   "api::imports::tests::io004_numeric_rtype_code_mismatch_is_rejected_and_multi_type_wire_round_trip_is_lossless",
-  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
 ]
 harness = [
+  { suite = "api", pass = "PASS cargo-test api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization" },
   { suite = "api", pass = "PASS cargo-test an_active_and_an_inactive_copy_of_a_record_round_trip_and_replace_removes_both" },
 ]
 note = "Code: src/api/models.rs; src/api/zones.rs; src/api/imports.rs. Export includes numeric rtype_code and validates it on import; multi-type round-trips compare canonical wire RDATA across active/inactive, typed, SVCB/HTTPS, and RFC 3597 generic records. Non-cargo evidence: tests/parity/export.mjs; tests/parity/import.mjs."
@@ -1532,7 +1534,9 @@ id = "IO-006"
 state = "verified"
 tests = [
   "api::imports::tests::io006_preview_reports_canonicalization_notices_only_when_input_is_rewritten",
-  "api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization" },
 ]
 note = "Code: src/api/imports.rs (CanonicalizationNotice, canonicalization_notices, warning_codes canonicalization_applied); ui/src/pages/Import.tsx. Non-cargo evidence: ui/src/pages/Import.test.tsx."
 
