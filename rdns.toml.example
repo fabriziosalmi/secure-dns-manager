@@ -14,6 +14,10 @@ pidfile = "/var/run/rdns/rdns.pid"
 # Process-wide concurrent UDP cache-miss resolutions shared by all UDP listeners.
 # Valid range: 1..8192. Increasing this can increase memory use under load.
 udp_max_inflight = 4096
+# Per-listener concurrent connection ceilings (valid range: 1..65535).
+# tcp_max_connections = 512
+# doh_max_connections = 256
+# doq_max_connections = 256
 
 [listeners]
 udp = ["0.0.0.0:53", "[::]:53"]
@@ -153,6 +157,9 @@ directory = "/etc/rdns/zones"
 # id = "monitoring-ro"
 # role = "readonly"
 # token_env = "RDNS_API_TOKEN_RO"
+# expires_at_unix = 1893456000  # optional Unix seconds expiration
+# revoked = false               # optional immediate kill-switch
+# zones = ["example.com"]       # optional per-zone allowlist (empty = global)
 # The API has no TLS. A non-loopback address is refused unless deployment
 # policy restricts the network and this is set:
 # allow_plain_http_network = false
