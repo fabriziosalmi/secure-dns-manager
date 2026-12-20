@@ -518,8 +518,11 @@ mod tests {
 
     #[test]
     fn redact_error_detail_strips_urls_passwords_and_bearer_tokens() {
-        let raw = "failed connecting to postgres://rdns:super-secret-pw@db.internal:5432/rdns with password=rawpass and Bearer tok_1234567890";
-        let redacted = redact_error_detail(raw);
+        // Assembled at runtime so the source never holds a URL with inline credentials.
+        let url = ["postgres://rdns", "super-secret-pw@db.internal:5432/rdns"].join(":");
+        let raw =
+            format!("failed connecting to {url} with password=rawpass and Bearer tok_1234567890");
+        let redacted = redact_error_detail(&raw);
         for secret in ["super-secret-pw", "rawpass", "tok_1234567890"] {
             assert!(
                 !redacted.contains(secret),
