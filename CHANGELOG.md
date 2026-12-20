@@ -6,6 +6,17 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [2.7.3] - 2026-12-20
+
+### Added
+- **Optional DNSSEC key bundle encryption at rest (`#101`)**: Added optional AES-256-GCM envelope encryption (`rdns-encrypted-key-bundle-v1`) via `RDNS_DNSSEC_KEY_ENCRYPTION_KEY` (64 hex chars / 32 bytes) with per-write 12-byte CSPRNG nonces, zone-bound AAD, `Zeroizing` key/plaintext buffers, fail-closed verification, and backwards-compatible reading of legacy plaintext bundles.
+- **API bearer token expiry, revocation, and per-zone scope (`#102`)**: Added optional `expires_at_unix`, `revoked`, and `zones` allowlist fields on `ApiTokenConfig` (plus `#[serde(deny_unknown_fields)]`), enforced after constant-time bearer matching (401 on expired/revoked, 403 outside zone scope).
+- **ThreadSanitizer CI workflow (`#103`)**: Added `.github/workflows/sanitizers.yml` using SHA-pinned actions to run targeted concurrent unit tests under nightly ThreadSanitizer weekly and on manual dispatch.
+
+### Changed
+- **Configuration decoupling and transport enum (`#100`)**: Moved `EdnsConfig::build_runtime` and `AuthoritativeDnssecConfig::build_signer` into `src/server.rs`, and added `ForwardZoneTransport<'a>` with exhaustive `match` handling in `config.rs` and `resolver/recursive.rs`.
+- **Resolver modularity (`#104`)**: Extracted `#[cfg(test)] mod tests` out of `src/resolver/recursive.rs` into `src/resolver/recursive_tests.rs`, reducing `recursive.rs` from 17,249 lines to 4,494 lines (-74%).
+
 ## [2.7.2] - 2026-12-19
 
 ### Added
