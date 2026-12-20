@@ -14,7 +14,25 @@ serviceAccount:
 
 # Secrets must be supplied via an external Kubernetes Secret (e.g., ExternalSecrets,
 # SealedSecrets, or Infisical) containing RDNS_DATABASE_URL and RDNS_API_TOKEN (>= 32 bytes).
+# RDNS_DATABASE_URL must use the serving role rdns_app, never a superuser or the
+# schema owner. Prepare the roles once with deploy/db-init.sql (see docs/operations.md).
 existingSecret: "rdns-credentials"
+
+# The server never applies migrations. A pre-install/pre-upgrade hook Job runs
+# `rdns --migrate-only` as the schema owner role rdns_migrate, from a separate
+# Secret that the server pods never mount.
+migrations:
+  enabled: true
+  existingSecret: "rdns-migrate-credentials"
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
 
 podSecurityContext:
   runAsNonRoot: true

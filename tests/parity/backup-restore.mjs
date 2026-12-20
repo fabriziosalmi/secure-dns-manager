@@ -19,7 +19,9 @@ const envSecrets = Object.fromEntries((await import('node:fs')).readFileSync(env
   .trim().split('\n').map(line => line.split(/=(.*)/s).slice(0, 2)));
 const token = envSecrets.RDNS_PARITY_API_TOKEN;
 const dbPassword = envSecrets.RDNS_PARITY_DB_PASSWORD;
-assert.ok(token && dbPassword, 'isolated credentials are missing');
+const appPassword = envSecrets.RDNS_PARITY_APP_PASSWORD;
+const migratePassword = envSecrets.RDNS_PARITY_MIGRATE_PASSWORD;
+assert.ok(token && dbPassword && appPassword && migratePassword, 'isolated credentials are missing');
 const zone = `backup-${Math.random().toString(16).slice(2, 10)}.test.`;
 const owner = `restore-check.${zone}`;
 const address = '192.0.2.241';
@@ -300,9 +302,9 @@ try {
   docker(['cp', dumpPath, `${restoreDbName}:/tmp/rdns-parity.dump`]);
   docker(['cp', hashPath, `${restoreDbName}:/tmp/rdns-parity.dump.sha256`]);
   docker(['exec', '-w', '/tmp', restoreDbName, 'sha256sum', '-c', 'rdns-parity.dump.sha256']);
-  docker(['exec', restoreDbName, 'pg_restore', '--exit-on-error', '--no-owner', '--no-acl',
+  docker(['exec', restoreDbName, 'pg_restore', '-h', '127.0.0.1', '--exit-on-error', '--no-owner', '--no-acl',
     '-U', 'rdns', '-d', 'rdns_restore', '/tmp/rdns-parity.dump'], { timeout: 30000 });
-  const restoredSql = docker(['exec', restoreDbName, 'psql', '-U', 'rdns', '-d', 'rdns_restore',
+  const restoredSql = docker(['exec', restoreDbName, 'psql', '-h', '127.0.0.1', '-U', 'rdns', '-d', 'rdns_restore',
     '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-F', '|', '-c',
     `SELECT r.name,r.rtype,r.rdata,r.ttl,r.active FROM zones z JOIN records r ON r.zone_id=z.id WHERE z.name='${zone}' AND r.name IN ('${owner}','${zone}','${childZone}') ORDER BY r.name,r.rtype`]);
   const expectedRestoredRows = [
@@ -313,7 +315,12 @@ try {
   assert.deepEqual(restoredSql.split('\n').sort(), expectedRestoredRows,
     'restored A and DNSSEC record rows differ from the committed source');
 
-  const restoredDbUrl = `postgres://rdns:${encodeURIComponent(dbPassword)}@${restoreDbName}:5432/rdns_restore`;
+  const dbInitSqlPath = fileURLToPath(new URL('../../deploy/db-init.sql', import.meta.url));
+  docker(['cp', dbInitSqlPath, `${restoreDbName}:/tmp/db-init.sql`]);
+  docker(['exec', '-e', `RDNS_APP_PASSWORD=${appPassword}`, '-e', `RDNS_MIGRATE_PASSWORD=${migratePassword}`,
+    restoreDbName, 'psql', '-h', '127.0.0.1', '-U', 'rdns', '-d', 'rdns_restore', '-v', 'ON_ERROR_STOP=1', '-f', '/tmp/db-init.sql']);
+
+  const restoredDbUrl = `postgres://rdns_app:${encodeURIComponent(appPassword)}@${restoreDbName}:5432/rdns_restore`;
   const appImage = compose(['images', '-q', 'rdns']);
   assert.match(appImage, /^(?:sha256:)?[0-9a-f]{64}$/i, 'could not resolve the tested rDNS image');
   // Allocate fresh loopback ports right before starting the restored container
@@ -364,7 +371,10 @@ try {
     const safeLogs = `${logs.stdout || ''}${logs.stderr || ''}`
       .replaceAll(token, '[redacted-token]')
       .replaceAll(dbPassword, '[redacted-db-password]')
+      .replaceAll(appPassword, '[redacted-app-password]')
+      .replaceAll(migratePassword, '[redacted-migrate-password]')
       .replaceAll(encodeURIComponent(dbPassword), '[redacted-db-password]')
+      .replaceAll(encodeURIComponent(appPassword), '[redacted-app-password]')
       .split('\n').slice(-30).join('\n');
     assert.fail(`rDNS did not start against the restored PostgreSQL instance; state=${state.stdout?.trim()}; logs:\n${safeLogs}`);
   }
@@ -411,6 +421,9 @@ try {
     assert.equal(res.status, 200, `GET ${endpoint} failed: ${res.status}`);
     assert.ok(!text.includes(dbPassword), `${endpoint} leaked database password`);
     assert.ok(!text.includes(encodeURIComponent(dbPassword)), `${endpoint} leaked URL-encoded database password`);
+    for (const [label, secret] of [['application role', appPassword], ['migration role', migratePassword]]) {
+      assert.ok(!text.includes(secret) && !text.includes(encodeURIComponent(secret)), `${endpoint} leaked the ${label} password`);
+    }
     assert.ok(!/postgres(?:ql)?:\/\//i.test(text), `${endpoint} leaked PostgreSQL connection URL`);
   }
   const dumpEndpoint = await fetch(`${restoredBase}/api/v1/backup`, {
@@ -433,31 +446,53 @@ try {
   );
   console.log('PASS OPS-006 backup/restore verified and API/MCP never expose database credentials or dumps');
 
-  docker(['exec', restoreDbName, 'createdb', '-U', 'rdns', 'rdns_migration_failure']);
-  docker(['exec', restoreDbName, 'psql', '-U', 'rdns', '-d', 'rdns_migration_failure',
+  docker(['exec', restoreDbName, 'createdb', '-h', '127.0.0.1', '-U', 'rdns', 'rdns_migration_failure']);
+  docker(['exec', restoreDbName, 'psql', '-h', '127.0.0.1', '-U', 'rdns', '-d', 'rdns_migration_failure',
     '-v', 'ON_ERROR_STOP=1', '-c',
     'CREATE TABLE zones (id BIGSERIAL PRIMARY KEY); CREATE TABLE records (id BIGSERIAL PRIMARY KEY, zone_id BIGINT);']);
+  docker(['exec', '-e', `RDNS_APP_PASSWORD=${appPassword}`, '-e', `RDNS_MIGRATE_PASSWORD=${migratePassword}`,
+    restoreDbName, 'psql', '-h', '127.0.0.1', '-U', 'rdns', '-d', 'rdns_migration_failure', '-v', 'ON_ERROR_STOP=1', '-f', '/tmp/db-init.sql']);
+
   const brokenMigrationStart = spawnSync('docker', ['run', '--rm', '--name', `${project}-migration-failure`,
-    '--network', network, '--cap-add', 'NET_BIND_SERVICE', '-v', `${configPath}:/etc/rdns/rdns.toml:ro`,
+    '--network', network,
+    '-e', 'RDNS_MIGRATE_DATABASE_URL', appImage, '--migrate-only'], {
+    encoding: 'utf8', timeout: 20000, maxBuffer: 2 * 1024 * 1024,
+    env: {
+      ...process.env,
+      RDNS_MIGRATE_DATABASE_URL: `postgres://rdns_migrate:${encodeURIComponent(migratePassword)}@${restoreDbName}:5432/rdns_migration_failure`,
+    },
+  });
+  assert.notEqual(brokenMigrationStart.status, 0, 'rdns --migrate-only unexpectedly succeeded against a schema that makes its migration fail');
+  const failureOutput = `${brokenMigrationStart.stdout || ''}${brokenMigrationStart.stderr || ''}`
+    .replaceAll(token, '[redacted-token]')
+    .replaceAll(dbPassword, '[redacted-db-password]')
+    .replaceAll(appPassword, '[redacted-app-password]')
+    .replaceAll(migratePassword, '[redacted-migrate-password]')
+    .replaceAll(encodeURIComponent(dbPassword), '[redacted-db-password]')
+    .replaceAll(encodeURIComponent(appPassword), '[redacted-app-password]')
+    .replaceAll(encodeURIComponent(migratePassword), '[redacted-migrate-password]');
+  assert.match(failureOutput, /migration|idx_records_name_rtype|already exists|column.*does not exist/i,
+    'migration failure did not report the intentional schema conflict');
+  const migrationState = docker(['exec', restoreDbName, 'psql', '-h', '127.0.0.1', '-U', 'rdns', '-d', 'rdns_migration_failure',
+    '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-F', '|', '-c',
+    "SELECT to_regclass('public.idx_records_zone_id') IS NULL; SELECT count(*) FROM _sqlx_migrations WHERE version = 20260330115614"]);
+  assert.equal(migrationState, 't\n0', 'failed migration left a partial index or was recorded as successful');
+
+  const serverStart = spawnSync('docker', ['run', '--rm', '--name', `${project}-server-failure`,
+    '--network', network, '-v', `${configPath}:/etc/rdns/rdns.toml:ro`,
     '-e', 'RDNS_DATABASE_URL', '-e', 'RDNS_API_TOKEN', appImage], {
     encoding: 'utf8', timeout: 20000, maxBuffer: 2 * 1024 * 1024,
     env: {
       ...process.env,
-      RDNS_DATABASE_URL: `postgres://rdns:${encodeURIComponent(dbPassword)}@${restoreDbName}:5432/rdns_migration_failure`,
+      RDNS_DATABASE_URL: `postgres://rdns_app:${encodeURIComponent(appPassword)}@${restoreDbName}:5432/rdns_migration_failure`,
       RDNS_API_TOKEN: token,
     },
   });
-  assert.notEqual(brokenMigrationStart.status, 0, 'rDNS unexpectedly started against a schema that makes its migration fail');
-  const failureOutput = `${brokenMigrationStart.stdout || ''}${brokenMigrationStart.stderr || ''}`
-    .replaceAll(token, '[redacted-token]')
-    .replaceAll(dbPassword, '[redacted-db-password]')
-    .replaceAll(encodeURIComponent(dbPassword), '[redacted-db-password]');
-  assert.match(failureOutput, /migration|idx_records_name_rtype|column.*does not exist/i,
-    'migration failure did not report the intentional schema conflict');
-  const migrationState = docker(['exec', restoreDbName, 'psql', '-U', 'rdns', '-d', 'rdns_migration_failure',
-    '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-F', '|', '-c',
-    "SELECT to_regclass('public.idx_records_zone_id') IS NULL; SELECT count(*) FROM _sqlx_migrations WHERE version = 20260330115614"]);
-  assert.equal(migrationState, 't\n0', 'failed migration left a partial index or was recorded as successful');
+  assert.notEqual(serverStart.status, 0, 'rDNS server unexpectedly started against unmigrated database');
+  const serverOutput = `${serverStart.stdout || ''}${serverStart.stderr || ''}`;
+  assert.match(serverOutput, /--migrate-only/, 'server output must name --migrate-only');
+  assert.match(serverOutput, /RDNS_MIGRATE_DATABASE_URL/, 'server output must name RDNS_MIGRATE_DATABASE_URL');
+  assert.ok(!serverOutput.includes('postgres://'), 'server output must not leak database URL');
   console.log('PASS failed SQLx migration aborts startup and rolls back prior DDL in that migration transaction');
 } finally {
   rmSync(tempDir, { recursive: true, force: true });

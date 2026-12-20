@@ -318,3 +318,128 @@ fn t3_compose_and_builds_are_hardened() {
         "rdns default mem_limit ({rdns_mem_bytes} bytes from {rdns_mem}) must be at least twice cache.max_bytes ({cache_max_bytes} bytes)"
     );
 }
+
+#[test]
+fn t5_database_roles_and_compose_privileges() {
+    // 1. Only db-init and postgres see POSTGRES_PASSWORD
+    let mut current_service = String::new();
+    let mut service_lines: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for line in COMPOSE.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 2 && trimmed.ends_with(':') {
+            current_service = trimmed.trim_end_matches(':').to_string();
+            continue;
+        }
+        if !current_service.is_empty() && indent >= 4 {
+            service_lines
+                .entry(current_service.clone())
+                .or_default()
+                .push(trimmed.to_string());
+        }
+    }
+
+    for (svc, lines) in &service_lines {
+        let has_postgres_password = lines.iter().any(|l| l.contains("POSTGRES_PASSWORD"));
+        if svc == "db-init" || svc == "postgres" {
+            assert!(
+                has_postgres_password,
+                "service {svc} must have POSTGRES_PASSWORD"
+            );
+        } else {
+            assert!(
+                !has_postgres_password,
+                "service {svc} must not see POSTGRES_PASSWORD, but found in lines: {lines:?}"
+            );
+        }
+    }
+
+    // 2. rdns uses a URL with rdns_app role
+    let rdns_lines = service_lines.get("rdns").expect("rdns service exists");
+    let rdns_db_url_line = rdns_lines
+        .iter()
+        .find(|l| l.contains("RDNS_DATABASE_URL"))
+        .expect("rdns service must define RDNS_DATABASE_URL");
+    assert!(
+        rdns_db_url_line.contains("postgres://rdns_app:"),
+        "rdns must connect using the rdns_app role, found: {rdns_db_url_line}"
+    );
+
+    // 3. Dependency chain: rdns -> rdns-migrate -> db-init
+    let rdns_text = rdns_lines.join("\n");
+    assert!(
+        rdns_text.contains("rdns-migrate:")
+            && rdns_text.contains("condition: service_completed_successfully"),
+        "rdns must depend on rdns-migrate with condition service_completed_successfully"
+    );
+
+    let migrate_lines = service_lines
+        .get("rdns-migrate")
+        .expect("rdns-migrate service exists");
+    let migrate_text = migrate_lines.join("\n");
+    assert!(
+        migrate_text.contains("db-init:")
+            && migrate_text.contains("condition: service_completed_successfully"),
+        "rdns-migrate must depend on db-init with condition service_completed_successfully"
+    );
+
+    // 4. Variables use ${VAR:?...} form
+    assert!(
+        COMPOSE.contains("${RDNS_APP_PASSWORD:?"),
+        "RDNS_APP_PASSWORD must use mandatory syntax ${{RDNS_APP_PASSWORD:?...}}"
+    );
+    assert!(
+        COMPOSE.contains("${RDNS_MIGRATE_PASSWORD:?"),
+        "RDNS_MIGRATE_PASSWORD must use mandatory syntax ${{RDNS_MIGRATE_PASSWORD:?...}}"
+    );
+}
+
+const HELM_DEPLOYMENT: &str = include_str!("../deploy/helm/rdns/templates/deployment.yaml");
+const HELM_MIGRATE_JOB: &str = include_str!("../deploy/helm/rdns/templates/migrate-job.yaml");
+const HELM_VALUES: &str = include_str!("../deploy/helm/rdns/values.yaml");
+
+/// The server never migrates, so the chart must run `rdns --migrate-only` as a
+/// hook before install and upgrade, from a Secret the server pods never mount,
+/// in a pod that no Service, NetworkPolicy or PodDisruptionBudget selects.
+#[test]
+fn helm_migration_job_runs_before_the_server_and_keeps_its_secret_apart() {
+    for needle in [
+        "kind: Job",
+        "helm.sh/hook: pre-install,pre-upgrade",
+        "- \"--migrate-only\"",
+        "name: RDNS_MIGRATE_DATABASE_URL",
+        "key: RDNS_MIGRATE_DATABASE_URL",
+        ".Values.migrations.existingSecret",
+        "automountServiceAccountToken: false",
+        "restartPolicy: Never",
+        "app.kubernetes.io/name: {{ include \"rdns.name\" . }}-migrate",
+    ] {
+        assert!(
+            HELM_MIGRATE_JOB.contains(needle),
+            "migrate-job.yaml must contain `{needle}`"
+        );
+    }
+    // The pod template must not carry the server's selector labels.
+    assert!(
+        !HELM_MIGRATE_JOB.contains("rdns.selectorLabels"),
+        "the migration pod must not use the server's selector labels"
+    );
+    // Only the Job sees the schema owner's credential.
+    for needle in ["RDNS_MIGRATE", "migrations.existingSecret"] {
+        assert!(
+            !HELM_DEPLOYMENT.contains(needle),
+            "deployment.yaml must not reference `{needle}`"
+        );
+    }
+    assert!(
+        HELM_VALUES.contains(
+            "migrations:\n  enabled: true\n  existingSecret: \"rdns-migrate-credentials\""
+        ),
+        "values.yaml must enable the migration Job with its own Secret by default"
+    );
+}

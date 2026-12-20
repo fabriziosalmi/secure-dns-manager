@@ -1810,14 +1810,24 @@ tests = [
 break_tests = [
   "api::error_contract_tests::unreachable_database_gives_503_database_unavailable",
   "api::sql_text_tests::no_source_file_opts_out_of_static_sql",
+  "auth::database::inner::tests::sanitize_db_error_redacts_multiple_urls_and_both_schemes",
+  "t5_database_roles_and_compose_privileges",
+  "helm_migration_job_runs_before_the_server_and_keeps_its_secret_apart",
 ]
 harness = [
   { suite = "api", pass = "PASS cargo-test a_database_failure_is_reported_without_database_details" },
   { suite = "api", pass = "PASS cargo-test a_duplicate_zone_is_a_conflict_without_database_details" },
+  { suite = "api", pass = "PASS cargo-test t1_rdns_app_role_is_not_superuser_and_cannot_create_tables" },
+  { suite = "api", pass = "PASS cargo-test t2_startup_fails_before_binding_on_pending_migration" },
+  { suite = "api", pass = "PASS cargo-test t3_migrate_only_applies_migrations_and_verifies_default_privileges" },
+  { suite = "api", pass = "PASS cargo-test t4_upgrade_database_from_superuser_to_separated_roles" },
+  { suite = "api", pass = "PASS cargo-test t6_startup_fails_before_binding_on_newer_schema_migration" },
+  { suite = "api", pass = "PASS cargo-test t7_serving_role_cannot_rewrite_the_audit_trail_or_the_migration_ledger" },
+  { suite = "parity", pass = "PASS failed SQLx migration aborts startup and rolls back prior DDL in that migration transaction" },
 ]
-note = "Code: sqlx 0.9 accepts only &'static str SQL (SqlSafeStr), so dynamic SQL does not compile; src/api/error.rs returns a generic message for internal errors; src/api/validation.rs map_write_error maps unique violations to a fixed 409. Tests: no source file uses the Assert-SqlSafe escape hatch; over HTTP, a real database failure (renamed table) and a unique violation return bodies without database details."
+note = "Code: deploy/db-init.sql; migrations/20261220000100_audit_and_ledger_privileges.sql; src/auth/database.rs:154 (run_migrations); src/auth/database.rs:189 (verify_migrations); src/server.rs:420; src/main.rs:49; deploy/helm/rdns/templates/migrate-job.yaml. Non-cargo evidence: deploy/db-init.sql; tests/api/run.sh; tests/parity/compose.yml; docker-compose.yml."
 gaps = '''
-Verified as written. Operational note: ApiError::internal logs the cause and request ID at error level without leaking SQL or credentials. Step 3 converts sqlx::Error::PoolTimedOut and PoolClosed to 503 database_unavailable with Retry-After: 1 header (t6_pool_exhaustion_gives_503_database_unavailable, unreachable_database_gives_503_database_unavailable).'''
+Verified as written. SQL: sqlx 0.9 accepts only &'static str SQL (SqlSafeStr); internal database errors return a generic body (a_database_failure_is_reported_without_database_details); pool exhaustion gives 503 database_unavailable with Retry-After. Roles: the bootstrap superuser runs only deploy/db-init.sql, which is idempotent and resets role attributes, role memberships and rights on every run (t7); rdns_migrate owns the schema and applies migrations through rdns --migrate-only (t3, t4); rdns_app is not a superuser, has no CREATE on schema public, no temporary tables, no COPY TO PROGRAM, SELECT only on _sqlx_migrations and SELECT, INSERT only on audit_events (t1, t7). The server never migrates: before any listener binds it exits non-zero on a pending, failed or modified migration and on a schema newer than the binary, without printing URLs or passwords (t2, t6). The role tests bound every wait for an rdns process to 30 s. Compose gives POSTGRES_PASSWORD only to db-init (t5). Helm runs rdns --migrate-only in a pre-install/pre-upgrade hook Job from its own Secret, in a pod the server's selectors do not match (helm_migration_job_runs_before_the_server_and_keeps_its_secret_apart, a static check of the templates). Open: no test installs the chart in a cluster; db-init.sql on an external database is an operator step.'''
 
 [[requirement]]
 id = "SEC-007"
@@ -2024,10 +2034,11 @@ tests = [
 harness = [
   { suite = "api", pass = "PASS cargo-test audit_events_record_committed_mutations_reject_updates_and_honor_readonly_role" },
   { suite = "api", pass = "PASS cargo-test audit_hash_chain_verifies_end_to_end" },
+  { suite = "api", pass = "PASS cargo-test t7_serving_role_cannot_rewrite_the_audit_trail_or_the_migration_ledger" },
 ]
-note = "Code: migrations/20261214000100_audit_events.sql (append-only trigger); migrations/20261214000300_audit_hash_chain.sql; src/api/audit.rs (SHA-256 hash chain + GET /api/v1/audit/verify); src/bin/rdns_admin.rs (audit verify); mcp/rdns_mcp.py (dns_verify_audit_chain)."
+note = "Code: migrations/20261214000100_audit_events.sql (append-only trigger); migrations/20261220000100_audit_and_ledger_privileges.sql (TRUNCATE trigger, rights); deploy/db-init.sql; migrations/20261214000300_audit_hash_chain.sql; src/api/audit.rs (SHA-256 hash chain + GET /api/v1/audit/verify); src/bin/rdns_admin.rs (audit verify); mcp/rdns_mcp.py (dns_verify_audit_chain)."
 gaps = '''
-Verified as written: audit_events is protected by PostgreSQL BEFORE UPDATE OR DELETE triggers and links every committed and denied event into a serialized SHA-256 hash chain (prev_hash, event_hash) verifiable via GET /api/v1/audit/verify, rdns-admin audit verify, and MCP dns_verify_audit_chain.'''
+Verified as written: audit_events is protected by PostgreSQL BEFORE UPDATE OR DELETE row triggers and a BEFORE TRUNCATE statement trigger that reject changes even for the owner; the serving role rdns_app holds only SELECT, INSERT on it and, not being the owner, cannot disable the triggers (t7). It links every committed and denied event into a serialized SHA-256 hash chain (prev_hash, event_hash) verifiable via GET /api/v1/audit/verify, rdns-admin audit verify, and MCP dns_verify_audit_chain.'''
 
 [[requirement]]
 id = "PERF-001"

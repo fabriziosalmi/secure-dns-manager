@@ -12,12 +12,19 @@ policy.
 `pg_dump` takes a transactionally consistent snapshot of one database. Committed
 zone and record transactions are represented together; writes committed after
 the snapshot begins are outside that snapshot. Database roles and cluster-wide
-settings are not included. Provision the `rdns` database role and an empty target
-database separately, and restore compatible PostgreSQL extensions and access
-policy before starting the service. Schema migrations and their SQLx history are
-inside the database dump. Starting a newer rDNS binary may apply pending
-migrations to the restored database; validate the target version in a disposable
-environment first.
+settings are not included. Provision an empty target database separately and
+restore compatible PostgreSQL extensions before starting the service. Schema
+migrations and their SQLx history are inside the database dump. The server never
+migrates: it refuses to start when the restored schema is behind or ahead of its
+binary, so apply pending migrations with `rdns --migrate-only` and validate the
+target version in a disposable environment first.
+
+The dump is taken and restored with `--no-owner --no-acl`, so restored objects
+belong to the role that ran `pg_restore` and carry no grants. Run
+`deploy/db-init.sql` as the bootstrap superuser after every restore: it creates
+the `rdns_migrate` and `rdns_app` roles if needed, moves ownership to
+`rdns_migrate` and sets the least-privilege rights described in
+[Database Roles and Migrations](/operations#database-roles-and-migrations).
 
 The service rebuilds its in-memory authoritative catalog from PostgreSQL on
 startup. A successful restore must therefore be checked at both the database
@@ -54,10 +61,10 @@ the backup if the dump and checksum are both replaced.
 
 ## Restore into a new PostgreSQL instance
 
-Provision a clean PostgreSQL instance, create the runtime role and an empty database, then run the shipped restore script [`deploy/scripts/restore-postgres.sh`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/scripts/restore-postgres.sh), which verifies the SHA-256 sidecar fail-closed before calling `pg_restore --exit-on-error --no-owner --no-acl`:
+Provision a clean PostgreSQL instance and an empty database, then run the shipped restore script [`deploy/scripts/restore-postgres.sh`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/scripts/restore-postgres.sh), which verifies the SHA-256 sidecar fail-closed before calling `pg_restore --exit-on-error --no-owner --no-acl`:
 
 ```sh
-createdb --owner=rdns rdns_restore
+createdb rdns_restore
 PGHOST=127.0.0.1 PGUSER=rdns \
   ./deploy/scripts/restore-postgres.sh "$backup_file" rdns_restore
 ```
@@ -66,11 +73,12 @@ Or run the equivalent manual commands. Supply connection credentials through pro
 
 ```sh
 sha256sum --check "$backup_file.sha256"
-createdb --owner=rdns rdns_restore
+createdb rdns_restore
 pg_restore --exit-on-error --no-owner --no-acl --dbname=rdns_restore "$backup_file"
 ```
 
-After restore, verify the expected schema migration level and representative
+After restore, run `deploy/db-init.sql` against the restored database and then
+`rdns --migrate-only` (see above). Verify the expected schema migration level and representative
 zone metadata and record rows. Start the intended rDNS build against the restored
 database in an isolated network. Confirm the management API returns the expected
 zone and records, then query the restored authoritative DNS listener and compare
@@ -84,11 +92,11 @@ previous database untouched until the restored service has passed these checks.
 creates a committed fixture, dumps the isolated database in PostgreSQL custom
 format, writes and verifies a SHA-256 sidecar, checks that the dump contains
 neither the API token nor database password, and restores the dump into a
-separately initialized disposable PostgreSQL container. It starts the same rDNS
-image against that restored instance and verifies the fixture through
-authenticated REST and an authoritative UDP answer. All containers, volumes,
+separately initialized disposable PostgreSQL container, runs `deploy/db-init.sql`
+on it, starts the same rDNS image against it as `rdns_app`, and verifies the
+fixture through authenticated REST and an authoritative UDP answer. All containers, volumes,
 backup files, temporary credentials, and host ports are cleaned by the runner.
-The same run creates an intentionally conflicting schema, confirms the service
-refuses to start when its initial SQLx migration fails, and checks that an index
+The same run creates an intentionally conflicting schema, confirms that
+`rdns --migrate-only` exits non-zero when its initial SQLx migration fails, and checks that an index
 created earlier in that migration transaction was rolled back and the migration
 was not recorded as successful.

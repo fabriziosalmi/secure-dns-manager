@@ -11,7 +11,8 @@ git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
 cp .env.example .env
-# Uncomment and set 32-byte random secrets for POSTGRES_PASSWORD and RDNS_API_TOKEN
+# Uncomment and set 32-byte random secrets for POSTGRES_PASSWORD,
+# RDNS_MIGRATE_PASSWORD, RDNS_APP_PASSWORD and RDNS_API_TOKEN
 
 docker compose up --build -d
 
@@ -23,13 +24,16 @@ dig @127.0.0.1 example.com
 git clone https://github.com/fabriziosalmi/secure-dns-manager.git
 cd secure-dns-manager
 
-# Create an external Secret containing RDNS_DATABASE_URL and RDNS_API_TOKEN
+# Prepare the roles first: psql as superuser -f deploy/db-init.sql
 kubectl create secret generic rdns-secrets \
-  --from-literal=RDNS_DATABASE_URL='postgres://...' \
+  --from-literal=RDNS_DATABASE_URL='postgres://rdns_app:...@db:5432/rdns' \
   --from-literal=RDNS_API_TOKEN="$(openssl rand -hex 32)"
+kubectl create secret generic rdns-migrate-secrets \
+  --from-literal=RDNS_MIGRATE_DATABASE_URL='postgres://rdns_migrate:...@db:5432/rdns'
 
 helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
-  --set existingSecret=rdns-secrets
+  --set existingSecret=rdns-secrets \
+  --set migrations.existingSecret=rdns-migrate-secrets
 ```
 
 ```sh [Release Binaries (GHCR / GitHub)]
@@ -56,6 +60,12 @@ sudo install -Dm644 rdns.toml.example /etc/rdns/rdns.toml
 sudo install -Dm644 dist/rdns.service /etc/systemd/system/rdns.service
 
 sudo useradd -r -s /usr/sbin/nologin rdns
+
+# PostgreSQL-backed authoritative mode only: prepare the roles and apply
+# migrations before every start of a new binary (see the Operations Guide)
+#   psql as superuser -f deploy/db-init.sql
+#   RDNS_MIGRATE_DATABASE_URL=... rdns --migrate-only
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now rdns
 
@@ -77,6 +87,8 @@ sudo install -m 755 target/release/rdns-admin /usr/local/bin/rdns-admin
 sudo install -m 644 rdns.toml.example /usr/local/etc/rdns/rdns.toml
 sudo install -m 755 dist/rdns.rc /usr/local/etc/rc.d/rdns
 
+# PostgreSQL-backed authoritative mode only: run deploy/db-init.sql and
+# rdns --migrate-only first (see the Operations Guide)
 sudo sysrc rdns_enable=YES
 sudo service rdns start
 ```

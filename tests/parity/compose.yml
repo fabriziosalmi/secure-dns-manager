@@ -29,6 +29,58 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - postgres-tmp:/tmp
 
+  db-init:
+    image: postgres:17-alpine@sha256:562a6e0a66b5136bc28bef5944bbc2ddddf8ea0058d4016b96cee63f2edaf143
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    mem_limit: 64m
+    pids_limit: 16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: rdns
+      PGUSER: rdns
+      PGPASSWORD: ${RDNS_PARITY_DB_PASSWORD:?set by run.sh}
+      RDNS_APP_PASSWORD: ${RDNS_PARITY_APP_PASSWORD:?set by run.sh}
+      RDNS_MIGRATE_PASSWORD: ${RDNS_PARITY_MIGRATE_PASSWORD:?set by run.sh}
+    volumes:
+      - ../../deploy/db-init.sql:/docker-entrypoint-initdb.d/db-init.sql:ro
+    command: ["psql", "-f", "/docker-entrypoint-initdb.d/db-init.sql"]
+
+  rdns-migrate:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /var/run/rdns:mode=1777
+      - /tmp
+    mem_limit: 256m
+    pids_limit: 32
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      RDNS_MIGRATE_DATABASE_URL: postgres://rdns_migrate:${RDNS_PARITY_MIGRATE_PASSWORD:?set by run.sh}@postgres:5432/rdns
+    command: ["--migrate-only", "-c", "/etc/rdns/rdns.toml"]
+    volumes:
+      - ${RDNS_PARITY_CONFIG_PATH:?set by run.sh}:/etc/rdns/rdns.toml:ro
+
   rdns:
     build:
       context: ../..
@@ -44,10 +96,10 @@ services:
     mem_limit: ${RDNS_MEM_LIMIT:-1g}
     pids_limit: 64
     depends_on:
-      postgres:
-        condition: service_healthy
+      rdns-migrate:
+        condition: service_completed_successfully
     environment:
-      RDNS_DATABASE_URL: postgres://rdns:${RDNS_PARITY_DB_PASSWORD}@postgres:5432/rdns
+      RDNS_DATABASE_URL: postgres://rdns_app:${RDNS_PARITY_APP_PASSWORD:?set by run.sh}@postgres:5432/rdns
       RDNS_API_TOKEN: ${RDNS_PARITY_API_TOKEN:?set by run.sh}
     command: ["-c", "/etc/rdns/rdns.toml"]
     volumes:

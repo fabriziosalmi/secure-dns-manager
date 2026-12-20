@@ -417,7 +417,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                                 )
                                 .await?,
                             );
-                            backend.migrate().await?;
+                            backend.verify_migrations().await?;
                             let loaded = backend.load_all_zones().await?;
                             info!(zones = loaded, "Loaded PostgreSQL zones");
                             database_backend = Some(backend);
