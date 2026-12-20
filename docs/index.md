@@ -1,5 +1,6 @@
 ---
 layout: home
+markdownStyles: false
 title: Secure DNS Manager
 titleTemplate: Rust DNS server with one management API
 description: Authoritative and recursive DNS server in Rust, managed through one REST API, with a CLI, an MCP adapter, a web UI and a hash-chained audit log.

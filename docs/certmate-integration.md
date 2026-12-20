@@ -1,3 +1,7 @@
+---
+description: "Issue, renew and deploy TLS certificates for the DoT, DoH and DoQ listeners, and reload them without a restart."
+---
+
 # TLS certificates for DoT, DoH and DoQ
 
 Use [CertMate](https://github.com/fabriziosalmi/certmate) to issue, renew, and deploy TLS certificates for the **DoT (RFC 7858)**, **DoH (RFC 8484)**, and **DoQ (RFC 9250)** listeners, and reload them without restarting the server. CertMate is a certificate manager by the same author; any tool that writes PEM files works the same way.

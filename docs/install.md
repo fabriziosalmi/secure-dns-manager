@@ -1,3 +1,7 @@
+---
+description: "Install Secure DNS Manager with Docker Compose, Helm, release archives, systemd, FreeBSD or from source, and prepare the PostgreSQL roles."
+---
+
 # Installation
 
 Secure DNS Manager ships three binaries, `rdns` (the DNS server), `rdns-control` (local control socket) and `rdns-admin` (API client), as pre-built Linux `x86_64`/`aarch64` release archives, multi-arch GHCR OCI images, a hardened Kubernetes Helm chart, and a Docker Compose stack with PostgreSQL and the React UI.

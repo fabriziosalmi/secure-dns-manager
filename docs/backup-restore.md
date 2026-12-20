@@ -1,3 +1,7 @@
+---
+description: "Back up and restore the PostgreSQL database with checksum-verified scripts, and check a restore."
+---
+
 # PostgreSQL backup and restore
 
 Secure DNS Manager stores authoritative zone state in PostgreSQL. Back up the database with

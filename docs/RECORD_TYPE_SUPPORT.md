@@ -1,3 +1,7 @@
+---
+description: "The 43 record types managed through the UI, API, CLI and MCP, with their IANA codes and how each is checked."
+---
+
 # Managed record-type support inventory
 
 **Purpose:** inventory of the advertised managed record editors and currently recorded cross-surface evidence. The registry source is pinned separately; this file is not an RFC-conformance claim.

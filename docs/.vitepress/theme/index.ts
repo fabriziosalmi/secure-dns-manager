@@ -1,4 +1,5 @@
-import DefaultTheme from 'vitepress/theme'
+// Fonts are self-hosted in custom.css; the default theme's bundled Inter would load a second copy.
+import DefaultTheme from 'vitepress/theme-without-fonts'
 import type { Theme } from 'vitepress'
 import HomeLanding from './HomeLanding.vue'
 import './custom.css'

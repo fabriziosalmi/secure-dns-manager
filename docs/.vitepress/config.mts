@@ -10,7 +10,7 @@ const releaseUrl = `https://github.com/fabriziosalmi/secure-dns-manager/releases
 const repoUrl = 'https://github.com/fabriziosalmi/secure-dns-manager'
 
 const siteUrl = 'https://fabriziosalmi.github.io/secure-dns-manager/'
-const ogImage = `${siteUrl}og-card.svg`
+const ogImage = `${siteUrl}og-card.png`
 const description =
   'Authoritative and recursive DNS server in Rust, managed through one REST API, with a CLI, an MCP adapter, a web UI and a hash-chained audit log.'
 
@@ -19,7 +19,7 @@ const softwareLdJson = JSON.stringify({
   '@type': 'SoftwareApplication',
   name: 'Secure DNS Manager',
   applicationCategory: 'NetworkApplication',
-  operatingSystem: 'Linux, FreeBSD, macOS, Kubernetes',
+  operatingSystem: 'Linux',
   softwareVersion: version,
   license: 'https://opensource.org/licenses/MIT',
   url: siteUrl,
@@ -75,14 +75,47 @@ export default defineConfig({
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'Secure DNS Manager' }],
     ['meta', { property: 'og:title', content: 'Secure DNS Manager | Rust DNS server with one management API' }],
-    ['meta', { property: 'og:description', content: description }],
     ['meta', { property: 'og:image', content: ogImage }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: 'Secure DNS Manager | Rust DNS server with one management API' }],
-    ['meta', { name: 'twitter:description', content: description }],
     ['meta', { name: 'twitter:image', content: ogImage }],
     ['script', { type: 'application/ld+json' }, softwareLdJson]
   ],
+  markdown: {
+    config(md) {
+      // Label every body cell with its column name, so narrow screens can show
+      // table rows as cards (custom.css) without client-side JavaScript.
+      md.core.ruler.push('table_data_labels', (state) => {
+        let headers: string[] = []
+        let inHead = false
+        let col = 0
+        const tokens = state.tokens
+        for (let i = 0; i < tokens.length; i++) {
+          const t = tokens[i]
+          if (t.type === 'thead_open') {
+            inHead = true
+            headers = []
+          } else if (t.type === 'thead_close') {
+            inHead = false
+          } else if (t.type === 'tr_open') {
+            col = 0
+          } else if (t.type === 'th_open' && inHead) {
+            const inline = tokens[i + 1]
+            const text = (inline?.children ?? [])
+              .filter((c) => c.type === 'text' || c.type === 'code_inline')
+              .map((c) => c.content)
+              .join('')
+              .trim()
+            headers.push(text)
+          } else if (t.type === 'td_open') {
+            const label = headers[col]
+            if (label) t.attrSet('data-label', label)
+            col++
+          }
+        }
+      })
+    }
+  },
   transformHead({ pageData }) {
     const cleanPath = pageData.relativePath
       .replace(/(?:^|\/)index\.md$/, '')
@@ -90,7 +123,9 @@ export default defineConfig({
     const canonical = cleanPath ? `${siteUrl}${cleanPath}` : siteUrl
     return [
       ['link', { rel: 'canonical', href: canonical }],
-      ['meta', { property: 'og:url', content: canonical }]
+      ['meta', { property: 'og:url', content: canonical }],
+      ['meta', { property: 'og:description', content: pageData.description || description }],
+      ['meta', { name: 'twitter:description', content: pageData.description || description }]
     ]
   },
   themeConfig: {
@@ -152,9 +187,15 @@ export default defineConfig({
     socialLinks: [
       { icon: 'github', link: 'https://github.com/fabriziosalmi/secure-dns-manager' }
     ],
+    notFound: {
+      title: 'Page not found',
+      quote: 'This page does not exist. It may have been renamed or removed.',
+      linkText: 'Back to the documentation'
+    },
     footer: {
-      message: 'Released under the MIT License. Derived from the rDNS project by ZerosAndOnesLLC.',
-      copyright: 'Secure DNS Manager by Fabrizio Salmi'
+      message:
+        'MIT License. Derived from the MIT-licensed <a href="https://github.com/ZerosAndOnesLLC/rDNS">rDNS</a> project.',
+      copyright: 'Copyright 2026 Fabrizio Salmi'
     }
   }
 })
