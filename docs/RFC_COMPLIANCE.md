@@ -1,3 +1,7 @@
+---
+description: "Per-RFC conformance status: what the server covers and what it does not."
+---
+
 # RFC conformance
 
 One row per RFC: what the server covers and what it does not. "Implemented" means the behavior the RFC defines for this kind of server is in place and tested; "Partial" means some of it is, and the last column names the gaps. The tests and interoperability runs behind each row are listed in the [evidence record](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/evidence/rfc-conformance-evidence.md), and requirement-level state is in [`spec/requirements.toml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/requirements.toml).

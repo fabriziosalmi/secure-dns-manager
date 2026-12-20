@@ -1,3 +1,7 @@
+---
+description: "REST API reference: authentication, routes, pagination, ETags, retries, imports, status codes and error codes."
+---
+
 # Management API
 
 The REST API is the canonical control-plane contract for the web UI, `rdns-admin`, and the MCP server. It is served by the `rdns` process when PostgreSQL authoritative mode and `[api].enabled = true` are configured.

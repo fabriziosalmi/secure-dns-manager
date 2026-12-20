@@ -1,3 +1,7 @@
+---
+description: "What the DNS server, the management API and the hardening cover, and the limits of each."
+---
+
 # Features and limits
 
 This page lists what the server does and where each feature stops. `GET /api/v1/capabilities` reports which features a running server has enabled.

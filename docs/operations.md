@@ -1,3 +1,7 @@
+---
+description: "Operating Secure DNS Manager: management tasks per interface, metrics, logging, database roles and migrations, and a hardening checklist."
+---
+
 # Management operations and surface parity
 
 This matrix describes the implemented management contract. It separates operations that share the REST backend from client-only conveniences and target features that do not yet exist. A row marked implemented does not imply that every client has been tested together against a disposable live database.

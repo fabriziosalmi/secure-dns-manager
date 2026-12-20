@@ -1,3 +1,7 @@
+---
+description: "Latency and memory measurements, the method and runner behind them, and how to reproduce them."
+---
+
 # Benchmarks
 
 ## Fixed-load baseline, version 1.18.0 (`6cd9eb4`, GitHub-hosted runner, 18/18 lossless)

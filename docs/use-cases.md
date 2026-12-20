@@ -1,3 +1,7 @@
+---
+description: "Configuration examples: caching resolver, RPZ blocking, authoritative zones from files or PostgreSQL, and deployment behind a load balancer."
+---
+
 # Configuration examples
 
 The DNS server is one binary, `rdns`, configured by one TOML file. The management API needs PostgreSQL, and the web UI is a separate container. The examples below show common deployment shapes; test capacity and availability on your own hardware.
