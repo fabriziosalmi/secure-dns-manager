@@ -12,6 +12,9 @@ All notable changes to rDNS are documented in this file. The format is based on
   - Helm: a `pre-install,pre-upgrade` hook Job runs `rdns --migrate-only` from the new Secret `migrations.existingSecret` (`RDNS_MIGRATE_DATABASE_URL`); `RDNS_DATABASE_URL` must use `rdns_app`. Run `deploy/db-init.sql` on the external database first.
   - systemd and FreeBSD: run `deploy/db-init.sql` and `rdns --migrate-only` before starting a new binary. See [Database Roles and Migrations](docs/operations.md#database-roles-and-migrations).
 
+### Fixed
+- **The test for the 503 `database_unavailable` log no longer fails when its binary runs on 10 or more test threads**, as with the default on a 10-core Mac. tracing-core 0.1.36 caches each callsite's interest for the whole process: while the test's scoped subscriber was the only registered dispatcher, a callsite first reached on another test thread cached `never` and the event the test waits for was dropped. A second, inert dispatcher alive for the whole process keeps the interest computed over every registered dispatcher.
+
 ### Security
 - **The audit trail is append-only against the serving process (SEC-007, OPS-005).** In the shipped Compose stack the server connected as the bootstrap superuser, which owned `audit_events` and could `TRUNCATE` the table (the row trigger does not fire on `TRUNCATE`), disable its triggers, or run `COPY ... TO PROGRAM`. `rdns_app` now holds only `SELECT, INSERT` on `audit_events` and `SELECT` on `_sqlx_migrations`, and migration `20261220000100` adds a `BEFORE TRUNCATE` trigger that rejects `TRUNCATE` even for the owner.
 
