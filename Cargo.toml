@@ -27,7 +27,7 @@ name = "rdns-admin"
 path = "src/bin/rdns_admin.rs"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
