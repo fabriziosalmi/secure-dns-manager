@@ -62,7 +62,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 subtle = "2.6"
 # Already in the build transitively; named here to scrub bearer token buffers on drop.
 zeroize = "1.9"
-sha2 = "0.10"
+sha2 = "0.11"
 ring = "0.17.14"
 sha1 = "0.11"
 num-bigint-dig = { version = "0.9.1", default-features = false, features = ["u64_digit"] }
