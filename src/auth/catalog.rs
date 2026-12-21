@@ -56,6 +56,14 @@ impl ZoneCatalog {
         Ok(true)
     }
 
+    /// Whether a zone with this origin is signed online when it is loaded.
+    pub fn signs_zone(&self, origin: &DnsName) -> bool {
+        self.signer
+            .read()
+            .as_ref()
+            .is_some_and(|signer| signer.should_sign(origin))
+    }
+
     /// Sign `zone` as a load would and discard the result: an error means
     /// the zone could be stored but not served signed.
     pub fn check_signing(&self, zone: &Zone) -> anyhow::Result<()> {

@@ -489,6 +489,7 @@ pub(super) async fn update_zone(
         },
     )
     .await?;
+    super::records::ensure_zone_signable(&mut tx, state.auth.as_ref(), &row.name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(super::etag::response_with_serial(
         Json(row.clone()),

@@ -326,6 +326,7 @@ pub(super) async fn create_record(
         },
     )
     .await?;
+    ensure_zone_signable(&mut tx, state.auth.as_ref(), &zone_name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(super::etag::response_with_serial(
         (StatusCode::CREATED, Json(row)),
@@ -490,6 +491,7 @@ pub(super) async fn update_record(
         },
     )
     .await?;
+    ensure_zone_signable(&mut tx, state.auth.as_ref(), &zone_name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(super::etag::response_with_serial(
         Json(row),
@@ -581,6 +583,7 @@ pub(super) async fn delete_record(
         },
     )
     .await?;
+    ensure_zone_signable(&mut tx, state.auth.as_ref(), &zone_name).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(super::etag::response_with_serial(
         StatusCode::NO_CONTENT,
@@ -1241,6 +1244,47 @@ async fn bump_serial(
         ));
     }
     Ok((revision, serial))
+}
+
+/// Online signing must accept the zone as this transaction leaves it. The
+/// catalog keeps serving the last snapshot it could sign, so a change the
+/// signer refuses would be stored, answered as a success and never served,
+/// and every later change to the zone with it. Inactive zones are not served
+/// and are not checked; without an authoritative engine nothing signs.
+pub(super) async fn ensure_zone_signable(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    auth: Option<&crate::auth::AuthEngine>,
+    zone_name: &str,
+) -> Result<(), ApiError> {
+    let Some(engine) = auth else {
+        return Ok(());
+    };
+    let origin = DnsName::from_str(zone_name).map_err(ApiError::internal)?;
+    if !engine.catalog().signs_zone(&origin) {
+        return Ok(());
+    }
+    let Some(locked) = crate::auth::database::DatabaseBackend::lock_zone_for_update(tx, zone_name)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        return Ok(());
+    };
+    let catalog = engine.catalog().clone();
+    // Signing a large zone is CPU work: keep it off the async workers.
+    let checked = tokio::task::spawn_blocking(move || catalog.check_signing(&locked.zone))
+        .await
+        .map_err(ApiError::internal)?;
+    checked.map_err(|error| {
+        tracing::warn!(
+            zone = %zone_name,
+            error = %error,
+            "Refused a zone change that online DNSSEC signing cannot sign"
+        );
+        ApiError::conflict(
+            ErrorCode::ZoneSigningFailed,
+            "online DNSSEC signing refuses the zone as this change would leave it; nothing was stored",
+        )
+    })
 }
 
 pub(super) async fn enforce_zone_record_limit(

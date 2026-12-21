@@ -259,6 +259,7 @@ Status is the HTTP status the code is returned with.
 | `srv_target_alias` | 409 | An SRV target in the zone is an alias. |
 | `srv_target_missing_address` | 409 | An SRV target in the zone has no A or AAAA record. |
 | `zone_revision_exhausted` | 409 | The zone management revision cannot advance further. |
+| `zone_signing_failed` | 409 | Online DNSSEC signing refuses the zone as the change would leave it, so the change is not stored. |
 | `import_conflict` | 409 | The import cannot be applied in this mode, or it collides with existing data. |
 | `precondition_required` | 428 | A required precondition header is absent. `params.header` is `If-Match`, `If-None-Match` or `X-Import-Plan`. |
 | `precondition_failed` | 412 | The `If-Match` ETag is stale or weak; read the zone again. |

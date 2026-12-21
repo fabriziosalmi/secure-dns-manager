@@ -10983,6 +10983,187 @@ async fn a_cname_update_next_to_other_data_is_ignored_as_rfc_2136_requires() {
 
 #[tokio::test]
 #[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn an_api_write_that_leaves_the_zone_unsignable_is_refused_and_the_zone_keeps_serving() {
+    let (api, port) = start_with_signed_ddns().await;
+    let zone = ddns_zone(&api, port, "api-sign").await;
+    wait_for_dns(port, &zone, 48, true).await;
+    let zone_path = zone.trim_end_matches('.').to_string();
+    // A CNAME at the NSEC3 hashed owner of the apex is valid unsigned, but
+    // the signed zone would hold a CNAME beside an NSEC3 (RFC 2181 §10.1).
+    let owner = format!("{}.{zone}", nsec3_label(&zone));
+    let bad = json!({"name": owner, "rtype": "CNAME", "ttl": 300, "rdata": format!("ns1.{zone}")});
+    let before = api.state(&zone).await;
+
+    let created = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(bad.clone()),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_error(&created, StatusCode::CONFLICT, "zone_signing_failed", None);
+    assert_eq!(
+        api.state(&zone).await,
+        before,
+        "a refused create stored nothing"
+    );
+
+    // An update that moves a signable CNAME onto that owner is refused too.
+    let alias = format!("alias.{zone}");
+    let added = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({"name": alias, "rtype": "CNAME", "ttl": 300, "rdata": format!("ns1.{zone}")})),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text);
+    wait_for_dns(port, &alias, 5, true).await;
+    let alias_id = added.body["id"].as_i64().unwrap();
+    let before = api.state(&zone).await;
+    let moved = api
+        .call(
+            Method::PUT,
+            &format!("/api/v1/zones/{zone_path}/records/{alias_id}"),
+            Some(json!({"name": owner})),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_error(&moved, StatusCode::CONFLICT, "zone_signing_failed", None);
+    assert_eq!(
+        api.state(&zone).await,
+        before,
+        "a refused update stored nothing"
+    );
+
+    // A replace import that carries the record is refused when applied.
+    let mut document = api.export(&zone).await;
+    document["records"].as_array_mut().unwrap().push(
+        json!({"name": owner, "rtype": "CNAME", "rclass": "IN", "ttl": 300,
+                     "rdata": format!("ns1.{zone}"), "active": true}),
+    );
+    let preview = api.preview("replace", &document).await;
+    let applied = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace",
+            Some(&document),
+            &[
+                ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
+            ],
+        )
+        .await;
+    assert_error(&applied, StatusCode::CONFLICT, "zone_signing_failed", None);
+    assert_eq!(
+        api.state(&zone).await,
+        before,
+        "a refused import stored nothing"
+    );
+
+    // The same import run as a job fails with the same code.
+    let preview = api.preview("replace", &document).await;
+    let enqueued = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=replace&async=true",
+            Some(&document),
+            &[
+                ("If-Match", preview.body["base_etag"].as_str().unwrap()),
+                ("X-Import-Plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "X-Import-Preview-Id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(enqueued.status, StatusCode::ACCEPTED, "{}", enqueued.text);
+    let job_id = enqueued.body["id"].as_str().unwrap().to_string();
+    let mut job = Value::Null;
+    for _ in 0..200 {
+        let poll = api
+            .call(Method::GET, &format!("/api/v1/jobs/{job_id}"), None, None)
+            .await;
+        if poll.body["state"] == "failed" || poll.body["state"] == "succeeded" {
+            job = poll.body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["error_code"], "zone_signing_failed", "{job}");
+    assert_eq!(
+        api.state(&zone).await,
+        before,
+        "a refused import job stored nothing"
+    );
+
+    // An inactive zone is not served, so it may hold the record; activating
+    // it is the write that would leave a served zone unsignable.
+    let draft = format!("{}.test.", unique("api-sign-draft"));
+    let draft_path = draft.trim_end_matches('.').to_string();
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({"name": draft, "soa_mname": format!("ns1.{draft}"), "soa_rname": format!("hostmaster.{draft}")})),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    for record in [
+        json!({"name": draft, "rtype": "NS", "ttl": 300, "rdata": format!("ns1.{draft}")}),
+        json!({"name": format!("{}.{draft}", nsec3_label(&draft)), "rtype": "CNAME", "ttl": 300, "rdata": format!("ns1.{draft}")}),
+    ] {
+        let added = api
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{draft_path}/records"),
+                Some(record),
+                Some(&zone_etag(&api, &draft).await),
+            )
+            .await;
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.text);
+    }
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{draft_path}"),
+            Some(json!({"active": true})),
+            Some(&zone_etag(&api, &draft).await),
+        )
+        .await;
+    assert_error(
+        &activated,
+        StatusCode::CONFLICT,
+        "zone_signing_failed",
+        None,
+    );
+    assert_eq!(api.zone(&draft).await.body["active"], json!(false));
+
+    // The zone was never left unsignable: the next write is served.
+    let host = format!("after.{zone}");
+    let served = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{zone_path}/records"),
+            Some(json!({"name": host, "rtype": "A", "ttl": 300, "rdata": "192.0.2.62"})),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_eq!(served.status, StatusCode::CREATED, "{}", served.text);
+    wait_for_dns(port, &host, 1, true).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
 async fn a_dynamic_update_whose_zone_cannot_be_signed_answers_servfail_and_changes_nothing() {
     let (api, port) = start_with_signed_ddns().await;
     let zone = ddns_zone(&api, port, "ddns-sign").await;
