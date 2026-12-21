@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/fabriziosalmi/secure-dns-manager/rdns
-  tag: "3.0.0"
+  tag: "4.0.0"
   # Set digest in production (e.g. "sha256:...") for immutable deployments.
   digest: ""
   pullPolicy: IfNotPresent

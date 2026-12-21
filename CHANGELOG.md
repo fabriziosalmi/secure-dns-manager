@@ -6,6 +6,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-21
+
 ### Changed
 - **Breaking: RFC 2136 dynamic updates require `source = "database"`.** A configuration with `allow_update`, globally or for a zone, and any other source no longer starts: zone files are read and never written, so an update could not reach stable storage before the reply (RFC 2136 §3.5). Move the zones to PostgreSQL or remove `allow_update`.
 

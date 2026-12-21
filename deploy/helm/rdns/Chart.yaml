@@ -3,7 +3,7 @@ name: rdns
 description: Hardened Helm chart for Secure DNS Manager (rDNS) authoritative/recursive DNS server and optional management UI
 type: application
 version: 2.0.0
-appVersion: "3.0.0"
+appVersion: "4.0.0"
 home: https://fabriziosalmi.github.io/secure-dns-manager/
 sources:
   - https://github.com/fabriziosalmi/secure-dns-manager
