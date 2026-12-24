@@ -11,6 +11,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Fixed
 - **A public denial no longer hides a forward zone.** A cached NXDOMAIN for `local.` answered every name in a forward zone `corp.local` (RFC 8020), and a public alias to a name in the zone could store the public path's NXDOMAIN under it. A cached denial now applies only to names that the same upstream path answers.
+- **Secondary zones survive a reload of the zone source.** With `source = "database"`, the periodic reconciliation removed every zone pulled through `[[authoritative.secondary_zones]]` within `reconcile_interval_secs` (5 seconds by default), because it has no row in PostgreSQL; with `source = "zone-files"`, `rdns-control reload-zones` and SIGHUP did the same. The zone came back only at its next SOA refresh. Now only the zone's own expire timer removes it.
 
 ## [4.0.0] - 2026-12-21
 
