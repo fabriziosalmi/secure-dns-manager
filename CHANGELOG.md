@@ -6,6 +6,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **UI messages no longer stay on screen.** When the pointer passed quickly over a message such as "Record saved", its timer could stay paused, and the message covered the buttons under it until the page was reloaded.
+
 ## [4.0.0] - 2026-12-21
 
 ### Changed
