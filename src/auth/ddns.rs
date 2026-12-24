@@ -18,6 +18,7 @@
 use super::engine::AuthEngine;
 use super::transfer::{TransferPolicy, serial_gt, zone_non_soa_records_sorted};
 use super::zone::Zone;
+use crate::protocol::edns::EdnsOpt;
 use crate::protocol::header::{HEADER_SIZE, Header};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -143,6 +144,7 @@ fn build_update_response(
     zone: Option<&Question>,
     rcode: Rcode,
     verified_tsig: Option<&VerifiedTsig>,
+    opt: Option<&EdnsOpt>,
 ) -> Vec<u8> {
     let questions = zone.cloned().into_iter().collect::<Vec<_>>();
     let mut wire = Message {
@@ -166,7 +168,7 @@ fn build_update_response(
         answers: Vec::new(),
         authority: Vec::new(),
         additional: Vec::new(),
-        edns: None,
+        edns: opt.cloned(),
     }
     .encode();
     if let Some(v) = verified_tsig {
@@ -530,6 +532,8 @@ pub struct PreparedUpdate {
     updates: Vec<UpdateRr>,
     client_ip: IpAddr,
     verified_tsig: Option<VerifiedTsig>,
+    /// The OPT of the response, when the request had one.
+    opt: Option<EdnsOpt>,
 }
 
 impl PreparedUpdate {
@@ -556,6 +560,7 @@ impl PreparedUpdate {
             Some(&self.zone_question),
             rcode,
             self.verified_tsig.as_ref(),
+            self.opt.as_ref(),
         )
     }
 }
@@ -583,11 +588,24 @@ pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) ->
     if !policy.is_enabled() || !is_update(wire) {
         return None;
     }
+    let (opt, bad_option) = match crate::listener::reply_opt(wire, client_ip) {
+        Ok(opt) => (opt, false),
+        Err(()) => (None, true),
+    };
     let (raw_header, unsigned_wire, verified_tsig) =
-        match super::transfer::verify_request_tsig(wire, policy) {
+        match super::transfer::verify_request_tsig(wire, policy, opt.as_ref()) {
             Ok(verified) => verified,
             Err(reply) => return Some(reply),
         };
+    if bad_option {
+        return Some(build_update_response(
+            &raw_header,
+            None,
+            Rcode::FormErr,
+            verified_tsig.as_ref(),
+            None,
+        ));
+    }
     let prepared = match prepare_update(
         &raw_header,
         &unsigned_wire,
@@ -595,6 +613,7 @@ pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) ->
         auth,
         policy,
         verified_tsig,
+        opt,
     ) {
         Ok(prepared) => prepared,
         Err(reply) => return Some(reply),
@@ -620,6 +639,7 @@ fn prepare_update(
     auth: &AuthEngine,
     policy: &TransferPolicy,
     verified_tsig: Option<VerifiedTsig>,
+    opt: Option<EdnsOpt>,
 ) -> Result<PreparedUpdate, Vec<u8>> {
     let parsed = match parse_rfc2136_update(unsigned_wire) {
         Ok(p) => p,
@@ -629,6 +649,7 @@ fn prepare_update(
                 None,
                 rcode,
                 verified_tsig.as_ref(),
+                opt.as_ref(),
             ));
         }
     };
@@ -638,6 +659,7 @@ fn prepare_update(
             Some(&parsed.zone),
             rcode,
             verified_tsig.as_ref(),
+            opt.as_ref(),
         )
     };
 
@@ -680,6 +702,7 @@ fn prepare_update(
         updates: parsed.updates,
         client_ip,
         verified_tsig,
+        opt,
     })
 }
 

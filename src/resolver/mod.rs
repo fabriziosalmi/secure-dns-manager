@@ -1,3 +1,4 @@
+mod cookies;
 pub mod dnssec_probe;
 pub mod doh_upstream;
 pub mod doq_upstream;
@@ -104,8 +105,8 @@ where
 /// number affects the listener, the resolver, or both. Request DNSSEC data
 /// only when validation is enabled. The validator sets AD only for supported,
 /// complete positive RRsets or authenticated denial proofs; unsupported proof
-/// shapes remain Indeterminate. No options yet; ECS / cookies land in later
-/// sub-phases of #75.
+/// shapes remain Indeterminate. DNS cookies are added by
+/// `cookies::exchange_udp`, where the server is known.
 pub(crate) fn outbound_query_edns(dnssec_ok: bool) -> EdnsOpt {
     EdnsOpt {
         udp_payload_size: edns::runtime().udp_payload_size,

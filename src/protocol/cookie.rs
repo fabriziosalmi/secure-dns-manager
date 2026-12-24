@@ -2,7 +2,7 @@
 //!
 //! Server cookies follow the RFC 9018 §4 layout:
 //! ```text
-//!   Version (1 B = 0x01) || Reserved (3 B = 0x000000) || Timestamp (4 B BE) || SipHash-2-4 (8 B)
+//!   Version (1 B = 0x01) || Reserved (3 B, 0 when made here) || Timestamp (4 B BE) || SipHash-2-4 (8 B)
 //! ```
 //! where the SipHash-2-4 authentication tag is computed over:
 //! ```text
@@ -14,7 +14,8 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use subtle::ConstantTimeEq;
 
@@ -35,6 +36,13 @@ pub const COOKIE_MAX_FUTURE_SECS: i32 = 300;
 /// RFC 9018 §4.3 regeneration threshold in seconds (30 minutes).
 pub const COOKIE_REFRESH_AGE_SECS: i32 = 1800;
 
+/// RFC 7873 §7.1 default lifetime of a generated secret. Up to 40% of it is
+/// taken off at random, so that the time of a rollover cannot be predicted.
+const SECRET_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+/// RFC 9018 §5: an old secret is still accepted for as long as a cookie made
+/// with it can be valid.
+const PREVIOUS_SECRET_LIFETIME: Duration = Duration::from_secs(COOKIE_MAX_AGE_SECS as u64);
+
 /// Result of validating an incoming EDNS COOKIE option (RFC 7873 §5.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieValidation {
@@ -51,8 +59,9 @@ pub enum CookieValidation {
     Valid {
         client_cookie: [u8; 8],
         server_cookie: [u8; 16],
-        /// True when the cookie was verified with `previous_secret` or is
-        /// older than `COOKIE_REFRESH_AGE_SECS` and should be refreshed.
+        /// True when the cookie was verified with the previous secret, is
+        /// older than `COOKIE_REFRESH_AGE_SECS` or has Reserved bytes set, and
+        /// should be refreshed.
         needs_refresh: bool,
     },
 }
@@ -60,39 +69,85 @@ pub enum CookieValidation {
 /// Stateless RFC 9018 DNS Cookie generator and verifier.
 #[derive(Clone)]
 pub struct CookieEngine {
+    secrets: Secrets,
+}
+
+#[derive(Clone)]
+enum Secrets {
+    /// From the configuration: the operator replaces them (RFC 9018 §5).
+    Configured([u8; 16], Option<[u8; 16]>),
+    /// Made at random here and replaced within a day (RFC 7873 §7.1).
+    Generated(Arc<arc_swap::ArcSwap<Generated>>),
+}
+
+struct Generated {
     secret: [u8; 16],
-    previous_secret: Option<[u8; 16]>,
+    previous: Option<[u8; 16]>,
+    since: Instant,
+    lifetime: Duration,
+}
+
+impl Generated {
+    fn new(previous: Option<[u8; 16]>, now: Instant) -> Self {
+        let mut random = [0u8; 20];
+        getrandom::fill(&mut random).expect("OS CSPRNG must supply DNS cookie secret");
+        let (secret, jitter) = random.split_at(16);
+        let jitter = u32::from_be_bytes(jitter.try_into().expect("4 bytes"));
+        Self {
+            secret: secret.try_into().expect("16 bytes"),
+            previous,
+            since: now,
+            lifetime: SECRET_LIFETIME.mul_f64(1.0 - 0.4 * f64::from(jitter) / f64::from(u32::MAX)),
+        }
+    }
 }
 
 impl fmt::Debug for CookieEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CookieEngine")
-            .field("secret", &"[REDACTED]")
-            .field(
-                "previous_secret",
-                &self.previous_secret.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("secrets", &"[REDACTED]")
             .finish()
     }
 }
 
 impl CookieEngine {
-    /// Create an engine with a fresh cryptographically random 128-bit secret.
+    /// Create an engine with a random 128-bit secret that it replaces itself.
     pub fn random() -> Self {
-        let mut secret = [0u8; 16];
-        getrandom::fill(&mut secret).expect("OS CSPRNG must supply DNS cookie secret");
+        Self::random_after(None)
+    }
+
+    /// As [`Self::random`], also accepting `previous` for an hour.
+    pub fn random_after(previous: Option<[u8; 16]>) -> Self {
+        let generated = Generated::new(previous, Instant::now());
         Self {
-            secret,
-            previous_secret: None,
+            secrets: Secrets::Generated(Arc::new(arc_swap::ArcSwap::from_pointee(generated))),
         }
+    }
+
+    /// The secret in use and the previous one, if still accepted.
+    fn secrets_at(&self, now: Instant) -> ([u8; 16], Option<[u8; 16]>) {
+        let slot = match &self.secrets {
+            Secrets::Configured(secret, previous) => return (*secret, *previous),
+            Secrets::Generated(slot) => slot,
+        };
+        let mut current = slot.load();
+        if now.saturating_duration_since(current.since) >= current.lifetime {
+            // Of several threads here at once, one replaces the secret.
+            let next = Arc::new(Generated::new(Some(current.secret), now));
+            slot.compare_and_swap(&current, next);
+            current = slot.load();
+        }
+        let previous = current
+            .previous
+            .filter(|_| now.saturating_duration_since(current.since) <= PREVIOUS_SECRET_LIFETIME);
+        (current.secret, previous)
     }
 
     /// Create an engine with explicit secret material (for deterministic
     /// anycast clusters or test vectors).
     pub fn new(secret: [u8; 16], previous_secret: Option<[u8; 16]>) -> Self {
         Self {
-            secret,
-            previous_secret,
+            secrets: Secrets::Configured(secret, previous_secret),
         }
     }
 
@@ -129,7 +184,8 @@ impl CookieEngine {
         client_ip: IpAddr,
         timestamp: u32,
     ) -> [u8; 16] {
-        build_server_cookie(&self.secret, client_cookie, client_ip, timestamp)
+        let (secret, _) = self.secrets_at(Instant::now());
+        build_server_cookie(&secret, client_cookie, client_ip, [0; 3], timestamp)
     }
 
     /// Validate a query's COOKIE option payload against the current wall clock.
@@ -160,10 +216,12 @@ impl CookieEngine {
         let mut server_cookie = [0u8; 16];
         server_cookie.copy_from_slice(&option_data[8..24]);
 
-        if server_cookie[0] != SERVER_COOKIE_VERSION || server_cookie[1..4] != [0, 0, 0] {
+        if server_cookie[0] != SERVER_COOKIE_VERSION {
             return CookieValidation::InvalidServerCookie { client_cookie };
         }
 
+        // RFC 9018 §4.2: not required to be zero, and hashed as received.
+        let reserved = [server_cookie[1], server_cookie[2], server_cookie[3]];
         let timestamp = u32::from_be_bytes([
             server_cookie[4],
             server_cookie[5],
@@ -176,18 +234,20 @@ impl CookieEngine {
             return CookieValidation::InvalidServerCookie { client_cookie };
         }
 
+        let (secret, previous) = self.secrets_at(Instant::now());
         let expected_current =
-            build_server_cookie(&self.secret, client_cookie, client_ip, timestamp);
+            build_server_cookie(&secret, client_cookie, client_ip, reserved, timestamp);
         if bool::from(server_cookie[8..16].ct_eq(&expected_current[8..16])) {
             return CookieValidation::Valid {
                 client_cookie,
                 server_cookie,
-                needs_refresh: age > COOKIE_REFRESH_AGE_SECS,
+                needs_refresh: age > COOKIE_REFRESH_AGE_SECS || reserved != [0; 3],
             };
         }
 
-        if let Some(prev) = &self.previous_secret {
-            let expected_prev = build_server_cookie(prev, client_cookie, client_ip, timestamp);
+        if let Some(prev) = &previous {
+            let expected_prev =
+                build_server_cookie(prev, client_cookie, client_ip, reserved, timestamp);
             if bool::from(server_cookie[8..16].ct_eq(&expected_prev[8..16])) {
                 return CookieValidation::Valid {
                     client_cookie,
@@ -229,13 +289,14 @@ fn build_server_cookie(
     secret: &[u8; 16],
     client_cookie: [u8; 8],
     client_ip: IpAddr,
+    reserved: [u8; 3],
     timestamp: u32,
 ) -> [u8; 16] {
     let ts_bytes = timestamp.to_be_bytes();
     let mut input = [0u8; 32]; // max 8 + 1 + 3 + 4 + 16 = 32 bytes
     input[0..8].copy_from_slice(&client_cookie);
     input[8] = SERVER_COOKIE_VERSION;
-    input[9..12].copy_from_slice(&[0, 0, 0]);
+    input[9..12].copy_from_slice(&reserved);
     input[12..16].copy_from_slice(&ts_bytes);
     let input_len = match client_ip {
         IpAddr::V4(v4) => {
@@ -251,7 +312,7 @@ fn build_server_cookie(
     let tag = siphash24(secret, &input[..input_len]);
     let mut server_cookie = [0u8; 16];
     server_cookie[0] = SERVER_COOKIE_VERSION;
-    server_cookie[1..4].copy_from_slice(&[0, 0, 0]);
+    server_cookie[1..4].copy_from_slice(&reserved);
     server_cookie[4..8].copy_from_slice(&ts_bytes);
     server_cookie[8..16].copy_from_slice(&tag);
     server_cookie
@@ -464,6 +525,104 @@ mod tests {
             CookieValidation::InvalidServerCookie {
                 client_cookie: client
             }
+        );
+    }
+
+    #[test]
+    fn rfc9018_appendix_a2_to_a4_test_vectors() {
+        let engine = |secret, previous: Option<&str>| {
+            let parse = |hex| CookieEngine::parse_hex_secret(hex).unwrap();
+            CookieEngine::new(parse(secret), previous.map(parse))
+        };
+        // (engine, client IP, cookie received, time received, reply time, cookie returned)
+        let main = "e5e973e5a6b2a43f48e7dc849e37bfcf";
+        for (engine, ip, received, received_at, reply_at, returned) in [
+            (
+                engine(main, None),
+                "198.51.100.100",
+                "2464c4abcf10c957010000005cf79f111f8130c3eee29480",
+                1_559_734_385,
+                1_559_734_385,
+                "2464c4abcf10c957010000005cf7a871d4a564a1442aca77",
+            ),
+            // A.3 has Reserved bytes set. The RFC replies after 1 h 52 min, more
+            // than the hour of §4.3 that is enforced here, so it is checked
+            // at its own time.
+            (
+                engine(main, None),
+                "203.0.113.203",
+                "fc93fc62807ddb8601abcdef5cf78f71a314227b6679ebf5",
+                1_559_727_985,
+                1_559_734_700,
+                "fc93fc62807ddb86010000005cf7a9acf73a7810aca2381e",
+            ),
+            (
+                engine(
+                    "445536bcd2513298075a5d379663c962",
+                    Some("dd3bdf9344b678b185a6f5cb60fca715"),
+                ),
+                "2001:db8:220:1:59de:d0f4:8769:82b8",
+                "22681ab97d52c298010000005cf7c57926556bd0934c72f8",
+                1_559_741_961,
+                1_559_741_961,
+                "22681ab97d52c298010000005cf7c609a6bb79d16625507a",
+            ),
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let CookieValidation::Valid {
+                client_cookie,
+                needs_refresh: true,
+                ..
+            } = engine.validate_at(&from_hex(received), ip, received_at)
+            else {
+                panic!("{received} must be valid and due for a refresh");
+            };
+            let fresh = engine.generate_at(client_cookie, ip, reply_at);
+            assert_eq!(
+                CookieEngine::encode_option_data(client_cookie, fresh),
+                from_hex(returned)
+            );
+        }
+        // The Reserved bytes are covered by the hash.
+        assert!(matches!(
+            engine(main, None).validate_at(
+                &from_hex("fc93fc62807ddb8601abcdee5cf78f71a314227b6679ebf5"),
+                "203.0.113.203".parse().unwrap(),
+                1_559_727_985
+            ),
+            CookieValidation::InvalidServerCookie { .. }
+        ));
+    }
+
+    #[test]
+    fn a_generated_secret_is_replaced_within_a_day_and_accepted_for_an_hour_more() {
+        let start = Instant::now();
+        let engine = CookieEngine::random();
+        let (first, none) = engine.secrets_at(start);
+        assert_eq!(none, None);
+        assert_eq!(
+            engine.secrets_at(start + SECRET_LIFETIME.mul_f64(0.59)).0,
+            first
+        );
+        let rollover = start + SECRET_LIFETIME + Duration::from_secs(1);
+        let (second, previous) = engine.clone().secrets_at(rollover);
+        assert_ne!(second, first);
+        assert_eq!(previous, Some(first));
+        assert_eq!(
+            engine.secrets_at(rollover + PREVIOUS_SECRET_LIFETIME),
+            (second, Some(first))
+        );
+        let later = rollover + PREVIOUS_SECRET_LIFETIME + Duration::from_secs(1);
+        assert_eq!(engine.secrets_at(later), (second, None));
+
+        let lifetimes: std::collections::HashSet<_> = (0..20)
+            .map(|_| Generated::new(None, start).lifetime)
+            .collect();
+        assert!(lifetimes.len() > 1);
+        assert!(
+            lifetimes
+                .iter()
+                .all(|l| (SECRET_LIFETIME.mul_f64(0.59)..=SECRET_LIFETIME).contains(l))
         );
     }
 

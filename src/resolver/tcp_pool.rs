@@ -70,6 +70,8 @@ pub(crate) struct TcpUpstreamPool {
 }
 
 struct PoolInner {
+    /// Kept here because the pool is what all queries of a resolver share.
+    cookies: super::cookies::CookieJar,
     connections: Mutex<HashMap<SocketAddr, Arc<PoolEntry>>>,
 }
 
@@ -109,9 +111,14 @@ impl TcpUpstreamPool {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(PoolInner {
+                cookies: super::cookies::CookieJar::default(),
                 connections: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub(super) fn cookies(&self) -> &super::cookies::CookieJar {
+        &self.inner.cookies
     }
 
     pub(crate) async fn query(

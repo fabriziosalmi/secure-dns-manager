@@ -362,7 +362,9 @@ pub struct EdnsConfig {
     pub udp_payload_size: u16,
 
     /// Enable RFC 7873 / RFC 9018 interoperable DNS Cookies (SipHash-2-4).
-    /// Responses include a COOKIE option only when the client query carried one.
+    /// Responses include a COOKIE option only when the client query carried one,
+    /// and the resolver sends cookies to upstream servers over UDP and TCP.
+    /// When false, the option is ignored and never sent.
     #[serde(default = "default_true")]
     pub cookies_enabled: bool,
 
@@ -374,7 +376,8 @@ pub struct EdnsConfig {
 
     /// Optional 128-bit (32-hex-char) RFC 9018 server cookie secret for anycast
     /// clusters. Supports `env:VAR_NAME`. When omitted (and `RDNS_COOKIE_SECRET`
-    /// is unset), a cryptographically random secret is generated at startup.
+    /// is unset), a random secret is generated at startup and replaced within
+    /// a day. A configured secret is replaced by the operator.
     #[serde(default)]
     pub cookie_secret: Option<String>,
 

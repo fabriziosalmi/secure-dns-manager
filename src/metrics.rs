@@ -398,6 +398,26 @@ pub(crate) fn build_metrics(
         );
     }
 
+    out.push_str(
+        "\n# HELP rdns_dns_cookie_requests_total Queries with a DNS COOKIE option by what it held\n\
+         # TYPE rdns_dns_cookie_requests_total counter\n",
+    );
+    for request in crate::telemetry::CookieRequest::ALL {
+        let _ = writeln!(
+            out,
+            "rdns_dns_cookie_requests_total{{result=\"{}\"}} {}",
+            request.as_label(),
+            telemetry.cookie_requests_count(request)
+        );
+    }
+    let _ = write!(
+        out,
+        "\n# HELP rdns_dns_badcookie_responses_total Queries answered with BADCOOKIE\n\
+         # TYPE rdns_dns_badcookie_responses_total counter\n\
+         rdns_dns_badcookie_responses_total {}\n",
+        telemetry.badcookie_responses_count()
+    );
+
     let dot_not_after = telemetry.dot_cert_not_after();
     let _ = write!(
         out,

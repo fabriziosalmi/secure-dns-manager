@@ -3,7 +3,8 @@ set -Eeuo pipefail
 
 # Offline independent interoperability suite for Wave 1 EDNS & Security Pack:
 #   - RFC 7873 / RFC 9018 DNS Cookies (BADCOOKIE enforcement on UDP, automatic
-#     retry with dig +cookie, TCP exemption, env:VAR secret loading)
+#     retry with dig +cookie, TCP exemption, env:VAR secret loading, queries
+#     without a question, and a resolver whose upstream BIND requires cookies)
 #   - RFC 5001 NSID (opt-in echo on +nsid, omitted when not requested)
 #   - RFC 7828 edns-tcp-keepalive (emitted on TCP, never emitted on UDP)
 #   - RFC 8914 Extended DNS Errors (EDE 15 Blocked, EDE 18 Prohibited,
@@ -29,7 +30,9 @@ chmod 0755 "$WORK_DIR"
 RDNS_STRICT="rdns-edns-strict-$$"
 RDNS_AUTH="rdns-edns-auth-$$"
 RDNS_RPZ="rdns-edns-rpz-$$"
-CONTAINERS=("$RDNS_STRICT" "$RDNS_AUTH" "$RDNS_RPZ")
+RDNS_FORWARD="rdns-edns-forward-$$"
+BIND_UPSTREAM="rdns-edns-bind-$$"
+CONTAINERS=("$RDNS_STRICT" "$RDNS_AUTH" "$RDNS_RPZ" "$RDNS_FORWARD" "$BIND_UPSTREAM")
 
 cleanup() {
   local exit_code=$?
@@ -193,6 +196,22 @@ level = "info"
 format = "json"
 CONFIG
 
+cat > "$WORK_DIR/named.conf" <<'CONFIG'
+options {
+  directory "/tmp";
+  listen-on port 53 { any; };
+  listen-on-v6 { none; };
+  recursion no;
+  allow-query { any; };
+  dnssec-validation no;
+  answer-cookie yes;
+  require-server-cookie yes;
+  querylog yes;
+  pid-file "/tmp/named.pid";
+};
+zone "edns-interop.test" { type primary; file "/work/zones/edns-interop.test.zone"; };
+CONFIG
+
 COOKIE_SECRET="$(openssl rand -hex 16)"
 COOKIE_PREV_SECRET="$(openssl rand -hex 16)"
 
@@ -214,27 +233,65 @@ docker run -d --name "$RDNS_RPZ" --network "$NETWORK" \
   -v "$WORK_DIR/rpz:/etc/rdns/rpz:ro" \
   "$IMAGE" -c /etc/rdns/rdns.toml >/dev/null
 
-IP_STRICT="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_STRICT")"
-IP_AUTH="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_AUTH")"
-IP_RPZ="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_RPZ")"
+docker run -d --name "$BIND_UPSTREAM" --network "$NETWORK" --entrypoint named \
+  -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
+IP_BIND="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$BIND_UPSTREAM")"
 
 bind_dig() {
   docker run --rm --network "$NETWORK" --entrypoint dig "$BIND_IMAGE" "$@"
 }
 
-for ip in "$IP_STRICT" "$IP_AUTH" "$IP_RPZ"; do
-  ready=0
+wait_for_answer() {
   for _ in $(seq 1 40); do
-    if bind_dig @"$ip" -p 1053 +tcp +short +time=2 +tries=1 www.edns-interop.test. A 2>/dev/null | grep -q "192.0.2.77"; then
-      ready=1
-      break
+    if bind_dig @"$1" -p "$2" +tcp +short +time=2 +tries=1 www.edns-interop.test. A 2>/dev/null | grep -q "192.0.2.77"; then
+      return 0
     fi
     sleep 0.25
   done
-  if (( ready == 0 )); then
-    echo "Timed out waiting for rDNS at $ip" >&2
-    exit 1
-  fi
+  echo "Timed out waiting for the server at $1" >&2
+  exit 1
+}
+wait_for_answer "$IP_BIND" 53
+# The address of an ended dig container may go to the resolver below.
+BIND_LOG_START="$(docker logs "$BIND_UPSTREAM" 2>&1 | wc -l)"
+
+cat > "$WORK_DIR/rdns-forward.toml" <<CONFIG
+[server]
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+
+[listeners]
+udp = ["0.0.0.0:1053"]
+tcp = ["0.0.0.0:1053"]
+
+[resolver]
+dnssec = false
+forwarders = ["${IP_BIND}:53"]
+
+[security]
+sandbox = false
+rate_limit = 10000
+rrl_responses_per_second = 0
+allow_recursion = ["0.0.0.0/0", "::/0"]
+
+[logging]
+level = "info"
+format = "json"
+CONFIG
+
+docker run -d --name "$RDNS_FORWARD" --network "$NETWORK" \
+  -v "$WORK_DIR/rdns-forward.toml:/etc/rdns/rdns.toml:ro" \
+  "$IMAGE" -c /etc/rdns/rdns.toml >/dev/null
+
+IP_FORWARD="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_FORWARD")"
+IP_STRICT="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_STRICT")"
+IP_AUTH="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_AUTH")"
+IP_RPZ="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_RPZ")"
+
+for ip in "$IP_STRICT" "$IP_AUTH" "$IP_RPZ" "$IP_FORWARD"; do
+  wait_for_answer "$ip" 1053
 done
 
 # 1. RFC 7873 / 9018 DNS Cookies:
@@ -256,6 +313,36 @@ tcp_cookie_out="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +cookie +nobadcookie +time
 echo "$tcp_cookie_out" | grep -q "status: NOERROR" || { echo "TCP query with client-only cookie should be exempt from BADCOOKIE: $tcp_cookie_out" >&2; exit 1; }
 echo "$tcp_cookie_out" | grep -q "192.0.2.77" || { echo "TCP cookie answer mismatch: $tcp_cookie_out" >&2; exit 1; }
 echo "PASS rfc7873_tcp_exempt_from_badcookie"
+
+# 1d. A COOKIE option of a wrong length (RFC 7873 §5.2.2) is FORMERR.
+cookie_len_out="$(bind_dig @"$IP_AUTH" -p 1053 +notcp +nocookie +ednsopt=10:00112233445566 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$cookie_len_out" | grep -q "status: FORMERR" || { echo "COOKIE of 7 octets was not refused: $cookie_len_out" >&2; exit 1; }
+echo "PASS rfc7873_malformed_cookie_formerr"
+
+# 1e. A query without a question (RFC 7873 §5.4) gets a server cookie, and
+#     BADCOOKIE when it holds an invalid one.
+cookie_query_out="$(bind_dig @"$IP_STRICT" -p 1053 +notcp +header-only +cookie +nobadcookie +time=3 +tries=1 2>&1)"
+echo "$cookie_query_out" | grep -q "status: NOERROR" || { echo "Query without a question failed: $cookie_query_out" >&2; exit 1; }
+echo "$cookie_query_out" | grep -q "QUERY: 0, ANSWER: 0" || { echo "Query without a question got a question or an answer: $cookie_query_out" >&2; exit 1; }
+echo "$cookie_query_out" | grep -qE "; COOKIE: [0-9a-f]{48} \(good\)" || { echo "Query without a question got no server cookie: $cookie_query_out" >&2; exit 1; }
+cookie_query_bad="$(bind_dig @"$IP_STRICT" -p 1053 +notcp +header-only +cookie=00112233445566770100000000000000aabbccddeeff0011 +nobadcookie +time=3 +tries=1 2>&1)"
+echo "$cookie_query_bad" | grep -q "status: BADCOOKIE" || { echo "Invalid cookie without a question was not refused: $cookie_query_bad" >&2; exit 1; }
+echo "PASS rfc7873_query_without_question"
+
+# 1f. The resolver as a client of a BIND that requires server cookies. BIND logs
+#     K for a query with a cookie option and V when its server cookie is valid.
+for label in ns1 www; do
+  forward_out="$(bind_dig @"$IP_FORWARD" -p 1053 +notcp +time=3 +tries=1 "$label.edns-interop.test." A 2>&1)"
+  echo "$forward_out" | grep -q "status: NOERROR" || { echo "Resolution through BIND failed: $forward_out" >&2; exit 1; }
+done
+bind_log="$(docker logs "$BIND_UPSTREAM" 2>&1 | tail -n "+$((BIND_LOG_START + 1))" | grep -F " ${IP_FORWARD}#")"
+echo "$bind_log" | grep -qE "query: www\.edns-interop\.test IN A [^ ]*E\(0\)[^ ]*K" || { echo "The resolver sent BIND no client cookie: $bind_log" >&2; exit 1; }
+echo "$bind_log" | grep -qE "query: ns1\.edns-interop\.test IN A [^ ]*E\(0\)[^ ]*V" || { echo "The resolver sent BIND no valid server cookie: $bind_log" >&2; exit 1; }
+if echo "$bind_log" | grep -qE "query: (www|ns1)\.edns-interop\.test IN A [^ ]*T"; then
+  echo "The resolver fell back to TCP instead of using its cookie: $bind_log" >&2
+  exit 1
+fi
+echo "PASS rfc7873_resolver_uses_cookies_with_bind"
 
 # 2. RFC 5001 NSID:
 nsid_out="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +nsid +time=3 +tries=1 www.edns-interop.test. A 2>&1)"

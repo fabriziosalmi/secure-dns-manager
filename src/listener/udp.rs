@@ -590,6 +590,25 @@ fn try_handle_sync_with_meta(
     client_edns: Result<Option<&crate::protocol::edns::EdnsOpt>, &super::EdnsQueryError>,
     meta: super::ClientRequestMeta,
 ) -> Option<Vec<u8>> {
+    let mut cookie = None;
+    let response =
+        try_handle_sync_inner(buf, ctx, recursion_allowed, client_edns, meta, &mut cookie)?;
+    // Without a response the async path takes the query and counts it.
+    if let Some((cookie, refused)) = cookie {
+        ctx.telemetry.record_cookie_request(cookie, refused);
+    }
+    Some(response)
+}
+
+#[inline(always)]
+fn try_handle_sync_inner(
+    buf: &[u8],
+    ctx: &QueryContext,
+    recursion_allowed: bool,
+    client_edns: Result<Option<&crate::protocol::edns::EdnsOpt>, &super::EdnsQueryError>,
+    meta: super::ClientRequestMeta,
+    cookie_seen: &mut Option<(crate::telemetry::CookieRequest, bool)>,
+) -> Option<Vec<u8>> {
     let (name, qtype, qclass, id, rd) = super::parse_query_fast(buf)?;
     let client_edns = match client_edns {
         Ok(opt) => opt,
@@ -603,6 +622,7 @@ fn try_handle_sync_with_meta(
                 error.has_opt(),
                 error.dnssec_ok(),
                 recursion_allowed && ctx.resolver.is_some(),
+                &[],
             ));
         }
     };
@@ -623,7 +643,12 @@ fn try_handle_sync_with_meta(
         ));
     }
 
-    let response_options = match super::evaluate_client_edns(client_edns, meta) {
+    let (action, cookie) = super::evaluate_client_edns(client_edns, meta);
+    *cookie_seen = cookie.map(|cookie| {
+        let refused = matches!(action, super::ClientEdnsAction::BadCookie { .. });
+        (cookie, refused)
+    });
+    let response_options = match action {
         super::ClientEdnsAction::FormErr => {
             ctx.telemetry.record_query_path(QueryPath::Malformed);
             let query_header = crate::protocol::header::Header::decode(buf).ok()?;
@@ -635,6 +660,7 @@ fn try_handle_sync_with_meta(
                 true,
                 client_edns.is_some_and(|opt| opt.dnssec_ok),
                 recursion_allowed && ctx.resolver.is_some(),
+                &[],
             ));
         }
         super::ClientEdnsAction::BadCookie { response_options } => {
@@ -699,6 +725,7 @@ fn try_handle_sync_with_meta(
             client_edns.is_some(),
             client_edns.is_some_and(|opt| opt.dnssec_ok),
             recursion_allowed && ctx.resolver.is_some(),
+            &response_options,
         ));
     }
 

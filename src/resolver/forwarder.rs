@@ -4,7 +4,6 @@ use crate::protocol::record::{RecordClass, RecordType};
 use crate::resolver::tcp_pool::TcpUpstreamPool;
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::net::UdpSocket;
 
 /// Forward a DNS query to the configured forwarders, failing over within
 /// `timeout`. A one-off TCP pool carries any truncated-answer retry.
@@ -97,18 +96,17 @@ pub(crate) async fn forward_with_tcp_pool(
     .await
 }
 
-async fn retry_truncated_response(
+async fn retry_over_tcp(
     query: Message,
-    response: Message,
+    cookie: Option<super::cookies::SentCookie>,
     server: SocketAddr,
     timeout: Duration,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    if !response.header.tc {
-        return Ok(response);
-    }
-
     let tcp_response = tcp_pool.query(server, query.clone(), timeout).await?;
+    tcp_pool
+        .cookies()
+        .judge_tcp(server, cookie, &tcp_response)?;
     if tcp_response.header.id != query.header.id {
         anyhow::bail!("Forwarder TCP response ID mismatch")
     }
@@ -145,35 +143,18 @@ async fn exchange_forwarder_query(
     timeout: Duration,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    let socket = UdpSocket::bind(if server.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
+    let exchange = super::cookies::exchange_udp(
+        query,
+        server,
+        tokio::time::Instant::now() + timeout,
+        tcp_pool.cookies(),
+        || true,
+    )
     .await?;
-    socket.connect(server).await?;
-
-    let wire = query.encode();
-    socket.send(&wire).await?;
-
-    let mut buf = vec![0u8; 4096];
-    let response = tokio::time::timeout(timeout, async {
-        loop {
-            let (len, source) = socket.recv_from(&mut buf).await?;
-            if source != server {
-                continue;
-            }
-            let Ok(response) = Message::decode(&buf[..len]) else {
-                continue;
-            };
-            if response_matches_query(&response, &query) {
-                return Ok::<Message, std::io::Error>(response);
-            }
-        }
-    })
-    .await??;
-
-    retry_truncated_response(query, response, server, timeout, tcp_pool).await
+    match exchange.response {
+        Some(response) => Ok(response),
+        None => retry_over_tcp(exchange.query, exchange.cookie, server, timeout, tcp_pool).await,
+    }
 }
 
 fn build_forwarder_query(
@@ -278,6 +259,7 @@ mod tests {
     use crate::protocol::record::{RecordClass, ResourceRecord};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::net::UdpSocket;
 
     /// One forwarder used the way the resolver uses it: every query through
     /// `query_forwarder` with one shared TCP pool for truncated answers.
@@ -552,6 +534,7 @@ mod tests {
             query.header.ra = true;
             query.header.rcode = crate::protocol::rcode::Rcode::YxRrset;
             query.edns.as_mut().unwrap().extended_rcode = 1;
+            query.edns.as_mut().unwrap().options.clear();
             udp.send_to(&query.encode(), peer).await.unwrap();
         });
 

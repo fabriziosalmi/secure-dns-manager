@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 #[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 
 /// Root DNS server hints (IANA root servers). Built from const IPv4 literals
 /// so there is no runtime parsing that could ever panic.
@@ -76,59 +75,39 @@ async fn exchange_server_query(
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let socket = UdpSocket::bind(if server.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
-
-    let id = query.header.id;
-    let wire = query.encode();
-    socket.send_to(&wire, server).await?;
-
-    // RFC 5452 §9.1: accept only a response from the queried address and
-    // port that matches the query's ID and question. Anything else is
-    // discarded, so a stray or spoofed datagram cannot end the query early.
-    let mut buf = vec![0u8; 4096];
-    let mut response = tokio::time::timeout(timeout, async {
-        loop {
-            let (len, src) = socket.recv_from(&mut buf).await?;
-            if src != server {
-                continue;
-            }
-            let Ok(response) = Message::decode(&buf[..len]) else {
-                continue;
-            };
-            if super::forwarder::response_matches_query(&response, &query) {
-                return Ok::<Message, std::io::Error>(response);
-            }
-        }
-    })
-    .await??;
-
-    // RFC 7766: retry a truncated UDP response over DNS/TCP before using it,
-    // staying strictly within the remaining per-attempt deadline.
-    if response.header.tc {
-        let tcp_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if tcp_timeout.is_zero() {
-            anyhow::bail!("upstream TCP retry timed out");
-        }
-        let tcp = tcp_pool.query(server, query, tcp_timeout).await?;
-        if tcp.header.id != id {
-            anyhow::bail!(
-                "TCP response ID mismatch: expected {}, got {}",
-                id,
-                tcp.header.id
-            );
-        }
-        if tcp.header.tc {
-            anyhow::bail!("upstream TCP DNS response is also truncated");
-        }
-        response = tcp;
+    let exchange =
+        super::cookies::exchange_udp(query, server, deadline, tcp_pool.cookies(), || {
+            SHARED_OUTBOUND_QUERY_BUDGET
+                .try_with(|budget| reserve_outbound_query_attempt(budget))
+                .unwrap_or(true)
+        })
+        .await?;
+    if let Some(response) = exchange.response {
+        return Ok(response);
     }
 
-    Ok(response)
+    // RFC 7766: ask again over DNS/TCP before using a truncated UDP response,
+    // staying strictly within the remaining per-attempt deadline.
+    let tcp_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if tcp_timeout.is_zero() {
+        anyhow::bail!("upstream TCP retry timed out");
+    }
+    let id = exchange.query.header.id;
+    let tcp = tcp_pool.query(server, exchange.query, tcp_timeout).await?;
+    if tcp.header.id != id {
+        anyhow::bail!(
+            "TCP response ID mismatch: expected {}, got {}",
+            id,
+            tcp.header.id
+        );
+    }
+    if tcp.header.tc {
+        anyhow::bail!("upstream TCP DNS response is also truncated");
+    }
+    tcp_pool
+        .cookies()
+        .judge_tcp(server, exchange.cookie, &tcp)?;
+    Ok(tcp)
 }
 
 pub(super) async fn query_server_with_dnssec(
@@ -1922,7 +1901,7 @@ pub fn follow_cnames(
     None // Chain too long
 }
 
-fn build_query(id: u16, name: &DnsName, rtype: RecordType, dnssec_ok: bool) -> Message {
+pub(super) fn build_query(id: u16, name: &DnsName, rtype: RecordType, dnssec_ok: bool) -> Message {
     build_query_with_edns(id, name, rtype, Some(dnssec_ok))
 }
 
@@ -1991,6 +1970,7 @@ mod tests {
     use crate::protocol::rdata::{RData, SoaData};
     use crate::protocol::record::{RecordClass, ResourceRecord};
     use std::net::Ipv4Addr;
+    use tokio::net::UdpSocket;
 
     #[tokio::test]
     async fn udp_responses_must_come_from_the_queried_port_and_match_the_query() {

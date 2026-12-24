@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 
 use crate::auth::engine::AuthEngine;
 use crate::auth::zone::Zone;
+use crate::protocol::edns::EdnsOpt;
 use crate::protocol::header::{HEADER_SIZE, Header};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -411,15 +412,26 @@ fn build_error_frame(
     .encode()
 }
 
+/// Add the OPT of the reply, before any TSIG.
+pub(super) fn with_opt(mut reply: Vec<u8>, opt: Option<&EdnsOpt>) -> Vec<u8> {
+    if let Some(opt) = opt {
+        crate::listener::append_opt_and_bump_ar(&mut reply, opt);
+    }
+    reply
+}
+
+/// RFC 5936 §2.2.5: the OPT goes in the first message.
 fn encode_chunked_transfer_messages(
     req_header: &Header,
     question: &Question,
     records: Vec<ResourceRecord>,
+    opt: Option<&EdnsOpt>,
     verified_tsig: Option<&VerifiedTsig>,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut current_answers: Vec<ResourceRecord> = Vec::with_capacity(records.len().min(512));
-    let mut current_size = HEADER_SIZE + 64;
+    let opt_size = with_opt(vec![0; HEADER_SIZE], opt).len() - HEADER_SIZE;
+    let mut current_size = HEADER_SIZE + 64 + opt_size;
     let mut signer = verified_tsig.map(TsigResponseSigner::from_verified);
 
     let flush = |answers: &mut Vec<ResourceRecord>,
@@ -457,7 +469,7 @@ fn encode_chunked_transfer_messages(
             answers: std::mem::take(answers),
             authority: Vec::new(),
             additional: Vec::new(),
-            edns: None,
+            edns: opt.filter(|_| is_first).cloned(),
         };
         let mut wire = msg.encode();
         if let Some(s) = signer.as_mut() {
@@ -499,20 +511,26 @@ pub fn build_tsig_error_reply(
     unsigned_wire: Option<&[u8]>,
     tsig_err: Option<&crate::protocol::tsig::TsigError>,
     keyring: &TsigKeyRing,
+    client_ip: Option<IpAddr>,
 ) -> Vec<u8> {
     let Ok(raw_header) = Header::decode(wire) else {
         return Vec::new();
     };
+    let opt = client_ip.and_then(|ip| crate::listener::reply_opt(wire, ip).ok().flatten());
     let q = unsigned_wire
         .and_then(|u| Message::decode(u).ok())
         .and_then(|m| m.questions.into_iter().next());
     match tsig_err {
         Some(err) => {
-            let mut resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+            let resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+            let mut resp = with_opt(resp, opt.as_ref());
             let _ = append_tsig_error_response(&mut resp, err, keyring);
             resp
         }
-        None => build_error_frame(&raw_header, q.as_ref(), Rcode::FormErr, false),
+        None => with_opt(
+            build_error_frame(&raw_header, q.as_ref(), Rcode::FormErr, false),
+            opt.as_ref(),
+        ),
     }
 }
 
@@ -563,6 +581,7 @@ pub fn handle_udp_transfer_or_notify(
 pub(super) fn verify_request_tsig(
     wire: &[u8],
     policy: &TransferPolicy,
+    opt: Option<&EdnsOpt>,
 ) -> Result<(Header, Vec<u8>, Option<VerifiedTsig>), Vec<u8>> {
     let raw_header = Header::decode(wire).map_err(|_| Vec::new())?;
     match extract_tsig(wire) {
@@ -572,13 +591,17 @@ pub(super) fn verify_request_tsig(
                 let q = Message::decode(&extracted.unsigned_message)
                     .ok()
                     .and_then(|m| m.questions.into_iter().next());
-                let mut resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+                let resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
+                let mut resp = with_opt(resp, opt);
                 let _ = append_tsig_error_response(&mut resp, &tsig_err, &policy.keyring);
                 Err(resp)
             }
         },
         Ok(None) => Ok((raw_header, wire.to_vec(), None)),
-        Err(_) => Err(build_error_frame(&raw_header, None, Rcode::FormErr, false)),
+        Err(_) => Err(with_opt(
+            build_error_frame(&raw_header, None, Rcode::FormErr, false),
+            opt,
+        )),
     }
 }
 
@@ -592,13 +615,19 @@ fn execute_transfer_or_notify(
     is_udp: bool,
 ) -> Vec<Vec<u8>> {
     // 1. Extract and cryptographically verify TSIG if present (RFC 8945 §5.2).
-    let (raw_header, unsigned_wire, verified_tsig) = match verify_request_tsig(wire, policy) {
+    let (opt, bad_option) = match crate::listener::reply_opt(wire, client_ip) {
+        Ok(opt) => (opt, false),
+        Err(()) => (None, true),
+    };
+    let verified = verify_request_tsig(wire, policy, opt.as_ref());
+    let (raw_header, unsigned_wire, verified_tsig) = match verified {
         Ok(verified) => verified,
         Err(reply) if reply.is_empty() => return Vec::new(),
         Err(reply) => return vec![reply],
     };
 
-    let sign_single = |mut resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
+    let sign_single = |resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
+        let mut resp = with_opt(resp, opt.as_ref());
         if let Some(v) = verified {
             let mut signer = TsigResponseSigner::from_verified(v);
             if let Err(err) = signer.sign_next(&mut resp) {
@@ -611,7 +640,7 @@ fn execute_transfer_or_notify(
 
     // 2. Decode unsigned DNS message and validate question section.
     let msg = match Message::decode(&unsigned_wire) {
-        Ok(m) if m.questions.len() == 1 => m,
+        Ok(m) if m.questions.len() == 1 && !bad_option => m,
         _ => {
             return sign_single(
                 build_error_frame(&raw_header, None, Rcode::FormErr, false),
@@ -730,6 +759,7 @@ fn execute_transfer_or_notify(
         &raw_header,
         question,
         records,
+        opt.as_ref(),
         verified_tsig.as_ref(),
     ) {
         Ok(f) => f,
@@ -755,6 +785,7 @@ fn execute_transfer_or_notify(
                 &raw_header,
                 question,
                 vec![zone_soa_record(&zone)],
+                opt.as_ref(),
                 verified_tsig.as_ref(),
             )
             .unwrap_or_default();
@@ -912,6 +943,98 @@ mod tests {
         assert!(serial_ge(1, 1));
         assert!(serial_gt(0, u32::MAX));
         assert!(!serial_gt(u32::MAX, 0));
+    }
+
+    /// RFC 7873 §§5.2.2-5.2.5 and RFC 5936 §2.2.5.
+    #[tokio::test]
+    async fn replies_to_transfer_notify_and_update_requests_carry_the_cookie() {
+        use crate::auth::ddns::{handle_update, test_support};
+        use crate::protocol::edns::{EdnsOption, opt_code};
+
+        let catalog = ZoneCatalog::new();
+        let many: String = (0..4000)
+            .map(|i| format!("a{i} 300 IN A 198.51.100.10\n"))
+            .collect();
+        catalog.insert(sample_zone(100, &many));
+        let key = TsigKey::new(
+            DnsName::from_str("sec.xfr.test.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            vec![0x42u8; 32],
+        )
+        .unwrap();
+        let mut keyring = TsigKeyRing::new();
+        keyring.insert(key.clone());
+        let local = || RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]);
+        let rule = ZoneTransferRule {
+            allow_transfer: local(),
+            allow_notify: local(),
+            allow_update: local(),
+            also_notify: Vec::new(),
+            allowed_tsig_keys: Vec::new(),
+            require_tsig: false,
+            notify_tsig_key: None,
+        };
+        let policy = Arc::new(TransferPolicy::new(true, keyring, rule, HashMap::new()));
+        let auth = test_support::with_memory_store(
+            AuthEngine::new(catalog.clone()).with_transfer_policy(policy.clone()),
+            &catalog,
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let (notify, _) = build_query("xfr.test.", 6, Opcode::Notify, vec![], None);
+        let (axfr, _) = build_query("xfr.test.", QTYPE_AXFR, Opcode::Query, vec![], None);
+        let (ixfr, _) = build_query("xfr.test.", QTYPE_IXFR, Opcode::Query, vec![], None);
+        let (missing, _) = build_query("none.test.", QTYPE_AXFR, Opcode::Query, vec![], None);
+        let update = test_support::add_a_update(7, "xfr.test.", "new.xfr.test.", [192, 0, 2, 1]);
+        for (request, rcode) in [
+            (&notify, Rcode::NoError),
+            (&axfr, Rcode::NoError),
+            (&ixfr, Rcode::FormErr), // no SOA in the request
+            (&missing, Rcode::NotAuth),
+            (&update, Rcode::NoError),
+        ] {
+            for (cookie_len, signed) in [(8, false), (8, true), (7, true)] {
+                let opt = EdnsOpt {
+                    options: vec![EdnsOption {
+                        code: opt_code::COOKIE,
+                        data: vec![9; cookie_len],
+                    }],
+                    ..EdnsOpt::default()
+                };
+                let mut wire = with_opt(request.clone(), Some(&opt));
+                let mac = signed.then(|| sign_request(&mut wire, &key).unwrap());
+                let frames = match handle_update(&wire, ip, &auth).await {
+                    Some(reply) => vec![reply],
+                    None => handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap(),
+                };
+                let mut verifier = mac.map(|mac| TsigResponseVerifier::new(key.clone(), mac));
+                for (index, frame) in frames.iter().enumerate() {
+                    if let Some(verifier) = &mut verifier {
+                        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                        verifier.verify_next_at(frame, now).unwrap();
+                    }
+                    let reply = Message::decode(frame).unwrap();
+                    let cookie = reply.edns.as_ref().map(|opt| opt.options[0].data.clone());
+                    if cookie_len == 7 {
+                        assert_eq!((reply.header.rcode, frames.len()), (Rcode::FormErr, 1));
+                        continue;
+                    }
+                    assert_eq!(reply.header.rcode, rcode);
+                    if index == 0 {
+                        let cookie = cookie.unwrap();
+                        assert_eq!((&cookie[..8], cookie.len()), (&[9; 8][..], 24));
+                    } else {
+                        assert_eq!(cookie, None);
+                    }
+                }
+                if request == &axfr && cookie_len == 8 {
+                    assert!(frames.len() > 1);
+                }
+            }
+        }
+        // Without an OPT in the request there is none in the reply.
+        let reply = handle_stream_transfer(&notify, ip, Some(&auth), &policy).unwrap();
+        assert!(Message::decode(&reply[0]).unwrap().edns.is_none());
     }
 
     #[test]
