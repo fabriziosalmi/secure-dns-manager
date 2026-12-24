@@ -36,6 +36,9 @@ struct ForwardZone {
     zone: DnsName,
     /// Upstream DNS transport for this zone.
     target: ForwardZoneTarget,
+    /// `false` serves the zone's data as Insecure instead of validating it
+    /// (RFC 7646 negative trust anchor).
+    dnssec: bool,
 }
 
 /// Bounded RFC 8109 primed root server set with TTL expiration.
@@ -759,7 +762,14 @@ impl Resolver {
                     ForwardZoneTarget::Plain(servers)
                 }
             };
-            forward_zones.push(ForwardZone { zone, target });
+            if !z.dnssec && dnssec_validator.is_enabled() {
+                tracing::warn!(zone = %zone, "DNSSEC validation is off for this forward zone");
+            }
+            forward_zones.push(ForwardZone {
+                zone,
+                target,
+                dnssec: z.dnssec,
+            });
         }
 
         if !forward_zones.is_empty() {
@@ -837,6 +847,7 @@ impl Resolver {
                 Some(ForwardZone {
                     zone,
                     target: ForwardZoneTarget::Plain(servers),
+                    dnssec: z.dnssec,
                 })
             })
             .collect();
@@ -1249,13 +1260,36 @@ impl Resolver {
     /// must equal the zone or lie below it on a label boundary, so
     /// `notexample.com` never matches `example.com`. The zone with the most
     /// labels wins.
-    fn match_forward_zone(&self, name: &DnsName) -> Option<&ForwardZoneTarget> {
+    fn match_forward_zone(&self, name: &DnsName) -> Option<&ForwardZone> {
         self.inner
             .forward_zones
             .iter()
             .filter(|fz| name.is_subdomain_of(&fz.zone))
             .max_by_key(|fz| fz.zone.labels().len())
-            .map(|fz| &fz.target)
+    }
+
+    /// Whether the same upstream path answers for both names: the same
+    /// forward zone, or the global path for both. Names on different paths
+    /// may live in different namespaces, so data learned for one proves
+    /// nothing about the other.
+    fn same_upstream_path(&self, left: &DnsName, right: &DnsName) -> bool {
+        match (
+            self.match_forward_zone(left),
+            self.match_forward_zone(right),
+        ) {
+            (Some(left), Some(right)) => std::ptr::eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `owner`, in a response to a query for `qname`, is exempt from
+    /// validation: both belong to one forward zone with `dnssec = false`.
+    /// Data for that zone from any other path, and data for other names from
+    /// that zone's forwarders, is still validated.
+    fn is_validation_exempt(&self, qname: &DnsName, owner: &DnsName) -> bool {
+        self.match_forward_zone(qname).is_some_and(|fz| !fz.dnssec)
+            && self.same_upstream_path(qname, owner)
     }
 
     async fn forward_to_zone_target(
@@ -1867,6 +1901,10 @@ impl Resolver {
             let Ok(ancestor) = DnsName::from_labels(&labels[first_label..]) else {
                 continue;
             };
+            if !self.same_upstream_path(name, &ancestor) {
+                // Above the forward zone's apex: another namespace.
+                break;
+            }
             let Some(entry) = self
                 .inner
                 .cache
@@ -1929,14 +1967,15 @@ impl Resolver {
         // refuse non-IN recursive queries instead of sending IN queries to root servers.
         // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
         // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
-        let forward_cd = checking_disabled || validation_required;
-        let result = if let Some(zone_target) = self.match_forward_zone(name) {
+        let forward_cd =
+            checking_disabled || (validation_required && !self.is_validation_exempt(name, name));
+        let result = if let Some(forward_zone) = self.match_forward_zone(name) {
             tracing::debug!(name = %name, "Using forward zone");
             self.forward_to_zone_target(
                 name,
                 rtype,
                 rclass,
-                zone_target,
+                &forward_zone.target,
                 upstream_dnssec_ok,
                 forward_cd,
             )
@@ -2385,7 +2424,7 @@ impl Resolver {
             && (response.header.rcode == Rcode::NxDomain || has_denial_proof)
         {
             return self
-                .validate_negative_response(&terminal, qtype, response)
+                .validate_denial(qname, &terminal, qtype, response)
                 .await;
         }
         if response.header.rcode != Rcode::NoError || response.answers.is_empty() {
@@ -2421,7 +2460,7 @@ impl Resolver {
         let mut denial_signers: Vec<(DnsName, RecordType, DnsName)> = Vec::new();
         for rrset in &rrsets {
             let outcome = self
-                .classify_rrset(response, &all_records, rrset, now)
+                .classify_rrset(qname, response, &all_records, rrset, now)
                 .await;
             status = status.worst(outcome.status);
             if !status.is_servable_after_validation() {
@@ -2485,8 +2524,10 @@ impl Resolver {
     /// an authenticated proof that the signer's zone is unsigned (an
     /// insecure delegation, or an authenticated DS or DNSKEY set whose
     /// algorithms or digests are all unsupported); anything else is Bogus.
+    /// `asked` is the name the response's query was sent for.
     async fn classify_rrset(
         &self,
+        asked: &DnsName,
         response: &Message,
         all_records: &[ResourceRecord],
         rrset: &[ResourceRecord],
@@ -2522,6 +2563,9 @@ impl Resolver {
             // The trust anchor is for class IN; an RRset of another class in
             // an IN response cannot be authenticated.
             return RrsetValidation::status(ValidationStatus::Bogus);
+        }
+        if self.is_validation_exempt(asked, owner) {
+            return RrsetValidation::status(ValidationStatus::Insecure);
         }
         let signatures: Vec<_> = all_records
             .iter()
@@ -2701,12 +2745,24 @@ impl Resolver {
         true
     }
 
+    /// Validate a negative answer whose denied name is the one queried.
+    async fn validate_negative_response(
+        &self,
+        qname: &DnsName,
+        qtype: RecordType,
+        response: &Message,
+    ) -> ValidationStatus {
+        self.validate_denial(qname, qname, qtype, response).await
+    }
+
     /// Validate a negative answer (NXDOMAIN or NODATA, possibly after a CNAME
     /// chain). Every RRset is classified; the denial must come from
     /// authenticated NSEC or NSEC3 records of the zone that encloses QNAME,
-    /// unless QNAME is provably insecure.
-    async fn validate_negative_response(
+    /// unless QNAME is provably insecure. `qname` is the name denied, at the
+    /// end of the chain; `asked` is the name the query was sent for.
+    async fn validate_denial(
         &self,
+        asked: &DnsName,
         qname: &DnsName,
         qtype: RecordType,
         response: &Message,
@@ -2738,7 +2794,7 @@ impl Resolver {
         let mut denial_authenticated = true;
         for rrset in group_rrsets(response) {
             let outcome = self
-                .classify_rrset(response, &all_records, &rrset, now)
+                .classify_rrset(asked, response, &all_records, &rrset, now)
                 .await;
             status = status.worst(outcome.status);
             if !status.is_servable_after_validation() {
@@ -2784,6 +2840,9 @@ impl Resolver {
             // RFC 4035 section 5.4: without an authenticated denial a
             // negative answer is acceptable only when QNAME itself is
             // provably insecure; in a signed zone it is Bogus.
+            if self.is_validation_exempt(asked, qname) {
+                return status.worst(ValidationStatus::Insecure);
+            }
             return status.worst(self.classify_unsigned_rrset(qname).await);
         }
         match crate::dnssec::denial::prove_denial(qname, qtype, nxdomain, &denial_records) {
@@ -3117,9 +3176,16 @@ impl Resolver {
         name: &DnsName,
         rtype: RecordType,
     ) -> Result<Message, ChainValidationError> {
-        let response = if let Some(zone_target) = self.match_forward_zone(name) {
-            self.forward_to_zone_target(name, rtype, RecordClass::IN, zone_target, true, true)
-                .await
+        let response = if let Some(forward_zone) = self.match_forward_zone(name) {
+            self.forward_to_zone_target(
+                name,
+                rtype,
+                RecordClass::IN,
+                &forward_zone.target,
+                true,
+                true,
+            )
+            .await
         } else if self.has_global_forwarders() {
             self.resolve_forwarded(name, rtype, RecordClass::IN, true, true)
                 .await
@@ -3612,6 +3678,9 @@ impl Resolver {
         if negative && let Some(target) = terminal_cname {
             if ttl > 0 {
                 self.inner.cache.insert_preserving_ttl(key.clone(), entry);
+            }
+            if !self.same_upstream_path(&key.name, &target) {
+                return;
             }
             let Some(target_ttl) = negative_ttl_value.filter(|ttl| *ttl > 0) else {
                 return;
