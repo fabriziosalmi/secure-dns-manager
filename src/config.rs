@@ -106,6 +106,166 @@ pub struct ApiConfig {
     /// example a container port reachable only by a TLS-terminating proxy).
     #[serde(default)]
     pub allow_plain_http_network: bool,
+
+    /// Sign-in to the web UI through an OpenID Connect provider (`SEC-015`).
+    #[serde(default)]
+    pub oidc: Option<OidcConfig>,
+}
+
+/// The page of the web UI that the identity provider sends the browser back to.
+pub const OIDC_CALLBACK_PATH: &str = "/login/callback";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcConfig {
+    /// Issuer URL, exactly as the provider's discovery document states it.
+    pub issuer: String,
+    pub client_id: String,
+    /// Environment variable holding the client secret. Without it the server
+    /// is a public client, protected by PKCE alone.
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    /// Public URL of the web UI followed by `/login/callback`.
+    pub redirect_uri: String,
+    /// Name of the provider on the sign-in button.
+    #[serde(default = "default_oidc_display_name")]
+    pub display_name: String,
+    /// Scopes requested in addition to `openid`.
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    /// Claim holding the groups of the user: a string or a list of strings.
+    #[serde(default = "default_oidc_groups_claim")]
+    pub groups_claim: String,
+    /// Claim that names the user in the audit log.
+    #[serde(default = "default_oidc_username_claim")]
+    pub username_claim: String,
+    /// Lifetime of a session. A change of groups at the provider takes effect
+    /// at the next sign-in, so this also bounds how long an old role lasts.
+    #[serde(default = "default_oidc_session_minutes")]
+    pub session_minutes: u32,
+    /// PEM bundle for a provider behind a private CA (default: the system's).
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// What each group may do. A user in none of them cannot sign in.
+    pub roles: Vec<OidcRoleConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcRoleConfig {
+    pub group: String,
+    pub role: ApiRole,
+    /// The zones the role applies to; leave it out for the whole server.
+    #[serde(default)]
+    pub zones: Option<Vec<String>>,
+}
+
+fn default_oidc_display_name() -> String {
+    "SSO".to_string()
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec!["profile".to_string(), "email".to_string()]
+}
+
+fn default_oidc_groups_claim() -> String {
+    "groups".to_string()
+}
+
+fn default_oidc_username_claim() -> String {
+    "preferred_username".to_string()
+}
+
+const fn default_oidc_session_minutes() -> u32 {
+    480
+}
+
+/// A URL that carries sign-in codes or secrets: HTTPS, or HTTP to this host.
+pub(crate) fn is_https_or_loopback(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
+/// An empty or root entry would widen a zone-limited role to every zone.
+fn validate_zone_scope(what: &str, zones: &[String]) -> anyhow::Result<()> {
+    for zone in zones {
+        let name = zone.trim().trim_end_matches('.');
+        if name.is_empty() || crate::protocol::name::DnsName::from_str(name).is_err() {
+            anyhow::bail!("{what}: zones entry {zone:?} is not a zone name");
+        }
+    }
+    Ok(())
+}
+
+impl OidcConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        let url = |field: &str, value: &str| -> anyhow::Result<reqwest::Url> {
+            let url = reqwest::Url::parse(value)
+                .map_err(|error| anyhow::anyhow!("api.oidc.{field} {value:?}: {error}"))?;
+            if !is_https_or_loopback(&url) {
+                anyhow::bail!("api.oidc.{field} {value:?} must be an https:// URL");
+            }
+            if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() {
+                anyhow::bail!(
+                    "api.oidc.{field} {value:?} must have no query, fragment or user name"
+                );
+            }
+            Ok(url)
+        };
+        url("issuer", &self.issuer)?;
+        if url("redirect_uri", &self.redirect_uri)?.path() != OIDC_CALLBACK_PATH {
+            anyhow::bail!(
+                "api.oidc.redirect_uri must be the public URL of the web UI followed by \
+                 {OIDC_CALLBACK_PATH}"
+            );
+        }
+        for (field, value) in [
+            ("client_id", &self.client_id),
+            ("display_name", &self.display_name),
+            ("groups_claim", &self.groups_claim),
+            ("username_claim", &self.username_claim),
+        ] {
+            if value.trim().is_empty() {
+                anyhow::bail!("api.oidc.{field} must not be empty");
+            }
+        }
+        for scope in &self.scopes {
+            if scope.is_empty() || scope.contains(char::is_whitespace) {
+                anyhow::bail!("api.oidc.scopes entry {scope:?} is not one scope");
+            }
+        }
+        if !(5..=1440).contains(&self.session_minutes) {
+            anyhow::bail!("api.oidc.session_minutes must be between 5 and 1440");
+        }
+        if self.roles.is_empty() {
+            anyhow::bail!("api.oidc needs at least one [[api.oidc.roles]] entry");
+        }
+        for entry in &self.roles {
+            if entry.group.is_empty() {
+                anyhow::bail!("api.oidc.roles: group must not be empty");
+            }
+            if let Some(zones) = &entry.zones {
+                let what = format!("api.oidc.roles group {:?}", entry.group);
+                if zones.is_empty() {
+                    anyhow::bail!(
+                        "{what}: zones is empty; name zones, or leave it out for the whole server"
+                    );
+                }
+                validate_zone_scope(&what, zones)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for ApiConfig {
@@ -117,6 +277,7 @@ impl Default for ApiConfig {
             operator_id: default_api_operator_id(),
             tokens: Vec::new(),
             allow_plain_http_network: false,
+            oidc: None,
         }
     }
 }
@@ -167,6 +328,10 @@ impl ApiConfig {
                     entry.id
                 );
             }
+            validate_zone_scope(&format!("api.tokens entry '{}'", entry.id), &entry.zones)?;
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate()?;
         }
         Ok(())
     }
@@ -2583,6 +2748,73 @@ mod resolver_config_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn oidc_sign_in_is_validated_and_a_zone_limit_never_widens() {
+        let api = |body: &str| -> anyhow::Result<()> {
+            toml::from_str::<super::ApiConfig>(body)
+                .map_err(anyhow::Error::from)?
+                .validate()
+        };
+        let oidc = |change: (&str, &str)| {
+            let body = r#"
+[oidc]
+issuer = "https://id.example.com/realms/main"
+client_id = "rdns"
+redirect_uri = "https://dns.example.com/login/callback"
+session_minutes = 60
+
+[[oidc.roles]]
+group = "dns-admins"
+role = "admin"
+
+[[oidc.roles]]
+group = "web"
+role = "readonly"
+zones = ["example.com."]
+"#;
+            assert!(body.contains(change.0), "{}", change.0);
+            api(&body.replacen(change.0, change.1, 1))
+        };
+        oidc(("", "")).unwrap();
+        oidc((
+            "https://id.example.com/realms/main",
+            "http://127.0.0.1:5556",
+        ))
+        .unwrap();
+        for bad in [
+            ("https://id.example.com", "http://id.example.com"),
+            ("realms/main", "realms/main?x=1"),
+            ("https://dns.example.com", "http://dns.example.com"),
+            ("/login/callback", "/callback"),
+            ("client_id = \"rdns\"", "client_id = \"\""),
+            ("session_minutes = 60", "session_minutes = 4"),
+            ("session_minutes = 60", "session_minutes = 1441"),
+            ("session_minutes = 60", "scopes = [\"a b\"]"),
+            ("group = \"web\"", "group = \"\""),
+            ("role = \"readonly\"", "role = \"owner\""),
+            ("[\"example.com.\"]", "[]"),
+            ("[\"example.com.\"]", "[\".\"]"),
+            ("[\"example.com.\"]", "[\"\"]"),
+        ] {
+            assert!(oidc(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(
+            api("[oidc]\nissuer = \"https://a.example\"\nclient_id = \"c\"\nredirect_uri = \"https://b.example/login/callback\"\nroles = []").is_err()
+        );
+
+        // For a token, an entry that names no zone used to be dropped, which
+        // left the token without any limit.
+        let token = |zones: &str| {
+            api(&format!(
+                "[[tokens]]\nid = \"bot\"\nrole = \"admin\"\ntoken_env = \"T\"\nzones = {zones}"
+            ))
+        };
+        token("[]").unwrap();
+        token("[\"example.com\"]").unwrap();
+        assert!(token("[\".\"]").is_err());
+        assert!(token("[\"\"]").is_err());
     }
 
     #[test]

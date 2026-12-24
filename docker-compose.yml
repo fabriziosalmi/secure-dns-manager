@@ -99,6 +99,8 @@ services:
     environment:
       RDNS_DATABASE_URL: postgres://rdns_app:${RDNS_APP_PASSWORD:?Set RDNS_APP_PASSWORD in .env}@postgres:5432/rdns
       RDNS_API_TOKEN: ${RDNS_API_TOKEN:?Set RDNS_API_TOKEN in .env}
+      # Only for [api.oidc] in deploy/rdns.toml.
+      RDNS_OIDC_CLIENT_SECRET: ${RDNS_OIDC_CLIENT_SECRET:-}
     command: ["-c", "/etc/rdns/rdns.toml"]
     volumes:
       - ./deploy/rdns.toml:/etc/rdns/rdns.toml:ro

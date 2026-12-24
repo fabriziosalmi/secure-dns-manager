@@ -241,6 +241,7 @@ mod tests {
                 )
                 .unwrap(),
             ]),
+            oidc: None,
             health_warnings: warnings,
             component_health: crate::runtime::ComponentHealth::new(),
             db_sync_health: crate::auth::database::DatabaseSyncHealth::new(),

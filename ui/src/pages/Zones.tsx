@@ -25,6 +25,7 @@ import { ApiError, isSessionExpiredError } from '../lib/api';
 import { fieldErrors } from '../lib/fieldErrors';
 import { returnFocus } from '../lib/focusReturn';
 import { SessionExpiredNotice } from '../components/SessionExpiredNotice';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 import { useI18n } from '../i18n/I18nProvider';
 import { useErrorText } from '../i18n/apiErrors';
@@ -54,6 +55,8 @@ export function Zones() {
   const { errorText, errorReport } = useErrorText();
   const { density } = useTableDensity();
   const demo = isDemoMode();
+  const access = useAccess();
+  const canCreate = !demo && access.canWriteServer;
   const navigate = useNavigate();
   const [adding, setAdding] = useState(false);
   const [createError, setCreateError] = useState<Error | null>(null);
@@ -104,7 +107,7 @@ export function Zones() {
 
   return (
     <div className="space-y-6">
-      <PageHeader eyebrow={t('navGroupDns')} title={t('zonesTitle')} description={t('zonesDescription')} actions={!demo && <Button variant="primary" icon={<Plus />} onClick={() => setAdding(true)}>{t('newZone')}</Button>} />
+      <PageHeader eyebrow={t('navGroupDns')} title={t('zonesTitle')} description={t('zonesDescription')} actions={canCreate && <Button variant="primary" icon={<Plus />} onClick={() => setAdding(true)}>{t('newZone')}</Button>} />
       <Section title={t('configuredZones')} description={t('configuredDescription')} flush>
         <div className="flex flex-wrap items-start gap-2 px-5 pb-3">
           <div className="w-full max-w-sm"><label className="relative block"><span className="sr-only">{t('searchZone')}</span><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-subtle" aria-hidden="true" /><input type="search" value={filters.search} onChange={event => filters.setSearch(event.target.value)} placeholder={t('searchZone')} aria-invalid={Boolean(searchError)} aria-describedby={searchError ? 'zone-search-error' : undefined} className="h-8 w-full rounded-control border border-line bg-surface-muted pl-9 pr-2.5 text-[13px] outline-none focus:ring-2 focus:ring-accent" /></label>{searchError && <p id="zone-search-error" role="alert" className="mt-1 text-xs text-danger">{searchError}</p>}</div>
@@ -116,7 +119,7 @@ export function Zones() {
           : listError ? <div className="px-5 pb-5"><QueryErrorNotice message={listErrorText(zones.error, t('zonesUnavailable'), errorReport)} retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={zones.isFetching} onRetry={() => { void zones.refetch(); }} /></div>
             : <>
               {zones.isRefetchError && <div className="px-5 pb-3"><QueryErrorNotice compact message={listErrorText(zones.error, t('zonesUnavailable'), errorReport)} retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={zones.isFetching} onRetry={() => { void list.restart(); }} /></div>}
-              {rows.length === 0 ? <div className="mx-5 mb-5 rounded-control border border-dashed border-line p-8 text-center"><p className="text-sm font-medium" role="status">{filters.active ? t('noMatch') : t('noZones')}</p>{!filters.active && !demo && <Button className="mt-4" variant="secondary" icon={<Plus />} onClick={() => setAdding(true)}>{t('createFirstZone')}</Button>}</div> : (
+              {rows.length === 0 ? <div className="mx-5 mb-5 rounded-control border border-dashed border-line p-8 text-center"><p className="text-sm font-medium" role="status">{filters.active ? t('noMatch') : t('noZones')}</p>{!filters.active && canCreate && <Button className="mt-4" variant="secondary" icon={<Plus />} onClick={() => setAdding(true)}>{t('createFirstZone')}</Button>}</div> : (
           <>{sorting.sort && <p id="zones-order" data-list-order className="px-5 pb-2 text-xs text-ink-subtle">{zoneOrderText(t, sorting.sort)}</p>}<div className="data-table overflow-x-auto" data-stack="zones" data-density={density} aria-busy={zones.isFetching}><table role="table" data-zones-table aria-describedby={sorting.sort ? 'zones-order' : undefined} className="w-full table-fixed text-left text-sm"><thead role="rowgroup"><tr role="row">
             <SortHeader column="name" label={t('zoneName')} sort={sorting.sort} onSort={sorting.toggle} className="w-[30%]" />
             <th scope="col" role="columnheader" className="w-[19%]">{t('soaSerial')}</th>
@@ -128,7 +131,7 @@ export function Zones() {
             <td role="cell" data-col="serial" className="break-all font-mono text-xs tabular-nums"><span aria-hidden="true" className="font-sans md:hidden">{t('soaSerial')}: </span>{zone.soa_serial}</td>
             <td role="cell" data-col="ns" className="break-words font-mono text-xs"><span aria-hidden="true" className="font-sans md:hidden">{t('primaryNs')}: </span><DnsName name={zone.soa_mname} /></td>
             <td role="cell" data-col="status" className="text-center"><StateLabel active={zone.active} label={zone.active ? t('active') : t('inactive')} /></td>
-            <td role="cell" data-col="actions" className="text-center"><div className="flex items-center justify-center gap-1"><Link aria-label={`${t('open')} ${zone.name}`} title={`${t('open')} ${zone.name}`} className="inline-flex h-8 w-8 items-center justify-center rounded-control border border-line bg-surface text-accent hover:bg-accent-subtle md:h-7 md:w-7" to={`/zones/${encodeURIComponent(zone.name)}`}><ExternalLink aria-hidden="true" className="h-4 w-4" /></Link>{!demo && <Button aria-label={`${t('delete')} ${zone.name}`} title={`${t('delete')} ${zone.name}`} size="sm" className="w-8 px-0 md:h-7 md:w-7" variant="danger-outline" icon={<Trash2 />} onClick={() => { setDeleteNotice(null); setDeletingZone(zone); }} />}</div></td>
+            <td role="cell" data-col="actions" className="text-center"><div className="flex items-center justify-center gap-1"><Link aria-label={`${t('open')} ${zone.name}`} title={`${t('open')} ${zone.name}`} className="inline-flex h-8 w-8 items-center justify-center rounded-control border border-line bg-surface text-accent hover:bg-accent-subtle md:h-7 md:w-7" to={`/zones/${encodeURIComponent(zone.name)}`}><ExternalLink aria-hidden="true" className="h-4 w-4" /></Link>{!demo && access.canWriteZone(zone.name) && <Button aria-label={`${t('delete')} ${zone.name}`} title={`${t('delete')} ${zone.name}`} size="sm" className="w-8 px-0 md:h-7 md:w-7" variant="danger-outline" icon={<Trash2 />} onClick={() => { setDeleteNotice(null); setDeletingZone(zone); }} />}</div></td>
           </tr>)}</tbody></table></div>
           <ListFooter loaded={rows.length} hasMore={list.hasMore} loadingMore={list.loadingMore} moreError={list.moreError} restartedNotice={list.restartedNotice} loadMoreLabel={t('loadMoreZones')} fallbackError={t('zonesUnavailable')} onLoadMore={list.loadMore} onRestart={list.restart} focusRow={focusRow} /></>
               )}

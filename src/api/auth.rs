@@ -5,13 +5,17 @@ use axum::http::{
 };
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::ApiState;
 use super::error::{ApiError, ErrorCode};
-use super::request_id;
+use super::{request_id, sessions};
+
+/// The caller's own session: readable, and ended, by every caller.
+pub(super) const SESSION_PATH: &str = "/api/v1/auth/session";
 
 pub(crate) const MIN_API_TOKEN_BYTES: usize = 32;
 
@@ -67,23 +71,96 @@ impl ApiPrincipal {
         self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
     }
 
-    fn allows_path(&self, path: &str) -> bool {
+    fn access(&self) -> Access {
+        let mut access = Access::default();
         if self.allowed_zones.is_empty() {
-            return true;
+            access.grant_everywhere(self.role);
+        } else {
+            for zone in self.allowed_zones.iter() {
+                access.grant_zone(zone, self.role);
+            }
         }
-        if matches!(
-            path,
-            "/api/v1/health" | "/api/v1/capabilities" | "/api/v1/openapi.json"
-        ) {
-            return true;
+        access
+    }
+}
+
+/// What a caller may do: a role on the whole server, roles on single zones,
+/// or both. The higher role counts where they overlap. Nothing is granted by
+/// default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Access {
+    everywhere: Option<ApiRole>,
+    zones: BTreeMap<String, ApiRole>,
+}
+
+fn higher(a: Option<ApiRole>, b: Option<ApiRole>) -> Option<ApiRole> {
+    match (a, b) {
+        (Some(ApiRole::Admin), _) | (_, Some(ApiRole::Admin)) => Some(ApiRole::Admin),
+        (Some(ApiRole::ReadOnly), _) | (_, Some(ApiRole::ReadOnly)) => Some(ApiRole::ReadOnly),
+        (None, None) => None,
+    }
+}
+
+impl Access {
+    pub(super) fn grant_everywhere(&mut self, role: ApiRole) {
+        self.everywhere = higher(self.everywhere, Some(role));
+    }
+
+    pub(super) fn grant_zone(&mut self, zone: &str, role: ApiRole) {
+        let zone = normalize_zone_scope(zone);
+        if let Some(role) = higher(self.zones.get(&zone).copied(), Some(role)) {
+            self.zones.insert(zone, role);
         }
-        let Some(zone) = extract_zone_from_path(path) else {
-            return false;
-        };
-        let normalized = normalize_zone_scope(zone);
-        self.allowed_zones
-            .iter()
-            .any(|allowed| allowed.as_ref() == normalized)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.everywhere.is_none() && self.zones.is_empty()
+    }
+
+    pub(super) fn everywhere(&self) -> Option<ApiRole> {
+        self.everywhere
+    }
+
+    pub(super) fn zones(&self) -> &BTreeMap<String, ApiRole> {
+        &self.zones
+    }
+
+    /// The highest role held anywhere, for the audit log.
+    pub(super) fn highest(&self) -> ApiRole {
+        self.zones
+            .values()
+            .fold(self.everywhere, |held, role| higher(held, Some(*role)))
+            .unwrap_or(ApiRole::ReadOnly)
+    }
+
+    /// The names, as stored, of the only zones the caller may see; `None`
+    /// when it may see all of them.
+    pub(super) fn visible_zones(&self) -> Option<Vec<String>> {
+        match self.everywhere {
+            Some(_) => None,
+            None => Some(self.zones.keys().map(|zone| format!("{zone}.")).collect()),
+        }
+    }
+
+    /// The role for a request path, `None` when the path is out of reach. A
+    /// caller limited to zones reaches those zones, the zone list (which
+    /// shows only them) and what describes the server or its own session.
+    fn role_for(&self, path: &str) -> Option<ApiRole> {
+        if let Some(zone) = extract_zone_from_path(path) {
+            let zone = self.zones.get(&normalize_zone_scope(zone)).copied();
+            return higher(self.everywhere, zone);
+        }
+        self.everywhere.or_else(|| {
+            matches!(
+                path,
+                "/api/v1/health"
+                    | "/api/v1/capabilities"
+                    | "/api/v1/openapi.json"
+                    | "/api/v1/zones"
+                    | SESSION_PATH
+            )
+            .then_some(ApiRole::ReadOnly)
+        })
     }
 }
 
@@ -115,11 +192,17 @@ fn current_unix_secs() -> u64 {
 pub(super) struct RequestContext {
     pub(super) request_id: Arc<str>,
     pub(super) principal_id: Arc<str>,
+    /// The role for the path of this request.
     pub(super) role: ApiRole,
+    pub(super) access: Arc<Access>,
+    /// The session of a person signed in through the identity provider;
+    /// `None` for a configured token.
+    pub(super) session_id: Option<i64>,
+    pub(super) expires_at_unix: Option<i64>,
 }
 
-/// Authenticate the bearer token in constant time across all configured principals
-/// and enforce read-only vs admin authorization.
+/// Authenticate the bearer token, a configured one (compared in constant time
+/// with every one) or that of a sign-in session, and enforce what it may do.
 pub(super) async fn authorize(
     State(state): State<ApiState>,
     mut request: axum::extract::Request,
@@ -136,77 +219,90 @@ pub(super) async fn authorize(
         None => (None, false),
     };
 
-    let matched = supplied.and_then(|value| match_principal(&state.principals, value));
-    match matched {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let caller = match supplied.and_then(|value| match_principal(&state.principals, value)) {
         Some(principal) => {
-            if principal.revoked || principal.is_expired_at(current_unix_secs()) {
+            let expired = principal.is_expired_at(current_unix_secs());
+            if principal.revoked || expired {
                 tracing::warn!(
                     target: "rdns::audit",
                     request_id = %request_id,
                     actor = %principal.id,
                     outcome = "denied",
                     revoked = principal.revoked,
-                    expired = principal.is_expired_at(current_unix_secs()),
-                    method = %request.method(),
-                    path = %request.uri().path(),
+                    expired,
+                    method = %method,
+                    path = %path,
                     "API token revoked or expired"
                 );
-                unauthorized(true).into_response()
-            } else if !principal.allows_path(request.uri().path()) {
-                super::audit::record_denied(
-                    &state.pool,
-                    &request_id,
-                    &principal.id,
-                    principal.role,
-                    request.method(),
-                    request.uri().path(),
-                )
-                .await;
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    ErrorCode::Forbidden,
-                    "forbidden: token is not scoped for this resource",
-                )
-                .into_response()
-            } else if !role_allows_request(principal.role, request.method(), request.uri().path()) {
-                super::audit::record_denied(
-                    &state.pool,
-                    &request_id,
-                    &principal.id,
-                    principal.role,
-                    request.method(),
-                    request.uri().path(),
-                )
-                .await;
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    ErrorCode::Forbidden,
-                    "forbidden: read-only token cannot modify resources",
-                )
-                .into_response()
-            } else {
-                request.extensions_mut().insert(RequestContext {
-                    request_id,
-                    principal_id: principal.id.clone(),
-                    role: principal.role,
-                });
-                next.run(request).await
+                return unauthorized(true).into_response();
             }
+            Some(sessions::Caller {
+                actor: principal.id.clone(),
+                access: principal.access(),
+                session_id: None,
+                expires_at_unix: principal
+                    .expires_at_unix
+                    .map(|at| i64::try_from(at).unwrap_or(i64::MAX)),
+            })
         }
-        None => {
-            tracing::warn!(
-                target: "rdns::audit",
-                request_id = %request_id,
-                actor = "anonymous",
-                outcome = "denied",
-                method = %request.method(),
-                path = %request.uri().path(),
-                token_presented,
-                "API authentication denied"
-            );
-            // The same body for every route, method and zone, whether or not it
-            // exists: only the request ID and WWW-Authenticate differ.
-            unauthorized(token_presented).into_response()
+        None => match supplied {
+            Some(value) => match sessions::authenticate(&state, value).await {
+                Ok(caller) => caller,
+                Err(error) => return error.into_response(),
+            },
+            None => None,
+        },
+    };
+    let Some(caller) = caller else {
+        tracing::warn!(
+            target: "rdns::audit",
+            request_id = %request_id,
+            actor = "anonymous",
+            outcome = "denied",
+            method = %method,
+            path = %path,
+            token_presented,
+            "API authentication denied"
+        );
+        // The same body for every route, method and zone, whether or not it
+        // exists: only the request ID and WWW-Authenticate differ.
+        return unauthorized(token_presented).into_response();
+    };
+    let role = caller.access.role_for(&path);
+    match role {
+        Some(role) if role_allows_request(role, &method, &path) => {
+            request.extensions_mut().insert(RequestContext {
+                request_id,
+                principal_id: caller.actor,
+                role,
+                access: Arc::new(caller.access),
+                session_id: caller.session_id,
+                expires_at_unix: caller.expires_at_unix,
+            });
+            next.run(request).await
+        }
+        _ => {
+            super::audit::record_denied(
+                &state.pool,
+                &request_id,
+                &caller.actor,
+                role.unwrap_or_else(|| caller.access.highest()),
+                &method,
+                &path,
+            )
+            .await;
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::Forbidden,
+                if role.is_none() {
+                    "forbidden: not allowed for this zone or resource"
+                } else {
+                    "forbidden: read-only access cannot modify this resource"
+                },
+            )
+            .into_response()
         }
     }
 }
@@ -262,6 +358,8 @@ fn role_allows_request(role: ApiRole, method: &Method, path: &str) -> bool {
         ApiRole::Admin => true,
         ApiRole::ReadOnly => {
             matches!(*method, Method::GET | Method::HEAD)
+                // Signing out ends only the caller's own session.
+                || (*method == Method::DELETE && path == SESSION_PATH)
                 || (*method == Method::POST
                     && matches!(
                         path,
@@ -294,6 +392,7 @@ mod tests {
             resolver: None,
             rpz: crate::rpz::RpzEngine::new(),
             principals: Arc::from(principals),
+            oidc: None,
             health_warnings: warnings,
             component_health: crate::runtime::ComponentHealth::new(),
             db_sync_health: crate::auth::database::DatabaseSyncHealth::new(),
@@ -500,18 +599,70 @@ mod tests {
             .with_policy(Some(1000), false, &["Example.COM.".to_string()]);
         assert!(!p.is_expired_at(999));
         assert!(p.is_expired_at(1000));
-        assert!(p.allows_path("/api/v1/zones/example.com/records"));
-        assert!(p.allows_path("/api/v1/zones/EXAMPLE.COM./export"));
-        assert!(p.allows_path("/api/v1/secondary-zones/example.com/refresh"));
-        assert!(p.allows_path("/api/v1/health"));
-        assert!(!p.allows_path("/api/v1/zones/other.example/records"));
-        assert!(!p.allows_path("/api/v1/zones"));
-        assert!(!p.allows_path("/api/v1/settings"));
+        let access = p.access();
+        let admin = Some(ApiRole::Admin);
+        assert_eq!(access.role_for("/api/v1/zones/example.com/records"), admin);
+        assert_eq!(access.role_for("/api/v1/zones/EXAMPLE.COM./export"), admin);
+        assert_eq!(
+            access.role_for("/api/v1/secondary-zones/example.com/refresh"),
+            admin
+        );
+        assert_eq!(access.role_for("/api/v1/zones/other.example/records"), None);
+        assert_eq!(access.role_for("/api/v1/zones/sub.example.com"), None);
+        // The rest is closed, except what describes the server or the caller,
+        // and none of that can be written.
+        for path in ["/api/v1/health", "/api/v1/zones", SESSION_PATH] {
+            assert_eq!(access.role_for(path), Some(ApiRole::ReadOnly), "{path}");
+        }
+        for path in [
+            "/api/v1/settings",
+            "/api/v1/audit",
+            "/api/v1/auth/sessions",
+            "/api/v1/forward-zones/example.com",
+            "/api/v1/imports",
+            "/api/v1/secondary-zones",
+            "/api/v1/zones/",
+        ] {
+            assert_eq!(access.role_for(path), None, "{path}");
+        }
+        assert_eq!(access.visible_zones(), Some(vec!["example.com.".into()]));
 
         let revoked = ApiPrincipal::new("revoked-bot", ApiRole::Admin, "r".repeat(32))
             .unwrap()
             .with_policy(None, true, &[]);
         assert!(revoked.revoked);
-        assert!(revoked.allows_path("/api/v1/zones"));
+        assert_eq!(revoked.access().role_for("/api/v1/zones"), admin);
+        assert_eq!(revoked.access().visible_zones(), None);
+    }
+
+    #[test]
+    fn the_higher_role_counts_and_a_zone_role_does_not_leave_its_zone() {
+        let mut access = Access::default();
+        assert!(access.is_empty());
+        access.grant_everywhere(ApiRole::ReadOnly);
+        access.grant_zone("a.example", ApiRole::Admin);
+        access.grant_zone("A.example.", ApiRole::ReadOnly);
+        let role = |path: &str| access.role_for(path).unwrap();
+        assert_eq!(role("/api/v1/zones/a.example/records"), ApiRole::Admin);
+        assert_eq!(role("/api/v1/zones/b.example/records"), ApiRole::ReadOnly);
+        assert_eq!(role("/api/v1/zones"), ApiRole::ReadOnly);
+        assert_eq!(role("/api/v1/settings"), ApiRole::ReadOnly);
+        assert_eq!(access.visible_zones(), None);
+        assert_eq!(access.highest(), ApiRole::Admin);
+        assert!(!role_allows_request(
+            ApiRole::ReadOnly,
+            &Method::POST,
+            "/api/v1/zones"
+        ));
+        assert!(role_allows_request(
+            ApiRole::ReadOnly,
+            &Method::DELETE,
+            SESSION_PATH
+        ));
+        assert!(!role_allows_request(
+            ApiRole::ReadOnly,
+            &Method::DELETE,
+            "/api/v1/auth/sessions/1"
+        ));
     }
 }

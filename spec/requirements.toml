@@ -19,7 +19,7 @@ harness = [
   { suite = "deploy", pass = "PASS SYS-001 release artifacts generate and bundle validated release-evidence.json with increment and incomplete requirement dispositions" },
 ]
 gaps = '''
-Verified as written: scripts/build_release_manifest.py generates release-evidence.json and evidence-index.json (bound to candidate_commit, version, highest_fully_accepted_increment, SHA-256 artifact digest, and explicit dispositions for every incomplete requirement ID), .github/workflows/release.yml bundles and validates both inside every Linux release archive before upload, and tests/deploy/test_wave2_distribution.py verifies end-to-end generation and check_release_evidence.py validation on the live 141-requirement ledger.'''
+Verified as written: scripts/build_release_manifest.py generates release-evidence.json and evidence-index.json (bound to candidate_commit, version, highest_fully_accepted_increment, SHA-256 artifact digest, and explicit dispositions for every incomplete requirement ID), .github/workflows/release.yml bundles and validates both inside every Linux release archive before upload, and tests/deploy/test_wave2_distribution.py verifies end-to-end generation and check_release_evidence.py validation on the live 142-requirement ledger.'''
 
 [[requirement]]
 id = "SYS-002"
@@ -28,7 +28,7 @@ harness = [
   { suite = "deploy", pass = "PASS SYS-002 release gate fails closed on missing, failing, stale-commit, tampered-SHA256, or unwaived deferred required evidence" },
 ]
 gaps = '''
-Verified as written: scripts/check_release_evidence.py fails closed on the live 141-requirement SPECS.md ledger whenever a required requirement lacks passing candidate-scoped evidence, carries result != PASS, mismatches candidate_commit, has a tampered artifact SHA-256, or is deferred without a valid structured waiver (proven by five break-tests in tests/deploy/test_wave2_distribution.py and tests/release/test_check_release_evidence.py).'''
+Verified as written: scripts/check_release_evidence.py fails closed on the live 142-requirement SPECS.md ledger whenever a required requirement lacks passing candidate-scoped evidence, carries result != PASS, mismatches candidate_commit, has a tampered artifact SHA-256, or is deferred without a valid structured waiver (proven by five break-tests in tests/deploy/test_wave2_distribution.py and tests/release/test_check_release_evidence.py).'''
 
 [[requirement]]
 id = "ARCH-001"
@@ -1741,7 +1741,7 @@ break_tests = [
 harness = [
   { suite = "api", pass = "PASS cargo-test every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zone_exists" },
 ]
-note = "Code: src/api.rs route_layer(authorize) over every management route; src/api/auth.rs constant-time bearer comparison. Test: tests/api_http.rs calls every route and method of the real rdns process, for an existing and a missing zone and record, with no credentials, a wrong token and a non-Bearer scheme; all return the same 401 body."
+note = "Code: src/api.rs route_layer(authorize) over every management route; src/api/auth.rs constant-time bearer comparison. The three sign-in routes (SEC-015) are the only ones outside that layer; tests/openapi/check_api_v1.py compares them with the specification. Test: tests/api_http.rs calls every other route and method of the real rdns process, for an existing and a missing zone and record, with no credentials, a wrong token and a non-Bearer scheme; all return the same 401 body."
 gaps = '''
 Verified as written. No liveness-only probe is exposed, so that optional clause has nothing to test.'''
 
@@ -1992,6 +1992,33 @@ gaps = '''
 Verified as written on macOS and Linux. Platform note: when the server closes a connection with unread input queued, Linux resets the Unix stream, so the rdns-control client may receive a connection reset instead of the full "ERROR: command too long" line; macOS delivers the line and EOF. Both reject the command and close the connection.'''
 
 [[requirement]]
+id = "SEC-015"
+state = "verified"
+tests = [
+  "api::oidc::tests::the_browser_is_sent_to_the_provider_with_pkce_state_and_nonce",
+  "api::oidc::tests::a_code_is_redeemed_with_the_client_credentials_the_provider_accepts",
+  "api::oidc::tests::missing_claims_come_from_userinfo_of_the_same_subject_only",
+]
+break_tests = [
+  "api::oidc::tests::rsa_tokens_signed_elsewhere_verify_only_with_their_key_and_algorithm",
+  "api::oidc::tests::unsigned_hmac_and_foreign_signatures_are_refused",
+  "api::oidc::tests::every_claim_of_the_id_token_is_checked",
+  "api::oidc::tests::a_name_that_could_deceive_the_reader_of_the_audit_log_is_refused",
+  "api::oidc::tests::a_failure_is_told_apart_as_the_providers_or_the_sign_ins",
+  "api::oidc::tests::endpoints_must_be_https_unless_they_are_on_this_host",
+  "api::auth::tests::the_higher_role_counts_and_a_zone_role_does_not_leave_its_zone",
+  "config::resolver_config_tests::oidc_sign_in_is_validated_and_a_zone_limit_never_widens",
+]
+harness = [
+  { suite = "api", pass = "PASS cargo-test sec015_a_person_signs_in_with_a_role_per_zone_and_every_other_zone_is_closed" },
+  { suite = "api", pass = "PASS cargo-test sec015_sessions_are_listed_revoked_expire_and_follow_the_configuration" },
+  { suite = "api", pass = "PASS cargo-test sec015_a_stolen_code_and_a_malformed_sign_in_are_refused" },
+]
+note = "Code: src/api/oidc.rs (discovery, code redemption, ID token verification), src/api/sessions.rs (sessions), src/api/auth.rs Access (roles), src/config.rs OidcConfig, migrations/20261224000200_api_sessions.sql, ui/src/lib/sso.ts, ui/src/lib/access.ts. The api suite signs in through a real provider (Dex) in Docker."
+gaps = '''
+Verified as written with Dex. Keycloak, Authelia and Microsoft Entra ID are documented from their own documentation and not tested here.'''
+
+[[requirement]]
 id = "OPS-001"
 state = "verified"
 tests = [
@@ -2173,7 +2200,7 @@ state = "verified"
 harness = [
   { suite = "evidence", pass = "PASS VER-005 release evidence index maps every SPECS.md requirement with zero orphans or missing entries" },
 ]
-note = "Verified by scripts/requirements_gate.py (check, run, evidence-index), scripts/check_release_evidence.py, and tests/release/test_requirements_gate.py: maps all 141 SPECS.md requirements to source sections, RFC references (or non-applicable), implementation locations, candidate commit, tests/break_tests/harnesses, waivers, and open gaps."
+note = "Verified by scripts/requirements_gate.py (check, run, evidence-index), scripts/check_release_evidence.py, and tests/release/test_requirements_gate.py: maps all 142 SPECS.md requirements to source sections, RFC references (or non-applicable), implementation locations, candidate commit, tests/break_tests/harnesses, waivers, and open gaps."
 
 [[requirement]]
 id = "VER-006"

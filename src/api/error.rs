@@ -48,6 +48,16 @@ error_codes! {
     Unauthorized => "unauthorized",
     /// 403: the authenticated principal lacks the role required for this operation.
     Forbidden => "forbidden",
+    /// 400: the identity provider's code or ID token could not be verified.
+    SignInFailed => "sign_in_failed",
+    /// 403: no group of the signed-in user has a role on this server.
+    SignInNotAllowed => "sign_in_not_allowed",
+    /// 404: no identity provider is configured.
+    OidcNotConfigured => "oidc_not_configured",
+    /// 502: the identity provider cannot be reached or used.
+    IdentityProviderUnavailable => "identity_provider_unavailable",
+    /// 404: no open sign-in session has this ID.
+    SessionNotFound => "session_not_found",
     /// 404: no route under /api/v1 has this path.
     RouteNotFound => "route_not_found",
     /// 405: the route exists but does not accept this method.

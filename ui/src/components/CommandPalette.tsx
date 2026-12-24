@@ -11,7 +11,8 @@ import { useErrorText } from '../i18n/apiErrors';
 import { api, type Page, type Zone } from '../lib/client';
 import { listQueryString, trimSearch } from '../lib/listQuery';
 import { DnsName } from './TableCells';
-import { NAV_GROUPS } from './navigation';
+import { useAccess } from '../lib/access';
+import { navGroupsFor } from './navigation';
 
 /** At most this many zones are asked for and offered: the palette jumps to a zone, it does not list them. */
 export const PALETTE_ZONE_LIMIT = 8;
@@ -69,10 +70,11 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
     gcTime: 0,
   });
 
+  const groups = navGroupsFor(useAccess().zonesOnly);
   const lowered = term.toLowerCase();
-  const pages: PaletteOption[] = NAV_GROUPS.flatMap(group => group.items.map(item => ({ group, item })))
+  const pages: PaletteOption[] = groups.flatMap(group => group.items.map(item => ({ group, item })))
     .filter(({ item }) => lowered === '' || t(item.label).toLowerCase().includes(lowered))
-    .map(({ group, item }) => ({ id: `${baseId}-page-${NAV_GROUPS.flatMap(entry => entry.items).indexOf(item)}`, kind: 'page', label: t(item.label), detail: t(group.label), to: item.to, icon: item.icon }));
+    .map(({ group, item }) => ({ id: `${baseId}-page-${groups.flatMap(entry => entry.items).indexOf(item)}`, kind: 'page', label: t(item.label), detail: t(group.label), to: item.to, icon: item.icon }));
   const zoneOptions: PaletteOption[] = term === '' || debounced === '' ? [] : (zones.data ?? []).map(zone => ({
     id: `${baseId}-zone-${zone.id}`, kind: 'zone', label: zone.name, detail: `${t('paletteZoneKind')} · ${zone.active ? t('active') : t('inactive')}`, to: `/zones/${encodeURIComponent(zone.name)}`, icon: Globe,
   }));

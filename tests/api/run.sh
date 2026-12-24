@@ -10,10 +10,14 @@ name="rdns-api-test-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 app_password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 migrate_password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+# A real OpenID Connect provider for the sign-in tests (SEC-015). Its mock
+# connector signs one fixed user in without a password.
+dex_image="dexidp/dex:v2.44.0@sha256:5d0656fce7d453c0e3b2706abf40c0d0ce5b371fb0b73b3cf714d05f35fa5f86"
+dex_name="$name-dex"
 log=$(mktemp "${TMPDIR:-/tmp}/rdns-api-test.XXXXXX")
 
 cleanup() {
-  docker rm -f -v "$name" >/dev/null 2>&1 || true
+  docker rm -f -v "$name" "$dex_name" >/dev/null 2>&1 || true
   rm -f "$log"
 }
 trap cleanup EXIT INT TERM
@@ -29,6 +33,27 @@ docker run -d --name "$name" \
   -c shared_preload_libraries=pg_stat_statements >/dev/null
 port=$(docker port "$name" 5432/tcp | head -n 1 | sed 's/.*://')
 
+# The issuer URL holds the published port, so the port is chosen first.
+dex_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+dex_issuer="http://127.0.0.1:$dex_port/dex"
+dex_config=$(cat <<YAML
+issuer: $dex_issuer
+storage: { type: memory }
+web: { http: 0.0.0.0:5556 }
+oauth2: { skipApprovalScreen: true }
+connectors: [{ type: mockCallback, id: mock, name: Mock }]
+staticClients:
+  - id: rdns
+    name: rdns
+    secret: oidc-test-client-secret
+    redirectURIs: ["https://dns.example.com/login/callback"]
+YAML
+)
+export dex_config
+docker run -d --name "$dex_name" -e dex_config -p "127.0.0.1:$dex_port:5556" \
+  --entrypoint /bin/sh "$dex_image" \
+  -c 'printf "%s\n" "$dex_config" >/tmp/dex.yaml && exec dex serve /tmp/dex.yaml' >/dev/null
+
 # The image's init phase listens only on a Unix socket; TCP readiness means
 # the final server is up.
 attempts=0
@@ -36,6 +61,18 @@ until docker exec "$name" pg_isready -h 127.0.0.1 -U rdns -d rdns >/dev/null 2>&
   attempts=$((attempts + 1))
   if [ "$attempts" -gt 60 ]; then
     echo "FAIL PostgreSQL did not become ready" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+attempts=0
+until python3 -c 'import sys, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1], timeout=2)' \
+  "$dex_issuer/.well-known/openid-configuration" >/dev/null 2>&1; do
+  attempts=$((attempts + 1))
+  if [ "$attempts" -gt 60 ]; then
+    echo "FAIL the identity provider did not become ready" >&2
+    docker logs "$dex_name" >&2 || true
     exit 1
   fi
   sleep 1
@@ -54,6 +91,7 @@ status=0
 RDNS_TEST_DATABASE_URL="postgres://rdns_app:${app_password}@127.0.0.1:${port}/rdns" \
 RDNS_TEST_ADMIN_DATABASE_URL="postgres://rdns:${password}@127.0.0.1:${port}/rdns" \
 RDNS_TEST_MIGRATE_DATABASE_URL="postgres://rdns_migrate:${migrate_password}@127.0.0.1:${port}/rdns" \
+RDNS_TEST_OIDC_ISSUER="$dex_issuer" \
 RDNS_TEST_APP_PASSWORD="$app_password" \
 RDNS_TEST_MIGRATE_PASSWORD="$migrate_password" \
   cargo test --manifest-path "$repo_root/Cargo.toml" --all-features --locked \

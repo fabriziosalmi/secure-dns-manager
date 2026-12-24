@@ -118,6 +118,9 @@ TOOLS = [
     {"name": "dns_list_forward_zones", "description": "List the forward zones of the resolver: domains whose queries go to chosen upstream servers. Each has its source (database or config_file); etag covers the whole collection and is needed for every write.", "inputSchema": schema({})},
     {"name": "dns_set_forward_zone", "description": "Create or replace a stored forward zone; it is in force at once and the DNS cache is flushed. Each forwarder is {address, server_name, path}: address is an IP address with an optional port; server_name (the TLS certificate name) is required for dot, doh and doq and refused for plain; path is for doh only. dnssec defaults to true; set false for an unsigned private zone. Replaces the whole zone and overrides a configuration-file entry of the same name. Requires an admin API token and the current etag from dns_list_forward_zones.", "inputSchema": schema({"name": STRING, "transport": {"type": "string", "enum": ["plain", "dot", "doh", "doq"]}, "forwarders": {"type": "array", "items": {"type": "object"}}, "dnssec": BOOLEAN, "if_match": STRING}, ["name", "transport", "forwarders", "if_match"])},
     {"name": "dns_delete_forward_zone", "description": "Delete a stored forward zone. Its names are then resolved like any other, or by the configuration-file entry of the same name if there is one. Requires exact-name confirmation (verified by the server) and the current etag from dns_list_forward_zones.", "inputSchema": schema({"name": STRING, "confirm_name": STRING, "if_match": STRING}, ["name", "confirm_name", "if_match"])},
+    {"name": "dns_whoami", "description": "Read who this adapter's API token is and what it may do: role on the whole server (null when limited to zones) and roles on single zones.", "inputSchema": schema({})},
+    {"name": "dns_list_sessions", "description": "List the open sessions of people signed in to the web UI through the identity provider, newest first: id, principal, subject, roles, created and expiry time in Unix seconds. Tokens are never returned.", "inputSchema": schema({})},
+    {"name": "dns_revoke_session", "description": "End one sign-in session at once; the person must sign in again. Requires an admin API token and the session id repeated in confirm_id (verified by the server).", "inputSchema": schema({"id": INTEGER, "confirm_id": INTEGER}, ["id", "confirm_id"])},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
@@ -238,6 +241,8 @@ _READONLY_TOOLS = {
     "dns_get_job",
     "dns_get_settings",
     "dns_list_forward_zones",
+    "dns_whoami",
+    "dns_list_sessions",
     "dns_list_zones",
     "dns_get_zone",
     "dns_export_zone",
@@ -252,6 +257,7 @@ _READONLY_TOOLS = {
 _DESTRUCTIVE_TOOLS = {
     "dns_set_forward_zone",
     "dns_delete_forward_zone",
+    "dns_revoke_session",
     "dns_delete_zone",
     "dns_delete_record",
     "dns_flush_cache",
@@ -383,6 +389,14 @@ def call_tool(name: str, args: dict):
             raise ValueError("confirm_name must exactly match name")
         query = urllib.parse.urlencode({"confirm": args["confirm_name"]})
         return api("DELETE", f"/api/v1/forward-zones/{zone}?{query}", headers={"If-Match": args["if_match"]})
+    if name == "dns_whoami":
+        return api("GET", "/api/v1/auth/session")
+    if name == "dns_list_sessions":
+        return api("GET", "/api/v1/auth/sessions")
+    if name == "dns_revoke_session":
+        if args["confirm_id"] != args["id"]:
+            raise ValueError("confirm_id must exactly match id")
+        return api("DELETE", f"/api/v1/auth/sessions/{args['id']}?confirm={args['confirm_id']}")
     if name == "dns_list_zones":
         return api("GET", "/api/v1/zones" + list_query(args, {}))
     if name == "dns_get_zone":

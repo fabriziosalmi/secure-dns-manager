@@ -131,10 +131,10 @@ describe('global settings', () => {
         },
       },
     };
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(capabilities), {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify(capabilities), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
-    })));
+    }))));
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);

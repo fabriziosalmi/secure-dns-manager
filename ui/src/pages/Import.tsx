@@ -10,6 +10,7 @@ import { api, zonePath } from '../lib/client';
 import { ApiError, type Job, type JobList, type JobState } from '../lib/api';
 import { isMessageKey, useI18n } from '../i18n/I18nProvider';
 import { useErrorText } from '../i18n/apiErrors';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 import type { ZoneExportDocument } from '../lib/zoneExport';
 import type { RecordChange } from '../lib/importPreview';
@@ -82,6 +83,8 @@ export function Import() {
   const { errorReport } = useErrorText();
   // An import is a server write: the read-only demo offers none.
   const demo = isDemoMode();
+  // Converting and checking a file changes nothing, so a read-only role may do it.
+  const readOnly = !useAccess().canWriteServer || demo;
   const client = useQueryClient();
   const navigate = useNavigate();
   const [mode, setMode] = useState<ImportMode>('create');
@@ -237,7 +240,7 @@ export function Import() {
     return isMessageKey(key) ? t(key) : state;
   };
 
-  const canApply = Boolean(preview && preview.preview_id && preview.conflicts.length === 0 && !apply.isPending && !applyAsync.isPending
+  const canApply = !readOnly && Boolean(preview && preview.preview_id && preview.conflicts.length === 0 && !apply.isPending && !applyAsync.isPending
     && (preview.deletes === 0 || confirmDeletes)
     && (mode === 'create' || preview.base_etag));
 
@@ -345,7 +348,7 @@ export function Import() {
                 <tbody>
                   {jobs.map(job => {
                     const percent = Math.max(0, Math.min(100, job.progress_percent));
-                    const canCancel = !demo && (job.state === 'queued' || job.state === 'running');
+                    const canCancel = !readOnly && (job.state === 'queued' || job.state === 'running');
                     return (
                       <tr key={job.id} data-job-row={job.id} data-job-state={job.state} className="border-t border-line-subtle align-top">
                         <th scope="row" className="px-4 py-3 font-mono text-xs font-medium text-ink">{job.id}</th>

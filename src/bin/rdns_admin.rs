@@ -79,6 +79,11 @@ enum Command {
         #[command(subcommand)]
         command: ForwardZoneCommand,
     },
+    /// Show what the API token may do, and list or end sign-in sessions
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// List and manage authoritative zones
     Zones {
         #[command(subcommand)]
@@ -197,6 +202,22 @@ enum ForwardZoneCommand {
         /// ETag from `forward-zones list` (default: the current one)
         #[arg(long)]
         if_match: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Show who the API token is and its role, on the server or on zones
+    Whoami,
+    /// List the open sessions of people signed in through the identity provider
+    Sessions,
+    /// End a session; the person must sign in again
+    Revoke {
+        /// Session ID from `auth sessions`
+        id: u64,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -767,6 +788,26 @@ fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
+/// RFC 3339 in UTC (Howard Hinnant's civil-from-days algorithm).
+fn utc_time(unix: i64) -> String {
+    let (days, secs) = (unix.div_euclid(86_400), unix.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 fn format_human_value(value: &Value) -> String {
     if let Some(items) = value.get("items").and_then(Value::as_array) {
         if items.is_empty() {
@@ -831,6 +872,43 @@ fn format_human_value(value: &Value) -> String {
                 &["NAME", "TRANSPORT", "FORWARDERS", "DNSSEC", "SOURCE"],
                 &rows,
             )
+        } else if first.get("principal").is_some() && first.get("expires_at_unix").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    let mut roles: Vec<String> = item
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .map(sanitize_terminal_text)
+                        .into_iter()
+                        .collect();
+                    for zone in item
+                        .get("zones")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        roles.push(format!(
+                            "{}={}",
+                            scalar_cell(zone.get("zone")),
+                            scalar_cell(zone.get("role"))
+                        ));
+                    }
+                    let time = |name: &str| {
+                        item.get(name)
+                            .and_then(Value::as_i64)
+                            .map_or_else(String::new, utc_time)
+                    };
+                    vec![
+                        scalar_cell(item.get("id")),
+                        scalar_cell(item.get("principal")),
+                        roles.join(", "),
+                        time("created_at_unix"),
+                        time("expires_at_unix"),
+                    ]
+                })
+                .collect();
+            format_table(&["ID", "PRINCIPAL", "ROLES", "CREATED", "EXPIRES"], &rows)
         } else if first.get("action").is_some() && first.get("actor").is_some() {
             let rows: Vec<Vec<String>> = items
                 .iter()
@@ -1251,6 +1329,14 @@ async fn run() -> anyhow::Result<()> {
                     None,
                     Some(etag),
                 )
+            }
+        },
+        Command::Auth { command } => match command {
+            AuthCommand::Whoami => (Method::GET, "/api/v1/auth/session".to_string(), None, None),
+            AuthCommand::Sessions => (Method::GET, "/api/v1/auth/sessions".to_string(), None, None),
+            AuthCommand::Revoke { id, yes } => {
+                confirm(yes, &format!("End session {id}?"))?;
+                (Method::DELETE, revoke_session_path(id), None, None)
             }
         },
         Command::Zones { command } => match command {
@@ -1830,6 +1916,9 @@ fn zone_path(name: &str) -> String {
     );
     format!("/api/v1/zones/{name}")
 }
+fn revoke_session_path(id: u64) -> String {
+    format!("/api/v1/auth/sessions/{id}?confirm={id}")
+}
 fn forward_zone_path(name: &str) -> String {
     let name = percent_encoding::utf8_percent_encode(
         name.trim_end_matches('.'),
@@ -1947,9 +2036,10 @@ fn precondition_zone_path(method: &Method, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, ForwardZoneCommand, ImportCommand, ImportModeArg, RecordCommand, ZoneCommand,
-        api_error_text, check_api_url, format_human_value, forward_zone_body, forward_zone_path,
-        http_client, precondition_zone_path, zone_export_path, zone_path,
+        AuthCommand, Cli, Command, ForwardZoneCommand, ImportCommand, ImportModeArg, RecordCommand,
+        ZoneCommand, api_error_text, check_api_url, format_human_value, forward_zone_body,
+        forward_zone_path, http_client, precondition_zone_path, revoke_session_path, utc_time,
+        zone_export_path, zone_path,
     };
     use clap::Parser;
     use reqwest::Method;
@@ -2179,6 +2269,41 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn auth_commands_parse_and_sessions_are_a_table() {
+        let parsed = Cli::try_parse_from(["rdns-admin", "auth", "revoke", "7", "--yes"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Auth {
+                command: AuthCommand::Revoke { id: 7, yes: true }
+            }
+        ));
+        assert_eq!(revoke_session_path(7), "/api/v1/auth/sessions/7?confirm=7");
+        assert!(Cli::try_parse_from(["rdns-admin", "auth", "revoke", "all"]).is_err());
+
+        for (unix, text) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (4_107_542_399, "2100-02-28T23:59:59Z"),
+        ] {
+            assert_eq!(utc_time(unix), text);
+        }
+        let table = format_human_value(&serde_json::json!({ "items": [{
+            "id": 7, "principal": "oidc:ada", "subject": "u-1", "role": null,
+            "zones": [{ "zone": "example.com.", "role": "admin" }],
+            "created_at_unix": 1_800_000_000, "expires_at_unix": 1_800_003_600, "current": false
+        }], "truncated": false }));
+        for part in [
+            "ID",
+            "7",
+            "oidc:ada",
+            "example.com.=admin",
+            "2027-01-15T08:00:00Z",
+        ] {
+            assert!(table.contains(part), "{part} missing from:\n{table}");
+        }
     }
 
     #[test]

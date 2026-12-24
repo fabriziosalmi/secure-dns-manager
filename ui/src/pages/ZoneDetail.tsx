@@ -27,6 +27,7 @@ import { ApiError, isSessionExpiredError } from '../lib/api';
 import { fieldErrors } from '../lib/fieldErrors';
 import { returnFocus } from '../lib/focusReturn';
 import { SessionExpiredNotice } from '../components/SessionExpiredNotice';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 import { useI18n } from '../i18n/I18nProvider';
 import { useErrorText } from '../i18n/apiErrors';
@@ -112,6 +113,8 @@ export function ZoneDetail() {
   const { errorText, errorReport } = useErrorText();
   const { density } = useTableDensity();
   const demo = isDemoMode();
+  // The demo, or a role that only reads this zone.
+  const readOnly = !useAccess().canWriteZone(zone) || demo;
   const client = useQueryClient();
   // The zone as the SOA form was opened on: what "changed" and "unchanged serial" mean.
   const [soaBase, setSoaBase] = useState<Zone | null>(null);
@@ -350,13 +353,13 @@ export function ZoneDetail() {
       <Link to="/" className="inline-flex items-center gap-2 text-sm font-medium text-ink-muted hover:text-accent"><ArrowLeft className="h-4 w-4" />{t('backToZones')}</Link>
       <PageHeader eyebrow={t('authoritativeZone')} title={current.name} titleAction={<CopyButton value={current.name} what={t('copyWhatZoneName', { name: current.name })} />} description={t('recordsDescription')} actions={!demo && <>
         <Button icon={<Download />} title={t('zoneExportHint')} disabled={exportZone.isPending} onClick={() => exportZone.mutate()}>{t('exportZone')}</Button>
-        <Button icon={<Pencil />} onClick={() => { closeSoa(); setSoaBase(current); }}>{t('editSoa')}</Button>
+        {!readOnly && <Button icon={<Pencil />} onClick={() => { closeSoa(); setSoaBase(current); }}>{t('editSoa')}</Button>}
         {/* An inactive zone is activated from its checklist only: one activation control per page. */}
-        {current.active && <Button variant="danger-outline" icon={<Power />} disabled={setZoneActive.isPending} onClick={() => { setDisableNotice(null); setConfirmDisable(current); }}>{t('deactivateZone')}</Button>}
-        <Button variant="primary" icon={<Plus />} onClick={() => openNewRecord(blankRecord(current.name))}>{t('newRecord')}</Button>
+        {!readOnly && current.active && <Button variant="danger-outline" icon={<Power />} disabled={setZoneActive.isPending} onClick={() => { setDisableNotice(null); setConfirmDisable(current); }}>{t('deactivateZone')}</Button>}
+        {!readOnly && <Button variant="primary" icon={<Plus />} onClick={() => openNewRecord(blankRecord(current.name))}>{t('newRecord')}</Button>}
       </>} />
       {zoneQuery.isRefetchError && <QueryErrorNotice compact message={errorReport(zoneQuery.error, t('notFound'))} retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={zoneQuery.isFetching} onRetry={() => { void zoneQuery.refetch(); }} />}
-      {!current.active && <DraftChecklist zone={current} apexNsReady={apexNsQuery.data === undefined ? undefined : hasActiveApexNs(current.name, apexNsQuery.data)} demo={demo} activating={setZoneActive.isPending} notice={activationNotice} onAddApexNs={() => openNewRecord(apexNsRecord(current.name), true)} onActivate={activate} />}
+      {!current.active && <DraftChecklist zone={current} apexNsReady={apexNsQuery.data === undefined ? undefined : hasActiveApexNs(current.name, apexNsQuery.data)} readOnly={readOnly} activating={setZoneActive.isPending} notice={activationNotice} onAddApexNs={() => openNewRecord(apexNsRecord(current.name), true)} onActivate={activate} />}
       <Section title={t('soa')} description={t('serialAutoAdvance')}>
         <div className="grid gap-x-8 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">{([
           ['soa_mname', t('mname'), current.soa_mname], ['soa_rname', t('rname'), current.soa_rname], ['soa_serial', t('soaSerial'), current.soa_serial], ['soa_ttl', t('ttl'), `${current.soa_ttl} s`],
@@ -378,7 +381,7 @@ export function ZoneDetail() {
           : listError ? <div className="px-5 pb-5"><QueryErrorNotice message={listErrorText(recordsQuery.error, t('recordsUnavailable'), errorReport)} retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={recordsQuery.isFetching} onRetry={() => { void recordsQuery.refetch(); }} /></div>
             : <>
               {recordsQuery.isRefetchError && <div className="px-5 pb-3"><QueryErrorNotice compact message={listErrorText(recordsQuery.error, t('recordsUnavailable'), errorReport)} retryLabel={t('retryRequest')} retryingLabel={t('retryingRequest')} busy={recordsQuery.isFetching} onRetry={() => { void list.restart(); }} /></div>}
-              {rows.length === 0 ? (filters.active ? <p role="status" className="px-5 pb-5 text-sm text-ink-muted">{t('noRecordMatch')}</p> : <div className="mx-5 mb-5 rounded-control border border-dashed border-line p-8 text-center"><p className="text-sm" role="status">{t('zoneHasNoRecords')}</p>{!demo && <Button className="mt-4" variant="secondary" icon={<Plus />} onClick={() => openNewRecord(blankRecord(current.name))}>{t('addRecord')}</Button>}</div>)
+              {rows.length === 0 ? (filters.active ? <p role="status" className="px-5 pb-5 text-sm text-ink-muted">{t('noRecordMatch')}</p> : <div className="mx-5 mb-5 rounded-control border border-dashed border-line p-8 text-center"><p className="text-sm" role="status">{t('zoneHasNoRecords')}</p>{!readOnly && <Button className="mt-4" variant="secondary" icon={<Plus />} onClick={() => openNewRecord(blankRecord(current.name))}>{t('addRecord')}</Button>}</div>)
                 : <>{sorting.sort && <p id="records-order" data-list-order className="px-4 pb-2 text-xs text-ink-subtle sm:px-5">{recordOrderText(t, sorting.sort)}</p>}<div className="data-table overflow-x-auto" data-stack="records" data-density={density} aria-busy={recordsQuery.isFetching || list.reloading}><table role="table" data-records-table aria-describedby={sorting.sort ? 'records-order' : undefined} className="w-full table-fixed text-left text-sm md:min-w-[640px]"><thead role="rowgroup"><tr role="row">
                   <SortHeader column="name" label={t('name')} sort={sorting.sort} onSort={sorting.toggle} className="w-[23%]" />
                   <SortHeader column="type" label={t('type')} sort={sorting.sort} onSort={sorting.toggle} className="w-[14%]" />
@@ -392,7 +395,7 @@ export function ZoneDetail() {
                   <td role="cell" data-col="ttl" className="text-xs tabular-nums"><span aria-hidden="true" className="md:hidden">{t('ttl')} </span>{record.ttl}s</td>
                   <td role="cell" data-col="value" className="break-all font-mono text-xs">{record.rdata}<CopyButton className="-my-1 ml-1" value={record.rdata} what={t('copyWhatRdata', { name: record.name, type: record.rtype })} /></td>
                   <td role="cell" data-col="status" className="text-center"><StateLabel active={record.active} label={record.active ? t('recordActive') : t('recordOff')} /></td>
-                  <td role="cell" data-col="actions">{!demo && <div className="flex justify-center gap-1"><Button aria-label={`${t('edit')} ${record.name} ${record.rtype}`} title={t('edit')} size="sm" className="w-8 px-0 md:h-7 md:w-7" icon={<Pencil />} disabled={loadingRecordId === record.id} onClick={() => { void openRecord(record); }} /><Button aria-label={`${t('delete')} ${record.name} ${record.rtype}`} title={t('delete')} size="sm" className="w-8 px-0 md:h-7 md:w-7" variant="danger-outline" icon={<Trash2 />} disabled={loadingDeleteId === record.id} onClick={() => { void openDelete(record); }} /></div>}</td>
+                  <td role="cell" data-col="actions">{!readOnly && <div className="flex justify-center gap-1"><Button aria-label={`${t('edit')} ${record.name} ${record.rtype}`} title={t('edit')} size="sm" className="w-8 px-0 md:h-7 md:w-7" icon={<Pencil />} disabled={loadingRecordId === record.id} onClick={() => { void openRecord(record); }} /><Button aria-label={`${t('delete')} ${record.name} ${record.rtype}`} title={t('delete')} size="sm" className="w-8 px-0 md:h-7 md:w-7" variant="danger-outline" icon={<Trash2 />} disabled={loadingDeleteId === record.id} onClick={() => { void openDelete(record); }} /></div>}</td>
                 </tr>)}</tbody></table></div>
                 <ListFooter loaded={rows.length} hasMore={list.hasMore} loadingMore={list.loadingMore} moreError={list.moreError} restartedNotice={list.restartedNotice} loadMoreLabel={t('loadMoreRecords')} fallbackError={t('recordsUnavailable')} onLoadMore={list.loadMore} onRestart={list.restart} focusRow={focusRow} /></>}
             </>}
@@ -415,7 +418,7 @@ export function ZoneDetail() {
  * ever active (a new draft and a deactivated zone read the same), so the copy
  * is true for both. This is the page's only activation control.
  */
-function DraftChecklist({ zone, apexNsReady, demo, activating, notice, onAddApexNs, onActivate }: { zone: Zone; apexNsReady: boolean | undefined; demo: boolean; activating: boolean; notice: string | null; onAddApexNs: () => void; onActivate: () => void }) {
+function DraftChecklist({ zone, apexNsReady, readOnly, activating, notice, onAddApexNs, onActivate }: { zone: Zone; apexNsReady: boolean | undefined; readOnly: boolean; activating: boolean; notice: string | null; onAddApexNs: () => void; onActivate: () => void }) {
   const { t } = useI18n();
   const step = (id: string, done: boolean, label: string, hint: string, action?: ReactNode) => <li data-step={id} data-state={done ? 'done' : 'pending'} className="flex flex-wrap items-start gap-3">
     <span aria-hidden="true" className={done ? 'mt-0.5 inline-flex text-success' : 'mt-0.5 inline-flex text-ink-subtle'}>{done ? <CircleCheck className="h-4 w-4" /> : <Circle className="h-4 w-4" />}</span>
@@ -430,8 +433,8 @@ function DraftChecklist({ zone, apexNsReady, demo, activating, notice, onAddApex
       </dl>
       <ol className="space-y-3">
         {step('draft', true, t('onboardingDraftCreated'), t('onboardingDraftHint'))}
-        {step('apex-ns', apexNsReady === true, t('onboardingApexNs', { name: zone.name }), apexNsReady === undefined ? t('loadingRecords') : t('onboardingApexNsHint'), !demo && !apexNsReady ? <Button size="sm" icon={<Plus />} onClick={onAddApexNs}>{t('addApexNs')}</Button> : undefined)}
-        {step('activate', zone.active, t('onboardingActivate'), t('onboardingActivateHint'), !demo ? <Button size="sm" icon={<Power />} disabled={activating} onClick={event => { returnFocus(event.currentTarget); onActivate(); }}>{activating ? t('activating') : t('activateZone')}</Button> : undefined)}
+        {step('apex-ns', apexNsReady === true, t('onboardingApexNs', { name: zone.name }), apexNsReady === undefined ? t('loadingRecords') : t('onboardingApexNsHint'), !readOnly && !apexNsReady ? <Button size="sm" icon={<Plus />} onClick={onAddApexNs}>{t('addApexNs')}</Button> : undefined)}
+        {step('activate', zone.active, t('onboardingActivate'), t('onboardingActivateHint'), !readOnly ? <Button size="sm" icon={<Power />} disabled={activating} onClick={event => { returnFocus(event.currentTarget); onActivate(); }}>{activating ? t('activating') : t('activateZone')}</Button> : undefined)}
       </ol>
       {notice && <DialogAlert title={t('activationRefused')} message={notice} />}
     </div>

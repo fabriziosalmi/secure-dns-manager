@@ -16,6 +16,7 @@ import { useI18n } from '../i18n/I18nProvider';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { Section } from './ui/Section';
+import { useAccess } from '../lib/access';
 import { CopyButton } from './CopyButton';
 
 interface Props {
@@ -26,6 +27,8 @@ interface Props {
 export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  const access = useAccess();
+  const readOnly = !access.canWriteZone(zoneName);
   const [expanded, setExpanded] = useState(false);
   const [lastNotify, setLastNotify] = useState<ZoneNotifyResponse | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -47,7 +50,8 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
   const secondaryQuery = useQuery({
     queryKey: ['secondary-zones'],
     queryFn: () => listSecondaryZones(),
-    enabled: expanded && !demo,
+    // The list covers the whole server.
+    enabled: expanded && !demo && !access.zonesOnly,
     retry: false,
   });
 
@@ -149,7 +153,7 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
 
             {dnssec.zone_signed && (
               <>
-                <div className="flex flex-wrap gap-2">
+                {!readOnly && <div className="flex flex-wrap gap-2">
                   <Button
                     size="sm"
                     icon={<RefreshCw />}
@@ -188,7 +192,7 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                   >
                     {t('zoneDnssecPurgeRetired')}
                   </Button>
-                </div>
+                </div>}
 
                 {actionNotice && (
                   <p role="status" className="text-xs text-ink-muted">
@@ -255,7 +259,7 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
               <Badge tone={transfers.transfers_enabled ? 'success' : 'neutral'}>
                 {transfers.transfers_enabled ? t('zoneTransfersActive') : t('zoneTransfersInactive')}
               </Badge>
-              {transfers.transfers_enabled && (
+              {!readOnly && transfers.transfers_enabled && (
                 <Badge tone={transfers.require_tsig ? 'accent' : 'neutral'}>
                   {transfers.require_tsig ? t('zoneTransfersTsigRequired') : t('zoneTransfersTsigOptional')}
                 </Badge>
@@ -305,7 +309,7 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
               </div>
             </dl>
 
-            {transfers.transfers_enabled && (
+            {!readOnly && transfers.transfers_enabled && (
               <div className="space-y-2">
                 <Button
                   size="sm"
@@ -333,14 +337,14 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                 <p className="font-mono text-xs">
                   {t('zoneSecondaryPrimaries')}: {secondaryEntry.primaries.join(', ')}
                 </p>
-                <Button
+                {!readOnly && <Button
                   size="sm"
                   icon={<RefreshCw />}
                   disabled={secondaryRefreshMutation.isPending}
                   onClick={() => secondaryRefreshMutation.mutate()}
                 >
                   {t('zoneSecondaryRefresh')}
-                </Button>
+                </Button>}
               </div>
             )}
           </div>

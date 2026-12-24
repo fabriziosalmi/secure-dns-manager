@@ -364,6 +364,9 @@ VALID_CALLS = {
         {"name": "corp.example.", "confirm_name": "corp.example.", "if_match": ETAG},
         ("DELETE", "/api/v1/forward-zones/corp.example?confirm=corp.example."),
     ),
+    "dns_whoami": ({}, ("GET", "/api/v1/auth/session")),
+    "dns_list_sessions": ({}, ("GET", "/api/v1/auth/sessions")),
+    "dns_revoke_session": ({"id": 7, "confirm_id": 7}, ("DELETE", "/api/v1/auth/sessions/7?confirm=7")),
     "dns_list_zones": (
         {"limit": 2, "cursor": "c1", "q": "ex", "active": True, "sort": "-name"},
         ("GET", "/api/v1/zones?limit=2&cursor=c1&q=ex&active=true&sort=-name"),

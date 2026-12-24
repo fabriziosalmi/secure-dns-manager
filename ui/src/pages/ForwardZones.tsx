@@ -20,6 +20,7 @@ import { useErrorText } from '../i18n/apiErrors';
 import { ApiError, ifMatch, isSessionExpiredError, type ForwardZone, type ForwardZonesDocument, type ForwardZoneTransport } from '../lib/api';
 import { api } from '../lib/client';
 import { fieldErrors } from '../lib/fieldErrors';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 
 const FORWARD_ZONES_KEY = ['forward-zones'] as const;
@@ -57,7 +58,7 @@ export function ForwardZones() {
   const { errorReport } = useErrorText();
   const { density } = useTableDensity();
   const client = useQueryClient();
-  const demo = isDemoMode();
+  const readOnly = !useAccess().canWriteServer || isDemoMode();
   const [editing, setEditing] = useState<Opened | null>(null);
   const [saveError, setSaveError] = useState<Error | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -109,7 +110,7 @@ export function ForwardZones() {
 
   function closeEditor() { setEditing(null); setSaveError(null); setNotice(null); }
   function open(zone: ForwardZone | null) { if (zones) setEditing({ zone, etag: zones.etag }); }
-  const writable = !demo && Boolean(zones?.resolver_enabled);
+  const writable = !readOnly && Boolean(zones?.resolver_enabled);
 
   return (
     <div className="space-y-6">
@@ -138,7 +139,7 @@ export function ForwardZones() {
                   <td role="cell" data-col="type" className="text-xs">{TRANSPORTS[zone.transport]}</td>
                   <td role="cell" data-col="dnssec" className="text-xs"><span aria-hidden="true" className="md:hidden">{t('forwardValidation')}: </span>{zone.dnssec ? t('forwardValidationYes') : t('forwardValidationNo')}</td>
                   <td role="cell" data-col="status"><Badge>{zone.source === 'database' ? t('forwardSource_database') : t('forwardSource_config_file')}</Badge>{zone.overrides_config_file && <span className="mt-1 block text-xs text-ink-muted">{t('forwardOverridesFile')}</span>}</td>
-                  <td role="cell" data-col="actions" className="text-center">{!demo && <div className="flex items-center justify-center gap-1">
+                  <td role="cell" data-col="actions" className="text-center">{!readOnly && <div className="flex items-center justify-center gap-1">
                     {writable && <IconButton size="sm" variant="secondary" icon={<Pencil />} title={`${t('edit')} ${zone.name}`} aria-label={`${t('edit')} ${zone.name}`} onClick={() => open(zone)} />}
                     {zone.source === 'database' && <IconButton size="sm" variant="danger-outline" icon={<Trash2 />} title={`${t('delete')} ${zone.name}`} aria-label={`${t('delete')} ${zone.name}`} onClick={() => setDeleting({ zone, etag: zones.etag })} />}
                   </div>}</td>

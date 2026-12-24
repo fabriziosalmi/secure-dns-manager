@@ -32,6 +32,9 @@ OPERATION_TO_MCP: dict[str, str] = {
     "listForwardZones": "dns_list_forward_zones",
     "putForwardZone": "dns_set_forward_zone",
     "deleteForwardZone": "dns_delete_forward_zone",
+    "getCurrentSession": "dns_whoami",
+    "listSessions": "dns_list_sessions",
+    "revokeSession": "dns_revoke_session",
     "listZones": "dns_list_zones",
     "createZone": "dns_create_zone",
     "getZone": "dns_get_zone",
@@ -56,6 +59,9 @@ OPERATION_TO_MCP: dict[str, str] = {
 
 # Operations that are contract-discovery metadata rather than operational MCP tools.
 METADATA_OPERATIONS = {"getOpenApiSpec"}
+# Signing in and out takes a browser and a person. The CLI and the MCP adapter
+# use a token from their environment, so only the web UI has these.
+BROWSER_OPERATIONS = {"getAuthMethods", "startOidcSignIn", "completeOidcSignIn", "deleteCurrentSession"}
 
 CLI_REQUIRED_SUBSTRINGS = (
     "/api/v1/capabilities",
@@ -69,6 +75,8 @@ CLI_REQUIRED_SUBSTRINGS = (
     "/api/v1/jobs",
     "/api/v1/settings",
     "/api/v1/forward-zones",
+    "/api/v1/auth/session",
+    "/api/v1/auth/sessions",
     "/api/v1/zones",
     "/dnssec",
     "/dnssec/actions",
@@ -98,6 +106,11 @@ UI_REQUIRED_ENDPOINTS = (
     "/jobs",
     "/settings",
     "/forward-zones",
+    "/auth/methods",
+    "/auth/oidc/start",
+    "/auth/oidc/complete",
+    "/auth/session",
+    "/auth/sessions",
     "/cache/flush",
     "/diagnostics/query",
 )
@@ -142,7 +155,7 @@ def main() -> int:
                 op = item[method]
                 spec_ops[op["operationId"]] = (method, path, op)
 
-    expected_ops = set(OPERATION_TO_MCP) | METADATA_OPERATIONS
+    expected_ops = set(OPERATION_TO_MCP) | METADATA_OPERATIONS | BROWSER_OPERATIONS
     assert set(spec_ops) == expected_ops, (
         f"OpenAPI operationId drift: extra={sorted(set(spec_ops) - expected_ops)} "
         f"missing={sorted(expected_ops - set(spec_ops))}"

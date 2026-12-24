@@ -489,6 +489,26 @@ export async function verifyToken(token: string): Promise<void> {
   }
 }
 
+export interface ZoneRole { zone: string; role: 'admin' | 'readonly' }
+/** GET /auth/session: `role` is null for a caller limited to `zones`. */
+export interface CurrentSession { principal: string; kind: 'token' | 'oidc'; role: 'admin' | 'readonly' | null; zones: ZoneRole[]; session_id: number | null; expires_at_unix: number | null }
+export interface CompleteSignIn { token: string; session: CurrentSession }
+export interface SignInSession { id: number; principal: string; subject: string; role: 'admin' | 'readonly' | null; zones: ZoneRole[]; created_at_unix: number; expires_at_unix: number; current: boolean }
+
+export const getAuthMethods = () => api<{ oidc: { display_name: string } | null }>('/auth/methods');
+export async function getCurrentSession(): Promise<CurrentSession> {
+  const session = await api<CurrentSession>('/auth/session');
+  if (typeof session?.principal !== 'string' || !Array.isArray(session.zones)) throw new Error('unexpected answer to GET /auth/session');
+  return session;
+}
+export const listSessions = () => api<{ items: SignInSession[]; truncated: boolean }>('/auth/sessions');
+export const revokeSession = (id: number) => api<void>(`/auth/sessions/${id}?confirm=${id}`, { method: 'DELETE' });
+
+/** Ends the session on the server. The page does not wait for it: the token leaves this tab either way. */
+export function endSession(token: string): void {
+  void fetch(`${API_ROOT}/auth/session`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, keepalive: true }).catch(() => { /* it expires on its own */ });
+}
+
 export function getZoneDnssec(zone: string): Promise<ZoneDnssecResponse> {
   return api<ZoneDnssecResponse>(`${zonePath(zone)}/dnssec`);
 }

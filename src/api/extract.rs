@@ -86,20 +86,27 @@ fn json_rejection(rejection: JsonRejection) -> ApiError {
             let (path, message) = deserialize_error::<serde_json::Error>(&error);
             data_error(StatusCode::UNPROCESSABLE_ENTITY, path, &message)
         }
-        rejection if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => payload_too_large(),
+        rejection if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            payload_too_large(super::MAX_API_REQUEST_BODY_BYTES)
+        }
         _ => ApiError::bad_request(ErrorCode::InvalidBody, "the request body could not be read"),
     }
 }
 
-fn payload_too_large() -> ApiError {
+fn payload_too_large(max_bytes: usize) -> ApiError {
     ApiError::payload_too_large(
         ErrorCode::PayloadTooLarge,
-        format!(
-            "the request body exceeds the {} byte limit",
-            super::MAX_API_REQUEST_BODY_BYTES
-        ),
+        format!("the request body exceeds the {max_bytes} byte limit"),
     )
-    .with_param("max_bytes", super::MAX_API_REQUEST_BODY_BYTES)
+    .with_param("max_bytes", max_bytes)
+}
+
+/// The deadline and size limit of a request body. The router enforces the
+/// size with `DefaultBodyLimit`; here it is only named in the error.
+#[derive(Clone, Copy)]
+pub(super) struct BodyPolicy {
+    pub(super) timeout: Duration,
+    pub(super) max_bytes: usize,
 }
 
 /// Reads the whole request body before the handler runs, within `timeout`
@@ -109,19 +116,19 @@ fn payload_too_large() -> ApiError {
 /// is the router's `DefaultBodyLimit`, as for every extractor. It runs after
 /// authentication, so the body of a request without the token is never read.
 pub(super) async fn read_body_within(
-    State(timeout): State<Duration>,
+    State(policy): State<BodyPolicy>,
     request: Request,
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
     let read = Bytes::from_request(Request::from_parts(parts.clone(), body), &());
-    match tokio::time::timeout(timeout, read).await {
+    match tokio::time::timeout(policy.timeout, read).await {
         Ok(Ok(bytes)) => {
             next.run(Request::from_parts(parts, Body::from(bytes)))
                 .await
         }
         Ok(Err(rejection)) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            payload_too_large().into_response()
+            payload_too_large(policy.max_bytes).into_response()
         }
         Ok(Err(_)) => {
             ApiError::bad_request(ErrorCode::InvalidBody, "the request body could not be read")

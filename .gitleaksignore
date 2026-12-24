@@ -1,0 +1,4 @@
+# Test vectors in the first commit of PR #131: ID tokens for id.example.com,
+# signed with a throwaway key that was not kept. They open nothing.
+6d3a19fe9f6449fa75893368931b43f20b2bf859:src/api/oidc_tests.rs:jwt:19
+6d3a19fe9f6449fa75893368931b43f20b2bf859:src/api/oidc_tests.rs:jwt:20

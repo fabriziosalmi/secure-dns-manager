@@ -14,6 +14,7 @@ import {
   type GlobalStats,
 } from '../lib/client';
 import { ApiError } from '../lib/errors';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 
 /** A counter the server reported, drawn as rustcd's compact stat card (stat-card-compact, stat-label, stat-val). */
@@ -115,6 +116,8 @@ export function Analytics() {
   const number = new Intl.NumberFormat(locale);
   const snapshot = query.data;
   const demo = isDemoMode();
+  // A diagnostic query changes nothing, so a read-only role may send one.
+  const readOnly = !useAccess().canWriteServer || demo;
 
   return <div className="space-y-6">
     <PageHeader
@@ -194,7 +197,7 @@ export function Analytics() {
               value={flushName}
               onChange={event => setFlushName(event.target.value)}
               placeholder={t('cacheFlushNamePlaceholder')}
-              disabled={demo || flushMutation.isPending}
+              disabled={readOnly || flushMutation.isPending}
               className="mt-1 w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
             />
           </div>
@@ -203,7 +206,7 @@ export function Analytics() {
             variant="secondary"
             size="sm"
             icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
-            disabled={demo || flushMutation.isPending}
+            disabled={readOnly || flushMutation.isPending}
           >
             {flushMutation.isPending ? t('cacheFlushing') : t('cacheFlushButton')}
           </Button>
