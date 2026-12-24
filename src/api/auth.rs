@@ -265,7 +265,9 @@ fn role_allows_request(role: ApiRole, method: &Method, path: &str) -> bool {
                 || (*method == Method::POST
                     && matches!(
                         path,
-                        "/api/v1/imports/validate" | "/api/v1/diagnostics/query"
+                        "/api/v1/imports/convert"
+                            | "/api/v1/imports/validate"
+                            | "/api/v1/diagnostics/query"
                     ))
         }
     }
@@ -408,6 +410,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(validate_res.status(), StatusCode::OK);
+        assert!(role_allows_request(
+            ApiRole::ReadOnly,
+            &Method::POST,
+            "/api/v1/imports/convert"
+        ));
 
         let write_res = app
             .oneshot(

@@ -151,6 +151,7 @@ def main() -> None:
             assert "503" in responses, f"{op_id} missing 503 response"
 
             is_mutation = method in {"post", "put", "patch", "delete"} and path not in {
+                "/api/v1/imports/convert",
                 "/api/v1/imports/validate",
                 "/api/v1/diagnostics/query",
             }

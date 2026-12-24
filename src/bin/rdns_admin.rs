@@ -254,6 +254,13 @@ enum ZoneCommand {
 
 #[derive(Debug, Subcommand)]
 enum ImportCommand {
+    /// Convert a BIND zone file to the JSON import document and print it
+    Convert {
+        file: PathBuf,
+        /// The zone's name, such as example.com
+        #[arg(long)]
+        zone: String,
+    },
     /// Validate an export document and print its deterministic diff
     Validate {
         file: PathBuf,
@@ -1551,6 +1558,21 @@ async fn run_import_command(
     output_format: OutputFormat,
 ) -> anyhow::Result<()> {
     let (file, mode, apply_headers, path, async_mode) = match command {
+        ImportCommand::Convert { file, zone } => {
+            let bytes = read_import_file(&file).await?;
+            let zone_file = String::from_utf8(bytes)
+                .map_err(|_| CliError::usage("the zone file is not UTF-8 text"))?;
+            let document = post_import(
+                format!("{base}/api/v1/imports/convert"),
+                token,
+                &serde_json::json!({"zone": zone, "zone_file": zone_file}),
+                Vec::new(),
+                timeout,
+            )
+            .await?;
+            // Always JSON: the output is the file that validate and apply read.
+            return write_output(OutputFormat::Json, &document);
+        }
         ImportCommand::Validate { file, mode } => (
             file,
             mode,
@@ -1595,7 +1617,23 @@ async fn run_import_command(
             (file, mode, headers, "", async_mode)
         }
     };
-    let bytes = tokio::fs::read(&file).await.map_err(|err| {
+    let bytes = read_import_file(&file).await?;
+    let document: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| CliError::usage(format!("import document is not valid JSON: {error}")))?;
+    let endpoint = if path == "validate" {
+        format!("{base}/api/v1/imports/validate?mode={}", mode.as_str())
+    } else if async_mode {
+        format!("{base}/api/v1/imports?mode={}&async=true", mode.as_str())
+    } else {
+        format!("{base}/api/v1/imports?mode={}", mode.as_str())
+    };
+    let value = post_import(endpoint, token, &document, apply_headers, timeout).await?;
+    write_output(output_format, &value)?;
+    Ok(())
+}
+
+async fn read_import_file(file: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    let bytes = tokio::fs::read(file).await.map_err(|err| {
         CliError::usage(format!(
             "could not read import document {}: {err}",
             file.display()
@@ -1606,18 +1644,19 @@ async fn run_import_command(
             "import document exceeds the 1 MiB request limit",
         ));
     }
-    let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| CliError::usage(format!("import document is not valid JSON: {error}")))?;
-    let endpoint = if path == "validate" {
-        format!("{base}/api/v1/imports/validate?mode={}", mode.as_str())
-    } else if async_mode {
-        format!("{base}/api/v1/imports?mode={}&async=true", mode.as_str())
-    } else {
-        format!("{base}/api/v1/imports?mode={}", mode.as_str())
-    };
-    let client = http_client(base, timeout)?;
-    let mut request = client.post(endpoint).bearer_auth(token).json(&document);
-    for (name, value) in apply_headers {
+    Ok(bytes)
+}
+
+async fn post_import(
+    endpoint: String,
+    token: &str,
+    document: &Value,
+    headers: Vec<(reqwest::header::HeaderName, String)>,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Value> {
+    let client = http_client(&endpoint, timeout)?;
+    let mut request = client.post(endpoint).bearer_auth(token).json(document);
+    for (name, value) in headers {
         request = request.header(name, value);
     }
     let response = request.send().await.map_err(|err| {
@@ -1639,9 +1678,7 @@ async fn run_import_command(
             ),
         ));
     }
-    let value: Value = serde_json::from_slice(&body)?;
-    write_output(output_format, &value)?;
-    Ok(())
+    Ok(serde_json::from_slice(&body)?)
 }
 
 fn confirm(yes: bool, prompt: &str) -> anyhow::Result<()> {
@@ -1891,6 +1928,22 @@ mod tests {
 
     #[test]
     fn zone_import_cli_separates_preview_from_reviewed_apply() {
+        let convert = ["rdns-admin", "zones", "import", "convert", "db.example"];
+        assert!(
+            Cli::try_parse_from(convert).is_err(),
+            "a zone file does not name its zone, so --zone is required"
+        );
+        assert!(matches!(
+            Cli::try_parse_from(convert.into_iter().chain(["--zone", "example.com"]))
+                .unwrap()
+                .command,
+            Command::Zones {
+                command: ZoneCommand::Import {
+                    command: ImportCommand::Convert { .. }
+                }
+            }
+        ));
+
         let preview = Cli::try_parse_from([
             "rdns-admin",
             "zones",

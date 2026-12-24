@@ -361,6 +361,10 @@ VALID_CALLS = {
     ),
     "dns_get_zone": ({"name": "example.test."}, ("GET", "/api/v1/zones/example.test")),
     "dns_export_zone": ({"name": "example.test."}, ("GET", "/api/v1/zones/example.test/export")),
+    "dns_convert_zone_file": (
+        {"zone": "example.test", "zone_file": "@ 60 IN SOA ns1 h 1 1 1 1 1\n"},
+        ("POST", "/api/v1/imports/convert", {"zone": "example.test", "zone_file": "@ 60 IN SOA ns1 h 1 1 1 1 1\n"}),
+    ),
     "dns_validate_import": (
         {"document": IMPORT_DOCUMENT, "mode": "create"},
         ("POST", "/api/v1/imports/validate?mode=create", IMPORT_DOCUMENT),

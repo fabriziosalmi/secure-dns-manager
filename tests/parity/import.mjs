@@ -63,6 +63,20 @@ function mcpCall(name, arguments_) {
 }
 
 try {
+  // A BIND zone file converts to the same document on every surface.
+  const zoneFile = join(tempDir, 'db.bind');
+  const zoneText = '$TTL 1h\n@ IN SOA ns1 hostmaster 7 1h 15m 1w 5m\n@ NS ns1\nns1 300 A 192.0.2.1\n';
+  writeFileSync(zoneFile, zoneText);
+  const convertedBy = [
+    (await request('/api/v1/imports/convert', { method: 'POST', body: { zone, zone_file: zoneText } })).data,
+    JSON.parse(run(cliPath, ['--url', apiUrl, 'zones', 'import', 'convert', zoneFile, '--zone', zone], { ...process.env, RDNS_API_TOKEN: token })),
+    mcpCall('dns_convert_zone_file', { zone, zone_file: zoneText }),
+  ].map(({ exported_at, ...rest }) => { assert.ok(exported_at); return rest; });
+  assert.equal(convertedBy[0].records.length, 2);
+  assert.deepEqual(convertedBy[1], convertedBy[0], 'CLI conversion differs from REST');
+  assert.deepEqual(convertedBy[2], convertedBy[0], 'MCP conversion differs from REST');
+  await request(zonePath, { expected: 404 });
+
   const restPreview = await request('/api/v1/imports/validate?mode=create', { method: 'POST', body: document });
   const cliPreview = JSON.parse(run(cliPath, ['--url', apiUrl, 'zones', 'import', 'validate', file, '--mode', 'create'], { ...process.env, RDNS_API_TOKEN: token }));
   const mcpPreview = mcpCall('dns_validate_import', { document, mode: 'create' });

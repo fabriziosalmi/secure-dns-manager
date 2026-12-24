@@ -99,8 +99,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Returns `true` only for state-mutating endpoints. Side-effect-free POST
-/// endpoints permitted to `ApiRole::ReadOnly` (`/api/v1/imports/validate` and
-/// `/api/v1/diagnostics/query`) are explicitly excluded so read-only callers
+/// endpoints permitted to `ApiRole::ReadOnly` (`/api/v1/imports/convert`,
+/// `/api/v1/imports/validate` and `/api/v1/diagnostics/query`) are explicitly excluded so read-only callers
 /// can never persist rows in PostgreSQL `idempotency_keys`.
 fn is_idempotent_write_route(method: &Method, path: &str) -> bool {
     if !matches!(
@@ -112,7 +112,7 @@ fn is_idempotent_write_route(method: &Method, path: &str) -> bool {
     if *method == Method::POST
         && matches!(
             path,
-            "/api/v1/imports/validate" | "/api/v1/diagnostics/query"
+            "/api/v1/imports/convert" | "/api/v1/imports/validate" | "/api/v1/diagnostics/query"
         )
     {
         return false;
@@ -355,6 +355,10 @@ mod tests {
 
     #[test]
     fn excludes_read_only_post_endpoints_from_idempotency_persistence() {
+        assert!(!is_idempotent_write_route(
+            &Method::POST,
+            "/api/v1/imports/convert"
+        ));
         assert!(!is_idempotent_write_route(
             &Method::POST,
             "/api/v1/imports/validate"

@@ -24,14 +24,14 @@ use sha2::Digest;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const MAX_IMPORT_RECORDS: usize = 10_000;
+pub(super) const MAX_IMPORT_RECORDS: usize = 10_000;
 const MAX_IMPORT_PLAN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CANONICALIZATION_NOTICES: usize = 200;
 const IMPORT_PREVIEW_TTL_SECONDS: i64 = 900;
 const MAX_ACTIVE_PREVIEWS_PER_ACTOR: i64 = 64;
 const MAX_ACTIVE_PREVIEWS_GLOBAL: i64 = 4_096;
 const PREVIEW_PRUNE_BATCH: i64 = 500;
-const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
+pub(super) const IMPORT_FORMAT: &str = "secure-dns-manager.zone-export";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

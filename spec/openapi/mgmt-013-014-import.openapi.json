@@ -3,7 +3,7 @@
   "info": {
     "title": "Secure DNS Manager canonical JSON import",
     "version": "1.0.0",
-    "description": "Side-effect-free import preview and explicit revision-checked apply. BIND master files are outside this JSON v1 profile."
+    "description": "Side-effect-free import preview and explicit revision-checked apply. BIND zone files are outside this JSON v1 profile: POST /imports/convert (api-v1.openapi.json) converts one to this document."
   },
   "servers": [{ "url": "http://127.0.0.1:8080/api/v1" }],
   "security": [{ "BearerAuth": [] }],
