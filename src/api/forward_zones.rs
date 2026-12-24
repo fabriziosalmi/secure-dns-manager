@@ -627,7 +627,7 @@ fn validate_forwarders(
         )
         .with_field("forwarders"));
     }
-    let mut canonical: Vec<ForwarderInput> = Vec::with_capacity(forwarders.len());
+    let mut canonical: Vec<ForwarderInput> = Vec::new();
     for (index, forwarder) in forwarders.into_iter().enumerate() {
         let address = parse_address(&forwarder.address, transport.default_port())
             .filter(|address| {
