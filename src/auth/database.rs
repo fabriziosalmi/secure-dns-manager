@@ -326,6 +326,7 @@ mod inner {
             for origin in self.catalog.zone_names() {
                 let name = origin.to_dotted();
                 if !database_names.contains(&name)
+                    && !self.catalog.is_secondary(&origin)
                     && let Err(error) = self.reload_zone_locked(&name).await
                 {
                     tracing::error!(zone = %name, error = %error, "Deleted-zone reconciliation failed");

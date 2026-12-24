@@ -5,6 +5,7 @@ use super::zone_parser;
 use super::zone_tree::{ZoneSourceVersion, ZoneTree};
 use crate::protocol::name::DnsName;
 use parking_lot::RwLock;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +16,9 @@ pub struct ZoneCatalog {
     journal: Arc<ZoneJournal>,
     notify_tx: Arc<RwLock<Option<tokio::sync::mpsc::Sender<DnsName>>>>,
     signer: Arc<RwLock<Option<Arc<OnlineDnssecSigner>>>>,
+    /// Zones pulled from a primary. The configured zone source (directory or
+    /// PostgreSQL) does not hold them, so its reloads must not remove them.
+    secondary: Arc<RwLock<HashSet<DnsName>>>,
 }
 
 impl ZoneCatalog {
@@ -24,7 +28,19 @@ impl ZoneCatalog {
             journal: Arc::new(ZoneJournal::new()),
             notify_tx: Arc::new(RwLock::new(None)),
             signer: Arc::new(RwLock::new(None)),
+            secondary: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    /// Declare a zone as pulled from a primary: only its refresh and expire
+    /// timers may remove it.
+    pub fn mark_secondary(&self, origin: DnsName) {
+        self.secondary.write().insert(origin);
+    }
+
+    /// Whether the zone is pulled from a primary.
+    pub fn is_secondary(&self, origin: &DnsName) -> bool {
+        self.secondary.read().contains(origin)
     }
 
     /// Attach an online authoritative DNSSEC signer so every loaded, reloaded,
@@ -223,7 +239,8 @@ impl ZoneCatalog {
     ///
     /// Every zone file is parsed into a staging `ZoneTree` first. If `dir` is
     /// unreadable or any zone file fails to parse, the existing live catalog is
-    /// kept untouched and an error is returned.
+    /// kept untouched and an error is returned. Secondary zones have no file
+    /// and are kept.
     pub fn reload_directory(&self, dir: &Path) -> anyhow::Result<usize> {
         let mut next = ZoneTree::new();
         let mut count = 0usize;
@@ -263,6 +280,13 @@ impl ZoneCatalog {
         let mut changed: Vec<(Arc<Zone>, DnsName)> = Vec::new();
         {
             let mut tree = self.inner.write();
+            for origin in self.secondary.read().iter() {
+                if next.find_zone(origin).is_none_or(|z| z.origin != *origin)
+                    && let Some(pulled) = tree.find_zone(origin).filter(|z| z.origin == *origin)
+                {
+                    next.insert(Zone::clone(pulled));
+                }
+            }
             for origin in next.zone_names().into_iter().cloned().collect::<Vec<_>>() {
                 if let (Some(prev), Some(curr)) = (tree.find_zone(&origin), next.find_zone(&origin))
                     && prev.origin == origin
@@ -752,6 +776,39 @@ mod tests {
             43,
             1,
         ));
+    }
+
+    /// A secondary zone has no file: a reload keeps the pulled copy, while a
+    /// zone whose file is gone is still removed.
+    #[test]
+    fn reload_directory_keeps_secondary_zones() {
+        let dir =
+            std::env::temp_dir().join(format!("rdns-catalog-secondary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = ZoneCatalog::new();
+        let pulled = DnsName::from_str("corp.local").unwrap();
+        let removed = DnsName::from_str("removed.example").unwrap();
+        for origin in [&pulled, &removed] {
+            catalog.insert(
+                zone_parser::parse_zone_str(
+                    "$TTL 300\n@ IN SOA ns1 hostmaster 7 3600 900 604800 300\n@ IN NS ns1\n",
+                    origin,
+                )
+                .unwrap(),
+            );
+        }
+        catalog.mark_secondary(pulled.clone());
+
+        assert_eq!(catalog.reload_directory(&dir).unwrap(), 0);
+        assert_eq!(catalog.find_zone(&pulled).unwrap().soa.serial, 7);
+        assert!(catalog.find_zone(&removed).is_none());
+
+        // SOA EXPIRE still removes it.
+        catalog.remove_missing(&pulled);
+        assert_eq!(catalog.reload_directory(&dir).unwrap(), 0);
+        assert!(catalog.find_zone(&pulled).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
