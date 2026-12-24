@@ -118,9 +118,81 @@ pub(crate) fn outbound_query_edns(dnssec_ok: bool) -> EdnsOpt {
     }
 }
 
+/// RFC 8914 §3: an EDE received from an upstream reaches the client as if this
+/// server had sent it, so its EXTRA-TEXT says where it comes from. The text is
+/// for people and comes from another server: it is kept short, without control
+/// characters (among them the optional final NUL of §2).
+fn attribute_upstream_edes(response: &mut Message) {
+    const MAX_TEXT_CHARS: usize = 120;
+    let Some(opt) = response.edns.as_mut() else {
+        return;
+    };
+    opt.options.retain_mut(|option| {
+        if option.code != edns::opt_code::EXTENDED_DNS_ERROR {
+            return true;
+        }
+        let Some((info_code, text)) = option.data.split_at_checked(2) else {
+            return false;
+        };
+        let text: String = String::from_utf8_lossy(text)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TEXT_CHARS)
+            .collect();
+        let mut data = info_code.to_vec();
+        data.extend_from_slice(b"from an upstream server");
+        if !text.is_empty() {
+            data.extend_from_slice(b": ");
+            data.extend_from_slice(text.as_bytes());
+        }
+        option.data = data;
+        true
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc8914_an_upstream_ede_names_its_origin() {
+        let ede = |text: &[u8]| edns::EdnsOption {
+            code: edns::opt_code::EXTENDED_DNS_ERROR,
+            data: [&[0, 6], text].concat(),
+        };
+        let nsid = edns::EdnsOption::nsid(b"x");
+        let mut response = Message::formerr(1);
+        response.edns = Some(EdnsOpt {
+            options: vec![
+                ede(b""),
+                ede(b"bad\x1b[31m\nsignature\0"),
+                ede("\u{e8}".repeat(400).as_bytes()),
+                ede(&[0xff]),
+                edns::EdnsOption {
+                    code: edns::opt_code::EXTENDED_DNS_ERROR,
+                    data: vec![0],
+                },
+                nsid.clone(),
+            ],
+            ..EdnsOpt::default()
+        });
+        attribute_upstream_edes(&mut response);
+        let mut opt = response.edns.unwrap();
+        assert_eq!(
+            opt.options,
+            [
+                ede(b"from an upstream server"),
+                ede(b"from an upstream server: bad[31msignature"),
+                ede(format!("from an upstream server: {}", "\u{e8}".repeat(120)).as_bytes()),
+                ede("from an upstream server: \u{fffd}".as_bytes()),
+                nsid,
+            ]
+        );
+        // This server's own finding is added beside the upstream's, once.
+        opt.push_ede(edns::EdeCode::DnssecBogus, "");
+        opt.push_ede(edns::EdeCode::DnssecBogus, "");
+        assert_eq!(opt.ede_codes(), [6; 5]);
+    }
 
     #[test]
     fn outbound_edns_matches_runtime() {

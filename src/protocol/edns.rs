@@ -527,13 +527,13 @@ impl EdnsOpt {
         self.version != 0
     }
 
-    /// Append an RFC 8914 Extended DNS Error option if an EDE with the same
-    /// info-code is not already present.
+    /// Append an RFC 8914 Extended DNS Error option unless the same one is
+    /// already present. One with the same info-code from an upstream server
+    /// has another text, and both are kept.
     pub fn push_ede(&mut self, code: EdeCode, extra_text: &str) {
-        let raw = code.as_u16();
-        if !self.options.iter().any(|o| o.ede_info_code() == Some(raw)) {
-            self.options
-                .push(EdnsOption::extended_dns_error(code, extra_text));
+        let option = EdnsOption::extended_dns_error(code, extra_text);
+        if !self.options.contains(&option) {
+            self.options.push(option);
         }
     }
 
