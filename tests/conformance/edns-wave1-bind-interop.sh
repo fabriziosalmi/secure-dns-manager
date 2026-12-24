@@ -281,6 +281,13 @@ if echo "$keepalive_udp" | grep -q "; TCP-KEEPALIVE:"; then
 fi
 echo "PASS rfc7828_tcp_keepalive_never_emitted_on_udp"
 
+# A query must send the option empty: with data it is FORMERR over TCP and ignored over UDP.
+keepalive_data_udp="$(bind_dig @"$IP_STRICT" -p 1053 +notcp +cookie +badcookie +ednsopt=11:0032 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$keepalive_data_udp" | grep -q "status: NOERROR" || { echo "TCP-KEEPALIVE with data over UDP was not ignored: $keepalive_data_udp" >&2; exit 1; }
+keepalive_data_tcp="$(bind_dig @"$IP_STRICT" -p 1053 +tcp +ednsopt=11:0032 +time=3 +tries=1 www.edns-interop.test. A 2>&1)"
+echo "$keepalive_data_tcp" | grep -q "status: FORMERR" || { echo "TCP-KEEPALIVE with data over TCP was not refused: $keepalive_data_tcp" >&2; exit 1; }
+echo "PASS rfc7828_tcp_keepalive_with_data_ignored_on_udp_refused_on_tcp"
+
 # 4. RFC 8914 Extended DNS Errors (EDE):
 # 4a. EDE 20 (Not Authoritative) on unserved zone against authoritative-only server.
 ede20_out="$(bind_dig @"$IP_AUTH" -p 1053 +tcp +norecurse +time=3 +tries=1 unserved.example. A 2>&1)"

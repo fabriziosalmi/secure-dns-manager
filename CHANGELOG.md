@@ -15,6 +15,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - **HTTPS for the web UI in Docker Compose.** `docker-compose.https.yml`, used on top of the base file, runs Caddy in front of the UI on port 443 with a certificate from its own CA, from a public CA through ACME, or from your files. It binds to loopback unless `RDNS_UI_BIND` is set. The base file is unchanged.
 
 ### Fixed
+- **TCP keepalive follows RFC 7828 in full.** A keepalive option with data in a UDP query is ignored instead of refused with FORMERR. When no TCP or DoT connection is free, or the server is stopping, clients that use EDNS are told a timeout of 0, which asks them to close. The resolver now follows the timeout that an upstream announces: it closes the idle TCP connection before the timeout, and after a timeout of 0 it opens a new connection for new queries.
 - **A token limited to the root zone is no longer unlimited.** `zones = ["."]` or `zones = [""]` on a `[[api.tokens]]` entry was dropped without a message, which left the token with access to everything. The server now refuses to start with such an entry.
 - TLSA, SMIMEA and SSHFP records whose hexadecimal data contains spaces, as BIND writes it, are accepted instead of refused.
 - **A public denial no longer hides a forward zone.** A cached NXDOMAIN for `local.` answered every name in a forward zone `corp.local` (RFC 8020), and a public alias to a name in the zone could store the public path's NXDOMAIN under it. A cached denial now applies only to names that the same upstream path answers.

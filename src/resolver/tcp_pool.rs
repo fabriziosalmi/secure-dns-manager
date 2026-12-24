@@ -4,6 +4,7 @@
 //! responses by DNS message ID, so concurrent callers can pipeline requests
 //! and receive replies out of order as permitted by RFC 7766.
 
+use crate::protocol::edns::EdnsOption;
 use crate::protocol::message::Message;
 use crate::protocol::opcode::Opcode;
 use crate::protocol::record::Question;
@@ -21,6 +22,9 @@ const MAX_UPSTREAM_CONNECTIONS: usize = 256;
 const MAX_IN_FLIGHT_PER_CONNECTION: usize = 256;
 const MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES: usize = 1024;
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a connection that the server asked to close is checked for
+/// queries that ended without an answer.
+const DRAIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DNS_ID_SPACE: usize = 1 << 16;
 static GLOBAL_UPSTREAM_IN_FLIGHT: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES)));
@@ -309,6 +313,7 @@ impl TcpConnection {
                 stop_rx,
                 reader_stop_tx.clone(),
                 CONNECTION_IDLE_TIMEOUT,
+                reader_closed.clone(),
                 reader_partial_frame,
             )
             .await;
@@ -339,12 +344,13 @@ impl TcpConnection {
         let mut registered_id = None;
         let mut global_slot = Some(global_slot);
         let result = tokio::time::timeout_at(deadline, async {
-            if self.closed.load(Ordering::Acquire) {
-                anyhow::bail!("upstream TCP connection is closed")
-            }
-
             let response_rx = {
                 let mut pending = self.pending.lock().await;
+                // Checked under the lock: the reader sets it under the same
+                // lock before it closes a connection without pending queries.
+                if self.closed.load(Ordering::Acquire) {
+                    anyhow::bail!("upstream TCP connection is closed")
+                }
                 let retired_ids = self.retired_ids.lock().await;
                 if pending.len() >= MAX_IN_FLIGHT_PER_CONNECTION {
                     anyhow::bail!(
@@ -461,36 +467,65 @@ async fn write_loop<W>(
     let _ = stop_tx.send(true);
 }
 
+/// Reads responses until the connection ends. `closed` stops new queries.
+///
+/// RFC 7828 §3.2.2: a timeout that the server announces is honored by closing
+/// the idle connection before it expires; after a timeout of 0 no query is
+/// sent any more and the connection closes once the pending ones are answered.
 async fn read_loop<R>(
     mut reader: R,
     pending: Arc<Mutex<Pending>>,
     mut stop: watch::Receiver<bool>,
     stop_tx: watch::Sender<bool>,
-    idle_timeout: Duration,
+    max_idle: Duration,
+    closed: Arc<AtomicBool>,
     partial_frame: Arc<AtomicBool>,
 ) -> String
 where
     R: AsyncRead + Unpin,
 {
+    let mut idle_timeout = max_idle;
+    let mut last_read = tokio::time::Instant::now();
     loop {
         if *stop.borrow() {
             break;
         }
-        let read = tokio::time::timeout(
-            idle_timeout,
-            read_dns_message_with_partial_state(&mut reader, Some(&partial_frame)),
-        );
-        let result = tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() { break; }
-                continue;
+        // The same read goes on when a wait below ends, so that a frame that
+        // is arriving meanwhile is not lost.
+        let mut read = std::pin::pin!(read_dns_message_with_partial_state(
+            &mut reader,
+            Some(&partial_frame)
+        ));
+        let result = loop {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() { break None; }
+                }
+                result = &mut read => break Some(result),
+                () = tokio::time::sleep(idle_timeout) => {
+                    // Not idle while a query waits, unless nothing has arrived
+                    // for the longest time allowed.
+                    let requests = pending.lock().await;
+                    if requests.is_empty() || last_read.elapsed() >= max_idle {
+                        closed.store(true, Ordering::Release);
+                        tracing::debug!("closing idle recursive upstream TCP connection");
+                        let _ = stop_tx.send(true);
+                        return "upstream TCP connection closed".to_string();
+                    }
+                }
             }
-            result = read => result,
         };
 
         match result {
-            Ok(Ok(message)) => {
+            None => break,
+            Some(Ok(message)) => {
+                last_read = tokio::time::Instant::now();
                 let id = message.header.id;
+                let announced = message.edns.as_ref().and_then(|opt| {
+                    opt.options
+                        .iter()
+                        .find_map(EdnsOption::tcp_keepalive_timeout)
+                });
                 let mut requests = pending.lock().await;
                 if let Some(request) = requests.get(&id) {
                     if message.header.qr
@@ -505,8 +540,21 @@ where
                 } else {
                     tracing::debug!(id, "ignoring unmatched recursive upstream TCP response");
                 }
+                match announced {
+                    Some(Duration::ZERO) => {
+                        closed.store(true, Ordering::Release);
+                        idle_timeout = DRAIN_CHECK_INTERVAL;
+                    }
+                    Some(timeout) if !closed.load(Ordering::Acquire) => {
+                        idle_timeout = max_idle.min(timeout * 9 / 10);
+                    }
+                    _ => {}
+                }
+                if closed.load(Ordering::Acquire) && requests.is_empty() {
+                    break;
+                }
             }
-            Ok(Err(error)) => {
+            Some(Err(error)) => {
                 tracing::debug!(error = %error, "recursive upstream TCP read failed");
                 let reason = if error.downcast_ref::<std::io::Error>().is_some() {
                     "upstream TCP connection closed"
@@ -515,11 +563,6 @@ where
                 };
                 let _ = stop_tx.send(true);
                 return reason.to_string();
-            }
-            Err(_) => {
-                tracing::debug!("closing idle recursive upstream TCP connection");
-                let _ = stop_tx.send(true);
-                return "upstream TCP connection closed".to_string();
             }
         }
     }
@@ -848,6 +891,89 @@ mod tests {
             1,
             "only one TCP connection accepted"
         );
+    }
+
+    fn answer(request: &Message, keepalive: Option<u16>) -> Message {
+        let mut response = request.clone();
+        response.header.qr = true;
+        response.edns = keepalive.map(|timeout| crate::protocol::edns::EdnsOpt {
+            udp_payload_size: 1232,
+            extended_rcode: 0,
+            version: 0,
+            dnssec_ok: false,
+            z: 0,
+            options: vec![EdnsOption::tcp_keepalive(timeout)],
+        });
+        response
+    }
+
+    async fn assert_closed_within(stream: &mut TcpStream, limit: Duration) {
+        let read = tokio::time::timeout(limit, stream.read(&mut [0; 1])).await;
+        assert_eq!(read.expect("the client must close").unwrap(), 0);
+    }
+
+    /// RFC 7828 §3.2.2: after a timeout of 0 the pending queries are answered
+    /// on the old connection, which then closes, and new ones use another.
+    #[tokio::test]
+    async fn a_keepalive_timeout_of_zero_drains_the_connection() {
+        let (tcp, server) = bind_upstream().await;
+        let pool = TcpUpstreamPool::new();
+        let ask = |id, name: &'static str| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                pool.query(server, query(id, name), Duration::from_secs(5))
+                    .await
+            })
+        };
+        let slow = ask(1, "slow.example.");
+        let (mut old, _) = tcp.accept().await.unwrap();
+        let slow_request = read_frame(&mut old).await;
+        let fast = ask(2, "fast.example.");
+        let fast_request = read_frame(&mut old).await;
+        write_frame(&mut old, &answer(&fast_request, Some(0))).await;
+        fast.await.unwrap().unwrap();
+
+        let next = ask(3, "next.example.");
+        let (mut new, _) = tokio::time::timeout(Duration::from_secs(2), tcp.accept())
+            .await
+            .expect("a new query must use a new connection")
+            .unwrap();
+        let next_request = read_frame(&mut new).await;
+        write_frame(&mut new, &answer(&next_request, None)).await;
+        next.await.unwrap().unwrap();
+
+        write_frame(&mut old, &answer(&slow_request, None)).await;
+        slow.await.unwrap().unwrap();
+        assert_closed_within(&mut old, Duration::from_secs(1)).await;
+    }
+
+    /// RFC 7828 §3.2.2: the idle connection closes before the announced
+    /// timeout, but not under a query that still waits for its answer.
+    #[tokio::test]
+    async fn an_announced_keepalive_timeout_closes_only_an_idle_connection() {
+        let (tcp, server) = bind_upstream().await;
+        let pool = TcpUpstreamPool::new();
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let first = read_frame(&mut stream).await;
+            write_frame(&mut stream, &answer(&first, Some(5))).await;
+            let second = read_frame(&mut stream).await;
+            // The answer arrives in two parts, with idle checks before and between.
+            let wire = answer(&second, Some(5)).encode();
+            let mut frame = (wire.len() as u16).to_be_bytes().to_vec();
+            frame.extend(wire);
+            for part in frame.chunks(frame.len() / 2 + 1) {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                stream.write_all(part).await.unwrap();
+            }
+            assert_closed_within(&mut stream, Duration::from_secs(5)).await;
+        });
+        for (id, name) in [(1, "first.example."), (2, "second.example.")] {
+            pool.query(server, query(id, name), Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+        upstream.await.unwrap();
     }
 
     #[tokio::test]
@@ -2198,6 +2324,7 @@ mod tests {
             stop_rx,
             stop_tx.clone(),
             Duration::from_millis(10),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         ));
 

@@ -135,10 +135,20 @@ pub async fn serve_listener_with_max_connections(
 
         let ctx = ctx.clone();
         let recursion_allowed = ctx.acl.is_allowed(src.ip());
+        let (listener_budget, shutdown) = (semaphore.clone(), shutdown.clone());
         connections.spawn(async move {
             let _permits = (permit, process_permit, per_source_permit); // held until task completes
             let _active = ActiveStreamGuard::new(ctx.telemetry.clone(), StreamTransport::Tcp);
-            if let Err(e) = handle_connection_inner(stream, &ctx, recursion_allowed, src).await {
+            if let Err(e) = handle_connection_inner(
+                stream,
+                &ctx,
+                recursion_allowed,
+                src,
+                &listener_budget,
+                &shutdown,
+            )
+            .await
+            {
                 tracing::debug!(%src, error = %e, "TCP connection error");
             }
         });
@@ -155,6 +165,8 @@ async fn handle_connection_inner(
     ctx: &StreamContext,
     recursion_allowed: bool,
     src: SocketAddr,
+    listener_budget: &Semaphore,
+    shutdown: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     loop {
         // Per-query rate limit check
@@ -202,7 +214,12 @@ async fn handle_connection_inner(
         let req_meta = super::ClientRequestMeta {
             client_ip: Some(src.ip()),
             is_udp: false,
-            tcp_keepalive_100ms: Some((TCP_IDLE_TIMEOUT.as_millis() / 100) as u16),
+            tcp_keepalive_100ms: Some(super::stream_keepalive_100ms(
+                TCP_IDLE_TIMEOUT,
+                listener_budget,
+                &ctx.connection_budget,
+                shutdown,
+            )),
         };
         let mut response = match tokio::time::timeout(
             super::effective_query_timeout(TCP_QUERY_TIMEOUT),
