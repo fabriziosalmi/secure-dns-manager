@@ -46,6 +46,7 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `POST` | `/api/v1/zones/{zone}/transfers/notify` | Send NOTIFY for the zone to its configured secondaries |
 | `GET` | `/api/v1/secondary-zones` | Configured secondary zones and their synchronization status |
 | `POST` | `/api/v1/secondary-zones/{zone}/refresh` | Refresh a secondary zone from its primaries now |
+| `POST` | `/api/v1/imports/convert` | Side-effect-free conversion of a [BIND zone file](#bind-zone-file-import) to the JSON import document |
 | `POST` | `/api/v1/imports/validate?mode=create\|replace` | Side-effect-free canonical JSON import validation and diff |
 | `POST` | `/api/v1/imports?mode=create\|replace[&async=true]` | Apply a previously reviewed, revision-bound import plan synchronously (`200`/`201`) or as an asynchronous job (`202 Accepted`) |
 | `GET` | `/api/v1/jobs` | List asynchronous jobs (optional `state` filter and `limit`), with explicit retention window (`retention_days`) |
@@ -101,13 +102,42 @@ Reads (`GET`) and import previews (`POST /api/v1/imports/validate`) are idempote
 
 ## Canonical JSON import
 
-The first supported importer accepts only the version 1 `secure-dns-manager.zone-export` JSON document. It does not accept BIND master files. Unknown fields, unsupported types, invalid RDATA, duplicate records (the same owner, type, class, canonical RDATA and active state), and over-limit documents fail validation; records are never silently skipped. A zone may hold an active and an inactive copy of one record, as the record API allows; the export carries both and they import as two records. The request body is limited to 1 MiB, record count to 10,000, RRsets to 1,000 records, and a rendered preview to 8 MiB.
+The import routes accept only the version 1 `secure-dns-manager.zone-export` JSON document; a [BIND zone file](#bind-zone-file-import) is converted to it first. Unknown fields, unsupported types, invalid RDATA, duplicate records (the same owner, type, class, canonical RDATA and active state), and over-limit documents fail validation; records are never silently skipped. A zone may hold an active and an inactive copy of one record, as the record API allows; the export carries both and they import as two records. The request body is limited to 1 MiB, record count to 10,000, RRsets to 1,000 records, and a rendered preview to 8 MiB.
 
 Call `POST /api/v1/imports/validate?mode=create` to preview creation of a new zone or `...?mode=replace` to preview synchronizing an existing zone. Validation reads a consistent PostgreSQL snapshot and performs no writes. The response includes all record creates/updates/deletes, SOA changes, warnings, conflicts, the target's base ETag, effective SOA serial, and a `plan_hash`.
 
 Applying the reviewed plan requires posting the same document and mode to `/api/v1/imports`. For `create`, send `If-None-Match: *`; the server rejects a name that already exists. For `replace`, send `If-Match` with the exact `base_etag` from the preview. Both modes must include `X-Import-Plan` with the preview's `plan_hash` and `X-Import-Preview-Id` with the preview's `preview_id`. A preview ID can be used once and expires after 15 minutes; an unknown, used or expired ID returns `412`. The server locks and rereads the zone, recomputes the plan, and rejects stale revisions or changed plans before any write. Apply is atomic per zone. A no-op preserves the revision and serial. Creation preserves the source SOA serial; a changed replacement advances the local serial once under RFC 1982, while the preview shows the source and effective serial. Replacing a zone is a destructive synchronize operation: records absent from the document are deleted. Within one owner, type, class and canonical RDATA, a document record first matches a stored record in the same active state (unchanged, or a TTL update); a document record left without one takes a remaining stored record of the other state, which is an update of its state, or is created; every stored record left over is deleted. The preview and the apply compute this one plan.
 
-The import OpenAPI fragment is [MGMT-013/014](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-013-014-import.openapi.json). The BIND master-file grammar profile, including `$INCLUDE` and `$GENERATE` behavior, remains future work and is not advertised as supported.
+The import OpenAPI fragment is [MGMT-013/014](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/spec/openapi/mgmt-013-014-import.openapi.json).
+
+## BIND zone file import
+
+`POST /api/v1/imports/convert` takes the text of a zone file and the name of its zone, and returns the JSON import document. It stores nothing. Send the document to `/api/v1/imports/validate` and `/api/v1/imports` as above; the Import page does these steps for you.
+
+```json
+{ "zone": "example.com", "zone_file": "$TTL 1h\n@ IN SOA ns1 hostmaster 1 1h 15m 1w 5m\n@ NS ns1\nns1 A 192.0.2.1\n" }
+```
+
+```sh
+rdns-admin zones import convert db.example.com --zone example.com > example.com.json
+rdns-admin zones import validate example.com.json
+```
+
+The supported grammar:
+
+| Input | Handling |
+| --- | --- |
+| `$ORIGIN`, `$TTL`, `@`, relative names | Supported. The document has absolute names. |
+| Omitted owner, class or TTL | Supported. Without `$TTL`, a record takes the last TTL written before it. If the SOA record comes before any TTL, its minimum is the default for the file. BIND does the same. |
+| TTL units (`1h30m`), parentheses, comments, quoted strings, `\.` and `\DDD` escapes | Supported, but a record name may only have letters, digits, hyphens and underscores, or a `*` as its first label. Comments are not kept. |
+| RFC 3597 `TYPEnnn`, `CLASS1` and `\# length hex` | Supported |
+| `$INCLUDE`, `$GENERATE` and other directives | Refused. Expand them first with `named-compilezone -o flat.zone example.com db.example.com`. |
+| Classes other than `IN`, types the server cannot store, names outside the zone | Refused |
+| Two identical records, or different TTLs in one RRset | Refused. BIND accepts both, and `named-compilezone` writes them out merged. |
+
+Nothing is skipped: the first problem refuses the file, and `params.line` names the line on which the record starts. The request body is limited to 1 MiB, in which JSON writes each line break and quotation mark as two bytes, and a file to 10,000 records.
+
+All records, and the zone itself, are imported as active, so the file needs an NS record at the zone apex. A signed zone file is imported with its `RRSIG`, `NSEC` and `DNSKEY` records as they are, and nothing renews those signatures: import the unsigned file.
 
 When a zone update changes SOA fields but omits `soa_serial`, the API advances the current serial by one using RFC 1982 arithmetic. An explicitly supplied serial is accepted only when it is newer than the current serial under RFC 1982. The UI omits an unchanged serial, so routine SOA edits use the automatic policy while an operator can still request an explicit newer serial.
 
@@ -242,6 +272,8 @@ Status is the HTTP status the code is returned with.
 | `invalid_sort` | 400 | The `sort` value is not one the collection accepts. `params.allowed`. |
 | `invalid_search` | 400 | `q` is not printable ASCII or is longer than `params.max_length`. |
 | `unsupported_import_format` | 400 | The import document is not `secure-dns-manager.zone-export` version 1. |
+| `invalid_zone_file` | 400 | A line of a BIND zone file cannot be converted. `params.line`; `params.detail` is the parser's diagnostic. |
+| `zone_file_without_soa` | 400 | A BIND zone file has no SOA record. |
 | `invalid_timestamp` | 400 | A timestamp is not RFC 3339. |
 | `duplicate_record` | 400 | An import document repeats a record with the same owner, type, class, canonical RDATA and active state. |
 | `import_rrset_too_large` | 400 | An RRset of an import document exceeds the import limit. `params.max`. |

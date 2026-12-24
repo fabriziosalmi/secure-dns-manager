@@ -118,6 +118,10 @@ error_codes! {
     InvalidSearch => "invalid_search",
     /// 400: the import document is not secure-dns-manager.zone-export v1.
     UnsupportedImportFormat => "unsupported_import_format",
+    /// 400: a BIND zone file cannot be converted; the message names the line.
+    InvalidZoneFile => "invalid_zone_file",
+    /// 400: a BIND zone file has no SOA record.
+    ZoneFileWithoutSoa => "zone_file_without_soa",
     /// 400: a timestamp is not RFC 3339.
     InvalidTimestamp => "invalid_timestamp",
     /// 400: an import document repeats a record with the same canonical RDATA.

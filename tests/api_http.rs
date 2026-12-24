@@ -432,6 +432,7 @@ async fn every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zon
         (Method::GET, "/api/v1/runtime/stats".to_string()),
         (Method::GET, "/api/v1/zones".to_string()),
         (Method::POST, "/api/v1/zones".to_string()),
+        (Method::POST, "/api/v1/imports/convert".to_string()),
         (Method::POST, "/api/v1/imports/validate".to_string()),
         (Method::POST, "/api/v1/imports".to_string()),
     ];
@@ -8519,6 +8520,62 @@ async fn openapi_and_capabilities_endpoints_require_auth_and_match_contract() {
     assert_eq!(features["extended_dns_errors"], "enabled");
     assert_eq!(features["tcp_keepalive"], "enabled");
     assert_eq!(features["nsid"], "disabled");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn io001_a_bind_zone_file_converts_without_side_effects_and_imports() {
+    let api = start().await;
+    let zone = format!("{}.example.", unique("bind"));
+    let path = format!("/api/v1/zones/{}", zone.trim_end_matches('.'));
+    let text = "$TTL 1h\n@ IN SOA ns1 hostmaster 41 1h 15m 1w 5m\n@ NS ns1\nns1 300 A 192.0.2.1\n_443._tcp TLSA 3 1 1 aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899\n";
+    let convert = async |text: String| {
+        let body = json!({"zone": zone, "zone_file": text});
+        api.send(Method::POST, "/api/v1/imports/convert", Some(&body), &[])
+            .await
+    };
+
+    let refused = convert(format!("{text}$INCLUDE other.db\n")).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.body["code"], "invalid_zone_file");
+    assert_eq!(refused.body["params"]["line"], 6);
+
+    let converted = convert(text.to_string()).await;
+    assert_eq!(converted.status, 200, "{}", converted.body);
+    let document = converted.body;
+    let missing = api.send(Method::GET, &path, None, &[]).await;
+    assert_eq!(missing.status, 404, "a conversion must store nothing");
+
+    let preview = api
+        .send(
+            Method::POST,
+            "/api/v1/imports/validate?mode=create",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.body["creates"], 3);
+    assert_eq!(preview.body["conflicts"], json!([]));
+    assert_eq!(preview.body["canonicalization_notices"], json!([]));
+    let applied = api
+        .send(
+            Method::POST,
+            "/api/v1/imports?mode=create",
+            Some(&document),
+            &[
+                ("if-none-match", "*"),
+                ("x-import-plan", preview.body["plan_hash"].as_str().unwrap()),
+                (
+                    "x-import-preview-id",
+                    preview.body["preview_id"].as_str().unwrap(),
+                ),
+            ],
+        )
+        .await;
+    assert_eq!(applied.status, 201, "{}", applied.body);
+    assert_eq!(applied.body["effective_serial"], 41);
+    assert_eq!(applied.body["zone"]["active"], true);
 }
 
 #[tokio::test]

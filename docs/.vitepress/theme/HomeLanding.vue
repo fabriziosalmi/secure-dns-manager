@@ -45,7 +45,7 @@ const limits = [
   'Signing supports Ed25519 (algorithm 15) and ECDSA P-256 (algorithm 13); there is no HSM or PKCS#11 support.',
   'The DNSSEC validator is not a complete validating resolver.',
   'Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.',
-  'Two roles, admin and readonly. Import accepts the JSON export format, not BIND master files.',
+  'Two roles, admin and readonly. Import accepts the JSON export format and BIND zone files without $INCLUDE or $GENERATE.',
   'No seccomp filter on Linux, and no sandbox on macOS.'
 ]
 

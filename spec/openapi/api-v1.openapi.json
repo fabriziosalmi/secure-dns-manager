@@ -505,6 +505,60 @@
         }
       }
     },
+    "/api/v1/imports/convert": {
+      "post": {
+        "operationId": "convertZoneFile",
+        "summary": "Convert a BIND zone file to the canonical JSON import document without side effects",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-013",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin (side-effect-free conversion).",
+        "x-resource-limit": "Maximum request body 1 MiB and 10,000 records; at most 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConvertZoneFileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The import document, for validateZoneImport and applyZoneImport.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneExportDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
     "/api/v1/imports/validate": {
       "post": {
         "operationId": "validateZoneImport",
@@ -3112,6 +3166,24 @@
           },
           "active": {
             "type": "boolean"
+          }
+        }
+      },
+      "ConvertZoneFileRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "zone_file"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string",
+            "description": "The zone's name. A zone file does not have to contain it."
+          },
+          "zone_file": {
+            "type": "string",
+            "description": "The text of the file, in the BIND grammar profile that docs/api.md declares."
           }
         }
       },

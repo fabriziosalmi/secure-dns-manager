@@ -116,7 +116,49 @@ describe('zone import review and apply', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
     });
     await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('#import-file-error'))); });
-    expect(container!.querySelector('#import-file-error')?.textContent).toBe('Il file non è un export JSON Secure DNS Manager v1 valido.');
+    expect(container!.querySelector('#import-file-error')?.textContent).toBe('Il file non è un export JSON Secure DNS Manager v1 né un file di zona.');
+  });
+
+  it('converts a BIND zone file under the reviewed zone name, then previews the converted document', async () => {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      if (url.includes('/jobs')) return json({ items: [], retention_days: 7 });
+      calls.push({ url, body: JSON.parse(String(init?.body)) });
+      if (url.endsWith('/imports/convert')) {
+        return calls.length === 1
+          ? json({ error: 'line 3: unknown record type: BOGUS', code: 'invalid_zone_file', field: 'zone_file', params: { line: 3, detail: 'unknown record type: BOGUS' } }, 400)
+          : json(snapshot);
+      }
+      return json(preview);
+    });
+    const toast = (await import('react-hot-toast')).default;
+    const error = vi.spyOn(toast, 'error').mockImplementation(() => 'toast-id');
+    await renderImport(fetchMock);
+    const text = '$TTL 1h\n@ IN SOA ns1 hostmaster 10 1h 15m 1w 5m\n';
+    const input = container!.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await act(async () => {
+      Object.defineProperty(input, 'files', { configurable: true, value: [new File([text], 'db.example.test')] });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await act(async () => { await waitFor(container!, () => Boolean(container!.querySelector('[aria-describedby="import-zone-name-hint"]'))); });
+    const name = container!.querySelector<HTMLInputElement>('[aria-describedby="import-zone-name-hint"]')!;
+    expect(name.value).toBe('example.test');
+
+    const review = () => [...container!.querySelectorAll('button')].find(button => button.textContent?.includes('Validate and preview'))!;
+    await act(async () => review().click());
+    await act(async () => { await waitFor(container!, () => error.mock.calls.length > 0); });
+    expect(error.mock.calls[0][0]).toBe('Line 3 of the zone file cannot be imported. DNS parser detail: unknown record type: BOGUS');
+    error.mockRestore();
+    expect(calls).toHaveLength(1);
+
+    await act(async () => review().click());
+    await act(async () => { await waitFor(container!, () => container!.textContent?.includes('reviewed diff') ?? false); });
+    expect(calls.slice(1)).toEqual([
+      { url: '/api/v1/imports/convert', body: { zone: 'example.test', zone_file: text } },
+      { url: '/api/v1/imports/validate?mode=create', body: snapshot },
+    ]);
   });
 
   it('previews the full diff without applying, then applies only with the reviewed plan and create guard', async () => {

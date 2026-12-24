@@ -28,6 +28,19 @@ fn read_bounded_text(reader: impl Read, max_bytes: usize) -> std::io::Result<Str
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+impl ParseError {
+    /// Adds the line to an error from a helper that does not know it.
+    fn at_line(self, line_num: usize) -> Self {
+        match self {
+            Self::Syntax { line: 0, message } => Self::Syntax {
+                line: line_num,
+                message,
+            },
+            other => other,
+        }
+    }
+}
+
 struct WksIanaRegistry {
     protocols: HashMap<String, u8>,
     service_ports: HashMap<(u8, String), Option<u16>>,
@@ -84,12 +97,29 @@ pub enum ParseError {
     InvalidZoneData(String),
 }
 
+/// The TTL of a record that carries none, in a file without `$TTL`.
+#[derive(Clone, Copy)]
+enum OmittedTtl {
+    /// 3600 seconds: zone files the server loads itself.
+    Fixed,
+    /// The rule of BIND: the last TTL written before it (RFC 1035 section
+    /// 5.1). An SOA record that comes before any TTL uses its MINIMUM, which
+    /// is then the default for the rest of the file.
+    LikeBind,
+}
+
 struct ZoneBuild {
     zone_origin: DnsName,
     current_origin: DnsName,
-    default_ttl: u32,
+    /// The TTL set by `$TTL`, for records that carry none.
+    default_ttl: Option<u32>,
+    omitted_ttl: OmittedTtl,
+    /// The last TTL written in a record.
+    last_ttl: Option<u32>,
     last_name: DnsName,
     records: Vec<(usize, ResourceRecord)>,
+    /// The RDATA of each record as written, kept for an import only.
+    rdata_text: Option<Vec<String>>,
     soa: Option<(SoaData, u32)>,
     include_root: Option<std::path::PathBuf>,
     active_files: HashSet<std::path::PathBuf>,
@@ -101,9 +131,12 @@ impl ZoneBuild {
         Self {
             zone_origin: origin.clone(),
             current_origin: origin.clone(),
-            default_ttl: 3600,
+            default_ttl: None,
+            omitted_ttl: OmittedTtl::Fixed,
+            last_ttl: None,
             last_name: origin.clone(),
             records: Vec::new(),
+            rdata_text: None,
             soa: None,
             include_root,
             active_files: HashSet::new(),
@@ -154,6 +187,57 @@ pub fn parse_zone_file(path: &Path, origin: &DnsName) -> Result<Zone, ParseError
     build.finish()
 }
 
+pub struct ImportedRecord {
+    /// The line the record starts on.
+    pub line: usize,
+    pub record: ResourceRecord,
+    /// The RDATA as written. Its relative names are not resolved.
+    pub rdata_text: String,
+}
+
+/// A zone file uploaded for import, in file order.
+pub struct ImportedZoneFile {
+    pub soa: SoaData,
+    pub soa_ttl: u32,
+    pub records: Vec<ImportedRecord>,
+}
+
+/// Parse an uploaded zone file. It has no directory, so `$INCLUDE` is refused,
+/// and a TTL that is not written follows the rule of BIND.
+pub fn parse_import_zone_file(
+    content: &str,
+    origin: &DnsName,
+) -> Result<ImportedZoneFile, ParseError> {
+    let mut build = ZoneBuild::new(origin, None);
+    build.omitted_ttl = OmittedTtl::LikeBind;
+    build.rdata_text = Some(Vec::new());
+    parse_zone_content(content, None, 0, &mut build)?;
+    let (soa, soa_ttl) = build.soa.ok_or(ParseError::NoSoa)?;
+    // The checks of the served zone, for their line numbers.
+    let mut zone = Zone::new(build.zone_origin, soa.clone(), soa_ttl);
+    for (line, rr) in &build.records {
+        zone.add_record(rr.clone())
+            .map_err(|error| ParseError::Syntax {
+                line: *line,
+                message: error.to_string(),
+            })?;
+    }
+    Ok(ImportedZoneFile {
+        soa,
+        soa_ttl,
+        records: build
+            .records
+            .into_iter()
+            .zip(build.rdata_text.unwrap_or_default())
+            .map(|((line, record), rdata_text)| ImportedRecord {
+                line,
+                record,
+                rdata_text,
+            })
+            .collect(),
+    })
+}
+
 /// Parse a zone file from a string.
 #[cfg(any(test, fuzzing))]
 pub fn parse_zone_str(content: &str, origin: &DnsName) -> Result<Zone, ParseError> {
@@ -192,7 +276,8 @@ fn parse_zone_content(
                     message: "$ORIGIN requires exactly one domain name".into(),
                 });
             }
-            build.current_origin = resolve_name(parts[1], &build.current_origin)?;
+            build.current_origin = resolve_name(parts[1], &build.current_origin)
+                .map_err(|error| error.at_line(line_num))?;
             continue;
         }
 
@@ -208,10 +293,10 @@ fn parse_zone_content(
                     message: "$TTL requires exactly one value".into(),
                 });
             }
-            build.default_ttl = parse_ttl(parts[1]).map_err(|e| ParseError::Syntax {
+            build.default_ttl = Some(parse_ttl(parts[1]).map_err(|e| ParseError::Syntax {
                 line: line_num,
                 message: format!("invalid TTL: {}", e),
-            })?;
+            })?);
             continue;
         }
 
@@ -230,7 +315,8 @@ fn parse_zone_content(
             let Some(root) = build.include_root.as_deref() else {
                 return Err(ParseError::Syntax {
                     line: line_num,
-                    message: "$INCLUDE requires a zone file path".into(),
+                    message: "$INCLUDE is not available here: this zone source has no directory"
+                        .into(),
                 });
             };
             if include_depth >= MAX_INCLUDE_DEPTH {
@@ -325,10 +411,10 @@ fn parse_zone_content(
             &tokens,
             &build.last_name,
             &build.current_origin,
-            build.default_ttl,
             line_num,
             owner_omitted,
-        )?;
+        )
+        .map_err(|error| error.at_line(line_num))?;
 
         build.last_name = name.clone();
 
@@ -339,6 +425,27 @@ fn parse_zone_content(
             }
         })?;
 
+        let ttl = match (ttl, build.default_ttl, build.omitted_ttl) {
+            (Some(ttl), _, _) => {
+                build.last_ttl = Some(ttl);
+                ttl
+            }
+            (None, Some(ttl), _) => ttl,
+            (None, None, OmittedTtl::Fixed) => 3600,
+            (None, None, OmittedTtl::LikeBind) => match (build.last_ttl, &rdata) {
+                (Some(ttl), _) => ttl,
+                (None, RData::SOA(soa)) => {
+                    build.default_ttl = Some(soa.minimum);
+                    soa.minimum
+                }
+                (None, _) => {
+                    return Err(ParseError::Syntax {
+                        line: line_num,
+                        message: "no TTL: add $TTL or a TTL on this record".into(),
+                    });
+                }
+            },
+        };
         let rr = ResourceRecord {
             name,
             rtype,
@@ -381,6 +488,9 @@ fn parse_zone_content(
             });
         }
 
+        if let Some(texts) = &mut build.rdata_text {
+            texts.push(rdata_tokens.join(" "));
+        }
         build.records.push((line_num, rr));
     }
     Ok(())
@@ -458,15 +568,17 @@ fn logical_lines(content: &str) -> Result<Vec<(usize, String, bool)>, ParseError
     Ok(out)
 }
 
-/// Parse RR tokens into components: (name, ttl, class, type, rdata_tokens)
+/// Name, TTL if the record carries one, class, type and RDATA tokens.
+type RrTokens<'a> = (DnsName, Option<u32>, RecordClass, RecordType, Vec<&'a str>);
+
+/// Parse RR tokens into components.
 fn parse_rr_tokens<'a>(
     tokens: &'a [&'a str],
     last_name: &DnsName,
     origin: &DnsName,
-    default_ttl: u32,
     line_num: usize,
     owner_omitted: bool,
-) -> Result<(DnsName, u32, RecordClass, RecordType, Vec<&'a str>), ParseError> {
+) -> Result<RrTokens<'a>, ParseError> {
     let mut idx = 0;
 
     // Determine name
@@ -481,14 +593,14 @@ fn parse_rr_tokens<'a>(
     };
 
     // Parse optional TTL and class (can appear in either order)
-    let mut ttl = default_ttl;
+    let mut ttl = None;
     let mut rclass = RecordClass::IN;
 
     // Try TTL then class, or class then TTL
     if idx < tokens.len()
         && let Ok(t) = parse_ttl(tokens[idx])
     {
-        ttl = t;
+        ttl = Some(t);
         idx += 1;
     }
     let class_was_explicit = if idx < tokens.len()
@@ -504,11 +616,10 @@ fn parse_rr_tokens<'a>(
     // consume the first numeric field of RDATA when the class was omitted.
     if idx < tokens.len()
         && let Ok(t) = parse_ttl(tokens[idx])
-        && ttl == default_ttl
+        && ttl.is_none()
         && class_was_explicit
     {
-        // Only override if we haven't already parsed a TTL
-        ttl = t;
+        ttl = Some(t);
         idx += 1;
     }
 
@@ -1340,14 +1451,15 @@ fn resolve_wks_port(value: &str, protocol: u8) -> Result<u16, String> {
 }
 
 fn parse_sshfp_rdata(tokens: &[&str]) -> Result<RData, String> {
-    if tokens.len() != 3 {
+    if tokens.len() < 3 {
         return Err(
             "SSHFP requires algorithm, fingerprint type, and hexadecimal fingerprint".into(),
         );
     }
     let algorithm = parse_u8(tokens[0], "SSHFP algorithm")?;
     let fingerprint_type = parse_u8(tokens[1], "SSHFP fingerprint type")?;
-    let fingerprint = decode_hex(tokens[2])?;
+    // The hexadecimal text may contain whitespace, and BIND writes it so.
+    let fingerprint = decode_hex(&tokens[2..].concat())?;
     validate_digest_length(fingerprint_type, &fingerprint, "SSHFP", &[(1, 20), (2, 32)])?;
     let mut data = vec![algorithm, fingerprint_type];
     data.extend_from_slice(&fingerprint);
@@ -1358,7 +1470,7 @@ fn parse_sshfp_rdata(tokens: &[&str]) -> Result<RData, String> {
 }
 
 fn parse_tlsa_rdata(rtype: RecordType, tokens: &[&str]) -> Result<RData, String> {
-    if tokens.len() != 4 {
+    if tokens.len() < 4 {
         return Err(
             "TLSA/SMIMEA requires usage, selector, matching type, and hexadecimal association data"
                 .into(),
@@ -1367,7 +1479,8 @@ fn parse_tlsa_rdata(rtype: RecordType, tokens: &[&str]) -> Result<RData, String>
     let usage = parse_u8(tokens[0], "TLSA usage")?;
     let selector = parse_u8(tokens[1], "TLSA selector")?;
     let matching_type = parse_u8(tokens[2], "TLSA matching type")?;
-    let association = decode_hex(tokens[3])?;
+    // RFC 6698 section 2.2: whitespace is allowed in the hexadecimal text.
+    let association = decode_hex(&tokens[3..].concat())?;
     validate_digest_length(
         matching_type,
         &association,

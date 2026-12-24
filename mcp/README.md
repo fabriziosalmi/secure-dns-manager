@@ -32,6 +32,7 @@ The token value is deliberately a placeholder; keep the real value in the MCP cl
 - `dns_capabilities` reports effective server mode and independent listener/upstream transport state.
 - `dns_list_zones`, `dns_get_zone`, `dns_create_zone`, `dns_update_zone`, `dns_delete_zone`
 - `dns_export_zone` returns one versioned `secure-dns-manager.zone-export` JSON snapshot, including inactive records, through the same authenticated REST endpoint as the CLI and UI. The server caps the document at 1 MiB.
+- `dns_convert_zone_file` converts a BIND zone file to the JSON document the two import tools take, without side effects.
 - `dns_validate_import` returns a side-effect-free diff and reviewed plan hash for canonical JSON v1 imports.
 - `dns_start_import` applies that plan; replacement requires the exact `base_etag` from preview, while create uses create-if-absent semantics. The source document is sent only when this tool is called.
 - `dns_list_records`, `dns_create_record`, `dns_update_record`, `dns_delete_record`

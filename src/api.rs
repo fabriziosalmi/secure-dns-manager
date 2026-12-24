@@ -26,6 +26,7 @@ mod request_id;
 mod runtime;
 pub(crate) mod settings;
 mod validation;
+mod zone_file;
 mod zones;
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -198,6 +199,10 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         .route(
             "/api/v1/secondary-zones/{zone}/refresh",
             axum::routing::post(dnssec_transfers::refresh_secondary_zone),
+        )
+        .route(
+            "/api/v1/imports/convert",
+            axum::routing::post(zone_file::convert_zone_file),
         )
         .route(
             "/api/v1/imports/validate",

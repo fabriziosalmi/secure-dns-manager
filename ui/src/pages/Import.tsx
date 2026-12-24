@@ -52,6 +52,14 @@ interface ImportResult {
   deletes: number;
 }
 
+/** The zone a BIND file is probably for: its `$ORIGIN`, else its name without the usual prefix and suffix. */
+function guessZoneName(fileName: string, text: string): string {
+  const origin = /^\$ORIGIN\s+(\S+\.)\s*(?:;.*)?$/im.exec(text)?.[1];
+  if (origin && origin !== '.') return origin;
+  const name = fileName.replace(/^db\./i, '').replace(/\.(?:zone|db|dns|hosts|txt)$/i, '');
+  return name.includes('.') ? name : '';
+}
+
 const MAX_IMPORT_BYTES = 1024 * 1024;
 const ACTIVE_JOB_STATES: ReadonlySet<JobState> = new Set(['queued', 'running', 'cancellation_requested']);
 
@@ -78,6 +86,9 @@ export function Import() {
   const navigate = useNavigate();
   const [mode, setMode] = useState<ImportMode>('create');
   const [document, setDocument] = useState<ZoneExportDocument | null>(null);
+  // The text of a BIND zone file: the server converts it to `document`.
+  const [zoneFile, setZoneFile] = useState<string | null>(null);
+  const [zoneName, setZoneName] = useState('');
   const [fileName, setFileName] = useState('');
   const [fileError, setFileError] = useState('');
   const [preview, setPreview] = useState<ImportPreview | null>(null);
@@ -94,9 +105,18 @@ export function Import() {
   });
 
   const validate = useMutation({
-    mutationFn: () => api<ImportPreview>(`/imports/validate?mode=${mode}`, {
-      method: 'POST', body: JSON.stringify(document),
-    }),
+    mutationFn: async () => {
+      let source = document;
+      if (zoneFile !== null) {
+        source = await api<ZoneExportDocument>('/imports/convert', {
+          method: 'POST', body: JSON.stringify({ zone: zoneName.trim(), zone_file: zoneFile }),
+        });
+        setDocument(source);
+      }
+      return api<ImportPreview>(`/imports/validate?mode=${mode}`, {
+        method: 'POST', body: JSON.stringify(source),
+      });
+    },
     onSuccess: result => { setPreview(result); setConfirmDeletes(false); },
     onError: error => toast.error(errorReport(error, t('importFailed'))),
   });
@@ -174,6 +194,7 @@ export function Import() {
   async function selectFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
     setDocument(null);
+    setZoneFile(null);
     setPreview(null);
     setConfirmDeletes(false);
     setFileError('');
@@ -184,8 +205,16 @@ export function Import() {
       event.currentTarget.value = '';
       return;
     }
+    const text = await file.text();
+    // No zone file starts with a brace.
+    if (!text.trimStart().startsWith('{')) {
+      if (text.trim() === '' || text.includes('\0')) { setFileError(t('importFileInvalid')); return; }
+      setZoneName(guessZoneName(file.name, text));
+      setZoneFile(text);
+      return;
+    }
     try {
-      const parsed: unknown = JSON.parse(await file.text());
+      const parsed: unknown = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || !('format' in parsed) || !('version' in parsed)
         || parsed.format !== 'secure-dns-manager.zone-export' || parsed.version !== 1) {
         throw new Error(t('importFileInvalid'));
@@ -223,12 +252,19 @@ export function Import() {
         <div className="grid gap-5 p-5 md:grid-cols-2">
           <label className="space-y-2 text-sm font-medium text-ink">
             <span>{t('importFile')}</span>
-            <input type="file" accept=".json,application/json" disabled={demo} onChange={event => { void selectFile(event); }}
+            <input type="file" accept=".json,.zone,.db,.dns,.hosts,.txt,application/json,text/*" disabled={demo} onChange={event => { void selectFile(event); }}
               aria-invalid={Boolean(fileError)} aria-describedby={fileError ? 'import-file-error' : 'import-file-hint'}
               className="block w-full rounded-control border border-line bg-surface p-2 text-sm file:mr-3 file:rounded-control file:border-0 file:bg-accent-subtle file:px-3 file:py-1.5 file:font-semibold file:text-accent" />
             {fileError ? <span id="import-file-error" role="alert" className="block text-sm text-danger">{fileError}</span>
               : <span id="import-file-hint" className="block text-sm font-normal text-ink-muted">{fileName || t('importFileHint')}</span>}
           </label>
+          {zoneFile !== null && <label className="space-y-2 text-sm font-medium text-ink md:order-last">
+            <span>{t('importZoneName')}</span>
+            <input value={zoneName} disabled={validate.isPending} required autoComplete="off" spellCheck={false} aria-describedby="import-zone-name-hint"
+              onChange={event => { setZoneName(event.target.value); setDocument(null); setPreview(null); setConfirmDeletes(false); }}
+              className="block w-full rounded-control border border-line bg-surface px-3 py-2 font-mono text-sm outline-none focus:ring-2 focus:ring-accent" />
+            <span id="import-zone-name-hint" className="block text-sm font-normal text-ink-muted">{t('importZoneNameHelp')}</span>
+          </label>}
           <label className="space-y-2 text-sm font-medium text-ink">
             <span>{t('importMode')}</span>
             <select value={mode} disabled={demo} onChange={event => { setMode(event.target.value as ImportMode); setPreview(null); setConfirmDeletes(false); }}
@@ -241,7 +277,7 @@ export function Import() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle px-5 py-4">
           <p className="flex items-center gap-2 text-sm text-ink-muted"><ShieldCheck className="h-4 w-4" aria-hidden="true" />{t('importPreviewNoEffects')}</p>
-          <Button variant="primary" icon={<FileUp />} disabled={demo || !document || validate.isPending || apply.isPending || applyAsync.isPending}
+          <Button variant="primary" icon={<FileUp />} disabled={demo || (zoneFile === null ? !document : zoneName.trim() === '') || validate.isPending || apply.isPending || applyAsync.isPending}
             onClick={() => { setPreview(null); validate.mutate(); }}>
             {validate.isPending ? t('importValidating') : t('importReview')}
           </Button>
