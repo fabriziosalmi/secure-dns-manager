@@ -2517,7 +2517,7 @@ fn truncate_message(
     effective_size: usize,
     server_opt: Option<&EdnsOpt>,
     wire_sizes: Option<[Vec<usize>; 3]>,
-    initial_wire_len: usize,
+    mut initial_wire_len: usize,
 ) -> Vec<u8> {
     if let Some(opt) = server_opt {
         match &mut message.edns {
@@ -2536,6 +2536,18 @@ fn truncate_message(
 
     if initial_wire_len <= effective_size {
         return encode_message(message);
+    }
+
+    // RFC 8914 §3: EDE options go before any other data, and dropping one sets TC.
+    if let Some(opt) = &mut message.edns {
+        opt.options.retain(|option| {
+            let is_ede = option.code == edns::opt_code::EXTENDED_DNS_ERROR;
+            if is_ede {
+                initial_wire_len = initial_wire_len.saturating_sub(4 + option.data.len());
+                message.header.tc = true;
+            }
+            !is_ede
+        });
     }
 
     let is_referral = !message.header.aa
@@ -7078,7 +7090,7 @@ mod edns_conformance_pack_tests {
     }
 
     #[test]
-    fn udp_truncation_preserves_cookie_nsid_and_ede_options() {
+    fn udp_truncation_preserves_cookie_and_nsid_but_not_ede_options() {
         let mut msg = Message::decode(&make_query_with_options(
             "www.example.com.",
             RecordType::TXT,
@@ -7120,10 +7132,42 @@ mod edns_conformance_pack_tests {
             opts.iter()
                 .any(|o| o.code == opt_code::NSID && o.data == b"edge-trunc")
         );
-        assert!(
-            opts.iter()
-                .any(|o| o.ede_info_code() == Some(EdeCode::StaleAnswer.as_u16()))
-        );
+        assert!(truncated.edns.unwrap().ede_codes().is_empty());
+    }
+
+    /// RFC 8914 §3: when that is enough, only the EDE options are dropped, with TC.
+    #[test]
+    fn rfc8914_ede_options_are_dropped_before_any_record() {
+        let record = |name: &str| crate::protocol::record::ResourceRecord {
+            name: DnsName::from_str(name).unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: crate::protocol::rdata::RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+        };
+        let query = make_query_with_options("www.example.com.", RecordType::A, vec![]);
+        let mut msg = Message::decode(&query).unwrap();
+        msg.header.qr = true;
+        msg.answers.push(record("www.example.com."));
+        msg.additional.push(record("optional.example.com."));
+        let mut opt = server_edns_opt();
+        opt.options.push(EdnsOption::nsid(b"kept"));
+        let mut without_ede = msg.clone();
+        without_ede.edns = Some(opt.clone());
+        let limit = without_ede.encode().len();
+        opt.push_ede(EdeCode::StaleAnswer, "");
+        opt.push_ede(EdeCode::Other, "text");
+        msg.edns = Some(opt);
+
+        let mut wire = msg.encode();
+        let full = wire.len();
+        truncate_udp_response(&mut wire, full, Some(&server_edns_opt()));
+        assert_eq!(wire, msg.encode(), "what fits stays as it is");
+        truncate_udp_response(&mut wire, limit, Some(&server_edns_opt()));
+        let cut = Message::decode(&wire).unwrap();
+        assert!(cut.header.tc);
+        assert_eq!((cut.answers.len(), cut.additional.len()), (1, 1));
+        assert_eq!(cut.edns, without_ede.edns);
     }
 
     #[tokio::test]

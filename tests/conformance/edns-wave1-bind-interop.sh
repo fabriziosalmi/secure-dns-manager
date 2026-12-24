@@ -8,7 +8,7 @@ set -Eeuo pipefail
 #   - RFC 5001 NSID (opt-in echo on +nsid, omitted when not requested)
 #   - RFC 7828 edns-tcp-keepalive (emitted on TCP, never emitted on UDP)
 #   - RFC 8914 Extended DNS Errors (EDE 15 Blocked, EDE 18 Prohibited,
-#     EDE 20 Not Authoritative, EDE 21 Not Supported)
+#     EDE 20 Not Authoritative, EDE 21 Not Supported, EDE from an upstream)
 #
 # Verified independently with pinned ISC BIND 9.20.30 `dig`.
 
@@ -210,7 +210,14 @@ options {
   pid-file "/tmp/named.pid";
 };
 zone "edns-interop.test" { type primary; file "/work/zones/edns-interop.test.zone"; };
+zone "denied.test" { type primary; file "/work/denied.test.zone"; allow-query { none; }; };
 CONFIG
+
+cat > "$WORK_DIR/denied.test.zone" <<'ZONE'
+$TTL 300
+@ IN SOA ns1.edns-interop.test. hostmaster.edns-interop.test. 1 3600 900 604800 120
+@ IN NS  ns1.edns-interop.test.
+ZONE
 
 COOKIE_SECRET="$(openssl rand -hex 16)"
 COOKIE_PREV_SECRET="$(openssl rand -hex 16)"
@@ -399,6 +406,12 @@ ede15_out="$(bind_dig @"$IP_RPZ" -p 1053 +tcp +time=3 +tries=1 blocked.rpz.test.
 echo "$ede15_out" | grep -q "status: NXDOMAIN" || { echo "Expected NXDOMAIN for RPZ blocked domain: $ede15_out" >&2; exit 1; }
 echo "$ede15_out" | grep -q "; EDE: 15 (Blocked)" || { echo "Expected EDE 15 (Blocked): $ede15_out" >&2; exit 1; }
 echo "PASS rfc8914_ede_15_blocked"
+
+# 4e. An EDE from an upstream (BIND refuses the query by its access rules) names its origin (§3).
+ede_up_out="$(bind_dig @"$IP_FORWARD" -p 1053 +tcp +time=3 +tries=1 denied.test. A 2>&1)"
+echo "$ede_up_out" | grep -q "status: REFUSED" || { echo "Expected the upstream's REFUSED: $ede_up_out" >&2; exit 1; }
+echo "$ede_up_out" | grep -qE "; EDE: 18 \(Prohibited\): \(from an upstream server\)" || { echo "Upstream EDE missing or without its origin: $ede_up_out" >&2; exit 1; }
+echo "PASS rfc8914_upstream_ede_names_its_origin"
 
 # 5. RFC 7871 EDNS Client Subnet (ECS):
 # 5a. IPv4 /24 query -> echoed with SCOPE=0 (globally valid).

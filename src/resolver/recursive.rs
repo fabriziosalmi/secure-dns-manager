@@ -2077,6 +2077,10 @@ impl Resolver {
             self.resolve_forwarded(name, rtype, rclass, forward_cd, upstream_dnssec_ok)
                 .await
         };
+        let result = result.map(|mut response| {
+            super::attribute_upstream_edes(&mut response);
+            response
+        });
 
         match result {
             Ok(mut response) if !matches!(response.rcode_value(), 0 | 3) => {
