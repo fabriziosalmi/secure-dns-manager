@@ -12941,3 +12941,138 @@ async fn root_priming_rejects_unauthenticated_non_aa_bogon_glue_and_expires_to_f
         })));
     assert_eq!(r1.effective_root_hints(), vec![non_aa_addr]);
 }
+
+mod forward_zone_updates {
+    use super::*;
+    use crate::config::ForwardZoneConfig;
+    use tokio::net::UdpSocket;
+
+    fn forward(apex: &str, server: &UdpSocket) -> ForwardZoneConfig {
+        ForwardZoneConfig {
+            name: apex.into(),
+            forwarders: vec![server.local_addr().unwrap().to_string()],
+            dot_forwarders: Vec::new(),
+            doh_forwarders: Vec::new(),
+            doq_forwarders: Vec::new(),
+            dnssec: false,
+        }
+    }
+
+    async fn socket() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    /// Answer one query with the A record 192.0.2.`last`.
+    async fn answer(server: &UdpSocket, query: &[u8], client: SocketAddr, last: u8) {
+        let request = Message::decode(query).unwrap();
+        let question = &request.questions[0];
+        let mut end = 12;
+        while query[end] != 0 {
+            end += 1 + usize::from(query[end]);
+        }
+        let mut reply = query[..end + 5].to_vec();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        let answers = u8::from(question.qtype == RecordType::A);
+        reply[6..12].copy_from_slice(&[0, answers, 0, 0, 0, 0]);
+        if answers == 1 {
+            reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, last]);
+        }
+        server.send_to(&reply, client).await.unwrap();
+    }
+
+    async fn serve(server: Arc<UdpSocket>, last: u8) {
+        let mut query = [0u8; 1500];
+        loop {
+            let (length, client) = server.recv_from(&mut query).await.unwrap();
+            answer(&server, &query[..length], client, last).await;
+        }
+    }
+
+    fn resolver(zones: &[ForwardZoneConfig]) -> Resolver {
+        Resolver::try_with_forward_zones(
+            CacheStore::new(100, 0, 3600, 300),
+            Vec::new(),
+            16,
+            DnssecValidator::new(false),
+            false,
+            30,
+            zones,
+        )
+        .unwrap()
+    }
+
+    async fn ask(resolver: &Resolver) -> String {
+        let host = DnsName::from_str("dc1.corp.local").unwrap();
+        let response = resolver
+            .resolve(&host, RecordType::A, RecordClass::IN, false)
+            .await;
+        format!("{:?}", response.answers[0].rdata)
+    }
+
+    #[tokio::test]
+    async fn an_update_replaces_the_upstream_and_the_answers_it_gave() {
+        let (old, new) = (Arc::new(socket().await), Arc::new(socket().await));
+        let tasks = [
+            tokio::spawn(serve(old.clone(), 1)),
+            tokio::spawn(serve(new.clone(), 2)),
+        ];
+        let resolver = resolver(&[forward("corp.local", &old)]);
+        assert!(ask(&resolver).await.contains("192.0.2.1"));
+
+        assert!(
+            resolver
+                .set_forward_zones(&[forward("corp.local", &new)])
+                .unwrap()
+        );
+        assert!(ask(&resolver).await.contains("192.0.2.2"));
+
+        let flushes = resolver.inner.cache.flush_epoch();
+        assert!(
+            !resolver
+                .set_forward_zones(&[forward("corp.local", &new)])
+                .unwrap()
+        );
+        assert_eq!(
+            resolver.inner.cache.flush_epoch(),
+            flushes,
+            "an unchanged configuration keeps the cache"
+        );
+
+        let mut broken = forward("corp.local", &old);
+        broken.forwarders = vec!["not an address".into()];
+        assert!(resolver.set_forward_zones(&[broken]).is_err());
+        assert!(
+            ask(&resolver).await.contains("192.0.2.2"),
+            "a refused update changes nothing"
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    /// A query that started before the update stores the old upstream's
+    /// answer after the first flush. That answer must not stay in the cache.
+    #[tokio::test]
+    async fn an_answer_from_the_old_upstream_does_not_outlive_the_query_that_fetched_it() {
+        let (old, new) = (socket().await, Arc::new(socket().await));
+        let task = tokio::spawn(serve(new.clone(), 2));
+        let resolver = resolver(&[forward("corp.local", &old)]);
+        let started = {
+            let resolver = resolver.clone();
+            tokio::spawn(async move { ask(&resolver).await })
+        };
+        let mut query = [0u8; 1500];
+        let (length, client) = old.recv_from(&mut query).await.unwrap();
+
+        resolver
+            .set_forward_zones(&[forward("corp.local", &new)])
+            .unwrap();
+        answer(&old, &query[..length], client, 1).await;
+        assert!(started.await.unwrap().contains("192.0.2.1"));
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(ask(&resolver).await.contains("192.0.2.2"));
+        task.abort();
+    }
+}

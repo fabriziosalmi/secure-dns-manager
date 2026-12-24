@@ -122,6 +122,8 @@ error_codes! {
     InvalidZoneFile => "invalid_zone_file",
     /// 400: a BIND zone file has no SOA record.
     ZoneFileWithoutSoa => "zone_file_without_soa",
+    /// 400: a forward zone's upstream server cannot be used.
+    InvalidForwarder => "invalid_forwarder",
     /// 400: a timestamp is not RFC 3339.
     InvalidTimestamp => "invalid_timestamp",
     /// 400: an import document repeats a record with the same canonical RDATA.
@@ -132,6 +134,8 @@ error_codes! {
     ZoneNotFound => "zone_not_found",
     /// 404: the record does not exist in the zone.
     RecordNotFound => "record_not_found",
+    /// 404: no stored forward zone has this name.
+    ForwardZoneNotFound => "forward_zone_not_found",
     /// 404: the asynchronous job does not exist.
     JobNotFound => "job_not_found",
     /// 409: a zone with this name already exists.
@@ -158,6 +162,12 @@ error_codes! {
     ZoneRevisionExhausted => "zone_revision_exhausted",
     /// 409: online DNSSEC signing refuses the zone as the change would leave it.
     ZoneSigningFailed => "zone_signing_failed",
+    /// 409: the forward zone is set in the configuration file, not in the database.
+    ForwardZoneFromConfigFile => "forward_zone_from_config_file",
+    /// 409: no more forward zones can be stored.
+    ForwardZoneLimitExceeded => "forward_zone_limit_exceeded",
+    /// 409: the server does not run a resolver.
+    ResolverDisabled => "resolver_disabled",
     /// 409: the import cannot be applied in this mode.
     ImportConflict => "import_conflict",
     /// 428: a required precondition header is absent.

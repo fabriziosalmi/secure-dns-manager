@@ -14,6 +14,7 @@ mod dnssec_transfers;
 mod error;
 mod etag;
 mod extract;
+pub(crate) mod forward_zones;
 mod health;
 mod idempotency;
 mod imports;
@@ -75,6 +76,7 @@ pub(super) struct ApiState {
     pub(super) telemetry: Arc<crate::telemetry::MetricsRegistry>,
     pub(super) capabilities: Arc<serde_json::Value>,
     pub(super) rate_limiter: crate::security::rate_limit::RateLimiter,
+    pub(super) forward_zones: forward_zones::ForwardZoneControl,
     pub(super) settings_snapshot: Arc<settings::SettingsSnapshot>,
     pub(super) job_retention_days: Arc<AtomicI32>,
     /// Tracked background tasks spawned for asynchronous zone import jobs so
@@ -99,6 +101,7 @@ pub async fn serve(
     capabilities: serde_json::Value,
     rate_limiter: crate::security::rate_limit::RateLimiter,
     settings_snapshot: settings::SettingsSnapshot,
+    forward_zones: forward_zones::ForwardZoneControl,
     shutdown: watch::Receiver<bool>,
     started: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
@@ -119,6 +122,7 @@ pub async fn serve(
         telemetry,
         capabilities: Arc::new(capabilities),
         rate_limiter,
+        forward_zones,
         settings_snapshot: Arc::new(settings_snapshot),
         job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
         import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
@@ -243,6 +247,15 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         .route(
             "/api/v1/settings",
             get(settings::get_settings).patch(settings::update_settings),
+        )
+        .route(
+            "/api/v1/forward-zones",
+            get(forward_zones::list_forward_zones),
+        )
+        .route(
+            "/api/v1/forward-zones/{zone}",
+            axum::routing::put(forward_zones::put_forward_zone)
+                .delete(forward_zones::delete_forward_zone),
         )
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -574,6 +587,7 @@ mod error_contract_tests {
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
                 capabilities: Arc::new(json!({})),
                 rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+                forward_zones: forward_zones::ForwardZoneControl::new(None, &[]),
                 settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
                 job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
                 import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
@@ -876,6 +890,7 @@ mod error_contract_tests {
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
                 capabilities: Arc::new(json!({})),
                 rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+                forward_zones: forward_zones::ForwardZoneControl::new(None, &[]),
                 settings_snapshot: Arc::new(settings::SettingsSnapshot::default()),
                 job_retention_days: Arc::new(AtomicI32::new(jobs::DEFAULT_JOB_RETENTION_DAYS)),
                 import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),

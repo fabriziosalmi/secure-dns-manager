@@ -214,6 +214,18 @@ export function demoGet<T>(request: string): T {
       ],
     } as T;
   }
+  if (path === '/forward-zones') {
+    return {
+      revision: 2,
+      applied_revision: 2,
+      etag: '"forward-zones-revision-2"',
+      resolver_enabled: true,
+      items: [
+        { name: 'corp.example.', transport: 'plain', forwarders: ['192.0.2.10:53', '192.0.2.11:53'].map(address => ({ address, server_name: null, path: null, custom_ca: false })), dnssec: false, source: 'database', overrides_config_file: false, updated_at: '2026-01-01T00:00:00.000000Z' },
+        { name: 'partner.example.', transport: 'dot', forwarders: [{ address: '198.51.100.53:853', server_name: 'dns.partner.example', path: null, custom_ca: false }], dnssec: true, source: 'config_file', overrides_config_file: false, updated_at: null },
+      ],
+    } as T;
+  }
   if (path === '/zones') return listZones(query) as T;
   const match = path.match(/^\/zones\/([^/]+)(\/records|\/stats)?$/);
   if (!match) throw new ApiError('no demo resource has this path', 404, undefined, undefined, { code: 'route_not_found' });

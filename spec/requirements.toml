@@ -1159,14 +1159,21 @@ Verified as written: authenticated global statistics (GET /api/v1/stats) and per
 id = "MGMT-018"
 state = "verified"
 tests = [
+  "api::forward_zones::tests::forwarders_are_stored_with_their_port_and_only_the_fields_of_the_transport",
+  "api::forward_zones::tests::an_unusable_forwarder_is_refused_and_named",
+  "resolver::recursive::tests::forward_zone_updates::an_update_replaces_the_upstream_and_the_answers_it_gave",
+  "resolver::recursive::tests::forward_zone_updates::an_answer_from_the_old_upstream_does_not_outlive_the_query_that_fetched_it",
+  "tests::forward_zones_set_builds_the_request_and_the_list_is_a_table",
   "api::settings::tests::mgmt028_schema_declares_complete_metadata_and_rejects_invalid_or_readonly_updates",
   "audit_cli_tests::mgmt018_cli_parses_settings_get_set_and_redacts_secrets_in_human_table",
 ]
 harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_forward_zones_change_at_runtime_and_are_audited" },
+  { suite = "api", pass = "PASS cargo-test mgmt018_a_server_without_a_resolver_lists_forward_zones_but_stores_none" },
   { suite = "api", pass = "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction" },
   { suite = "openapi", pass = "PASS ARCH-006 cross-surface contract parity verified across OpenAPI, REST, CLI, MCP, and UI" },
 ]
-note = "GET /api/v1/settings and PATCH /api/v1/settings exposed across REST, OpenAPI 3.1, CLI (rdns-admin settings get/set), MCP (dns_get_settings, dns_update_settings), and Web UI Settings page."
+note = "GET /api/v1/settings and PATCH /api/v1/settings exposed across REST, OpenAPI 3.1, CLI (rdns-admin settings get/set), MCP (dns_get_settings, dns_update_settings), and Web UI Settings page. Forward zones: migrations/20261224000100_forward_zones.sql; src/api/forward_zones.rs; Resolver::set_forward_zones in src/resolver/recursive.rs; rdns-admin forward-zones; MCP dns_list_forward_zones, dns_set_forward_zone and dns_delete_forward_zone; ui/src/pages/ForwardZones.tsx (ForwardZones.test.tsx)."
 
 [[requirement]]
 id = "MGMT-019"
@@ -1248,6 +1255,7 @@ tests = [
   "a_write_whose_response_is_lost_is_sent_exactly_once",
 ]
 harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_forward_zones_change_at_runtime_and_are_audited" },
   { suite = "api", pass = "PASS cargo-test stale_or_missing_preconditions_change_nothing" },
   { suite = "api", pass = "PASS cargo-test a_no_op_update_keeps_revision_and_serial" },
   { suite = "api", pass = "PASS cargo-test an_exhausted_zone_revision_fails_closed_instead_of_wrapping" },
@@ -1328,10 +1336,12 @@ Verified as written: persistent PostgreSQL jobs expose all six states (queued, r
 id = "MGMT-028"
 state = "verified"
 tests = [
+  "api::forward_zones::tests::a_stored_zone_overrides_the_file_entry_of_the_same_name",
   "api::settings::tests::mgmt028_precedence_is_deterministic_env_gt_database_gt_config_gt_default",
   "api::settings::tests::mgmt028_schema_declares_complete_metadata_and_rejects_invalid_or_readonly_updates",
 ]
 harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_forward_zones_change_at_runtime_and_are_audited" },
   { suite = "api", pass = "PASS cargo-test mgmt018_mgmt028_sec011_runtime_settings_live_behavior_precedence_and_secret_redaction" },
   { suite = "openapi", pass = "PASS API-001/MGMT-021 OpenAPI 3.1 contract" },
 ]
@@ -1432,6 +1442,7 @@ tests = [
   "api::zones::tests::t7_zone_delete_confirmation_canonicalization",
 ]
 harness = [
+  { suite = "api", pass = "PASS cargo-test mgmt018_forward_zones_change_at_runtime_and_are_audited" },
   { suite = "api", pass = "PASS cargo-test t1_zone_delete_requires_exact_confirmation" },
   { suite = "api", pass = "PASS cargo-test t2_record_delete_requires_exact_confirmation" },
   { suite = "api", pass = "PASS cargo-test api003_io004_io006_live_preview_lifecycle_round_trip_and_canonicalization" },

@@ -110,9 +110,11 @@ try {
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => document.activeElement?.getAttribute('href') === '/');
   assert.equal(await page.evaluate(() => document.activeElement?.innerText?.trim()), 'DNS zones');
-  // The links in their groups' order: DNS (zones, import), Insights (analytics, audit, status), System (settings).
+  // The links in their groups' order: DNS (zones, import, forward zones), Insights (analytics, audit, status), System (settings).
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Import zone');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Forward zones');
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Analytics');
   await page.keyboard.press('Tab');

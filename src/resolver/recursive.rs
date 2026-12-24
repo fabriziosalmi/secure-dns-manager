@@ -31,6 +31,9 @@ enum ForwardZoneTarget {
 
 /// A parsed forward zone: zone apex → upstream transport.
 struct ForwardZone {
+    /// The configuration this was built from. An update keeps the entries
+    /// whose configuration did not change, with their upstream connections.
+    config: ForwardZoneConfig,
     /// Zone apex. A query matches it when the QNAME is the apex or lies
     /// below it on a label boundary (RFC 1034 §3.1).
     zone: DnsName,
@@ -39,6 +42,85 @@ struct ForwardZone {
     /// `false` serves the zone's data as Insecure instead of validating it
     /// (RFC 7646 negative trust anchor).
     dnssec: bool,
+}
+
+impl ForwardZone {
+    fn compile(z: &ForwardZoneConfig, dnssec_validator: &DnssecValidator) -> anyhow::Result<Self> {
+        z.validate()?;
+        let zone = DnsName::from_str(z.name.trim())?;
+        let target = match z.transport()? {
+            ForwardZoneTransport::Doq(cfgs) => {
+                let mut targets = Vec::with_capacity(cfgs.len());
+                for cfg in cfgs {
+                    targets.push(super::doq_upstream::DoqUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Doq(targets)
+            }
+            ForwardZoneTransport::Doh(cfgs) => {
+                let mut targets = Vec::with_capacity(cfgs.len());
+                for cfg in cfgs {
+                    targets.push(super::doh_upstream::DohUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        &cfg.path,
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Doh(targets)
+            }
+            ForwardZoneTransport::Dot(cfgs) => {
+                let mut targets = Vec::with_capacity(cfgs.len());
+                for cfg in cfgs {
+                    targets.push(super::dot_upstream::DotUpstreamTarget::new(
+                        cfg.socket_addr()?,
+                        cfg.server_name.trim(),
+                        cfg.ca_file.as_deref(),
+                    )?);
+                }
+                ForwardZoneTarget::Dot(targets)
+            }
+            ForwardZoneTransport::Plain(forwarders) => {
+                let mut servers = Vec::with_capacity(forwarders.len());
+                for s in forwarders {
+                    let trimmed = s.trim();
+                    let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+                        addr
+                    } else {
+                        let ip: std::net::IpAddr = trimmed.parse()?;
+                        SocketAddr::new(ip, 53)
+                    };
+                    servers.push(addr);
+                }
+                ForwardZoneTarget::Plain(servers)
+            }
+        };
+        if !z.dnssec && dnssec_validator.is_enabled() {
+            tracing::warn!(zone = %zone, "DNSSEC validation is off for this forward zone");
+        }
+        Ok(Self {
+            config: z.clone(),
+            zone,
+            target,
+            dnssec: z.dnssec,
+        })
+    }
+}
+
+/// Every forward zone in force at one moment.
+type ForwardZoneSet = Vec<Arc<ForwardZone>>;
+
+/// Longest time a forward zone update waits for the queries that started
+/// before it. Client queries are bounded well below it.
+const FORWARD_ZONE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    /// The forward zones one client query uses from start to end, so that an
+    /// update cannot give it two different upstream paths.
+    static QUERY_FORWARD_ZONES: Arc<ForwardZoneSet>;
 }
 
 /// Bounded RFC 8109 primed root server set with TTL expiration.
@@ -160,7 +242,8 @@ struct ResolverInner {
     /// Reusable bounded connections for UDP-truncated upstream queries.
     tcp_upstream_pool: TcpUpstreamPool,
     /// Per-domain forwarding rules (longest suffix match wins).
-    forward_zones: Vec<ForwardZone>,
+    /// Replaced as a whole by `Resolver::set_forward_zones`.
+    forward_zones: arc_swap::ArcSwap<ForwardZoneSet>,
     /// DNS64 (RFC 6147) synthesis prefix; `None` disables synthesis.
     dns64_prefix: Option<Dns64Prefix>,
     /// Configured DNS64 exclusion ranges. The IPv4-mapped range is mandatory.
@@ -688,7 +771,7 @@ impl Resolver {
                 stale_answer_ttl,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
-                forward_zones: Vec::new(),
+                forward_zones: arc_swap::ArcSwap::default(),
                 dns64_prefix: None,
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
@@ -710,66 +793,7 @@ impl Resolver {
     ) -> anyhow::Result<Self> {
         let mut forward_zones = Vec::with_capacity(zones.len());
         for z in zones {
-            z.validate()?;
-            let zone = DnsName::from_str(z.name.trim())?;
-            let target = match z.transport()? {
-                ForwardZoneTransport::Doq(cfgs) => {
-                    let mut targets = Vec::with_capacity(cfgs.len());
-                    for cfg in cfgs {
-                        targets.push(super::doq_upstream::DoqUpstreamTarget::new(
-                            cfg.socket_addr()?,
-                            cfg.server_name.trim(),
-                            cfg.ca_file.as_deref(),
-                        )?);
-                    }
-                    ForwardZoneTarget::Doq(targets)
-                }
-                ForwardZoneTransport::Doh(cfgs) => {
-                    let mut targets = Vec::with_capacity(cfgs.len());
-                    for cfg in cfgs {
-                        targets.push(super::doh_upstream::DohUpstreamTarget::new(
-                            cfg.socket_addr()?,
-                            cfg.server_name.trim(),
-                            &cfg.path,
-                            cfg.ca_file.as_deref(),
-                        )?);
-                    }
-                    ForwardZoneTarget::Doh(targets)
-                }
-                ForwardZoneTransport::Dot(cfgs) => {
-                    let mut targets = Vec::with_capacity(cfgs.len());
-                    for cfg in cfgs {
-                        targets.push(super::dot_upstream::DotUpstreamTarget::new(
-                            cfg.socket_addr()?,
-                            cfg.server_name.trim(),
-                            cfg.ca_file.as_deref(),
-                        )?);
-                    }
-                    ForwardZoneTarget::Dot(targets)
-                }
-                ForwardZoneTransport::Plain(forwarders) => {
-                    let mut servers = Vec::with_capacity(forwarders.len());
-                    for s in forwarders {
-                        let trimmed = s.trim();
-                        let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-                            addr
-                        } else {
-                            let ip: std::net::IpAddr = trimmed.parse()?;
-                            SocketAddr::new(ip, 53)
-                        };
-                        servers.push(addr);
-                    }
-                    ForwardZoneTarget::Plain(servers)
-                }
-            };
-            if !z.dnssec && dnssec_validator.is_enabled() {
-                tracing::warn!(zone = %zone, "DNSSEC validation is off for this forward zone");
-            }
-            forward_zones.push(ForwardZone {
-                zone,
-                target,
-                dnssec: z.dnssec,
-            });
+            forward_zones.push(Arc::new(ForwardZone::compile(z, &dnssec_validator)?));
         }
 
         if !forward_zones.is_empty() {
@@ -801,7 +825,7 @@ impl Resolver {
                 stale_answer_ttl,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
-                forward_zones,
+                forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
                 dns64_prefix: None,
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
@@ -820,7 +844,7 @@ impl Resolver {
         stale_answer_ttl: u32,
         zones: &[ForwardZoneConfig],
     ) -> Self {
-        let forward_zones: Vec<ForwardZone> = zones
+        let forward_zones: ForwardZoneSet = zones
             .iter()
             .filter_map(|z| {
                 let servers: Vec<SocketAddr> = z
@@ -844,11 +868,12 @@ impl Resolver {
                         return None;
                     }
                 };
-                Some(ForwardZone {
+                Some(Arc::new(ForwardZone {
+                    config: z.clone(),
                     zone,
                     target: ForwardZoneTarget::Plain(servers),
                     dnssec: z.dnssec,
-                })
+                }))
             })
             .collect();
 
@@ -881,7 +906,7 @@ impl Resolver {
                 stale_answer_ttl,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
-                forward_zones,
+                forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
                 dns64_prefix: None,
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
@@ -1256,16 +1281,69 @@ impl Resolver {
         self.inner.failure_cache.lock().remove(key);
     }
 
+    /// The forward zones of the current query or, outside one, those in force.
+    fn forward_zones(&self) -> Arc<ForwardZoneSet> {
+        QUERY_FORWARD_ZONES
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| self.inner.forward_zones.load_full())
+    }
+
+    /// Replace the forward zones without a restart. Returns whether anything
+    /// changed; on an error nothing did.
+    ///
+    /// The cache may hold answers from the previous upstream path, including
+    /// a denial of a zone that is now forwarded, so it is flushed. A query
+    /// that started before the change can still store such an answer: when
+    /// there are any, the cache is flushed again after the last one ends.
+    pub(crate) fn set_forward_zones(&self, zones: &[ForwardZoneConfig]) -> anyhow::Result<bool> {
+        let current = self.inner.forward_zones.load_full();
+        if current.iter().map(|zone| &zone.config).eq(zones) {
+            return Ok(false);
+        }
+        let next = zones
+            .iter()
+            .map(
+                |config| match current.iter().find(|zone| zone.config == *config) {
+                    Some(unchanged) => Ok(unchanged.clone()),
+                    None => {
+                        ForwardZone::compile(config, &self.inner.dnssec_validator).map(Arc::new)
+                    }
+                },
+            )
+            .collect::<anyhow::Result<ForwardZoneSet>>()?;
+        drop(current);
+        tracing::info!(count = next.len(), "Forward zones updated");
+        let previous = self.inner.forward_zones.swap(Arc::new(next));
+        let queries_in_flight = Arc::strong_count(&previous) > 1;
+        self.inner.cache.flush();
+        if queries_in_flight {
+            let cache = self.inner.cache.clone();
+            tokio::spawn(async move {
+                let deadline = Instant::now() + FORWARD_ZONE_DRAIN_TIMEOUT;
+                while Arc::strong_count(&previous) > 1 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                cache.flush();
+            });
+        }
+        Ok(true)
+    }
+
+    /// Check that a forward zone can be put in force, without doing it.
+    pub(crate) fn check_forward_zone(&self, zone: &ForwardZoneConfig) -> anyhow::Result<()> {
+        ForwardZone::compile(zone, &self.inner.dnssec_validator).map(drop)
+    }
+
     /// Find the closest enclosing forward zone for a query name: the QNAME
     /// must equal the zone or lie below it on a label boundary, so
     /// `notexample.com` never matches `example.com`. The zone with the most
     /// labels wins.
-    fn match_forward_zone(&self, name: &DnsName) -> Option<&ForwardZone> {
-        self.inner
-            .forward_zones
+    fn match_forward_zone(&self, name: &DnsName) -> Option<Arc<ForwardZone>> {
+        self.forward_zones()
             .iter()
             .filter(|fz| name.is_subdomain_of(&fz.zone))
             .max_by_key(|fz| fz.zone.labels().len())
+            .cloned()
     }
 
     /// Whether the same upstream path answers for both names: the same
@@ -1277,7 +1355,7 @@ impl Resolver {
             self.match_forward_zone(left),
             self.match_forward_zone(right),
         ) {
-            (Some(left), Some(right)) => std::ptr::eq(left, right),
+            (Some(left), Some(right)) => Arc::ptr_eq(&left, &right),
             (None, None) => true,
             _ => false,
         }
@@ -1392,7 +1470,7 @@ impl Resolver {
         checking_disabled: bool,
         client_dnssec_ok: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + '_>> {
-        Box::pin(async move {
+        Box::pin(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
             let resolve = async {
                 let mut response = self
                     .resolve_with_shared_budget(
@@ -1449,7 +1527,7 @@ impl Resolver {
                 }
                 response
             }
-        })
+        }))
     }
 
     /// RFC 9460 §4.2: attach address RRsets for ServiceMode targets to the
@@ -1821,38 +1899,39 @@ impl Resolver {
             let resolver = self.clone();
             let refresh_name = name.clone();
             let refresh_cache_key = refresh_key.clone();
-            let mut refresh = tokio::spawn(async move {
-                super::iterator::with_shared_outbound_query_budget(
-                    Arc::new(AtomicUsize::new(0)),
-                    async {
-                        let response = resolver
-                            .resolve_upstream_and_cache(
-                                &refresh_name,
-                                rtype,
-                                rclass,
-                                checking_disabled,
-                                client_dnssec_ok,
-                            )
-                            .await;
-                        let refreshed = resolver
-                            .inner
-                            .cache
-                            .lookup_internal(&refresh_cache_key)
-                            .is_some()
-                            || resolver
+            let mut refresh =
+                tokio::spawn(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
+                    super::iterator::with_shared_outbound_query_budget(
+                        Arc::new(AtomicUsize::new(0)),
+                        async {
+                            let response = resolver
+                                .resolve_upstream_and_cache(
+                                    &refresh_name,
+                                    rtype,
+                                    rclass,
+                                    checking_disabled,
+                                    client_dnssec_ok,
+                                )
+                                .await;
+                            let refreshed = resolver
                                 .inner
                                 .cache
-                                .lookup_internal(&CacheKey::nxdomain(
-                                    refresh_cache_key.name.clone(),
-                                    refresh_cache_key.rclass,
-                                ))
-                                .is_some();
-                        resolver.finish_stale_refresh(&refresh_cache_key, refreshed);
-                        response
-                    },
-                )
-                .await
-            });
+                                .lookup_internal(&refresh_cache_key)
+                                .is_some()
+                                || resolver
+                                    .inner
+                                    .cache
+                                    .lookup_internal(&CacheKey::nxdomain(
+                                        refresh_cache_key.name.clone(),
+                                        refresh_cache_key.rclass,
+                                    ))
+                                    .is_some();
+                            resolver.finish_stale_refresh(&refresh_cache_key, refreshed);
+                            response
+                        },
+                    )
+                    .await
+                }));
             match tokio::time::timeout(STALE_REFRESH_RESPONSE_TIMEOUT, &mut refresh).await {
                 Ok(Ok(response)) => return response,
                 Ok(Err(error)) => {

@@ -44,6 +44,14 @@ dnssec = false
 
 The most specific zone wins. `dnssec` defaults to `true`, and an unsigned private zone then fails with `SERVFAIL` unless the public DNS proves it unsigned, which it cannot do for a name that does not exist there (`corp.local`) or for a zone whose own name is the forwarded one. With `dnssec = false` the zone's data is served without validation and without the AD bit, like a negative trust anchor (RFC 7646): anyone who can alter traffic between `rdns` and those servers can forge it. Data for other names is still validated, including names outside the zone that its servers return.
 
+With `source = "database"` and the management API enabled, you can manage these zones without a restart, from the **Forward zones** page of the web UI or with `rdns-admin`:
+
+```sh
+rdns-admin forward-zones set corp.local --forwarder 10.0.0.10 --forwarder 10.0.0.11 --no-dnssec
+```
+
+A zone set this way overrides the entry of the same name in the file; see [Forward zones](/api#forward-zones-mgmt-018).
+
 The [Active Directory](/active-directory) page covers reverse zones, SRV records and a read-only copy.
 
 ## Authoritative zones from RFC 1035 files

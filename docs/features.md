@@ -20,7 +20,7 @@ qname_minimization = true
 max_recursion_depth = 30
 ```
 
-`[[resolver.forward_zones]]` sends a domain to its own servers. An unsigned private zone, such as Active Directory, needs `dnssec = false` on its entry; see [Configuration examples](/use-cases#forward-a-private-zone-to-its-own-servers).
+`[[resolver.forward_zones]]` sends a domain to its own servers. An unsigned private zone, such as Active Directory, needs `dnssec = false` on its entry; see [Configuration examples](/use-cases#forward-a-private-zone-to-its-own-servers). With PostgreSQL and the management API, forward zones can also be changed [without a restart](/api#forward-zones-mgmt-018).
 
 ## Authoritative server
 

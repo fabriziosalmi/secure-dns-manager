@@ -170,6 +170,17 @@ class MockApi {
       }]));
       return reply(200, { schema_version: 1, server_version: '1.0.0', api_schema_version: 'v1', mode: 'both', transports });
     }
+    if (path === '/forward-zones' && method === 'GET') {
+      const etag = '"forward-zones-revision-3"';
+      const server = (address, server_name = null, path = null) => ({ address, server_name, path, custom_ca: false });
+      return reply(200, {
+        revision: 3, applied_revision: 2, etag, resolver_enabled: true,
+        items: [
+          { name: 'corp.example.', transport: 'plain', forwarders: [server('192.0.2.10:53'), server('[2001:db8::10]:53')], dnssec: false, source: 'database', overrides_config_file: true, updated_at: '2026-01-01T00:00:00.000000Z' },
+          { name: 'partner.example.', transport: 'doh', forwarders: [server('198.51.100.53:443', 'dns.partner.example', '/dns-query')], dnssec: true, source: 'config_file', overrides_config_file: false, updated_at: null },
+        ],
+      }, { ETag: etag });
+    }
     if (path === '/settings' && (method === 'GET' || method === 'PATCH')) {
       const settingsDoc = {
         schema_version: 1,
@@ -515,6 +526,21 @@ const STATES = [
   } },
   { id: 'status-warning', label: 'status page with a health warning', async run(page, { t, mock }) { mock.health = 'warnings'; await open(page, '/status'); await heading(page, t('serverStatus')); await page.locator('[data-status-warnings]').waitFor(); await page.locator('[data-capability="server_version"]').waitFor(); } },
   { id: 'status-database-down', label: 'status page with the database unavailable', async run(page, { t, mock }) { mock.health = 'database-down'; await open(page, '/status'); await heading(page, t('serverStatus')); await page.locator('[data-health-degraded]').waitFor(); await page.locator('[data-capability="server_version"]').waitFor(); } },
+  { id: 'forward-zones', label: 'forward zones', async run(page, { t }) { await open(page, '/forward-zones'); await heading(page, t('forwardZones')); await page.locator('tr[data-forward-zone]').first().waitFor(); } },
+  { id: 'dialog-forward-zone-errors', label: 'edit forward zone dialog with a server error under its field', async run(page, { t, mock }) {
+    await open(page, '/forward-zones');
+    await page.getByRole('button', { name: `${t('edit')} partner.example.`, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: t('editForwardZone') });
+    await dialog.getByRole('button', { name: t('addForwardServer') }).click();
+    await dialog.getByLabel(t('forwardAddress')).nth(1).fill('dns.example');
+    mock.forceOnce('PUT', /^\/forward-zones\/partner\.example$/, 400, { error: 'the address must be an IP address, or IP:port', code: 'invalid_forwarder', field: 'forwarders.1.address', params: { forwarder: 2, forwarder_field: 'address' } });
+    await dialog.getByRole('button', { name: t('save'), exact: true }).click();
+    await dialog.locator('[aria-invalid="true"]').waitFor();
+  } },
+  { id: 'dialog-delete-forward-zone', label: 'delete forward zone confirmation', async run(page, { t }) {
+    await open(page, '/forward-zones');
+    await page.getByRole('button', { name: `${t('delete')} corp.example.`, exact: true }).click(); await page.getByRole('alertdialog').waitFor();
+  } },
   { id: 'settings', label: 'settings', async run(page, { t }) { await open(page, '/settings'); await heading(page, t('settings')); await page.locator('table').waitFor(); } },
   { id: 'analytics', label: 'analytics', async run(page, { t }) { await open(page, '/analytics'); await heading(page, t('analytics')); await page.getByText(t('cacheHits'), { exact: true }).waitFor(); } },
   { id: 'import-preview', label: 'import with a preview', async run(page, { t }) {
@@ -781,6 +807,7 @@ const WALK_PAGES = [
   { label: 'zone detail', path: '/zones/small.example.test.', ready: page => page.locator('tr[data-record-id]').first().waitFor() },
   { label: 'inactive zone with its checklist', path: '/zones/draft.example.test.', ready: page => page.locator('[data-onboarding] [data-step="apex-ns"][data-state="pending"]').waitFor() },
   { label: 'status page with the health warning banner', path: '/status', health: 'warnings', ready: page => page.locator('[data-capability="server_version"]').waitFor() },
+  { label: 'forward zones', path: '/forward-zones', ready: page => page.locator('tr[data-forward-zone]').first().waitFor() },
   { label: 'settings', path: '/settings', ready: page => page.locator('table').waitFor() },
   { label: 'analytics', path: '/analytics', ready: page => page.locator('[data-capability], h2').first().waitFor() },
   { label: 'import page with a preview', path: '/import', ready: async (page, t) => {
@@ -791,6 +818,7 @@ const WALK_PAGES = [
   } },
 ];
 const WALK_DIALOGS = [
+  { label: 'new forward zone dialog', path: '/forward-zones', open: async (page, t) => { await page.getByRole('button', { name: t('newForwardZone') }).click(); } },
   { label: 'create zone dialog', path: '/', open: async (page, t) => { await page.getByRole('button', { name: t('newZone') }).click(); } },
   { label: 'new record dialog (SRV)', path: '/zones/small.example.test.', open: async (page, t) => { await page.getByRole('button', { name: t('newRecord') }).click(); await page.getByRole('dialog').getByLabel(t('recordType')).fill('SRV'); } },
   { label: 'edit TXT record dialog', path: '/zones/small.example.test.', open: async (page, t) => { await page.getByRole('button', { name: `${t('edit')} small.example.test. TXT`, exact: true }).click(); } },
@@ -1189,12 +1217,12 @@ async function commandPaletteCheck(browser) {
       await page.keyboard.press('ControlOrMeta+K');
       await dialog.waitFor();
       let state = await page.evaluate(COMBOBOX);
-      if (state.expanded !== 'true' || state.listboxRole !== 'listbox' || state.count !== 6 || state.activeIndex !== 0) fail('palette', `${where} the shortcut did not open the combobox with the six pages, the first active: ${JSON.stringify(state)}`);
+      if (state.expanded !== 'true' || state.listboxRole !== 'listbox' || state.count !== 7 || state.activeIndex !== 0) fail('palette', `${where} the shortcut did not open the combobox with the seven pages, the first active: ${JSON.stringify(state)}`);
       await page.keyboard.press('ArrowDown');
       state = await page.evaluate(COMBOBOX);
       if (state.activeIndex !== 1 || state.selected.join() !== 'true') fail('palette', `${where} ArrowDown did not make the second option the only selected one: ${JSON.stringify(state)}`);
       await page.keyboard.press('End');
-      if ((await page.evaluate(COMBOBOX)).activeIndex !== 5) fail('palette', `${where} End did not go to the last option`);
+      if ((await page.evaluate(COMBOBOX)).activeIndex !== 6) fail('palette', `${where} End did not go to the last option`);
       await page.keyboard.press('Home');
       if ((await page.evaluate(COMBOBOX)).activeIndex !== 0) fail('palette', `${where} Home did not go to the first option`);
       // The dialog keeps focus in its one control: Tab cycles back to the combobox.
@@ -1235,7 +1263,7 @@ async function collapsedSidebarCheck(browser) {
       const width = await page.locator('aside').evaluate(element => element.getBoundingClientRect().width);
       if (Math.round(width) !== 72) fail('sidebar', `${when}: the collapsed sidebar is ${width} px wide, not 72`);
       const navigation = page.getByRole('navigation', { name: t('navigation') });
-      for (const label of ['dnsZones', 'importZone', 'analytics', 'serverStatus', 'settings']) {
+      for (const label of ['dnsZones', 'importZone', 'forwardZones', 'analytics', 'serverStatus', 'settings']) {
         const link = navigation.getByRole('link', { name: t(label), exact: true });
         if (await link.count() !== 1 || !await link.isVisible()) { fail('sidebar', `${when}: no visible link named "${t(label)}" on the rail`); continue; }
         if (await link.getAttribute('title') !== t(label)) fail('sidebar', `${when}: the link "${t(label)}" has no tooltip`);

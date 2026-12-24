@@ -301,6 +301,7 @@ mod tests {
             telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
             capabilities: Arc::new(serde_json::json!({})),
             rate_limiter: crate::security::rate_limit::RateLimiter::new(0),
+            forward_zones: super::super::forward_zones::ForwardZoneControl::new(None, &[]),
             settings_snapshot: Arc::new(super::super::settings::SettingsSnapshot::default()),
             job_retention_days: Arc::new(std::sync::atomic::AtomicI32::new(
                 super::super::jobs::DEFAULT_JOB_RETENTION_DAYS,

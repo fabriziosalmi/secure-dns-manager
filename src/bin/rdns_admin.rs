@@ -74,6 +74,11 @@ enum Command {
         #[command(subcommand)]
         command: SettingsCommand,
     },
+    /// List and manage the domains the resolver forwards to chosen servers
+    ForwardZones {
+        #[command(subcommand)]
+        command: ForwardZoneCommand,
+    },
     /// List and manage authoritative zones
     Zones {
         #[command(subcommand)]
@@ -153,6 +158,43 @@ enum SettingsCommand {
         #[arg(long, conflicts_with_all = ["value", "rotate_env"])]
         clear: bool,
         /// Optional settings revision ETag from `settings get`
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ForwardZoneCommand {
+    /// List the forward zones from the configuration file and the database
+    List,
+    /// Create or replace a stored forward zone; it is in force at once
+    Set {
+        /// Domain name; queries for it and the names below it are forwarded
+        name: String,
+        /// Transport to the upstream servers
+        #[arg(long, default_value = "plain", value_parser = ["plain", "dot", "doh", "doq"])]
+        transport: String,
+        /// Upstream server: IP or IP:port, then #NAME, the name in its TLS
+        /// certificate, for dot, doh and doq. Repeat for more servers
+        #[arg(long = "forwarder", value_name = "ADDRESS[#NAME]", required = true)]
+        forwarders: Vec<String>,
+        /// URL path of the DNS over HTTPS servers (the API default is /dns-query)
+        #[arg(long)]
+        path: Option<String>,
+        /// Do not validate the answers; for an unsigned private zone
+        #[arg(long)]
+        no_dnssec: bool,
+        /// ETag from `forward-zones list` (default: the current one)
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Delete a stored forward zone
+    Delete {
+        name: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// ETag from `forward-zones list` (default: the current one)
         #[arg(long)]
         if_match: Option<String>,
     },
@@ -759,6 +801,36 @@ fn format_human_value(value: &Value) -> String {
                 })
                 .collect();
             format_table(&["ID", "NAME", "TYPE", "TTL", "ACTIVE", "RDATA"], &rows)
+        } else if first.get("transport").is_some() && first.get("forwarders").is_some() {
+            let rows: Vec<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    let forwarders: Vec<String> = item
+                        .get("forwarders")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|forwarder| {
+                            let address = scalar_cell(forwarder.get("address"));
+                            match forwarder.get("server_name").and_then(Value::as_str) {
+                                Some(name) => format!("{address}#{}", sanitize_terminal_text(name)),
+                                None => address,
+                            }
+                        })
+                        .collect();
+                    vec![
+                        scalar_cell(item.get("name")),
+                        scalar_cell(item.get("transport")),
+                        forwarders.join(", "),
+                        scalar_cell(item.get("dnssec")),
+                        scalar_cell(item.get("source")),
+                    ]
+                })
+                .collect();
+            format_table(
+                &["NAME", "TRANSPORT", "FORWARDERS", "DNSSEC", "SOURCE"],
+                &rows,
+            )
         } else if first.get("action").is_some() && first.get("actor").is_some() {
             let rows: Vec<Vec<String>> = items
                 .iter()
@@ -1137,6 +1209,47 @@ async fn run() -> anyhow::Result<()> {
                         }
                     })),
                     pinned,
+                )
+            }
+        },
+        Command::ForwardZones { command } => match command {
+            ForwardZoneCommand::List => {
+                (Method::GET, "/api/v1/forward-zones".to_string(), None, None)
+            }
+            ForwardZoneCommand::Set {
+                name,
+                transport,
+                forwarders,
+                path,
+                no_dnssec,
+                if_match,
+            } => {
+                let body = forward_zone_body(&transport, &forwarders, path.as_deref(), !no_dnssec);
+                let etag = forward_zones_etag(&client, &base, token.as_deref(), if_match).await?;
+                (
+                    Method::PUT,
+                    forward_zone_path(&name),
+                    Some(body),
+                    Some(etag),
+                )
+            }
+            ForwardZoneCommand::Delete {
+                name,
+                yes,
+                if_match,
+            } => {
+                // Read before the prompt: a change made meanwhile is refused.
+                let etag = forward_zones_etag(&client, &base, token.as_deref(), if_match).await?;
+                confirm(yes, &format!("Delete forward zone '{name}'?"))?;
+                let encoded_confirm = percent_encoding::utf8_percent_encode(
+                    &name,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                (
+                    Method::DELETE,
+                    format!("{}?confirm={encoded_confirm}", forward_zone_path(&name)),
+                    None,
+                    Some(etag),
                 )
             }
         },
@@ -1717,6 +1830,58 @@ fn zone_path(name: &str) -> String {
     );
     format!("/api/v1/zones/{name}")
 }
+fn forward_zone_path(name: &str) -> String {
+    let name = percent_encoding::utf8_percent_encode(
+        name.trim_end_matches('.'),
+        ZONE_PATH_SEGMENT_ENCODE_SET,
+    );
+    format!("/api/v1/forward-zones/{name}")
+}
+fn forward_zone_body(
+    transport: &str,
+    forwarders: &[String],
+    path: Option<&str>,
+    dnssec: bool,
+) -> Value {
+    let forwarders: Vec<Value> = forwarders
+        .iter()
+        .map(|forwarder| {
+            let (address, server_name) = match forwarder.split_once('#') {
+                Some((address, name)) => (address, Some(name)),
+                None => (forwarder.as_str(), None),
+            };
+            serde_json::json!({ "address": address, "server_name": server_name, "path": path })
+        })
+        .collect();
+    serde_json::json!({ "transport": transport, "forwarders": forwarders, "dnssec": dnssec })
+}
+/// The given ETag or, without one, that of the forward zones as they are now.
+async fn forward_zones_etag(
+    client: &Client,
+    base: &str,
+    token: Option<&str>,
+    if_match: Option<String>,
+) -> anyhow::Result<reqwest::header::HeaderValue> {
+    if let Some(etag) = if_match {
+        return Ok(reqwest::header::HeaderValue::from_str(&etag)?);
+    }
+    let mut request = client.get(format!("{base}/api/v1/forward-zones"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let request_id = header_request_id(&response);
+    let etag = response.headers().get(reqwest::header::ETAG).cloned();
+    if !status.is_success() {
+        let bytes = response.bytes().await?;
+        anyhow::bail!(
+            "could not read the forward zones: API returned HTTP {status}: {}",
+            api_error_text(&bytes, request_id.as_deref())
+        );
+    }
+    etag.ok_or_else(|| anyhow::anyhow!("API response did not include an ETag"))
+}
 fn job_path(id: &str) -> String {
     let encoded = percent_encoding::utf8_percent_encode(id, ZONE_PATH_SEGMENT_ENCODE_SET);
     format!("/api/v1/jobs/{encoded}")
@@ -1782,8 +1947,9 @@ fn precondition_zone_path(method: &Method, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Command, ImportCommand, ImportModeArg, RecordCommand, ZoneCommand, api_error_text,
-        check_api_url, http_client, precondition_zone_path, zone_export_path, zone_path,
+        Cli, Command, ForwardZoneCommand, ImportCommand, ImportModeArg, RecordCommand, ZoneCommand,
+        api_error_text, check_api_url, format_human_value, forward_zone_body, forward_zone_path,
+        http_client, precondition_zone_path, zone_export_path, zone_path,
     };
     use clap::Parser;
     use reqwest::Method;
@@ -2013,6 +2179,84 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn forward_zones_set_builds_the_request_and_the_list_is_a_table() {
+        let parsed = Cli::try_parse_from([
+            "rdns-admin",
+            "forward-zones",
+            "set",
+            "corp.example.",
+            "--transport",
+            "doh",
+            "--forwarder",
+            "[2001:db8::1]:443#dns.corp.example",
+            "--forwarder",
+            "192.0.2.1#dns.corp.example",
+            "--path",
+            "/q",
+            "--no-dnssec",
+        ])
+        .unwrap();
+        let Command::ForwardZones {
+            command:
+                ForwardZoneCommand::Set {
+                    name,
+                    transport,
+                    forwarders,
+                    path,
+                    no_dnssec,
+                    ..
+                },
+        } = parsed.command
+        else {
+            panic!("not a forward-zones set command");
+        };
+        assert_eq!(
+            forward_zone_path(&name),
+            "/api/v1/forward-zones/corp.example"
+        );
+        assert_eq!(
+            forward_zone_body(&transport, &forwarders, path.as_deref(), !no_dnssec),
+            serde_json::json!({
+                "transport": "doh",
+                "forwarders": [
+                    { "address": "[2001:db8::1]:443", "server_name": "dns.corp.example", "path": "/q" },
+                    { "address": "192.0.2.1", "server_name": "dns.corp.example", "path": "/q" }
+                ],
+                "dnssec": false
+            })
+        );
+        assert_eq!(
+            forward_zone_body("plain", &["192.0.2.1".into()], None, true)["forwarders"][0],
+            serde_json::json!({ "address": "192.0.2.1", "server_name": null, "path": null })
+        );
+        for args in [
+            &["set", "corp.example"][..],
+            &[
+                "set",
+                "corp.example",
+                "--forwarder",
+                "192.0.2.1",
+                "--transport",
+                "tcp",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(["rdns-admin", "forward-zones"].iter().chain(args)).is_err()
+            );
+        }
+
+        let table = format_human_value(&serde_json::json!({ "items": [{
+            "name": "corp.example.",
+            "transport": "dot",
+            "forwarders": [{ "address": "192.0.2.1:853", "server_name": "dns.corp.example" }],
+            "dnssec": false,
+            "source": "database"
+        }]}));
+        assert!(table.contains("FORWARDERS"), "{table}");
+        assert!(table.contains("192.0.2.1:853#dns.corp.example"), "{table}");
     }
 
     #[test]

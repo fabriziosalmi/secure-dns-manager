@@ -14,6 +14,7 @@ MODELS_RS = (ROOT / "src/api/models.rs").read_text()
 AUDIT_RS = (ROOT / "src/api/audit.rs").read_text()
 JOBS_RS = (ROOT / "src/api/jobs.rs").read_text()
 SETTINGS_RS = (ROOT / "src/api/settings.rs").read_text()
+FORWARD_ZONES_RS = (ROOT / "src/api/forward_zones.rs").read_text()
 CACHE_API_RS = (ROOT / "src/api/cache.rs").read_text()
 DIAGNOSTICS_RS = (ROOT / "src/api/diagnostics.rs").read_text()
 RUNTIME_RS = (ROOT / "src/api/runtime.rs").read_text()
@@ -175,6 +176,11 @@ def main() -> None:
         ("SettingItemDto", SETTINGS_RS, "SettingItem"),
         ("SettingsDocumentDto", SETTINGS_RS, "SettingsDocument"),
         ("UpdateSettingsRequest", SETTINGS_RS, "UpdateSettingsRequest"),
+        ("ForwarderInput", FORWARD_ZONES_RS, "ForwarderInput"),
+        ("PutForwardZone", FORWARD_ZONES_RS, "PutForwardZoneRequest"),
+        ("ForwarderDto", FORWARD_ZONES_RS, "Forwarder"),
+        ("ForwardZoneDto", FORWARD_ZONES_RS, "ForwardZone"),
+        ("ForwardZonesDocumentDto", FORWARD_ZONES_RS, "ForwardZonesDocument"),
         ("CacheFlushRequest", CACHE_API_RS, "CacheFlushRequest"),
         ("CacheFlushResponse", CACHE_API_RS, "CacheFlushResponse"),
         ("DiagnosticsQueryRequest", DIAGNOSTICS_RS, "DiagnosticsQueryRequest"),

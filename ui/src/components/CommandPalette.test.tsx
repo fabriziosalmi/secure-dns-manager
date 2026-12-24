@@ -110,10 +110,10 @@ describe('the command palette', () => {
     expect(input()!.getAttribute('aria-expanded')).toBe('true');
     const list = document.getElementById(input()!.getAttribute('aria-controls')!)!;
     expect(list.getAttribute('role')).toBe('listbox');
-    expect(optionText()).toEqual(['DNS zones', 'Import zone', 'Analytics', 'Audit log', 'Server status', 'Settings']);
+    expect(optionText()).toEqual(['DNS zones', 'Import zone', 'Forward zones', 'Analytics', 'Audit log', 'Server status', 'Settings']);
     expect(activeOption()).toBe(options()[0]);
     expect(options()[0].getAttribute('aria-selected')).toBe('true');
-    expect(status()).toBe('6 pages. Type to search zones too.');
+    expect(status()).toBe('7 pages. Type to search zones too.');
     expect(dialog()!.querySelector('[role="status"]')?.getAttribute('aria-live')).toBe('polite');
   });
 
@@ -244,6 +244,6 @@ describe('the command palette', () => {
     expect(sidebarTrigger().textContent).toContain('Cerca');
     await press(document.body, 'k', { ctrlKey: true });
     expect(input()!.getAttribute('aria-label')).toBe('Cerca pagine e zone');
-    expect(status()).toBe('6 pagine. Scrivi per cercare anche le zone.');
+    expect(status()).toBe('7 pagine. Scrivi per cercare anche le zone.');
   });
 });

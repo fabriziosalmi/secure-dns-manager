@@ -116,6 +116,24 @@ export interface SettingsDocument {
   precedence: string[];
   items: SettingItem[];
 }
+export type ForwardZoneTransport = 'plain' | 'dot' | 'doh' | 'doq';
+export interface ForwardZone {
+  name: string;
+  transport: ForwardZoneTransport;
+  forwarders: { address: string; server_name: string | null; path: string | null; custom_ca: boolean }[];
+  dnssec: boolean;
+  source: 'database' | 'config_file';
+  overrides_config_file: boolean;
+  updated_at: string | null;
+}
+export interface ForwardZonesDocument {
+  revision: number;
+  /** The revision in force on the server that answered. */
+  applied_revision: number;
+  etag: string;
+  resolver_enabled: boolean;
+  items: ForwardZone[];
+}
 /** One read of the health endpoint: its body and the HTTP status it came with. */
 export interface HealthReading { health: ApiHealth; httpStatus: number }
 export interface TransportDirectionCapability {

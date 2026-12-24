@@ -8,6 +8,7 @@ import { createQueryClient } from './lib/queryClient';
 
 const Zones = lazy(() => import('./pages/Zones').then(module => ({ default: module.Zones })));
 const ZoneDetail = lazy(() => import('./pages/ZoneDetail').then(module => ({ default: module.ZoneDetail })));
+const ForwardZones = lazy(() => import('./pages/ForwardZones').then(module => ({ default: module.ForwardZones })));
 const Settings = lazy(() => import('./pages/Settings').then(module => ({ default: module.Settings })));
 const Analytics = lazy(() => import('./pages/Analytics').then(module => ({ default: module.Analytics })));
 const Audit = lazy(() => import('./pages/Audit').then(module => ({ default: module.Audit })));
@@ -23,6 +24,7 @@ export default function ManagementApp({ demo, onLogout }: { demo: boolean; onLog
         <Route element={<Shell demo={demo} onLogout={onLogout} />}>
           <Route index element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('loadingZones')}</p>}><Zones /></Suspense>} />
           <Route path="/import" element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('importValidating')}</p>}><Import /></Suspense>} />
+          <Route path="/forward-zones" element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('loadingForwardZones')}</p>}><ForwardZones /></Suspense>} />
           <Route path="/zones/:zone" element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('loadingZone')}</p>}><ZoneDetail /></Suspense>} />
           <Route path="/settings" element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('loadingSettings')}</p>}><Settings /></Suspense>} />
           <Route path="/analytics" element={<Suspense fallback={<p className="py-12 text-center text-sm text-ink-muted" role="status">{t('loadingAnalytics')}</p>}><Analytics /></Suspense>} />
