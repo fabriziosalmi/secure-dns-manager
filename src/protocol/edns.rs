@@ -198,6 +198,13 @@ impl EdnsOption {
         }
     }
 
+    /// The timeout of a server's RFC 7828 `edns-tcp-keepalive` option.
+    pub fn tcp_keepalive_timeout(&self) -> Option<std::time::Duration> {
+        let units = <[u8; 2]>::try_from(self.data.as_slice()).ok()?;
+        (self.code == opt_code::TCP_KEEPALIVE)
+            .then(|| std::time::Duration::from_millis(u64::from(u16::from_be_bytes(units)) * 100))
+    }
+
     /// Construct an RFC 5001 NSID option carrying the configured server identifier bytes.
     pub fn nsid(id: &[u8]) -> Self {
         Self {

@@ -920,8 +920,27 @@ pub(crate) struct ClientRequestMeta {
     /// enforced and `edns-tcp-keepalive` MUST NOT be emitted (RFC 7828 §3.3.1).
     pub is_udp: bool,
     /// Listener idle timeout in units of 100 ms for RFC 7828 `edns-tcp-keepalive`
-    /// on TCP/DoT transports. Must be `None` for UDP.
+    /// on TCP/DoT transports, 0 to ask the client to close the connection.
+    /// Must be `None` for UDP.
     pub tcp_keepalive_100ms: Option<u16>,
+}
+
+/// The RFC 7828 timeout to announce on a TCP or DoT connection, in units of
+/// 100 ms: the idle timeout, or 0 (§3.3.2) when no further connection would be
+/// accepted, for the listener or the process, or when the server is stopping.
+pub(crate) fn stream_keepalive_100ms(
+    idle_timeout: Duration,
+    listener_budget: &tokio::sync::Semaphore,
+    process_budget: &tokio::sync::Semaphore,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> u16 {
+    if listener_budget.available_permits() == 0
+        || process_budget.available_permits() == 0
+        || *shutdown.borrow()
+    {
+        return 0;
+    }
+    u16::try_from(idle_timeout.as_millis() / 100).unwrap_or(u16::MAX)
 }
 
 /// Outcome of validating and preparing client-scoped EDNS0 options
@@ -961,6 +980,8 @@ pub(super) fn evaluate_client_edns(
 
     for option in &opt.options {
         match option.code {
+            // RFC 7828 §3.3.1: ignored over UDP, whatever it holds.
+            edns::opt_code::TCP_KEEPALIVE if meta.is_udp => {}
             edns::opt_code::TCP_KEEPALIVE => {
                 // RFC 7828 §3.2.1: clients MUST specify OPTION-LENGTH of 0.
                 if !option.data.is_empty() {
@@ -968,7 +989,6 @@ pub(super) fn evaluate_client_edns(
                 }
                 if !seen_keepalive
                     && rt.tcp_keepalive_enabled
-                    && !meta.is_udp
                     && let Some(timeout_100ms) = meta.tcp_keepalive_100ms
                 {
                     response_options.push(EdnsOption::tcp_keepalive(timeout_100ms));
@@ -1043,6 +1063,16 @@ pub(super) fn evaluate_client_edns(
             }
             _ => {}
         }
+    }
+
+    // RFC 7828 §3.3.2: a server that wants connections closed says so with a
+    // timeout of 0, also to a client that sent an OPT without the option.
+    if !seen_keepalive
+        && rt.tcp_keepalive_enabled
+        && !meta.is_udp
+        && meta.tcp_keepalive_100ms == Some(0)
+    {
+        response_options.push(EdnsOption::tcp_keepalive(0));
     }
 
     if badcookie {
@@ -6571,6 +6601,54 @@ mod edns_conformance_pack_tests {
         )
         .unwrap();
         assert_eq!(resp_bad_ka.header.rcode, Rcode::FormErr);
+
+        // 5. RFC 7828 §3.3.1: over UDP the same option is ignored.
+        let resp_udp_ka = Message::decode(
+            &handle_query_with_meta(&q_bad_ka, &cache, &None, &auth, &rpz, false, None, udp_meta)
+                .await,
+        )
+        .unwrap();
+        assert_eq!(resp_udp_ka.header.rcode, Rcode::NoError);
+        assert!(resp_udp_ka.edns.unwrap().options.is_empty());
+
+        // 6. RFC 7828 §3.3.2: a timeout of 0 goes to every client that sent an
+        //    OPT, once, and to none that did not or that asked over UDP.
+        let closing = ClientRequestMeta {
+            tcp_keepalive_100ms: Some(0),
+            ..tcp_meta
+        };
+        let keepalive = EdnsOption {
+            code: opt_code::TCP_KEEPALIVE,
+            data: Vec::new(),
+        };
+        for (options, meta, expected) in [
+            (vec![], closing, 1),
+            (vec![keepalive.clone()], closing, 1),
+            (vec![], tcp_meta, 0),
+            (vec![keepalive], udp_meta, 0),
+        ] {
+            let query = make_query_with_options("www.example.com.", RecordType::A, options);
+            let response = Message::decode(
+                &handle_query_with_meta(&query, &cache, &None, &auth, &rpz, false, None, meta)
+                    .await,
+            )
+            .unwrap();
+            let sent = response.edns.unwrap().options;
+            assert_eq!(sent, vec![EdnsOption::tcp_keepalive(0); expected]);
+        }
+    }
+
+    #[test]
+    fn rfc7828_timeout_is_zero_without_free_connections_or_while_stopping() {
+        use tokio::sync::{Semaphore, watch};
+        let idle = Duration::from_secs(10);
+        let (free, full) = (Semaphore::new(1), Semaphore::new(0));
+        let (stop, running) = watch::channel(false);
+        assert_eq!(stream_keepalive_100ms(idle, &free, &free, &running), 100);
+        assert_eq!(stream_keepalive_100ms(idle, &full, &free, &running), 0);
+        assert_eq!(stream_keepalive_100ms(idle, &free, &full, &running), 0);
+        stop.send(true).unwrap();
+        assert_eq!(stream_keepalive_100ms(idle, &free, &free, &running), 0);
     }
 
     #[tokio::test]
