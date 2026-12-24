@@ -703,9 +703,15 @@ pub(crate) fn parse_rdata(
         if tokens.len() < 3 {
             return Err("generic RDATA requires hex-data for nonzero lengths".into());
         }
+        // RFC 3597 §5: every word holds whole octets.
+        if tokens[2..].iter().any(|word| word.len() % 2 != 0) {
+            return Err(
+                "each word of generic RDATA hex-data must contain an even number of digits".into(),
+            );
+        }
         let hex = tokens[2..].concat();
-        if hex.len() % 2 != 0 {
-            return Err("generic RDATA hex-data must contain an even number of digits".into());
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("generic RDATA contains a non-hexadecimal digit".into());
         }
         let data = (0..hex.len())
             .step_by(2)
@@ -4243,6 +4249,35 @@ mod tests {
         }
     }
 
+    /// The examples of RFC 3597 §5, in class IN (the only class of a zone).
+    #[test]
+    fn parses_the_rfc3597_examples() {
+        let origin = DnsName::from_str("example").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns admin 1 3600 900 604800 300\n@ NS ns\n\
+             a CLASS1 TYPE731 \\# 6 abcd (\n  ef 01 23 45 )\n\
+             b IN TYPE62347 \\# 0\n\
+             e IN A \\# 4 0A000001\n\
+             f CLASS1 TYPE1 10.0.0.2\n",
+            &origin,
+        )
+        .unwrap();
+        let raw = |type_code: u16, data: &[u8]| RData::Raw {
+            type_code,
+            data: data.to_vec(),
+        };
+        for (owner, rtype, expected) in [
+            ("a", 731, raw(731, &[0xab, 0xcd, 0xef, 0x01, 0x23, 0x45])),
+            ("b", 62347, raw(62347, &[])),
+            ("e", 1, RData::A("10.0.0.1".parse().unwrap())),
+            ("f", 1, RData::A("10.0.0.2".parse().unwrap())),
+        ] {
+            let owner = DnsName::from_str(&format!("{owner}.example")).unwrap();
+            let rrset = zone.lookup(&owner, RecordType::from(rtype)).unwrap();
+            assert_eq!(rrset.records[0].rdata, expected, "{owner}");
+        }
+    }
+
     #[test]
     fn rejects_malformed_rfc3597_generic_rdata() {
         let origin = DnsName::from_str("example.com").unwrap();
@@ -4250,6 +4285,10 @@ mod tests {
         assert!(parse_rdata(rtype, &["\\#", "3", "aabb"], &origin).is_err());
         assert!(parse_rdata(rtype, &["\\#", "1", "0g"], &origin).is_err());
         assert!(parse_rdata(rtype, &["\\#", "1", "abc"], &origin).is_err());
+        // RFC 3597 §5: each word has an even number of digits.
+        assert!(parse_rdata(rtype, &["\\#", "2", "abc", "d"], &origin).is_err());
+        assert!(parse_rdata(rtype, &["\\#", "1", "+f"], &origin).is_err());
+        assert!(parse_rdata(rtype, &["\\#", "2", "\u{20ac}a"], &origin).is_err());
         assert!(parse_rdata(rtype, &["\\#"], &origin).is_err());
         assert_eq!(
             parse_rdata(rtype, &["\\#", "0"], &origin).unwrap(),
@@ -4264,13 +4303,13 @@ mod tests {
     #[test]
     fn rejects_query_meta_and_reserved_types_as_zone_file_data() {
         let origin = DnsName::from_str("example.com").unwrap();
-        for code in [0, 41, 249, 250, 251, 252, 253, 254, 255, 61_440, 65_535] {
+        for code in [0, 41, 249, 250, 251, 252, 253, 254, 255, 65_535] {
             assert!(
                 parse_rdata(RecordType::from(code), &["\\#", "0"], &origin).is_err(),
                 "TYPE{code} must not be stored as zone data"
             );
         }
-        for code in [127, 256, 61_439, 65_280, 65_534] {
+        for code in [127, 256, 61_440, 65_279, 65_280, 65_534] {
             assert!(
                 parse_rdata(RecordType::from(code), &["\\#", "0"], &origin).is_ok(),
                 "TYPE{code} is in an allowed data/private-use range"
@@ -5163,7 +5202,6 @@ mod presentation_tests {
             "bad 300 IN TYPE251 \\# 0",
             "bad 300 IN TYPE252 \\# 0",
             "bad 300 IN TYPE255 \\# 0",
-            "bad 300 IN TYPE61440 \\# 0",
             "bad 300 IN TYPE65535 \\# 0",
         ] {
             let zone_text = format!(

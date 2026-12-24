@@ -828,7 +828,7 @@ tests = [
 ]
 note = "Code: src/protocol/record.rs (is_zone_data_type); src/api/validation.rs; src/auth/zone_parser.rs; ui/src/lib/recordTypes.ts. Non-cargo evidence: ui/src/lib/recordTypes.test.ts."
 gaps = '''
-Verified as written: query, meta, and reserved RRTYPE codes (OPT, ANY, AXFR, IXFR, TYPE0, TYPE41, TYPE128..255, TYPE61440..65279, TYPE65535) are rejected as zone data across wire policy, zone-file parser, management API, and UI input validation, while private-use codes remain explicitly admitted as RFC 3597 opaque data.'''
+Verified as written: query, meta, and reserved RRTYPE codes (OPT, ANY, AXFR, IXFR, TYPE0, TYPE41, TYPE128..255, TYPE65535) are rejected as zone data across wire policy, zone-file parser, management API, and UI input validation, while private-use codes and the range RFC 6895 reserves for future use (TYPE61440..65279) are explicitly admitted as RFC 3597 opaque data, because RFC 3597 section 2 exempts only QTYPE and meta-TYPE codes.'''
 
 [[requirement]]
 id = "RR-005"

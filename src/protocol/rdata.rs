@@ -5,7 +5,10 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// Parsed RDATA for supported record types.
 // Variant names are the RFC mnemonics (AAAA, CNAME, SOA, ...), not Rust acronyms.
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality is the RFC 3597 §6 / RFC 2136 §1.1 comparison: bitwise, except
+/// that names in the types published before RFC 3597 ignore ASCII case.
+#[derive(Debug, Clone)]
 pub enum RData {
     A(Ipv4Addr),
     AAAA(Ipv6Addr),
@@ -219,12 +222,98 @@ fn validate_caa_iodef_value(value: &[u8]) -> Result<(), String> {
 /// RFC 9460 SVCB/HTTPS rdata. TargetName is uncompressed on the wire.
 /// SvcParams is kept as an opaque blob so we can round-trip unknown/future
 /// parameter keys without losing data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SvcbData {
     pub priority: u16,
     pub target: DnsName,
     pub params: Vec<u8>,
 }
+
+/// SVCB and HTTPS are newer than RFC 3597, so §6 compares the target name
+/// case-sensitively, as a server that does not know the types would.
+impl PartialEq for SvcbData {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority
+            && self.target.wire_labels() == other.target.wire_labels()
+            && self.params == other.params
+    }
+}
+
+impl Eq for SvcbData {}
+
+impl PartialEq for RData {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::A(a), Self::A(b)) => a == b,
+            (Self::AAAA(a), Self::AAAA(b)) => a == b,
+            (Self::NS(a), Self::NS(b))
+            | (Self::CNAME(a), Self::CNAME(b))
+            | (Self::PTR(a), Self::PTR(b)) => a == b,
+            (
+                Self::MX {
+                    preference: a,
+                    exchange: a_name,
+                },
+                Self::MX {
+                    preference: b,
+                    exchange: b_name,
+                },
+            )
+            | (
+                Self::AFSDB {
+                    subtype: a,
+                    hostname: a_name,
+                },
+                Self::AFSDB {
+                    subtype: b,
+                    hostname: b_name,
+                },
+            )
+            | (
+                Self::RT {
+                    preference: a,
+                    intermediate_host: a_name,
+                },
+                Self::RT {
+                    preference: b,
+                    intermediate_host: b_name,
+                },
+            ) => a == b && a_name == b_name,
+            (Self::X25(a), Self::X25(b)) => a == b,
+            (
+                Self::ISDN {
+                    address: a,
+                    subaddress: a_sub,
+                },
+                Self::ISDN {
+                    address: b,
+                    subaddress: b_sub,
+                },
+            ) => a == b && a_sub == b_sub,
+            (Self::SOA(a), Self::SOA(b)) => a == b,
+            (Self::TXT(a), Self::TXT(b)) => a == b,
+            (Self::SRV(a), Self::SRV(b)) => a == b,
+            (Self::CAA(a), Self::CAA(b)) => a == b,
+            (Self::HINFO { cpu: a, os: a_os }, Self::HINFO { cpu: b, os: b_os }) => {
+                a == b && a_os == b_os
+            }
+            (Self::SVCB(a), Self::SVCB(b)) | (Self::HTTPS(a), Self::HTTPS(b)) => a == b,
+            (
+                Self::Raw {
+                    type_code: a_type,
+                    data: a,
+                },
+                Self::Raw {
+                    type_code: b_type,
+                    data: b,
+                },
+            ) => a_type == b_type && raw_rdata_equal(*a_type, a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RData {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RDataError {
@@ -522,7 +611,9 @@ impl RData {
                 let priority = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
                 let weight = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
                 let port = u16::from_be_bytes([buf[offset + 4], buf[offset + 5]]);
-                let (target, consumed) = DnsName::decode_uncompressed(buf, offset + 6)?;
+                // RFC 2782 forbids compressing the target, but RFC 2052
+                // required it: RFC 3597 §4 says to decompress it on receipt.
+                let (target, consumed) = DnsName::decode(buf, offset + 6)?;
                 ensure_exact_rdata_length("SRV", 6 + consumed, rdlength)?;
                 Ok(Self::SRV(SrvData {
                     priority,
@@ -696,7 +787,8 @@ impl RData {
             }
             Self::SVCB(svcb) | Self::HTTPS(svcb) => {
                 encoded.extend_from_slice(&svcb.priority.to_be_bytes());
-                svcb.target.encode_canonical(&mut encoded);
+                // Newer than RFC 3597: §7 keeps the case of the target.
+                svcb.target.encode(&mut encoded);
                 encoded.extend_from_slice(&svcb.params);
             }
             Self::Raw { type_code, data } => {
@@ -894,35 +986,59 @@ fn ensure_exact_rdata_length(
     Ok(())
 }
 
-/// Canonicalize embedded domain names in legacy RDATA variants represented as
-/// opaque bytes. RFC 4034 canonical RR form requires these names to be
-/// uncompressed and ASCII-lowercase before signing or verification.
-/// Where the domain names sit in RDATA kept as opaque bytes: the length of
-/// the fixed fields before the first name, and how many names follow. NAPTR
-/// (35) also has three character-strings between its fixed fields and its
-/// name. Bytes after the last name are copied unchanged.
-fn raw_rdata_name_layout(type_code: u16) -> Option<(usize, usize)> {
+/// Octets before the first domain name, and number of consecutive names, in
+/// the RDATA of the opaque types whose DNSSEC canonical form is downcased:
+/// those listed in RFC 3597 §7, and RRSIG. NAPTR (35) also has three
+/// character-strings between its fixed fields and its name. NSEC is left out on purpose,
+/// because RFC 6840 §5.1 keeps the case of its next name, and so are all types
+/// newer than RFC 3597.
+fn raw_rdata_name_layout(type_code: u16, data: &[u8]) -> Option<(usize, usize)> {
     Some(match type_code {
-        3 | 4 | 7 | 8 | 9 | 39 => (0, 1), // MD, MF, MB, MG, MR, DNAME
-        14 | 17 => (0, 2),                // MINFO, RP
-        18 | 21 | 36 => (2, 1),           // AFSDB, RT, KX
-        26 => (2, 2),                     // PX
-        24 | 46 => (18, 1),               // SIG, RRSIG
-        47 => (0, 1),                     // NSEC: name plus type bitmaps
-        35 => (4, 1),                     // NAPTR
+        // MD, MF, MB, MG, MR, DNAME, and NXT (name plus type bitmap)
+        3 | 4 | 7 | 8 | 9 | 30 | 39 => (0, 1),
+        14 | 17 => (0, 2),      // MINFO, RP
+        18 | 21 | 36 => (2, 1), // AFSDB, RT, KX
+        26 => (2, 2),           // PX
+        24 | 46 => (18, 1),     // SIG, RRSIG
+        35 => (4, 1),           // NAPTR
+        38 => {
+            // A6 (RFC 2874 §3.1): prefix length, the address bits after the
+            // prefix, and a prefix name unless the prefix length is zero.
+            let prefix_bits = usize::from(*data.first()?);
+            let suffix_bits = 128usize.checked_sub(prefix_bits)?;
+            (1 + suffix_bits.div_ceil(8), usize::from(prefix_bits != 0))
+        }
         _ => return None,
     })
+}
+
+/// Equality of opaque RDATA of one type (RFC 3597 §6): bitwise, except that
+/// the names of the types above also match when only their ASCII case differs.
+fn raw_rdata_equal(type_code: u16, left: &[u8], right: &[u8]) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.len() != right.len() || !left.eq_ignore_ascii_case(right) {
+        return false;
+    }
+    matches!(
+        (
+            canonicalize_raw_rdata(type_code, left),
+            canonicalize_raw_rdata(type_code, right),
+        ),
+        (Ok(Some(left)), Ok(Some(right))) if left == right
+    )
 }
 
 /// Copy received opaque RDATA, writing every domain name of a type whose
 /// layout is known in uncompressed form. RFC 3597 §4: a receiver MUST
 /// decompress names in the RDATA of the RFC 1035 well-known types (MD, MF,
-/// MB, MG, MR, MINFO) and SHOULD do so for RP, AFSDB, RT, SIG, PX and NAPTR
-/// (the SHOULD list also names NXT, which RFC 3755 retired; it stays opaque
-/// as before). Pointers are resolved against the whole message in `buf`; each
-/// name must start and end inside this RDATA. Types whose names must never
-/// be compressed (DNAME, KX, RRSIG, NSEC, and every type unknown here) stay
-/// opaque octets, as RFC 3597 §4 requires for types that are not well-known.
+/// MB, MG, MR, MINFO) and SHOULD do so for RP, AFSDB, RT, SIG, PX, NXT, NAPTR
+/// and SRV (AFSDB, RT and SRV have typed decoders). Pointers are resolved
+/// against the whole message in `buf`; each name must start and end inside
+/// this RDATA. Types whose names must never be compressed (DNAME, KX, A6,
+/// RRSIG, NSEC, and every type unknown here) stay opaque octets, as RFC 3597
+/// §4 requires for types that are not well-known.
 fn decompress_raw_rdata(
     type_code: u16,
     buf: &[u8],
@@ -930,8 +1046,9 @@ fn decompress_raw_rdata(
     rdata_end: usize,
 ) -> Result<Vec<u8>, RDataError> {
     let data = &buf[offset..rdata_end];
-    let compressible = matches!(type_code, 3 | 4 | 7 | 8 | 9 | 14 | 17 | 24 | 26 | 35);
-    let Some((prefix_len, name_count)) = raw_rdata_name_layout(type_code).filter(|_| compressible)
+    let compressible = matches!(type_code, 3 | 4 | 7 | 8 | 9 | 14 | 17 | 24 | 26 | 30 | 35);
+    let Some((prefix_len, name_count)) =
+        raw_rdata_name_layout(type_code, data).filter(|_| compressible)
     else {
         return Ok(data.to_vec());
     };
@@ -963,8 +1080,10 @@ fn decompress_raw_rdata(
     Ok(decompressed)
 }
 
+/// DNSSEC canonical form of opaque RDATA (RFC 4034 §6.2 as limited by RFC 3597
+/// §7 and RFC 6840 §5.1), or `None` for a type whose octets stay as they are.
 fn canonicalize_raw_rdata(type_code: u16, data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
-    let Some((prefix_len, name_count)) = raw_rdata_name_layout(type_code) else {
+    let Some((prefix_len, name_count)) = raw_rdata_name_layout(type_code, data) else {
         return Ok(None);
     };
     if data.len() < prefix_len {
@@ -1638,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn srv_and_svcb_reject_compressed_target_names() {
+    fn srv_target_is_decompressed_and_svcb_target_is_not() {
         let mut wire = Vec::new();
         DnsName::from_str("example.com").unwrap().encode(&mut wire);
         let target_offset = wire.len();
@@ -1646,10 +1765,19 @@ mod tests {
         let mut srv = vec![0; 6];
         srv.extend_from_slice(&[0xc0, 0x00]);
         wire.extend_from_slice(&srv);
-        assert!(matches!(
-            RData::decode(RecordType::SRV, &wire, target_offset, srv.len()),
-            Err(RDataError::Name(NameError::CompressionNotAllowed))
-        ));
+        // RFC 3597 §4: accepted compressed from old senders (RFC 2052), but
+        // always sent uncompressed (RFC 2782).
+        let decoded = RData::decode(RecordType::SRV, &wire, target_offset, srv.len()).unwrap();
+        let mut expected = vec![0; 6];
+        DnsName::from_str("example.com")
+            .unwrap()
+            .encode(&mut expected);
+        let mut map = crate::protocol::name::CompressionMap::default();
+        let mut encoded = Vec::new();
+        decoded.encode_compressed(&mut encoded, &mut map);
+        assert_eq!(encoded, expected);
+        // A pointer means nothing in generic zone text.
+        assert!(RData::from_generic(RecordType::SRV, &srv).is_err());
 
         let svcb_offset = wire.len();
         let svcb = [0, 1, 0xc0, 0x00];
@@ -1660,11 +1788,91 @@ mod tests {
         ));
     }
 
+    fn wire_name(name: &str) -> Vec<u8> {
+        let mut wire = Vec::new();
+        DnsName::from_str(name).unwrap().encode(&mut wire);
+        wire
+    }
+
+    fn canonical_form(rdata: &RData) -> Vec<u8> {
+        let mut canonical = Vec::new();
+        rdata.try_encode_canonical(&mut canonical).unwrap();
+        canonical
+    }
+
+    /// RFC 3597 §6 and §7, RFC 6840 §5.1: for types newer than RFC 3597 and
+    /// for NSEC, the canonical form and equality keep the case of names.
+    #[test]
+    fn names_in_new_types_and_nsec_keep_their_case() {
+        for (rtype, prefix, suffix) in [
+            (RecordType::SVCB, vec![0, 1], vec![0, 3, 0, 2, 1, 187]),
+            (RecordType::HTTPS, vec![0, 0], vec![]),
+            (RecordType::NSEC, vec![], vec![0, 1, 0x40]),
+            (RecordType::Unknown(65400), vec![], vec![]),
+        ] {
+            let build = |name: &str| {
+                let wire = [prefix.clone(), wire_name(name), suffix.clone()].concat();
+                let rdata = RData::decode(rtype, &wire, 0, wire.len()).unwrap();
+                assert_eq!(canonical_form(&rdata), wire, "{rtype}");
+                rdata
+            };
+            let mixed = build("Host.Example");
+            assert_eq!(mixed, build("Host.Example"), "{rtype}");
+            assert_ne!(mixed, build("host.example"), "{rtype}");
+        }
+    }
+
+    /// The types published before RFC 3597 compare names without regard to
+    /// case, whether this server decodes them or keeps them opaque.
+    #[test]
+    fn names_in_old_types_compare_without_case() {
+        for (rtype, prefix, suffix) in [
+            (RecordType::NS, vec![], vec![]),
+            (RecordType::SRV, vec![0; 6], vec![]),
+            (RecordType::DNAME, vec![], vec![]),
+            (RecordType::Unknown(36), vec![0, 1], vec![]),
+            (RecordType::Unknown(30), vec![], vec![0x40]),
+            // A6 with 64 prefix bits: 8 address octets, then the name.
+            (
+                RecordType::Unknown(38),
+                [vec![64], vec![b'A'; 8]].concat(),
+                vec![],
+            ),
+        ] {
+            let build = |name: &str, suffix: &[u8]| {
+                let wire = [prefix.clone(), wire_name(name), suffix.to_vec()].concat();
+                RData::decode(rtype, &wire, 0, wire.len()).unwrap()
+            };
+            let mixed = build("Host.Example", &suffix);
+            let lower = build("host.example", &suffix);
+            assert_eq!(mixed, lower, "{rtype}");
+            assert_eq!(canonical_form(&mixed), canonical_form(&lower), "{rtype}");
+            // Only the names ignore case, not the octets around them.
+            let expected = [prefix.clone(), wire_name("host.example"), suffix.clone()].concat();
+            assert_eq!(canonical_form(&mixed), expected, "{rtype}");
+            assert_ne!(mixed, build("other.example", &suffix), "{rtype}");
+        }
+        let a6 = |octet: u8| RData::Raw {
+            type_code: 38,
+            data: [vec![64], vec![octet; 8], wire_name("example")].concat(),
+        };
+        assert_ne!(a6(b'A'), a6(b'a'));
+        // Without a prefix name, or with an impossible prefix length, there
+        // is no name to change.
+        for data in [[vec![0], vec![b'A'; 16]].concat(), vec![129, b'A'], vec![]] {
+            let rdata = RData::Raw {
+                type_code: 38,
+                data: data.clone(),
+            };
+            assert_eq!(canonical_form(&rdata), data);
+        }
+    }
+
     #[test]
     fn canonical_raw_rdata_lowercases_embedded_domain_names() {
         for (type_code, fixed_prefix, suffix) in [
             (39, 0usize, Vec::new()),        // DNAME
-            (47, 0usize, vec![0, 1, 0x40]),  // NSEC bitmap
+            (30, 0usize, vec![0x40, 0x01]),  // NXT bitmap
             (46, 18usize, vec![0xAA, 0xBB]), // RRSIG signer + signature
         ] {
             let name = DnsName::from_str("Next.ExAmPlE").unwrap();

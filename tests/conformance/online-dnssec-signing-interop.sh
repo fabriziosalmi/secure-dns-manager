@@ -97,6 +97,9 @@ alias       IN CNAME www.${origin}
 deep.ent    IN A   192.0.2.99
 deleg       IN NS  ns1.deleg.${origin}
 ns1.deleg   IN A   192.0.2.200
+; Mixed case: the signed NSEC and HTTPS RDATA keep it (RFC 3597 7, RFC 6840 5.1).
+Mixed-Host  IN HTTPS 1 Svc-Target.${origin}
+Mixed-Host  IN TYPE62347 \\# 3 414243
 ZONE
 }
 
@@ -286,6 +289,8 @@ run_delv_suite() {
       "www.${zone}:AAAA:2001:db8::80" \
       "mail.${zone}:MX:10 mailhost.${zone}" \
       "alias.${zone}:CNAME:www.${zone}" \
+      "mixed-host.${zone}:HTTPS:1 Svc-Target.${zone}" \
+      "mixed-host.${zone}:TYPE62347:414243" \
       "${zone}:SOA:2026121701" \
       "${zone}:DNSKEY:257 3" \
       "${zone}:CDNSKEY:257 3" \
@@ -311,6 +316,10 @@ run_delv_suite() {
     # Authenticated NXDOMAIN
     out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" $transport "does-not-exist.${zone}" A 2>&1)"
     echo "$out" | grep -q "; negative response, fully validated" || { echo "delv NXDOMAIN failed ($label $tname): $out" >&2; exit 1; }
+
+    # Authenticated NXDOMAIN whose NSEC names Mixed-Host as the next owner
+    out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" $transport "middle.${zone}" A 2>&1)"
+    echo "$out" | grep -q "; negative response, fully validated" || { echo "delv mixed-case NXDOMAIN failed ($label $tname): $out" >&2; exit 1; }
 
     # Authenticated NODATA
     out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" $transport "www.${zone}" TXT 2>&1)"
@@ -442,6 +451,8 @@ for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
   check_unbound_ad "$zone" "www.${zone}" A NOERROR
   check_unbound_ad "$zone" "www.${zone}" AAAA NOERROR
   check_unbound_ad "$zone" "alias.${zone}" CNAME NOERROR
+  check_unbound_ad "$zone" "mixed-host.${zone}" HTTPS NOERROR
+  check_unbound_ad "$zone" "mixed-host.${zone}" TYPE62347 NOERROR
   check_unbound_ad "$zone" "${zone}" CDS NOERROR
   check_unbound_ad "$zone" "${zone}" CDNSKEY NOERROR
   if [[ "$zone" == "ed25519-optout.test." ]]; then
@@ -450,6 +461,7 @@ for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
   else
     check_unbound_ad "$zone" "foo.wild.${zone}" TXT NOERROR
     check_unbound_ad "$zone" "missing.${zone}" A NXDOMAIN
+    check_unbound_ad "$zone" "middle.${zone}" A NXDOMAIN
   fi
   check_unbound_ad "$zone" "www.${zone}" TXT NOERROR
   check_unbound_ad "$zone" "ent.${zone}" A NOERROR

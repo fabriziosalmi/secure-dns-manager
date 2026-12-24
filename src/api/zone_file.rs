@@ -132,7 +132,7 @@ fn rdata_text(imported: &ImportedRecord) -> Result<String, ApiError> {
     let mut wire = Vec::new();
     record
         .rdata
-        .try_encode_canonical(&mut wire)
+        .try_encode(&mut wire)
         .map_err(|error| line_error(imported.line, error))?;
     let mut text = format!("\\# {} ", wire.len());
     for byte in wire {
@@ -284,6 +284,25 @@ mod tests {
             wire
         );
         assert_eq!(found[2].3, "admin.example.test. .");
+    }
+
+    /// RFC 3597 §3: the names in RDATA keep their case, whether the type has a
+    /// formatter, keeps the text of the file or is written in generic form.
+    #[test]
+    fn names_in_rdata_keep_their_case() {
+        let found = records(&format!(
+            "{SOA}s HTTPS 1 Host\nm MX 1 Mail\nd DNAME Target.Example.\nn NAPTR 1 2 \"U\" \"SIP\" \"\" Next\n"
+        ));
+        let wire = |label: &str| {
+            label
+                .bytes()
+                .map(|octet| format!("{octet:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(found[0].3, "1 Host.example.test.");
+        assert_eq!(found[1].3, "1 Mail.example.test.");
+        assert_eq!(found[2].3, "Target.Example.");
+        assert!(found[3].3.contains(&wire("Next")), "{}", found[3].3);
     }
 
     #[test]

@@ -90,6 +90,12 @@ $TTL 300
 ns1  IN A   192.0.2.10
 www  IN A   192.0.2.80
 old  IN A   192.0.2.99
+; RFC 3597: unknown types, and names whose case must survive the transfer.
+opaque IN TYPE731 \# 6 abcd ( ef 01 23 45 )
+opaque IN TYPE62347 \# 0
+svc  IN SVCB 1 Host.Example.
+svc  IN SVCB 1 host.example.
+srv  IN SRV 1 2 3 Host.Example.
 ZONE
 
 cat > "$WORK_DIR/bind/named.conf" <<NAMED
@@ -224,6 +230,23 @@ soa1="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +short +time=2 +tries=1 secondary-inte
 grep -q "2026121801" <<< "$soa1" || { echo "Expected serial 2026121801 on rDNS secondary, got: $soa1" >&2; exit 1; }
 echo "PASS rdns_secondary_initial_axfr_from_bind9"
 
+# RFC 3597: both servers give the same RDATA octets, and SVCB records that
+# differ only in the case of their target are two records.
+compare_opaque_rdata() {
+  local owner="$1" rtype="$2" count="$3" primary secondary
+  primary="$(bind_dig @"$BIND_IP" -p 5353 +short +unknownformat +time=2 +tries=1 "${owner}.secondary-interop.test." "$rtype" | sort)"
+  secondary="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +short +unknownformat +time=2 +tries=1 "${owner}.secondary-interop.test." "$rtype" | sort)"
+  [[ "$(grep -c '^\\#' <<< "$secondary")" == "$count" && "$primary" == "$secondary" ]] || {
+    echo "RDATA of $owner $rtype differs: primary=[$primary] secondary=[$secondary] expected=$count" >&2
+    exit 1
+  }
+}
+compare_opaque_rdata opaque TYPE731 1
+compare_opaque_rdata opaque TYPE62347 1
+compare_opaque_rdata svc SVCB 2
+compare_opaque_rdata srv SRV 1
+echo "PASS rdns_secondary_rfc3597_transparency"
+
 # 4. Negative break-test: rDNS secondary with wrong TSIG secret MUST fail closed (REFUSED).
 bad_out="$(bind_dig @"$RDNS_BAD_IP" -p 1053 +time=2 +tries=1 www.secondary-interop.test. A 2>&1)"
 grep -q "status: REFUSED" <<< "$bad_out" || { echo "BREAK-TEST FAILED: wrong-TSIG secondary served zone: $bad_out" >&2; exit 1; }
@@ -239,6 +262,10 @@ $TTL 300
 ns1  IN A   192.0.2.10
 www  IN A   192.0.2.80
 v2   IN A   192.0.2.202
+opaque IN TYPE731 \# 6 abcd ( ef 01 23 45 )
+opaque IN TYPE62347 \# 0
+svc  IN SVCB 1 Host.Example.
+srv  IN SRV 1 2 3 Host.Example.
 ZONE
 mv "$WORK_DIR/bind/zones/secondary-interop.test.db.tmp" "$WORK_DIR/bind/zones/secondary-interop.test.db"
 
@@ -261,6 +288,10 @@ fi
 
 v2_ans="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +short +time=2 +tries=1 v2.secondary-interop.test. A)"
 [[ "$v2_ans" == "192.0.2.202" ]] || { echo "rDNS secondary missing v2 A record: $v2_ans" >&2; exit 1; }
+
+compare_opaque_rdata opaque TYPE731 1
+compare_opaque_rdata svc SVCB 1
+echo "PASS rdns_secondary_rfc3597_case_sensitive_delta"
 
 old_ans="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +time=2 +tries=1 old.secondary-interop.test. A)"
 grep -q "status: NXDOMAIN" <<< "$old_ans" || { echo "rDNS secondary still serves deleted record: $old_ans" >&2; exit 1; }

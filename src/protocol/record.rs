@@ -102,13 +102,15 @@ impl From<RecordType> for u16 {
 
 impl RecordType {
     /// Whether this RRTYPE code represents data that can be stored in a zone.
-    /// RFC 6895 separates data-type ranges from query/meta types and reserved
-    /// ranges. Private-use codes remain eligible for opaque RFC 3597 data.
+    /// RFC 3597 §2 excludes only the QTYPE and meta-TYPE codes and range from
+    /// the types a server must handle without knowing them. The range that RFC
+    /// 6895 reserves for future use (61440-65279) and the private-use codes are
+    /// therefore opaque data like any other type; 0 and 65535 stay reserved.
     pub const fn is_zone_data_type(self) -> bool {
         match self {
             Self::OPT | Self::ANY => false,
             Self::Unknown(code) => {
-                matches!(code, 1..=127 | 256..=61_439 | 65_280..=65_534)
+                matches!(code, 1..=127 | 256..=65_534)
             }
             _ => true,
         }
@@ -442,12 +444,10 @@ mod tests {
 
     #[test]
     fn zone_data_type_policy_separates_data_from_query_meta_and_reserved_ranges() {
-        for code in [1, 127, 256, 61_439, 65_280, 65_534] {
+        for code in [1, 127, 256, 61_439, 61_440, 62_347, 65_279, 65_280, 65_534] {
             assert!(RecordType::from(code).is_zone_data_type(), "TYPE{code}");
         }
-        for code in [
-            0, 128, 248, 249, 250, 251, 252, 253, 254, 255, 41, 61_440, 65_279, 65_535,
-        ] {
+        for code in [0, 128, 248, 249, 250, 251, 252, 253, 254, 255, 41, 65_535] {
             assert!(!RecordType::from(code).is_zone_data_type(), "TYPE{code}");
         }
         assert!(!RecordType::OPT.is_zone_data_type());
