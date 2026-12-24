@@ -1567,6 +1567,8 @@ async function verifyDemoWalk() {
     demoPage.on('pageerror', error => demoErrors.push(error.message));
     await demoPage.addInitScript(() => localStorage.setItem('rdns_locale', 'en'));
     await demoPage.goto(uiUrl, { waitUntil: 'networkidle' });
+    // The sign-in page asks once how a person can sign in (SEC-015); from the demo on, nothing is asked.
+    assert.deepEqual(apiRequests.splice(0), [`GET ${new URL('/api/v1/auth/methods', uiUrl)}`], 'the sign-in page sent other requests to the API');
     await demoPage.getByRole('button', { name: 'Explore the demo' }).click();
 
     const assertDemoNotice = async where => {
