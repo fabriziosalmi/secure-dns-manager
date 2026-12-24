@@ -454,6 +454,10 @@ tests = [
   "config::resolver_config_tests::shipped_configurations_do_not_validate_through_docker_embedded_dns",
   "resolver::recursive::tests::rfc4035_relayed_upstream_servfail_with_ad_reaches_the_client_with_ad_clear",
   "resolver::recursive::tests::rfc4035_iterative_servfail_with_ad_from_an_intercepting_root_is_relayed_without_ad",
+  "resolver::recursive::tests::fail_closed::unsigned_forward_zone_is_served_only_with_validation_off",
+  "resolver::recursive::tests::fail_closed::forward_zone_exemption_does_not_leak_to_other_names",
+  "resolver::recursive::tests::fail_closed::nested_forward_zone_keeps_its_own_validation_setting",
+  "resolver::recursive::tests::fail_closed::forward_zone_below_an_insecure_delegation_validates_as_insecure",
 ]
 gaps = '''
 Verified as written: DNSSEC validation distinguishes Secure, Insecure, Bogus, and Indeterminate fail-closed (SERVFAIL without CD, data returned with CD=1), sets AD strictly on Secure responses, binds RRSIG signers to authoritative zone cuts (rejecting cross-cut ancestor signatures, self-signed DS, and non-apex SOA/DNSKEY), invalidates cached Secure state immediately on trust-anchor change or removal, handles explicit RRSIG-only queries without AD, enforces KeyTrap work bounds, and follows RFC 9905 legacy RSASHA1/NSEC3RSASHA1 validation policy.'''

@@ -9955,6 +9955,16 @@ mod fail_closed {
         }
     }
 
+    fn cname(owner: &str, target: &str) -> ResourceRecord {
+        ResourceRecord {
+            name: name(owner),
+            rtype: RecordType::CNAME,
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::CNAME(name(target)),
+        }
+    }
+
     fn soa(zone: &str) -> ResourceRecord {
         ResourceRecord {
             name: name(zone),
@@ -9962,8 +9972,8 @@ mod fail_closed {
             rclass: RecordClass::IN,
             ttl: 60,
             rdata: RData::SOA(SoaData {
-                mname: name(&format!("ns.{zone}")),
-                rname: name(&format!("hostmaster.{zone}")),
+                mname: name(format!("ns.{zone}").trim_end_matches('.')),
+                rname: name(format!("hostmaster.{zone}").trim_end_matches('.')),
                 serial: 1,
                 refresh: 3600,
                 retry: 600,
@@ -10279,6 +10289,246 @@ mod fail_closed {
             nodata.header.ad,
             "NODATA at an empty non-terminal is Secure"
         );
+    }
+
+    /// A resolver whose global path is `hierarchy` and whose forward zone
+    /// `apex` goes to `private`, a server that signs nothing (such as an
+    /// Active Directory domain controller).
+    fn forwarding_resolver(
+        hierarchy: &Hierarchy,
+        global: SocketAddr,
+        zones: &[(&str, SocketAddr, bool)],
+    ) -> Resolver {
+        let zones: Vec<_> = zones
+            .iter()
+            .map(|(apex, server, dnssec)| crate::config::ForwardZoneConfig {
+                name: (*apex).into(),
+                forwarders: vec![server.to_string()],
+                dot_forwarders: Vec::new(),
+                doh_forwarders: Vec::new(),
+                doq_forwarders: Vec::new(),
+                dnssec: *dnssec,
+            })
+            .collect();
+        let mut resolver = Resolver::try_with_forward_zones(
+            CacheStore::new(100, 0, 3600, 300),
+            vec![global],
+            16,
+            DnssecValidator::new(true),
+            false,
+            30,
+            &zones,
+        )
+        .unwrap();
+        Arc::get_mut(&mut resolver.inner).unwrap().trust_anchors =
+            vec![test_root_anchor(&hierarchy.root.key)];
+        resolver
+    }
+
+    /// The root proves that `local.` does not exist.
+    fn deny_local(hierarchy: &Hierarchy) {
+        let nsec = vec![test_nsec_record("example", "unsigned", &[2, 43, 46, 47])];
+        let apex = vec![test_nsec_record(".", "example", &[2, 6, 46, 47, 48])];
+        let mut authority = hierarchy.signed(&[soa(".")], &hierarchy.root);
+        authority.extend(hierarchy.signed(&nsec, &hierarchy.root));
+        authority.extend(hierarchy.signed(&apex, &hierarchy.root));
+        for qtype in [RecordType::A, RecordType::DS] {
+            hierarchy.nxdomain("local", qtype, authority.clone());
+        }
+    }
+
+    /// An unsigned server for `apex`: one host, one alias and denials that
+    /// carry only an SOA.
+    fn private_zone(apex: &str) -> Hierarchy {
+        let private = Hierarchy::new();
+        private.fixtures.lock().unwrap().clear();
+        let host = format!("dc1.{apex}");
+        private.answer(&host, RecordType::A, vec![a(&host, "192.0.2.10", 60)]);
+        private.nodata(&host, RecordType::AAAA, vec![soa(apex)]);
+        private.nodata(apex, RecordType::DS, vec![soa(apex)]);
+        private.nxdomain(&format!("nx.{apex}"), RecordType::A, vec![soa(apex)]);
+        private
+    }
+
+    async fn ask(resolver: &Resolver, qname: &str, qtype: RecordType) -> Message {
+        resolver
+            .resolve(&name(qname), qtype, RecordClass::IN, false)
+            .await
+    }
+
+    /// RFC 7646: `dnssec = false` on a forward zone serves its unsigned
+    /// positive and negative answers without AD. The same zone with
+    /// validation on is the break-test: it must stay SERVFAIL, both under a
+    /// name the root denies and at a cut whose signed parent is public.
+    #[tokio::test]
+    async fn unsigned_forward_zone_is_served_only_with_validation_off() {
+        for apex in ["corp.local", "corp.example"] {
+            let hierarchy = Hierarchy::new();
+            deny_local(&hierarchy);
+            let (global, global_task) = hierarchy.serve().await;
+            let (server, private_task) = private_zone(apex).serve().await;
+            let host = format!("dc1.{apex}");
+            let missing = format!("nx.{apex}");
+
+            let strict = forwarding_resolver(&hierarchy, global, &[(apex, server, true)]);
+            for (qname, qtype) in [
+                (&host, RecordType::A),
+                (&host, RecordType::AAAA),
+                (&missing, RecordType::A),
+            ] {
+                let response = ask(&strict, qname, qtype).await;
+                assert_eq!(response.header.rcode, Rcode::ServFail, "{qname} {qtype}");
+            }
+
+            let exempt = forwarding_resolver(&hierarchy, global, &[(apex, server, false)]);
+            // The second round is answered from the cache.
+            for round in 0..2 {
+                let positive = ask(&exempt, &host, RecordType::A).await;
+                assert_eq!(positive.header.rcode, Rcode::NoError, "{apex} {round}");
+                assert!(!positive.header.ad);
+                assert!(has_address(&positive, "192.0.2.10"));
+                let nodata = ask(&exempt, &host, RecordType::AAAA).await;
+                assert_eq!(nodata.header.rcode, Rcode::NoError, "{apex} {round}");
+                assert!(!nodata.header.ad && nodata.answers.is_empty());
+                let nxdomain = ask(&exempt, &missing, RecordType::A).await;
+                assert_eq!(nxdomain.header.rcode, Rcode::NxDomain, "{apex} {round}");
+                assert!(!nxdomain.header.ad);
+            }
+            // Names outside the zone are still validated.
+            let public = ask(&exempt, "www.example", RecordType::A).await;
+            assert!(public.header.ad, "www.example stays Secure");
+            global_task.abort();
+            private_task.abort();
+        }
+    }
+
+    /// The exemption covers only owners inside the zone, and only in answers
+    /// that its own forwarders gave.
+    #[tokio::test]
+    async fn forward_zone_exemption_does_not_leak_to_other_names() {
+        let hierarchy = Hierarchy::new();
+        deny_local(&hierarchy);
+        let private = private_zone("corp.local");
+        // The private server tries to supply data for a signed public name.
+        private.answer(
+            "alias.corp.local",
+            RecordType::A,
+            vec![
+                cname("alias.corp.local", "www.example"),
+                a("www.example", "192.0.2.66", 60),
+            ],
+        );
+        // The public path tries to supply data for the private zone.
+        let mut answers = hierarchy.signed(
+            &[cname("www.example", "dc1.corp.local")],
+            &hierarchy.example,
+        );
+        answers.push(a("dc1.corp.local", "192.0.2.66", 60));
+        hierarchy.answer("www.example", RecordType::A, answers);
+        let (global, global_task) = hierarchy.serve().await;
+        let (server, private_task) = private.serve().await;
+        let resolver = forwarding_resolver(&hierarchy, global, &[("corp.local", server, false)]);
+        for qname in ["alias.corp.local", "www.example"] {
+            let response = ask(&resolver, qname, RecordType::A).await;
+            assert_eq!(response.header.rcode, Rcode::ServFail, "{qname}");
+            assert!(response.answers.is_empty(), "{qname}");
+        }
+        global_task.abort();
+        private_task.abort();
+    }
+
+    /// The most specific forward zone decides, as it does for routing.
+    #[tokio::test]
+    async fn nested_forward_zone_keeps_its_own_validation_setting() {
+        let hierarchy = Hierarchy::new();
+        deny_local(&hierarchy);
+        let (global, global_task) = hierarchy.serve().await;
+        let (outer, outer_task) = private_zone("corp.local").serve().await;
+        let (inner, inner_task) = private_zone("strict.corp.local").serve().await;
+        let resolver = forwarding_resolver(
+            &hierarchy,
+            global,
+            &[
+                ("corp.local", outer, false),
+                ("strict.corp.local", inner, true),
+            ],
+        );
+        let exempt = ask(&resolver, "dc1.corp.local", RecordType::A).await;
+        assert_eq!(exempt.header.rcode, Rcode::NoError);
+        let strict = ask(&resolver, "dc1.strict.corp.local", RecordType::A).await;
+        assert_eq!(strict.header.rcode, Rcode::ServFail);
+        for task in [global_task, outer_task, inner_task] {
+            task.abort();
+        }
+    }
+
+    /// A private zone below a public unsigned delegation needs no exemption:
+    /// the public DNS proves it unsigned.
+    #[tokio::test]
+    async fn forward_zone_below_an_insecure_delegation_validates_as_insecure() {
+        let hierarchy = Hierarchy::new();
+        let (global, global_task) = hierarchy.serve().await;
+        let (server, private_task) = private_zone("ad.unsigned").serve().await;
+        let resolver = forwarding_resolver(&hierarchy, global, &[("ad.unsigned", server, true)]);
+        let response = ask(&resolver, "dc1.ad.unsigned", RecordType::A).await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(!response.header.ad);
+        global_task.abort();
+        private_task.abort();
+    }
+
+    /// RFC 8020 applies within one namespace: a public NXDOMAIN for `local.`
+    /// says nothing about a forward zone below it, which other servers hold.
+    #[tokio::test]
+    async fn public_nxdomain_does_not_hide_a_forward_zone() {
+        let hierarchy = Hierarchy::new();
+        deny_local(&hierarchy);
+        let (global, global_task) = hierarchy.serve().await;
+        let (server, private_task) = private_zone("corp.local").serve().await;
+        let resolver = forwarding_resolver(&hierarchy, global, &[("corp.local", server, false)]);
+        let denied = ask(&resolver, "local", RecordType::A).await;
+        assert_eq!(denied.header.rcode, Rcode::NxDomain);
+        let sibling = ask(&resolver, "printer.local", RecordType::A).await;
+        assert_eq!(
+            sibling.header.rcode,
+            Rcode::NxDomain,
+            "the cut still applies"
+        );
+        let response = ask(&resolver, "dc1.corp.local", RecordType::A).await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(has_address(&response, "192.0.2.10"));
+        global_task.abort();
+        private_task.abort();
+    }
+
+    /// A public alias whose target the public path denies must not store
+    /// that denial under a name the forward zone answers.
+    #[tokio::test]
+    async fn public_alias_denial_is_not_cached_for_a_forward_zone_name() {
+        let hierarchy = Hierarchy::new();
+        deny_local(&hierarchy);
+        let denial = hierarchy.fixtures.lock().unwrap()[&(name("local"), RecordType::A)]
+            .authority
+            .clone();
+        hierarchy.set(
+            "x.unsigned",
+            RecordType::A,
+            Fixture {
+                rcode: Some(Rcode::NxDomain),
+                answers: vec![cname("x.unsigned", "dc1.corp.local")],
+                authority: denial,
+            },
+        );
+        let (global, global_task) = hierarchy.serve().await;
+        let (server, private_task) = private_zone("corp.local").serve().await;
+        let resolver = forwarding_resolver(&hierarchy, global, &[("corp.local", server, false)]);
+        let alias = ask(&resolver, "x.unsigned", RecordType::A).await;
+        assert_eq!(alias.header.rcode, Rcode::NxDomain);
+        let response = ask(&resolver, "dc1.corp.local", RecordType::A).await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(has_address(&response, "192.0.2.10"));
+        global_task.abort();
+        private_task.abort();
     }
 
     /// DNSSEC-A-2: one NSEC in the authority section used to stop

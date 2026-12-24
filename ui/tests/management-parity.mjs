@@ -1105,7 +1105,15 @@ async function verifyInZoneCnameChase() {
   assert.equal(answers.authoritative, true);
   pass('authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA');
 
-  const negative = await dnsRecord(dangling, 1, { allowNonAuthoritative: true });
+  // The dangling CNAME was written after the chain, so its catalog update can
+  // still be pending: until then the name itself is NXDOMAIN, without a CNAME.
+  let negative = [];
+  const negativeDeadline = Date.now() + 9000;
+  while (Date.now() < negativeDeadline) {
+    negative = await dnsRecord(dangling, 1, { allowNonAuthoritative: true });
+    if (negative.length > 0) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
   assert.equal(negative.authoritative, true, 'a chain ending in this zone stays authoritative');
   assert.equal(negative.rcode, 3, 'a chain ending at a missing in-zone name must be NXDOMAIN (RFC 6604)');
   assert.equal(negative.length, 1);

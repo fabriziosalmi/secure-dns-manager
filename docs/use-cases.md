@@ -28,6 +28,24 @@ serve_stale = true
 
 Leave `forwarders` empty to resolve iteratively from the root hints. With `dnssec = true`, forwarders must return DNSSEC records (`RRSIG`, `DNSKEY`, `DS`), or recursive answers fail with `SERVFAIL`; at startup `rdns` checks that each forwarder, or two root servers in iterative mode, returns the signed root `DNSKEY` RRset. RFC 5011 trust-anchor refresh is opt-in: set `dnssec_trust_anchor_state_file` under `[resolver]` to a file in a directory that exists and only the service user can write.
 
+## Forward a private zone to its own servers
+
+Send one domain, such as an Active Directory zone, to the servers that hold it and resolve everything else as usual:
+
+```toml
+[resolver]
+dnssec = true
+
+[[resolver.forward_zones]]
+name = "corp.local"
+forwarders = ["10.0.0.10", "10.0.0.11"]
+dnssec = false
+```
+
+The most specific zone wins. `dnssec` defaults to `true`, and an unsigned private zone then fails with `SERVFAIL` unless the public DNS proves it unsigned, which it cannot do for a name that does not exist there (`corp.local`) or for a zone whose own name is the forwarded one. With `dnssec = false` the zone's data is served without validation and without the AD bit, like a negative trust anchor (RFC 7646): anyone who can alter traffic between `rdns` and those servers can forge it. Data for other names is still validated, including names outside the zone that its servers return.
+
+The [Active Directory](/active-directory) page covers reverse zones, SRV records and a read-only copy.
+
 ## Authoritative zones from RFC 1035 files
 
 ```toml

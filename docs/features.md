@@ -20,6 +20,8 @@ qname_minimization = true
 max_recursion_depth = 30
 ```
 
+`[[resolver.forward_zones]]` sends a domain to its own servers. An unsigned private zone, such as Active Directory, needs `dnssec = false` on its entry; see [Configuration examples](/use-cases#forward-a-private-zone-to-its-own-servers).
+
 ## Authoritative server
 
 Serve zones from RFC 1035 zone files or from a PostgreSQL backend. PostgreSQL `LISTEN/NOTIFY` drives hot zone reloads without restart, backed by periodic revision reconciliation as a recovery path.

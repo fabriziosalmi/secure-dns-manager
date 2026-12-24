@@ -929,6 +929,13 @@ pub struct ForwardZoneConfig {
     /// RFC 9250 DNS-over-QUIC upstream forwarders for this domain.
     #[serde(default)]
     pub doq_forwarders: Vec<DoqForwarderConfig>,
+    /// Validate answers from this zone's forwarders. Set to `false` for an
+    /// unsigned private zone (e.g. Active Directory) that the public DNS
+    /// cannot prove unsigned: its data is then served as Insecure, without
+    /// AD, as under an RFC 7646 negative trust anchor. Validation of every
+    /// other name is unchanged.
+    #[serde(default = "default_true")]
+    pub dnssec: bool,
 }
 
 /// Mutually exclusive validated transport selection for a [`ForwardZoneConfig`].
@@ -3153,6 +3160,15 @@ server_name = "dns.quad9.net"
         let cfg: super::Config = toml::from_str(valid).unwrap();
         cfg.validate()
             .expect("distinct single-transport forward zones must validate");
+        assert!(
+            cfg.resolver.forward_zones.iter().all(|zone| zone.dnssec),
+            "forward zones are validated unless they opt out"
+        );
+        let opted_out: super::Config = toml::from_str(
+            "[server]\nmode = \"resolver\"\n[[resolver.forward_zones]]\nname = \"corp.local\"\nforwarders = [\"192.0.2.53\"]\ndnssec = false\n",
+        )
+        .unwrap();
+        assert!(!opted_out.resolver.forward_zones[0].dnssec);
 
         // Break-test: empty forward zone.
         let empty = r#"
