@@ -1,0 +1,16 @@
+# HTTPS for the web UI, used by docker-compose.https.yml.
+{
+	admin off
+	# The CA stays in /data; the container has no trust store to install it in.
+	skip_install_trust
+	# Port 80 is not published, so nothing listens for a redirect.
+	auto_https disable_redirects
+	# Clients that connect by IP address send no server name.
+	default_sni {$RDNS_UI_HOST}
+}
+
+https://{$RDNS_UI_HOST} {
+	# "internal", an email address, or "<certificate> <key>".
+	tls {$RDNS_UI_TLS:internal}
+	reverse_proxy ui:8080
+}

@@ -1,0 +1,39 @@
+# HTTPS for the web UI. Use it on top of the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up --build -d
+#
+# In .env:
+#   RDNS_UI_HOST  name or IP address in the browser's address bar (required)
+#   RDNS_UI_TLS   internal (default): certificate from Caddy's own CA
+#                 you@example.com: public certificate through ACME
+#                 /certs/fullchain.pem /certs/privkey.pem: your files from ./certs
+#   RDNS_UI_BIND  host address for port 443 (default 127.0.0.1)
+services:
+  https:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE # the caddy binary carries this file capability
+    security_opt:
+      - "no-new-privileges:true"
+    read_only: true
+    tmpfs:
+      - /config
+      - /tmp
+    mem_limit: 128m
+    pids_limit: 64
+    depends_on:
+      - ui
+    environment:
+      RDNS_UI_HOST: ${RDNS_UI_HOST:?Set RDNS_UI_HOST in .env}
+      RDNS_UI_TLS: ${RDNS_UI_TLS:-internal}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+      - rdns-https:/data # CA, certificates and ACME account
+    ports:
+      - "${RDNS_UI_BIND:-127.0.0.1}:443:443/tcp"
+
+volumes:
+  rdns-https:

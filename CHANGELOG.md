@@ -6,6 +6,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **HTTPS for the web UI in Docker Compose.** `docker-compose.https.yml`, used on top of the base file, runs Caddy in front of the UI on port 443 with a certificate from its own CA, from a public CA through ACME, or from your files. It binds to loopback unless `RDNS_UI_BIND` is set. The base file is unchanged.
+
 ## [4.0.0] - 2026-12-21
 
 ### Changed
