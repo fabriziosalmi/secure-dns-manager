@@ -1084,6 +1084,7 @@ async fn forward_zone_matches_on_label_boundaries() {
             dot_forwarders: Vec::new(),
             doh_forwarders: Vec::new(),
             doq_forwarders: Vec::new(),
+            dnssec: true,
         }],
     );
 
@@ -2116,6 +2117,7 @@ async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fa
                 }],
                 doh_forwarders: vec![],
                 doq_forwarders: vec![],
+                dnssec: true,
             },
             ForwardZoneConfig {
                 name: "corp-doh.test".into(),
@@ -2128,6 +2130,7 @@ async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fa
                     ca_file: Some(ca_cert.clone()),
                 }],
                 doq_forwarders: vec![],
+                dnssec: true,
             },
             ForwardZoneConfig {
                 name: "corp-doq.test".into(),
@@ -2139,6 +2142,7 @@ async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fa
                     server_name: "fw.wave9a.test".into(),
                     ca_file: Some(ca_cert.clone()),
                 }],
+                dnssec: true,
             },
             // Break-test: wrong SNI on DoT forward zone must fail closed (SERVFAIL).
             ForwardZoneConfig {
@@ -2151,6 +2155,7 @@ async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fa
                 }],
                 doh_forwarders: vec![],
                 doq_forwarders: vec![],
+                dnssec: true,
             },
         ],
     )

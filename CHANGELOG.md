@@ -6,6 +6,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **A forward zone can opt out of DNSSEC validation.** `dnssec = false` on a `[[resolver.forward_zones]]` entry serves an unsigned private zone, such as an Active Directory domain, as Insecure and without AD, like an RFC 7646 negative trust anchor. Until now such a zone answered SERVFAIL unless the public DNS proved it unsigned, and the only way out was to turn validation off for every name. The default is `true`, so existing configurations validate as before. Only data the zone's own forwarders return for names in that zone is exempt.
+
+### Fixed
+- **A public denial no longer hides a forward zone.** A cached NXDOMAIN for `local.` answered every name in a forward zone `corp.local` (RFC 8020), and a public alias to a name in the zone could store the public path's NXDOMAIN under it. A cached denial now applies only to names that the same upstream path answers.
+
 ## [4.0.0] - 2026-12-21
 
 ### Changed
