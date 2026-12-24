@@ -211,7 +211,7 @@ The following is the target API contract. Exact JSON schemas and error codes MUS
 | MGMT-015 | B1 | `GET /api/v1/jobs/{id}` / `DELETE /api/v1/jobs/{id}` | `jobs get/cancel` | `dns_get_job` / `dns_cancel_job` | Job progress/cancel |
 | MGMT-016 | B1 | `GET /api/v1/zones/{zone}/export` | `zones export` | `dns_export_zone` | Download zone |
 | MGMT-017 | B1 | `GET /api/v1/stats` and `/api/v1/zones/{zone}/stats` | `stats` | `dns_get_stats` | Dashboard/statistics |
-| MGMT-018 | B1 | `GET /api/v1/settings` / `PATCH /api/v1/settings` | `settings get/set` | `dns_get_settings` / `dns_update_settings` | Global settings |
+| MGMT-018 | B1 | `GET /api/v1/settings` / `PATCH /api/v1/settings`; `GET /api/v1/forward-zones` / `PUT`, `DELETE /api/v1/forward-zones/{zone}` | `settings get/set`; `forward-zones list/set/delete` | `dns_get_settings` / `dns_update_settings`; `dns_list_forward_zones` / `dns_set_forward_zone` / `dns_delete_forward_zone` | Global settings; forward zones |
 | MGMT-019 | B1 | `GET /api/v1/audit` | `audit list` | `dns_list_audit_events` | Audit history |
 | MGMT-020 | B1 | `POST /api/v1/cache/flush` / `POST /api/v1/cache/flush-name` | `cache flush` | `dns_flush_cache` / `dns_flush_name` | Confirmed cache controls |
 | DIAG-001 | B1 | `POST /api/v1/diagnostics/query` | `diagnostics query` | `dns_diagnose_query` | DNS query diagnostic |

@@ -1800,6 +1800,219 @@
         }
       }
     },
+    "/api/v1/forward-zones": {
+      "get": {
+        "operationId": "listForwardZones",
+        "summary": "List the forward zones of the resolver, from the configuration file and the database",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-018",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin that is not limited to zones. The path of a custom CA file is not returned.",
+        "x-resource-limit": "At most 256 stored zones with 16 forwarders each; at most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "The forward zones, sorted by name, with the collection revision and ETag.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardZonesDocument"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/forward-zones/{zone}": {
+      "put": {
+        "operationId": "putForwardZone",
+        "summary": "Create or replace a stored forward zone and put it in force without a restart",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-018",
+        "x-idempotency": "conditional-write-if-match",
+        "x-auth-policy": "Requires a valid Bearer token with role admin that is not limited to zones. Audited.",
+        "x-resource-limit": "Maximum request body 1 MiB; 1 to 16 forwarders; at most 256 stored zones; at most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "required": true,
+            "description": "Domain name of the forward zone, with or without the trailing dot.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "The ETag of the forward zone collection, from listForwardZones or the last write.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutForwardZoneRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The forward zones after the write.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardZonesDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteForwardZone",
+        "summary": "Delete a stored forward zone; a configuration-file entry of the same name is in force again",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "MGMT-018",
+        "x-idempotency": "conditional-write-if-match",
+        "x-auth-policy": "Requires a valid Bearer token with role admin that is not limited to zones. Audited.",
+        "x-resource-limit": "One zone per request; at most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "required": true,
+            "description": "Domain name of the forward zone, with or without the trailing dot.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "confirm",
+            "in": "query",
+            "required": true,
+            "description": "The name of the zone to delete, repeated (API-003).",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "description": "The ETag of the forward zone collection, from listForwardZones or the last write.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The forward zones after the delete.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardZonesDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
     "/api/v1/zones/{zone}/dnssec": {
       "parameters": [
         {
@@ -4258,6 +4471,188 @@
         "properties": {
           "settings": {
             "type": "object"
+          }
+        }
+      },
+      "ForwarderInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "address"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "IP address, or IP:port. Default ports: 53 (plain), 853 (dot, doq), 443 (doh)."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name in the server's TLS certificate. Required for dot, doh and doq; refused for plain."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256,
+            "description": "URL path, doh only. Default /dns-query."
+          }
+        }
+      },
+      "PutForwardZoneRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "transport",
+          "forwarders"
+        ],
+        "properties": {
+          "transport": {
+            "type": "string",
+            "enum": [
+              "plain",
+              "dot",
+              "doh",
+              "doq"
+            ]
+          },
+          "forwarders": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/ForwarderInput"
+            }
+          },
+          "dnssec": {
+            "type": "boolean",
+            "default": true,
+            "description": "Validate the answers. Set false for an unsigned private zone."
+          }
+        }
+      },
+      "Forwarder": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "address",
+          "server_name",
+          "path",
+          "custom_ca"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "IP address and port."
+          },
+          "server_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "custom_ca": {
+            "type": "boolean",
+            "description": "The configuration file names a CA file for this server."
+          }
+        }
+      },
+      "ForwardZone": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "transport",
+          "forwarders",
+          "dnssec",
+          "source",
+          "overrides_config_file",
+          "updated_at"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "plain",
+              "dot",
+              "doh",
+              "doq"
+            ]
+          },
+          "forwarders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Forwarder"
+            }
+          },
+          "dnssec": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "database",
+              "config_file"
+            ]
+          },
+          "overrides_config_file": {
+            "type": "boolean",
+            "description": "A configuration-file entry has the same name and is not in force."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Null for a configuration-file entry."
+          }
+        }
+      },
+      "ForwardZonesDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "applied_revision",
+          "etag",
+          "resolver_enabled",
+          "items"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "applied_revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision in force on the server that answers."
+          },
+          "etag": {
+            "type": "string"
+          },
+          "resolver_enabled": {
+            "type": "boolean",
+            "description": "False when this server does not run a resolver."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ForwardZone"
+            }
           }
         }
       },

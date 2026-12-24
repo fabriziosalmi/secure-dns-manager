@@ -124,7 +124,7 @@ describe('the collapsible sidebar', () => {
   const aside = () => container!.querySelector('aside')!;
   const toggle = () => container!.querySelector<HTMLButtonElement>('[data-sidebar-toggle]')!;
   const controls = () => [...aside().querySelectorAll<HTMLElement>('a[href], button')].filter(displayedOnDesktop);
-  const PAGES = ['DNS zones', 'Import zone', 'Analytics', 'Audit log', 'Server status', 'Settings'];
+  const PAGES = ['DNS zones', 'Import zone', 'Forward zones', 'Analytics', 'Audit log', 'Server status', 'Settings'];
 
   it('collapses to a rail of icons where every control keeps its name and gets a tooltip, and is remembered by this browser', async () => {
     localStorage.setItem('rdns_locale', 'en');

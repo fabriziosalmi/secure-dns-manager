@@ -113,6 +113,7 @@
   .data-table[data-stack] [data-col='status'] { --cell-area: status; }
   .data-table[data-stack] [data-col='type'] { --cell-area: type; }
   .data-table[data-stack] [data-col='ttl'] { --cell-area: ttl; }
+  .data-table[data-stack] [data-col='dnssec'] { --cell-area: dnssec; }
   .data-table[data-stack] [data-col='value'] { --cell-area: value; }
   .data-table[data-stack] [data-col='serial'] { --cell-area: serial; }
   .data-table[data-stack] [data-col='ns'] { --cell-area: ns; }
@@ -136,6 +137,14 @@
       'status status'
       'serial serial'
       'ns ns';
+  }
+  .data-table[data-stack='forward-zones'] > table > tbody > tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'name actions'
+      'value value'
+      'type status'
+      'dnssec dnssec';
   }
   .data-table[data-stack='preview'] > table > tbody > tr {
     grid-template-columns: auto auto minmax(0, 1fr);

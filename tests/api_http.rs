@@ -189,6 +189,10 @@ fn nsec3_label(name: &str) -> String {
 }
 
 async fn start_listening_with(dns: bool, authoritative_extra: &str) -> (Api, u16) {
+    start_server("authoritative", dns, authoritative_extra).await
+}
+
+async fn start_server(mode: &str, dns: bool, authoritative_extra: &str) -> (Api, u16) {
     for _ in 0..3 {
         let dns_port = if dns {
             std::net::UdpSocket::bind("127.0.0.1:0")
@@ -222,7 +226,7 @@ async fn start_listening_with(dns: bool, authoritative_extra: &str) -> (Api, u16
         let nobody_group = primary_group_of_nobody();
         let config = format!(
             r#"[server]
-mode = "authoritative"
+mode = "{mode}"
 user = "nobody"
 group = "{nobody_group}"
 pidfile = "{dir}/rdns.pid"
@@ -432,6 +436,15 @@ async fn every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zon
         (Method::GET, "/api/v1/runtime/stats".to_string()),
         (Method::GET, "/api/v1/zones".to_string()),
         (Method::POST, "/api/v1/zones".to_string()),
+        (Method::GET, "/api/v1/forward-zones".to_string()),
+        (
+            Method::PUT,
+            "/api/v1/forward-zones/corp.example".to_string(),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/forward-zones/corp.example".to_string(),
+        ),
         (Method::POST, "/api/v1/imports/convert".to_string()),
         (Method::POST, "/api/v1/imports/validate".to_string()),
         (Method::POST, "/api/v1/imports".to_string()),
@@ -2664,6 +2677,17 @@ async fn a_cursor_is_bound_to_its_sort_and_an_unknown_sort_is_rejected() {
 /// (owner wire, type, RDATA) plus the RCODE and AA flag.
 #[allow(clippy::type_complexity)]
 fn dns_answers(port: u16, name: &str, qtype: u16) -> (Vec<(Vec<u8>, u16, Vec<u8>)>, u8, bool) {
+    dns_query(port, name, qtype, false)
+}
+
+/// `recurse` sets the RD bit.
+#[allow(clippy::type_complexity)]
+fn dns_query(
+    port: u16,
+    name: &str,
+    qtype: u16,
+    recurse: bool,
+) -> (Vec<(Vec<u8>, u16, Vec<u8>)>, u8, bool) {
     fn name_wire(name: &str) -> Vec<u8> {
         let mut wire = Vec::new();
         for label in name.trim_end_matches('.').split('.') {
@@ -2695,7 +2719,7 @@ fn dns_answers(port: u16, name: &str, qtype: u16) -> (Vec<(Vec<u8>, u16, Vec<u8>
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut query = vec![0x7a, 0x11, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    let mut query = vec![0x7a, 0x11, u8::from(recurse), 0, 0, 1, 0, 0, 0, 0, 0, 0];
     query.extend_from_slice(&name_wire(name));
     query.extend_from_slice(&qtype.to_be_bytes());
     query.extend_from_slice(&[0, 1]);
@@ -11269,4 +11293,257 @@ async fn a_dynamic_update_whose_zone_cannot_be_signed_answers_servfail_and_chang
         soa_serial_on_wire(port, &zone),
         serial_before.wrapping_add(1)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Forward zones changed at runtime (MGMT-018, MGMT-024, MGMT-028, API-003).
+// ---------------------------------------------------------------------------
+
+/// A private DNS server on a loopback port that answers every A query with
+/// 192.0.2.`last`. It runs until the test process ends.
+fn upstream(last: u8) -> String {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut query = [0u8; 1500];
+        while let Ok((_, client)) = socket.recv_from(&mut query) {
+            let mut end = 12;
+            while query[end] != 0 {
+                end += 1 + usize::from(query[end]);
+            }
+            let is_a = query[end + 2] == 1;
+            let mut reply = query[..end + 5].to_vec();
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[6..12].copy_from_slice(&[0, u8::from(is_a), 0, 0, 0, 0]);
+            if is_a {
+                reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, last]);
+            }
+            let _ = socket.send_to(&reply, client);
+        }
+    });
+    address
+}
+
+fn plain_zone(server: &str) -> Value {
+    json!({ "transport": "plain", "forwarders": [{ "address": server }], "dnssec": false })
+}
+
+/// The last octet of the one A record that `name` resolves to.
+fn resolved(port: u16, name: &str) -> Option<u8> {
+    let (answers, _, _) = dns_query(port, name, 1, true);
+    answers.first().map(|(_, _, rdata)| rdata[3])
+}
+
+const FORWARD_ZONES: &str = "/api/v1/forward-zones";
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn mgmt018_forward_zones_change_at_runtime_and_are_audited() {
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let clear = "DELETE FROM forward_zones";
+    sqlx::query(clear).execute(&pool).await.unwrap();
+    let [file, first, second] = [1, 2, 3].map(upstream);
+    let label = unique("fwd");
+    let zone = format!("{label}.example");
+    let host = format!("dc1.{zone}");
+    let extra = format!(
+        "[[resolver.forward_zones]]\nname = \"{zone}\"\nforwarders = [\"{file}\"]\ndnssec = false\n"
+    );
+    let (api, dns) = start_server("both", true, &extra).await;
+    let (other, other_dns) = start_server("both", true, &extra).await;
+    let path = format!("{FORWARD_ZONES}/{zone}");
+    let delete = format!("{path}?confirm={zone}.");
+    let entry = |reply: &Reply| {
+        reply.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == format!("{zone}."))
+            .cloned()
+    };
+
+    // The configuration file's entry.
+    let listed = api.call(Method::GET, FORWARD_ZONES, None, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    assert_eq!(listed.body["resolver_enabled"], true);
+    assert_eq!(listed.body["etag"], listed.etag.clone().unwrap());
+    let from_file = entry(&listed).unwrap();
+    assert_eq!(from_file["source"], "config_file");
+    assert_eq!(from_file["forwarders"][0]["address"], file);
+    assert_eq!(resolved(dns, &host), Some(1));
+    assert_eq!(resolved(other_dns, &host), Some(1));
+    let initial = listed.etag.unwrap();
+    let refused = api
+        .call(Method::DELETE, &delete, None, Some(&initial))
+        .await;
+    assert_error(
+        &refused,
+        StatusCode::CONFLICT,
+        "forward_zone_from_config_file",
+        None,
+    );
+
+    // A write needs the current revision, an admin token and valid input.
+    let body = plain_zone(&first);
+    let missing = api.call(Method::PUT, &path, Some(body.clone()), None).await;
+    assert_error(
+        &missing,
+        StatusCode::PRECONDITION_REQUIRED,
+        "precondition_required",
+        None,
+    );
+    let readonly = api
+        .client
+        .put(format!("{}{path}", api.base))
+        .bearer_auth(RO_TOKEN)
+        .header("If-Match", &initial)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(readonly.status(), StatusCode::FORBIDDEN);
+    let unnamed = json!({ "transport": "dot", "forwarders": [{ "address": "192.0.2.1" }] });
+    let invalid = api
+        .call(Method::PUT, &path, Some(unnamed), Some(&initial))
+        .await;
+    assert_error(
+        &invalid,
+        StatusCode::BAD_REQUEST,
+        "invalid_forwarder",
+        Some("forwarders.0.server_name"),
+    );
+    let root = format!("{FORWARD_ZONES}/.");
+    let root = api
+        .call(Method::PUT, &root, Some(body.clone()), Some(&initial))
+        .await;
+    assert!(root.status.is_client_error(), "{}", root.text);
+    assert_eq!(resolved(dns, &host), Some(1));
+
+    // The stored entry overrides the file's at once, cached answer included.
+    let stored = api
+        .call(Method::PUT, &path, Some(body.clone()), Some(&initial))
+        .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.text);
+    let overriding = entry(&stored).unwrap();
+    assert_eq!(overriding["source"], "database");
+    assert_eq!(overriding["overrides_config_file"], true);
+    assert_eq!(stored.body["revision"], stored.body["applied_revision"]);
+    assert_eq!(resolved(dns, &host), Some(2));
+    let revision = stored.etag.clone().unwrap();
+    assert_ne!(revision, initial);
+
+    // The same write again changes nothing; a stale one is refused.
+    let same = api
+        .call(Method::PUT, &path, Some(body), Some(&revision))
+        .await;
+    assert_eq!(same.status, StatusCode::OK, "{}", same.text);
+    assert_eq!(same.etag.as_deref(), Some(&*revision));
+    let stale = api
+        .call(
+            Method::PUT,
+            &path,
+            Some(plain_zone(&second)),
+            Some(&initial),
+        )
+        .await;
+    assert_error(
+        &stale,
+        StatusCode::PRECONDITION_FAILED,
+        "precondition_failed",
+        None,
+    );
+    let updated = api
+        .call(
+            Method::PUT,
+            &path,
+            Some(plain_zone(&second)),
+            Some(&revision),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.text);
+    assert_eq!(resolved(dns, &host), Some(3));
+    let revision = updated.etag.unwrap();
+
+    // Another server on the database follows, and one that starts now
+    // answers its first query from the stored entry.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resolved(other_dns, &host) != Some(3) {
+        assert!(Instant::now() < deadline, "the other server did not follow");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    drop(other);
+    let (started, started_dns) = start_server("both", true, &extra).await;
+    assert_eq!(resolved(started_dns, &host), Some(3));
+    drop(started);
+
+    // A delete needs the exact name, and puts the file's entry back.
+    let unconfirmed = api.call(Method::DELETE, &path, None, Some(&revision)).await;
+    assert_error(
+        &unconfirmed,
+        StatusCode::PRECONDITION_REQUIRED,
+        "confirmation_required",
+        Some("confirm"),
+    );
+    let deleted = api
+        .call(Method::DELETE, &delete, None, Some(&revision))
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text);
+    assert_eq!(entry(&deleted).unwrap(), from_file);
+    assert_eq!(resolved(dns, &host), Some(1));
+    let gone = format!("{FORWARD_ZONES}/other-{zone}?confirm=other-{zone}");
+    let gone = api
+        .call(Method::DELETE, &gone, None, deleted.etag.as_deref())
+        .await;
+    assert_error(&gone, StatusCode::NOT_FOUND, "forward_zone_not_found", None);
+
+    // Exactly the three changes are audited, each with both values.
+    let events: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_events WHERE resource_type = 'forward_zone' AND resource_name = $1 ORDER BY id",
+    )
+    .bind(format!("{zone}."))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let address = |value: &Value| {
+        value["forwarders"][0]["address"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let events: Vec<_> = events
+        .iter()
+        .map(|(action, detail)| {
+            (
+                action.as_str(),
+                address(&detail["before"]),
+                address(&detail["after"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("forward_zone.create", None, Some(first.clone())),
+            ("forward_zone.update", Some(first), Some(second.clone())),
+            ("forward_zone.delete", Some(second), None),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn mgmt018_a_server_without_a_resolver_lists_forward_zones_but_stores_none() {
+    let api = start().await;
+    let listed = api.call(Method::GET, FORWARD_ZONES, None, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    assert_eq!(listed.body["resolver_enabled"], false);
+    let refused = api
+        .call(
+            Method::PUT,
+            &format!("{FORWARD_ZONES}/corp.example"),
+            Some(plain_zone("192.0.2.1")),
+            listed.etag.as_deref(),
+        )
+        .await;
+    assert_error(&refused, StatusCode::CONFLICT, "resolver_disabled", None);
 }

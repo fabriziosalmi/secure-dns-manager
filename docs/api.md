@@ -54,6 +54,9 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `DELETE` | `/api/v1/jobs/{job_id}` | Request cancellation of an asynchronous job (`admin` only, audited); preserves `succeeded` if already committed |
 | `GET` | `/api/v1/settings` | Read the schema-driven server settings catalog (type, units, range, default, effective value/source, mutability, reload behavior; secrets redacted to status/source only) |
 | `PATCH` | `/api/v1/settings` | Update runtime-mutable settings or explicitly rotate/clear mutable secrets (`admin` only, audited, returns effective post-update state and `ETag`) |
+| `GET` | `/api/v1/forward-zones` | List the forward zones in force, from the configuration file and from the database, with the collection `ETag` |
+| `PUT` | `/api/v1/forward-zones/{zone}` | Create or replace a stored forward zone (`admin` only, audited, `If-Match` required, in force at once without a restart) |
+| `DELETE` | `/api/v1/forward-zones/{zone}?confirm={zone}` | Delete a stored forward zone (`admin` only, audited, `If-Match` required) |
 | `PATCH` | `/api/v1/zones/{zone}` | Change SOA fields or active state |
 | `DELETE` | `/api/v1/zones/{zone}?confirm={zone}` | Delete zone and its records (requires exact-target confirmation) |
 | `GET` | `/api/v1/zones/{zone}/records` | One page of a zone's records (see Pagination) |
@@ -274,11 +277,13 @@ Status is the HTTP status the code is returned with.
 | `unsupported_import_format` | 400 | The import document is not `secure-dns-manager.zone-export` version 1. |
 | `invalid_zone_file` | 400 | A line of a BIND zone file cannot be converted. `params.line`; `params.detail` is the parser's diagnostic. |
 | `zone_file_without_soa` | 400 | A BIND zone file has no SOA record. |
+| `invalid_forwarder` | 400 | An upstream server of a forward zone cannot be used. `field` is its path; `params.forwarder` is its number, from 1, and `params.forwarder_field` is `address`, `server_name` or `path`. |
 | `invalid_timestamp` | 400 | A timestamp is not RFC 3339. |
 | `duplicate_record` | 400 | An import document repeats a record with the same owner, type, class, canonical RDATA and active state. |
 | `import_rrset_too_large` | 400 | An RRset of an import document exceeds the import limit. `params.max`. |
 | `zone_not_found` | 404 | The zone does not exist. |
 | `record_not_found` | 404 | The record does not exist in the zone. |
+| `forward_zone_not_found` | 404 | No stored forward zone has this name. |
 | `job_not_found` | 404 | The asynchronous job does not exist. |
 | `zone_exists` | 409 | A zone with this name already exists. |
 | `record_exists` | 409 | The zone already has a record with the same owner, type, class, state and canonical RDATA. |
@@ -292,6 +297,9 @@ Status is the HTTP status the code is returned with.
 | `srv_target_missing_address` | 409 | An SRV target in the zone has no A or AAAA record. |
 | `zone_revision_exhausted` | 409 | The zone management revision cannot advance further. |
 | `zone_signing_failed` | 409 | Online DNSSEC signing refuses the zone as the change would leave it, so the change is not stored. |
+| `forward_zone_from_config_file` | 409 | The forward zone is set in the configuration file only; remove it there. |
+| `forward_zone_limit_exceeded` | 409 | No more forward zones can be stored. `params.max`. |
+| `resolver_disabled` | 409 | This server does not run a resolver (`server.mode = "authoritative"`), so it cannot forward a zone. |
 | `import_conflict` | 409 | The import cannot be applied in this mode, or it collides with existing data. |
 | `precondition_required` | 428 | A required precondition header is absent. `params.header` is `If-Match`, `If-None-Match` or `X-Import-Plan`. |
 | `precondition_failed` | 412 | The `If-Match` ETag is stale or weak; read the zone again. |
@@ -325,6 +333,33 @@ The web UI pins each write to the ETag of the version the operator was shown: th
 - `GET /api/v1/stats` (`readonly` or `admin`): returns `schema_version`, process boot identity (`boot_id`, `started_at_unix_ms`, `sampled_at_unix_ms`), PostgreSQL zone/record inventory summary (`zones`), lock-free query breakdown (`queries.by_transport`, `by_rcode`, `by_path`), recursive `cache` counters, and `udp` budget counters.
 - `GET /api/v1/zones/{zone}/stats` (`readonly` or `admin`): returns zone status, `revision`, `soa_serial`, `total_records`, `active_records`, `inactive_records`, `records_by_type`, and bounded authoritative runtime query counters (`total`, `noerror`, `nxdomain`, `nodata`, capped at 4,096 served zone origins). Returns `404 zone_not_found` for unknown zones.
 - `GET /api/v1/runtime/stats` remains available for backward compatibility. CLI: `rdns-admin stats [--zone <zone>] [--runtime]`. MCP: `dns_get_stats`, `dns_get_zone_stats`, `dns_runtime_stats`.
+
+## Forward zones (`MGMT-018`)
+
+A forward zone sends every query for a domain and the names below it to servers you choose, such as the DNS servers of an Active Directory domain. `PUT /api/v1/forward-zones/corp.example` takes:
+
+```json
+{
+  "transport": "dot",
+  "forwarders": [{ "address": "10.0.0.10", "server_name": "dc1.corp.example" }],
+  "dnssec": false
+}
+```
+
+- `transport` is `plain`, `dot`, `doh` or `doq`, one per zone.
+- `forwarders` lists 1 to 16 servers. `address` is an IP address, with an optional port (the default is 53, 853 or 443). `server_name`, the name in the server's TLS certificate, is required for the encrypted transports and refused for `plain`. `path` is for `doh` only and defaults to `/dns-query`.
+- `dnssec` defaults to `true`. Set `false` for an unsigned private zone: its answers are then served without validation.
+
+The rules for the collection:
+
+- **Precedence.** A stored zone overrides the `[[resolver.forward_zones]]` entry of the same name (`overrides_config_file`). Deleting it puts the file's entry back in force. An entry that is only in the file cannot be deleted here: `409 forward_zone_from_config_file`.
+- **Revision.** Every reply carries the `ETag` of the whole collection, and every write needs it in `If-Match`. A `PUT` that changes nothing keeps the revision and records no audit event.
+- **Effect.** The server that takes the write applies it before it replies, without a restart, and flushes its cache, because cached answers may come from the old upstream. Other servers on the same database follow within about 10 seconds. `applied_revision` is the revision in force on the server that answers; it is behind `revision` only until the server applies the change.
+- **Start-up.** The stored zones are loaded before the server answers its first query. If they cannot be read, the server does not start, so that names of a private zone are never sent to the public DNS.
+- **Custom CA.** A forwarder that needs its own CA file can be set only in the configuration file. `custom_ca` says that one is in use; the file's path is not shown.
+- **Limits.** At most 256 zones can be stored. The root zone is not allowed: use the global forwarders for it. A server with `server.mode = "authoritative"` refuses a `PUT` with `409 resolver_disabled`.
+
+CLI: `rdns-admin forward-zones list`, `set` and `delete`. MCP: `dns_list_forward_zones`, `dns_set_forward_zone`, `dns_delete_forward_zone`. In the web UI: **Forward zones**.
 
 ## Encrypted transport capability and trust profile (`WIRE-003`, `WIRE-004`)
 

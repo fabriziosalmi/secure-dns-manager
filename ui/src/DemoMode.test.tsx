@@ -69,6 +69,7 @@ describe('the read-only demo', () => {
     ['/zones/example.com.', 'the example zone', () => recordRows().length > 0],
     ['/zones/internal.example.test.', 'the draft checklist', () => Boolean(container!.querySelector('[data-step="apex-ns"][data-state="pending"]'))],
     ['/status', 'the status page', () => Boolean(container!.querySelector('[data-status-item="process"]')) && text().includes('demo')],
+    ['/forward-zones', 'the forward zones', () => container!.querySelectorAll('[data-forward-zone]').length === 2],
     ['/settings', 'the capabilities', () => text().includes('Server demo · API v1 · Authoritative and recursive resolver')],
     ['/analytics', 'the runtime sample', () => text().includes('Cache hits')],
     ['/import', 'the import page', () => Boolean(container!.querySelector('[data-demo-import-note]'))],

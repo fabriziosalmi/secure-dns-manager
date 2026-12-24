@@ -743,7 +743,7 @@ pub struct ResolverConfig {
 }
 
 /// RFC 7858 DNS-over-TLS upstream forwarder target.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DotForwarderConfig {
     /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 853).
@@ -788,7 +788,7 @@ impl DotForwarderConfig {
 }
 
 /// RFC 8484 DNS-over-HTTPS upstream forwarder target.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DohForwarderConfig {
     /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 443).
@@ -837,7 +837,7 @@ impl DohForwarderConfig {
 }
 
 /// RFC 9250 DNS-over-QUIC upstream forwarder target.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DoqForwarderConfig {
     /// Upstream socket address (`ip:port`, `[ipv6]:port`, or bare IP defaulting to port 853).
@@ -912,7 +912,7 @@ impl ResolverConfig {
 /// Configure exactly one upstream transport per zone: plaintext `forwarders`,
 /// RFC 7858 `dot_forwarders`, RFC 8484 `doh_forwarders`, or RFC 9250
 /// `doq_forwarders`. Mixing transports in a single zone is rejected fail-closed.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardZoneConfig {
     /// Domain name to match (e.g. "corp.example.com").

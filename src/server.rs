@@ -382,6 +382,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         crate::auth::database::DatabaseSyncHealth,
         SocketAddr,
     )> = None;
+    #[cfg(feature = "postgres")]
+    let forward_zones = crate::api::forward_zones::ForwardZoneControl::new(
+        resolver.clone(),
+        &cfg.resolver.forward_zones,
+    );
     let mut reloadable_zone_files: Option<(ZoneCatalog, std::path::PathBuf)> = None;
     let auth_engine = match cfg.server.mode {
         ServerMode::Authoritative | ServerMode::Both => {
@@ -447,6 +452,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
             #[cfg(feature = "postgres")]
             if let Some(backend) = database_backend.clone() {
+                // Before any listener answers: a query for a private zone
+                // must not go to the public DNS.
+                forward_zones.sync(&backend.pool()).await.map_err(|error| {
+                    anyhow::anyhow!("could not load the stored forward zones: {error}")
+                })?;
+                handles.push(tokio::spawn(forward_zones.clone().poll(backend.pool())));
+
                 let listener_backend = backend.clone();
                 handles.push(tokio::spawn(async move {
                     if let Err(error) = listener_backend.listen_for_changes().await {
@@ -1181,6 +1193,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     #[cfg(feature = "postgres")]
     if let Some((listener, principals, pool, db_sync_health, address)) = bound_api {
+        let api_forward_zones = forward_zones.clone();
         let runtime_cache = cache.clone();
         let api_auth = auth_engine.clone();
         let api_resolver = if recursion_acl.is_configured() {
@@ -1244,6 +1257,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 api_capabilities,
                 api_rate_limiter,
                 api_settings_snapshot,
+                api_forward_zones,
                 api_shutdown,
                 Some(started_tx),
             )

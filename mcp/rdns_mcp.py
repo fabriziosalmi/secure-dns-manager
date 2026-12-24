@@ -115,6 +115,9 @@ TOOLS = [
     {"name": "dns_cancel_job", "description": "Request cancellation of a queued or running asynchronous management job. Requires an admin API token; already committed operations remain succeeded.", "inputSchema": schema({"id": STRING}, ["id"])},
     {"name": "dns_get_settings", "description": "Read the schema-driven global server settings catalog (type, units, range, default, effective value/source, mutability, reload behavior). Configuration secrets expose only configured status and source metadata, never raw values.", "inputSchema": schema({})},
     {"name": "dns_update_settings", "description": "Update runtime-mutable global settings or explicitly rotate/clear mutable secrets ({action: rotate, value: ...} or {action: clear}). Requires an admin API token; returns effective post-update state.", "inputSchema": schema({"settings": {"type": "object"}, "if_match": STRING}, ["settings"])},
+    {"name": "dns_list_forward_zones", "description": "List the forward zones of the resolver: domains whose queries go to chosen upstream servers. Each has its source (database or config_file); etag covers the whole collection and is needed for every write.", "inputSchema": schema({})},
+    {"name": "dns_set_forward_zone", "description": "Create or replace a stored forward zone; it is in force at once and the DNS cache is flushed. Each forwarder is {address, server_name, path}: address is an IP address with an optional port; server_name (the TLS certificate name) is required for dot, doh and doq and refused for plain; path is for doh only. dnssec defaults to true; set false for an unsigned private zone. Replaces the whole zone and overrides a configuration-file entry of the same name. Requires an admin API token and the current etag from dns_list_forward_zones.", "inputSchema": schema({"name": STRING, "transport": {"type": "string", "enum": ["plain", "dot", "doh", "doq"]}, "forwarders": {"type": "array", "items": {"type": "object"}}, "dnssec": BOOLEAN, "if_match": STRING}, ["name", "transport", "forwarders", "if_match"])},
+    {"name": "dns_delete_forward_zone", "description": "Delete a stored forward zone. Its names are then resolved like any other, or by the configuration-file entry of the same name if there is one. Requires exact-name confirmation (verified by the server) and the current etag from dns_list_forward_zones.", "inputSchema": schema({"name": STRING, "confirm_name": STRING, "if_match": STRING}, ["name", "confirm_name", "if_match"])},
     {"name": "dns_list_zones", "description": "List one page of authoritative DNS zones: {items, next_cursor}. Pass next_cursor back as cursor, with the same sort and filters, until it is null. sort is name (default) or active (inactive first, then name); a leading - reverses every key. Names compare bytewise. limit is 1-1000 (default 100); q is a case-insensitive substring of the zone name; active filters by state.", "inputSchema": schema({**PAGE, "sort": {"type": "string", "enum": ZONE_SORTS}})},
     {"name": "dns_get_zone", "description": "Get one authoritative DNS zone and its SOA settings.", "inputSchema": schema({"name": STRING}, ["name"])},
     {"name": "dns_export_zone", "description": "Export a zone as a versioned secure-dns-manager.zone-export JSON snapshot. The export includes the SOA and active and inactive records, and is limited to 1 MiB.", "inputSchema": schema({"name": STRING}, ["name"])},
@@ -234,6 +237,7 @@ _READONLY_TOOLS = {
     "dns_list_jobs",
     "dns_get_job",
     "dns_get_settings",
+    "dns_list_forward_zones",
     "dns_list_zones",
     "dns_get_zone",
     "dns_export_zone",
@@ -246,6 +250,8 @@ _READONLY_TOOLS = {
     "dns_get_record",
 }
 _DESTRUCTIVE_TOOLS = {
+    "dns_set_forward_zone",
+    "dns_delete_forward_zone",
     "dns_delete_zone",
     "dns_delete_record",
     "dns_flush_cache",
@@ -263,7 +269,7 @@ for _tool in TOOLS:
 # The JSON Schema types the tool schemas declare, mapped to the Python type
 # json.loads produces for each. bool is an int subclass, so "integer"
 # excludes it explicitly.
-JSON_TYPES = {"string": str, "integer": int, "boolean": bool, "object": dict}
+JSON_TYPES = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list}
 
 
 def validate_arguments(name: str, args) -> None:
@@ -367,6 +373,16 @@ def call_tool(name: str, args: dict):
         if "if_match" in args:
             headers = {"If-Match": validate_header_value("if_match", args["if_match"], HEADER_TOKEN_RE)}
         return api("PATCH", "/api/v1/settings", {"settings": args["settings"]}, headers)
+    if name == "dns_list_forward_zones":
+        return api("GET", "/api/v1/forward-zones")
+    if name == "dns_set_forward_zone":
+        data = {key: value for key, value in args.items() if key not in {"name", "if_match"}}
+        return api("PUT", f"/api/v1/forward-zones/{zone}", data, {"If-Match": args["if_match"]})
+    if name == "dns_delete_forward_zone":
+        if args.get("confirm_name") != args.get("name"):
+            raise ValueError("confirm_name must exactly match name")
+        query = urllib.parse.urlencode({"confirm": args["confirm_name"]})
+        return api("DELETE", f"/api/v1/forward-zones/{zone}?{query}", headers={"If-Match": args["if_match"]})
     if name == "dns_list_zones":
         return api("GET", "/api/v1/zones" + list_query(args, {}))
     if name == "dns_get_zone":

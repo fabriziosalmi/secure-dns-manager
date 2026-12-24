@@ -44,6 +44,7 @@ dnssec = false
 - The first entry covers every name below `corp.local`, including the SRV records under `_msdcs.corp.local`.
 - Add one entry for each reverse zone the DCs hold.
 - `dnssec = false` turns validation off for that zone only. Without it, an unsigned AD zone usually answers `SERVFAIL`; see [Forward a private zone](/use-cases#forward-a-private-zone-to-its-own-servers) for the reason and the risk.
+- With PostgreSQL and the management API, the **Forward zones** page of the web UI does the same without a restart; see [Forward zones](/api#forward-zones-mgmt-018).
 
 ## Or hold a read-only copy
 

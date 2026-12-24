@@ -355,6 +355,15 @@ VALID_CALLS = {
         {"settings": {"cache.max_ttl": 3600}, "if_match": '"settings-revision-1"'},
         ("PATCH", "/api/v1/settings", {"settings": {"cache.max_ttl": 3600}}, {"If-Match": '"settings-revision-1"'}),
     ),
+    "dns_list_forward_zones": ({}, ("GET", "/api/v1/forward-zones")),
+    "dns_set_forward_zone": (
+        {"name": "corp.example.", "transport": "plain", "forwarders": [{"address": "192.0.2.1"}], "dnssec": False, "if_match": ETAG},
+        ("PUT", "/api/v1/forward-zones/corp.example", {"transport": "plain", "forwarders": [{"address": "192.0.2.1"}], "dnssec": False}, {"If-Match": ETAG}),
+    ),
+    "dns_delete_forward_zone": (
+        {"name": "corp.example.", "confirm_name": "corp.example.", "if_match": ETAG},
+        ("DELETE", "/api/v1/forward-zones/corp.example?confirm=corp.example."),
+    ),
     "dns_list_zones": (
         {"limit": 2, "cursor": "c1", "q": "ex", "active": True, "sort": "-name"},
         ("GET", "/api/v1/zones?limit=2&cursor=c1&q=ex&active=true&sort=-name"),
@@ -450,6 +459,7 @@ def wrong_type_values(rule):
         "string": [(7, "of type string"), (None, "of type string"), (["x"], "of type string")],
         "integer": [("7", "of type integer"), (True, "of type integer"), (7.5, "of type integer"), (None, "of type integer")],
         "boolean": [("true", "of type boolean"), (1, "of type boolean"), (None, "of type boolean")],
+        "array": [("[]", "of type array"), ({}, "of type array"), (None, "of type array")],
         "object": [("{}", "of type object"), ([], "of type object"), (None, "of type object")],
     }[rule["type"]]
     if "minimum" in rule:
@@ -482,10 +492,22 @@ class McpSchemaEnforcementTests(unittest.TestCase):
             self.assertLessEqual(set(input_schema["required"]), set(input_schema["properties"]), tool["name"])
             for key, rule in input_schema["properties"].items():
                 self.assertIn(rule["type"], rdns_mcp.JSON_TYPES, f"{tool['name']}.{key}")
-                self.assertLessEqual(set(rule), {"type", "minimum", "maximum", "enum"}, f"{tool['name']}.{key}")
+                self.assertLessEqual(set(rule), {"type", "minimum", "maximum", "enum", "items"}, f"{tool['name']}.{key}")
 
     def test_an_unknown_tool_is_rejected_without_a_request(self):
         self.assert_rejected_without_request("dns_drop_everything", {}, "unknown tool")
+
+    def test_a_forward_zone_delete_needs_the_exact_name_and_a_set_needs_a_list(self):
+        self.assert_rejected_without_request(
+            "dns_delete_forward_zone",
+            {"name": "corp.example.", "confirm_name": "example.", "if_match": ETAG},
+            "confirm_name must exactly match name",
+        )
+        self.assert_rejected_without_request(
+            "dns_set_forward_zone",
+            {"name": "corp.example.", "transport": "plain", "forwarders": "192.0.2.1", "if_match": ETAG},
+            "forwarders must be of type array",
+        )
 
     def test_update_record_requires_a_mutable_field_beyond_if_match(self):
         self.assert_rejected_without_request(

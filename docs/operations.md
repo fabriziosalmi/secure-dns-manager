@@ -32,6 +32,7 @@ This matrix describes the implemented management contract. It separates operatio
 | Cache flush | `POST /api/v1/cache/flush` | Analytics page | `cache flush` | `dns_flush_cache` | Admin only and audited; flushes the whole recursive cache or one name |
 | Asynchronous imports | `POST /api/v1/imports?async=true`, `GET /api/v1/jobs`, `GET` and `DELETE /api/v1/jobs/{job_id}` | Import page | `jobs list`, `jobs get`, `jobs cancel` | `dns_list_jobs`, `dns_get_job`, `dns_cancel_job` | Cancellation does not undo a job that has already committed |
 | Runtime settings | `GET` and `PATCH /api/v1/settings` | Settings page | `settings get`, `settings set` | `dns_get_settings`, `dns_update_settings` | Admin only for changes; secrets are reported as set or unset, never returned |
+| Forward zones | `GET /api/v1/forward-zones`, `PUT` and `DELETE /api/v1/forward-zones/{zone}` | Forward zones page | `forward-zones list`, `set`, `delete` | `dns_list_forward_zones`, `dns_set_forward_zone`, `dns_delete_forward_zone` | Admin role and the collection ETag required for changes; in force without a restart, with a cache flush ([rules](api.md#forward-zones-mgmt-018)) |
 
 ## Shared write rules
 
