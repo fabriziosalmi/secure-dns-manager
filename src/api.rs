@@ -21,10 +21,12 @@ mod imports;
 pub mod jobs;
 mod listener;
 mod models;
+pub(crate) mod oidc;
 mod pagination;
 mod records;
 mod request_id;
 mod runtime;
+mod sessions;
 pub(crate) mod settings;
 mod validation;
 mod zone_file;
@@ -58,6 +60,8 @@ const API_CONNECTION_LIMITS: listener::ConnectionLimits = listener::ConnectionLi
 };
 /// The whole body of an authenticated request must arrive within this time.
 const API_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A sign-in request comes from someone not yet known, so its body is small.
+const MAX_SIGN_IN_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub(super) struct ApiState {
@@ -67,6 +71,7 @@ pub(super) struct ApiState {
     pub(super) resolver: Option<crate::resolver::Resolver>,
     pub(super) rpz: crate::rpz::RpzEngine,
     pub(super) principals: Arc<[auth::ApiPrincipal]>,
+    pub(super) oidc: Option<Arc<oidc::OidcProvider>>,
     /// Configuration warnings. A startup probe may append to them after the
     /// API starts, so each read takes the current list.
     pub(super) health_warnings: watch::Receiver<Arc<[String]>>,
@@ -88,6 +93,7 @@ pub(super) struct ApiState {
 pub async fn serve(
     listener: tokio::net::TcpListener,
     principals: Vec<auth::ApiPrincipal>,
+    oidc: Option<oidc::OidcProvider>,
     pool: PgPool,
     cache: crate::cache::CacheStore,
     auth: Option<crate::auth::AuthEngine>,
@@ -115,6 +121,7 @@ pub async fn serve(
         resolver,
         rpz,
         principals: Arc::from(principals),
+        oidc: oidc.map(Arc::new),
         health_warnings,
         component_health,
         db_sync_health,
@@ -165,6 +172,26 @@ async fn shutdown_import_tasks(tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSe
 /// limit, in-flight limit, authentication and the body read deadline.
 fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Duration) -> Router {
     let request_slots = Arc::new(Semaphore::new(max_inflight_requests));
+    // The only routes without authentication: they are how a person gets it.
+    let sign_in = Router::new()
+        .route("/api/v1/auth/methods", get(sessions::auth_methods))
+        .route(
+            "/api/v1/auth/oidc/start",
+            axum::routing::post(sessions::start_sign_in),
+        )
+        .route(
+            "/api/v1/auth/oidc/complete",
+            axum::routing::post(sessions::complete_sign_in),
+        )
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(
+            extract::BodyPolicy {
+                timeout: body_read_timeout,
+                max_bytes: MAX_SIGN_IN_BODY_BYTES,
+            },
+            extract::read_body_within,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_SIGN_IN_BODY_BYTES));
     let protected = Router::new()
         .route("/api/v1/openapi.json", get(capabilities::openapi))
         .route("/api/v1/capabilities", get(capabilities::get))
@@ -257,6 +284,15 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
             axum::routing::put(forward_zones::put_forward_zone)
                 .delete(forward_zones::delete_forward_zone),
         )
+        .route(
+            "/api/v1/auth/session",
+            get(sessions::get_current_session).delete(sessions::delete_current_session),
+        )
+        .route("/api/v1/auth/sessions", get(sessions::list_sessions))
+        .route(
+            "/api/v1/auth/sessions/{session_id}",
+            axum::routing::delete(sessions::revoke_session),
+        )
         .fallback(route_not_found)
         .method_not_allowed_fallback(method_not_allowed)
         // Inside read_body_within and authorize: mutating requests carrying
@@ -267,7 +303,10 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         ))
         // Inside authentication: only an authenticated body is read.
         .layer(middleware::from_fn_with_state(
-            body_read_timeout,
+            extract::BodyPolicy {
+                timeout: body_read_timeout,
+                max_bytes: MAX_API_REQUEST_BODY_BYTES,
+            },
             extract::read_body_within,
         ))
         // A layer, not a route layer: an unknown path or method is answered
@@ -281,6 +320,7 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
     // can reject the request, so every response carries it. Every response
     // also carries Cache-Control: no-store (A-15).
     protected
+        .merge(sign_in)
         .layer(middleware::from_fn_with_state(
             request_slots,
             limit_concurrent_requests,
@@ -580,6 +620,7 @@ mod error_contract_tests {
                     )
                     .unwrap(),
                 ]),
+                oidc: None,
                 health_warnings,
                 component_health: crate::runtime::ComponentHealth::new(),
                 db_sync_health: crate::auth::database::DatabaseSyncHealth::new(),
@@ -883,6 +924,7 @@ mod error_contract_tests {
                     )
                     .unwrap(),
                 ]),
+                oidc: None,
                 health_warnings,
                 component_health: crate::runtime::ComponentHealth::new(),
                 db_sync_health: crate::auth::database::DatabaseSyncHealth::new(),

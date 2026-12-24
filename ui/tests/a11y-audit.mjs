@@ -82,6 +82,10 @@ class MockApi {
   constructor() { this.reset(); }
 
   reset({ health = 'ok', zones = 'default' } = {}) {
+    /** The roles of the caller (GET /auth/session); an administrator unless a state says otherwise. */
+    this.caller = { role: 'admin', zones: [] };
+    /** The name of the identity provider on the sign-in page, or null without one. */
+    this.provider = null;
     // A request still held by `hold` is let go (aborted): its page has moved on.
     for (const release of this.releases ?? []) release(null);
     this.releases = [];
@@ -169,6 +173,12 @@ class MockApi {
         limits: position === 0 ? { udp_max_inflight: 1024, query_timeout_ms: 2000 } : { listener_connections: 256, idle_timeout_seconds: 30 },
       }]));
       return reply(200, { schema_version: 1, server_version: '1.0.0', api_schema_version: 'v1', mode: 'both', transports });
+    }
+    if (method === 'GET' && path === '/auth/methods') return reply(200, { oidc: this.provider && { display_name: this.provider } });
+    if (method === 'GET' && path === '/auth/session') return reply(200, { principal: 'oidc:ada.example', kind: 'oidc', ...this.caller, session_id: 1, expires_at_unix: 1_800_003_600 });
+    if (method === 'GET' && path === '/auth/sessions') {
+      const session = (id, principal, role, zones, current) => ({ id, principal, subject: `user-${id}`, role, zones, created_at_unix: 1_800_000_000, expires_at_unix: 1_800_028_800, current });
+      return reply(200, { items: [session(1, 'oidc:ada.example', 'admin', [], true), session(2, 'oidc:grace.example', null, [{ zone: 'small.example.test.', role: 'admin' }, { zone: `${LONG}.example.test.`, role: 'readonly' }], false)], truncated: false });
     }
     if (path === '/forward-zones' && method === 'GET') {
       const etag = '"forward-zones-revision-3"';
@@ -428,6 +438,23 @@ const STATES = [
     await page.getByLabel(t('token')).fill('0'.repeat(64));
     await page.getByRole('button', { name: t('login') }).click();
     await page.locator('form [role="alert"]').waitFor();
+  } },
+  { id: 'sign-in-provider', label: 'sign-in with an identity provider, after it denied the sign-in', async run(page, { t, mock }) {
+    mock.provider = 'Example ID';
+    await open(page, '/login/callback?error=access_denied&state=unknown', { session: 'none' });
+    await page.locator('[data-sso-error]').waitFor();
+    await page.getByRole('button', { name: t('ssoSignIn', { name: 'Example ID' }) }).waitFor();
+  } },
+  { id: 'zones-limited', label: 'zones list of a person limited to zones', async run(page, { mock }) {
+    mock.caller = { role: null, zones: [{ zone: 'small.example.test.', role: 'admin' }] };
+    await open(page, '/');
+    await page.locator('tr[data-zone-name]').first().waitFor();
+    assert.equal(await page.locator('#primary-navigation a[href="/audit"]').count(), 0, 'a person limited to zones is offered no server page');
+  } },
+  { id: 'dialog-end-session', label: 'end session confirmation', async run(page, { t }) {
+    await open(page, '/settings');
+    await page.getByRole('button', { name: `${t('sessionEnd')}: grace.example` }).click();
+    await page.getByRole('alertdialog').waitFor();
   } },
   { id: 'demo', label: 'read-only demo with its banner', async run(page) { await open(page, '/', { session: 'demo' }); await page.locator('[data-demo-banner]').waitFor(); await page.locator('tr[data-zone-name]').first().waitFor(); } },
   { id: 'zones', label: 'zones list with data', async run(page) { await open(page, '/'); await page.locator('tr[data-zone-name]').first().waitFor(); } },

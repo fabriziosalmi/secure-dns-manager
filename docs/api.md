@@ -8,7 +8,7 @@ The REST API is the canonical control-plane contract for the web UI, `rdns-admin
 
 ## Authentication
 
-All management routes, including readiness health, require:
+All management routes, including readiness health, require the header below. The only routes without it are the three that a person signs in with ([Sign-in with an identity provider](#sign-in-with-an-identity-provider-sec-015)).
 
 ```http
 Authorization: Bearer <RDNS_API_TOKEN>
@@ -26,6 +26,13 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 
 | Method | Path | Result |
 |---|---|---|
+| `GET` | `/api/v1/auth/methods` | No authentication. The identity provider that people can sign in with (`oidc.display_name`), or `oidc: null` |
+| `POST` | `/api/v1/auth/oidc/start` | No authentication. The provider's URL to open, for the `state`, `nonce` and PKCE `code_challenge` that the browser made |
+| `POST` | `/api/v1/auth/oidc/complete` | No authentication. Redeem the provider's code for a session token (`201`) |
+| `GET` | `/api/v1/auth/session` | Who the caller is and its roles, for a configured token or a session |
+| `DELETE` | `/api/v1/auth/session` | Sign out: end the caller's own session |
+| `GET` | `/api/v1/auth/sessions` | The open sign-in sessions, newest first, at most 500; never their tokens |
+| `DELETE` | `/api/v1/auth/sessions/{session_id}?confirm={session_id}` | End any session (`admin` only, audited) |
 | `GET` | `/api/v1/capabilities` | Server/API versions, mode, `resolution_mode` (`iterative`, `forwarder`, or `none`), and effective independent listener/upstream transport state |
 | `GET` | `/api/v1/openapi.json` | The OpenAPI 3.1 document of this API |
 | `GET` | `/api/v1/health` | Authenticated readiness: `status`, `process`, `database` and configured `warnings`. 200 when PostgreSQL answers; 503 with `status` and `database` set to `unavailable` when it does not. Error details are logged, not returned. |
@@ -239,7 +246,12 @@ Status is the HTTP status the code is returned with.
 | Code | Status | Meaning |
 |---|---|---|
 | `unauthorized` | 401 | The bearer token is missing or wrong. The body is the same for every route, method and zone; only `request_id` differs. |
-| `forbidden` | 403 | The authenticated principal lacks the `admin` role required for mutating operations. |
+| `forbidden` | 403 | The authenticated principal lacks the `admin` role required for mutating operations, or is limited to zones and asked for something else. |
+| `sign_in_failed` | 400 | The identity provider or this server refused the code, the PKCE verifier, the nonce or the ID token. Start the sign-in again. |
+| `sign_in_not_allowed` | 403 | The identity provider knows the user, but none of the user's groups has a role in `[[api.oidc.roles]]`. |
+| `oidc_not_configured` | 404 | The server has no `[api.oidc]` section. |
+| `identity_provider_unavailable` | 502 | The identity provider cannot be reached or its answers cannot be used; the server log says why. |
+| `session_not_found` | 404 | No open session has this ID, or the caller signed out with a configured token, which is not a session. |
 | `route_not_found` | 404 | No API route has this path (answered after authentication). |
 | `method_not_allowed` | 405 | The route does not accept this method; `Allow` lists the methods it does. |
 | `unsupported_media_type` | 415 | A JSON body was sent without `Content-Type: application/json`. |
@@ -360,6 +372,37 @@ The rules for the collection:
 - **Limits.** At most 256 zones can be stored. The root zone is not allowed: use the global forwarders for it. A server with `server.mode = "authoritative"` refuses a `PUT` with `409 resolver_disabled`.
 
 CLI: `rdns-admin forward-zones list`, `set` and `delete`. MCP: `dns_list_forward_zones`, `dns_set_forward_zone`, `dns_delete_forward_zone`. In the web UI: **Forward zones**.
+
+## Sign-in with an identity provider (`SEC-015`)
+
+People can sign in to the web UI through an OpenID Connect provider such as Keycloak, Authelia or Microsoft Entra ID, with a role taken from their groups. Two-factor authentication, password rules and account lockout stay with the provider. To set it up, see [Sign-in with an identity provider](operations.md#sign-in-with-an-identity-provider). Scripts, `rdns-admin` and the MCP server keep using configured tokens.
+
+The flow is the authorization code flow with PKCE:
+
+1. The browser makes `state`, `nonce` and a PKCE verifier, keeps them, and sends `state`, `nonce` and the `code_challenge` (S256) to `/auth/oidc/start`. It opens the `authorization_url` it gets.
+2. The provider sends the browser back to `/login/callback` with a code. The browser checks `state`, then sends `code`, `code_verifier` and `nonce` to `/auth/oidc/complete`.
+3. The server redeems the code with its client secret and verifies the ID token: signature, issuer, audience, expiry and nonce. If a group has a role, it answers `201` with `token` and `session`.
+
+The token is a Bearer token like any other. The rules:
+
+- **Storage.** The server stores only the SHA-256 of a token, in the PostgreSQL table `api_sessions`, so every server on the database accepts the session.
+- **Lifetime.** A session ends after `session_minutes` (8 hours by default), at sign-out, or when an administrator ends it. It is not extended by use. One person has at most 16 open sessions; the oldest ends first.
+- **Roles.** `[[api.oidc.roles]]` is read on every request, so a role removed from the configuration is gone after the restart. The groups are those at sign-in: a change at the provider counts from the next one.
+- **Audit.** The actor is `oidc:` and the user name. Actions: `session.create`, `session.end`, `session.revoke`.
+- **Limits.** A sign-in body is at most 16 KiB, and at most 8 sign-ins talk to the provider at once; beyond that the answer is `503`.
+
+What a role reaches:
+
+| Caller | Reads | Changes |
+|---|---|---|
+| `admin` on the server | Everything | Everything |
+| `readonly` on the server | Everything; may also convert and validate an import and run a diagnostic query | Nothing |
+| `admin` on a zone | That zone | That zone, including deleting it; creates no zone |
+| `readonly` on a zone | That zone | Nothing |
+
+Where roles overlap, the higher one counts. A zone is exactly that name: its subdomains that are zones of their own are separate. A caller that has roles only on zones can also read `/health`, `/capabilities`, `/openapi.json` and its own session, and sees only its zones in `GET /api/v1/zones`. Everything else is `403 forbidden`, whether or not it exists. The same rules hold for a `[[api.tokens]]` entry with `zones`.
+
+CLI: `rdns-admin auth whoami`, `auth sessions` and `auth revoke`. MCP: `dns_whoami`, `dns_list_sessions`, `dns_revoke_session`. In the web UI: the sign-in page, and **Settings**, *Open sessions*.
 
 ## Encrypted transport capability and trust profile (`WIRE-003`, `WIRE-004`)
 

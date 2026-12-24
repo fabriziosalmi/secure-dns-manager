@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router';
-import { LogOut, Menu, Network, PanelLeftClose, PanelLeftOpen, Search, TriangleAlert, X } from 'lucide-react';
+import { LogOut, Menu, Network, PanelLeftClose, PanelLeftOpen, Search, TriangleAlert, UserRound, X } from 'lucide-react';
 import { Button } from './ui/Button';
 import { CommandPalette } from './CommandPalette';
-import { NAV_GROUPS } from './navigation';
+import { useAccess } from '../lib/access';
+import { navGroupsFor } from './navigation';
 import { useI18n } from '../i18n/I18nProvider';
+import { personName } from '../lib/session';
 import { useHealth } from '../lib/serverStatus';
 import { ensureAnnouncer } from '../lib/announce';
 import { isApplePlatform, isPaletteShortcut, paletteKeyShortcuts } from '../lib/platform';
@@ -22,6 +24,8 @@ function writeCollapsed(collapsed: boolean): void {
 
 export function Shell({ demo = false, onLogout }: { demo?: boolean; onLogout: () => void }) {
   const { t } = useI18n();
+  const access = useAccess();
+  const caller = access.principal === null ? null : `${personName(access.principal)}${access.canWriteAnything ? '' : ` · ${t('roleReadonly')}`}`;
   const health = useHealth();
   const databaseReady = health.data?.health.database === 'ok';
   // Warnings describe configuration, so the last ones read stay visible even if a later read fails.
@@ -108,7 +112,7 @@ export function Shell({ demo = false, onLogout }: { demo?: boolean; onLogout: ()
   });
   const nav = (
     <nav id="primary-navigation" ref={navigation} aria-label={t('navigation')} className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-3 py-2">
-      {NAV_GROUPS.map(group => <div key={group.id}>
+      {navGroupsFor(access.zonesOnly).map(group => <div key={group.id}>
         <p id={`nav-group-${group.id}`} className={`mx-2 mb-1 mt-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-ink-subtle ${hideCollapsed}`}>{t(group.label)}</p>
         <ul aria-labelledby={`nav-group-${group.id}`} className="flex flex-col gap-0.5">
           {group.items.map(({ to, label, icon: Icon }) => <li key={to}>
@@ -145,6 +149,7 @@ export function Shell({ demo = false, onLogout }: { demo?: boolean; onLogout: ()
         {nav}
         <div className="flex shrink-0 flex-col gap-2 border-t border-line-subtle p-3">
           <p className={`flex min-h-7 items-center gap-2 px-2 text-xs text-ink-muted ${centerCollapsed}`} role="status" title={collapsed ? healthLabel : undefined}><span className={`h-2 w-2 shrink-0 rounded-full ${healthClass}`} aria-hidden="true" /><span className={hideCollapsed}>{healthLabel}</span></p>
+          {caller && <p data-signed-in title={caller} className={`flex min-h-7 items-center gap-2 px-2 text-xs text-ink-muted ${centerCollapsed}`}><UserRound className="h-4 w-4 shrink-0" aria-hidden="true" /><span className={`min-w-0 truncate ${hideCollapsed}`}><span className="sr-only">{t('signedInAs')} </span>{caller}</span></p>}
           <Button variant="ghost" icon={<LogOut />} onClick={onLogout} title={collapsed ? t('logout') : undefined} className={`w-full justify-start gap-2.5 px-2.5 text-[13px] font-medium ${centerCollapsed}`}><span className={hideCollapsed}>{t('logout')}</span></Button>
           <button type="button" data-sidebar-toggle onClick={toggleCollapsed} title={collapsed ? t('expandSidebar') : undefined} className={`hidden h-9 w-full items-center gap-2.5 rounded-control px-2.5 text-[13px] font-medium text-ink-muted hover:bg-surface-muted hover:text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-accent lg:flex ${centerCollapsed}`}>
             {collapsed ? <PanelLeftOpen className="h-4 w-4 shrink-0" aria-hidden="true" /> : <PanelLeftClose className="h-4 w-4 shrink-0" aria-hidden="true" />}

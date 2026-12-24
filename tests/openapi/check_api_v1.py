@@ -15,12 +15,16 @@ AUDIT_RS = (ROOT / "src/api/audit.rs").read_text()
 JOBS_RS = (ROOT / "src/api/jobs.rs").read_text()
 SETTINGS_RS = (ROOT / "src/api/settings.rs").read_text()
 FORWARD_ZONES_RS = (ROOT / "src/api/forward_zones.rs").read_text()
+SESSIONS_RS = (ROOT / "src/api/sessions.rs").read_text()
 CACHE_API_RS = (ROOT / "src/api/cache.rs").read_text()
 DIAGNOSTICS_RS = (ROOT / "src/api/diagnostics.rs").read_text()
 RUNTIME_RS = (ROOT / "src/api/runtime.rs").read_text()
 CACHE_RS = (ROOT / "src/cache/fast_store.rs").read_text()
 DATABASE_RS = (ROOT / "src/auth/database.rs").read_text()
 RUNTIME_MOD_RS = (ROOT / "src/runtime.rs").read_text()
+
+# How a person gets a session: the only operations without authentication.
+PUBLIC_OPERATIONS = {"getAuthMethods", "startOidcSignIn", "completeOidcSignIn"}
 
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
@@ -113,6 +117,17 @@ def main() -> None:
     assert spec["openapi"] == "3.1.0"
     assert spec["security"] == [{"bearerAuth": []}]
 
+    # The routes outside the authentication layer are exactly the public ones.
+    sign_in = API_RS[API_RS.index("let sign_in = Router::new()") : API_RS.index("let protected = Router::new()")]
+    outside = set(re.findall(r'"(/api/[^"]+)"', sign_in))
+    public = {
+        path
+        for path, item in spec["paths"].items()
+        for method in item
+        if method in HTTP_METHODS and item[method]["operationId"] in PUBLIC_OPERATIONS
+    }
+    assert outside == public, f"routes without authentication: {sorted(outside)}, documented: {sorted(public)}"
+
     # 1. Exact 1:1 parity between src/api.rs routes and OpenAPI paths/methods.
     rust_routes = extract_rust_routes(API_RS)
     spec_routes: dict[str, set[str]] = {}
@@ -141,17 +156,18 @@ def main() -> None:
             op_id = op.get("operationId")
             assert op_id and op_id not in seen_operation_ids, f"duplicate/missing operationId on {method} {path}"
             seen_operation_ids.add(op_id)
-            assert op.get("security") == [{"bearerAuth": []}], f"{op_id} missing bearerAuth"
-            assert re.fullmatch(r"(?:MGMT|DIAG|OPS|API)-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
+            public = op_id in PUBLIC_OPERATIONS
+            assert op.get("security") == ([] if public else [{"bearerAuth": []}]), f"{op_id} has the wrong security"
+            assert re.fullmatch(r"(?:MGMT|DIAG|OPS|API|SEC)-\d{3}", op.get("x-catalog-id", "")), f"{op_id} invalid x-catalog-id"
             assert op.get("x-idempotency"), f"{op_id} missing x-idempotency"
             assert op.get("x-auth-policy"), f"{op_id} missing x-auth-policy"
             assert op.get("x-resource-limit"), f"{op_id} missing x-resource-limit"
 
             responses = set(op["responses"])
-            assert "401" in responses, f"{op_id} missing 401 response"
+            assert public or "401" in responses, f"{op_id} missing 401 response"
             assert "503" in responses, f"{op_id} missing 503 response"
 
-            is_mutation = method in {"post", "put", "patch", "delete"} and path not in {
+            is_mutation = not public and method in {"post", "put", "patch", "delete"} and path not in {
                 "/api/v1/imports/convert",
                 "/api/v1/imports/validate",
                 "/api/v1/diagnostics/query",
@@ -181,6 +197,16 @@ def main() -> None:
         ("ForwarderDto", FORWARD_ZONES_RS, "Forwarder"),
         ("ForwardZoneDto", FORWARD_ZONES_RS, "ForwardZone"),
         ("ForwardZonesDocumentDto", FORWARD_ZONES_RS, "ForwardZonesDocument"),
+        ("AuthMethodsDto", SESSIONS_RS, "AuthMethods"),
+        ("OidcMethodDto", SESSIONS_RS, "OidcMethod"),
+        ("StartSignInRequest", SESSIONS_RS, "StartSignInRequest"),
+        ("StartSignInResponse", SESSIONS_RS, "StartSignInResponse"),
+        ("CompleteSignInRequest", SESSIONS_RS, "CompleteSignInRequest"),
+        ("CompleteSignInResponse", SESSIONS_RS, "CompleteSignInResponse"),
+        ("ZoneRoleDto", SESSIONS_RS, "ZoneRole"),
+        ("CurrentSessionDto", SESSIONS_RS, "CurrentSession"),
+        ("SessionDto", SESSIONS_RS, "Session"),
+        ("SessionListDto", SESSIONS_RS, "SessionList"),
         ("CacheFlushRequest", CACHE_API_RS, "CacheFlushRequest"),
         ("CacheFlushResponse", CACHE_API_RS, "CacheFlushResponse"),
         ("DiagnosticsQueryRequest", DIAGNOSTICS_RS, "DiagnosticsQueryRequest"),

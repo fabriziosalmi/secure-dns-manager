@@ -1,8 +1,11 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
-import { KeyRound } from 'lucide-react';
+import { KeyRound, LogIn } from 'lucide-react';
 import { Button } from './ui/Button';
 import { ApiError, setToken, verifyToken } from '../lib/api';
 import { clearSessionExpired, holdDraft, useSessionExpired } from '../lib/sessionState';
+import { signInWithPopup } from '../lib/sso';
+import { useSsoName } from '../lib/useSsoName';
+import { useErrorText } from '../i18n/apiErrors';
 import { useI18n } from '../i18n/I18nProvider';
 
 /**
@@ -22,6 +25,26 @@ export function SessionExpiredNotice() {
   const [renewed, setRenewed] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const id = useId();
+  const { errorReport } = useErrorText();
+  const ssoName = useSsoName(expired);
+  const [ssoError, setSsoError] = useState('');
+  // The sign-in in the second window; starting another one, or closing the dialog, gives it up.
+  const popup = useRef<AbortController | null>(null);
+  useEffect(() => () => popup.current?.abort(), []);
+
+  async function sso() {
+    popup.current?.abort();
+    const attempt = new AbortController();
+    popup.current = attempt;
+    setSsoError('');
+    try {
+      await signInWithPopup(attempt.signal);
+      setRenewed(true);
+      clearSessionExpired();
+    } catch (failure) {
+      if (!attempt.signal.aborted) setSsoError(errorReport(failure, t('ssoFailed')));
+    }
+  }
 
   useEffect(() => holdDraft(), []);
   useEffect(() => {
@@ -55,6 +78,8 @@ export function SessionExpiredNotice() {
   if (!expired) return renewed ? <p role="status" data-session-renewed className="mt-4 rounded-control border border-line bg-surface-muted px-3 py-2 text-sm">{t('sessionRenewed')}</p> : null;
   return <div data-session-expired className="mt-4 space-y-3 rounded-control border border-danger-line bg-danger-subtle px-3 py-3 text-sm">
     <div role="alert" className="text-danger"><p className="font-semibold">{t('sessionExpiredTitle')}</p><p className="mt-1">{t('sessionExpiredDraftKept')}</p></div>
+    {ssoName && <Button data-sso variant="secondary" icon={<LogIn />} onClick={() => { void sso(); }}>{t('ssoSignIn', { name: ssoName })}</Button>}
+    {ssoError && <p role="alert" className="text-xs text-danger">{ssoError}</p>}
     <div className="space-y-1.5">
       <label htmlFor={`${id}-token`} className="block font-medium text-ink">{t('token')}</label>
       <div className="flex flex-wrap gap-2">

@@ -268,7 +268,7 @@ class RepositoryLedgerTests(unittest.TestCase):
             dirty=False,
         )
         self.assertEqual([], errors)
-        self.assertEqual(index["total_requirements"], 141)
+        self.assertEqual(index["total_requirements"], 142)
         self.assertEqual(index["missing_requirements"], [])
         self.assertEqual(index["orphan_requirements"], [])
         self.assertTrue(all("rfcs" in row and "source_section" in row for row in index["requirements"]))

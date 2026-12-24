@@ -211,7 +211,7 @@ class Wave2DistributionTests(unittest.TestCase):
             self.assertIn(manifest["highest_fully_accepted_increment"], {"none", "B0", "B1", "B2", "B3"})
             self.assertEqual(manifest["candidate_commit"], commit)
             total = len(manifest["evidence"]) + len(manifest["incomplete_requirements"])
-            self.assertEqual(total, 141, "manifest must account for all 141 SPECS.md requirements")
+            self.assertEqual(total, 142, "manifest must account for all 142 SPECS.md requirements")
             for item in manifest["incomplete_requirements"]:
                 self.assertTrue(item["id"])
                 self.assertTrue(item["disposition"].strip())

@@ -57,6 +57,7 @@ All four management interfaces share one versioned contract (`/api/v1`, OpenAPI 
 
 - **REST API**: authenticated JSON endpoints with constant-time multi-token RBAC (`admin` and `readonly` roles), `POST /api/v1/cache/flush`, `POST /api/v1/diagnostics/query`, `GET /api/v1/audit/verify`, machine-readable error codes, and `X-Request-Id` correlation.
 - **CLI (`rdns-admin`)**: scriptable JSON CLI for zones, records, imports, exports, capabilities, health, runtime stats, cache flush, query diagnostics, and audit log/chain verification.
+- **Sign-in and roles**: people sign in to the web UI through an OpenID Connect provider, with a role on the whole server or on single zones taken from their groups ([setup](operations.md#sign-in-with-an-identity-provider)). Two-factor authentication is the provider's. LDAP and SAML are not spoken directly; a provider such as Keycloak bridges them.
 - **MCP server (`mcp/rdns_mcp.py`)**: stdio JSON-RPC adapter with strict input schema enforcement and single-send write retry safety.
 - **Web UI (`ui/`)**: React + TypeScript console with English/Italian localization, cache flush and query diagnostics panels, keyboard/focus management, and automated axe-core checks for the WCAG 2.2 A and AA rules.
 

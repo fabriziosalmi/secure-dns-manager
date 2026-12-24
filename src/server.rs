@@ -21,6 +21,17 @@ use tracing::info;
 
 const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The listener of the management API and what it is started with.
+#[cfg(feature = "postgres")]
+type BoundApi = (
+    tokio::net::TcpListener,
+    Vec<crate::api::auth::ApiPrincipal>,
+    Option<crate::api::oidc::OidcProvider>,
+    sqlx::PgPool,
+    crate::auth::database::DatabaseSyncHealth,
+    SocketAddr,
+);
+
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let recursion_acl = RecursionAcl::from_cidrs(&cfg.security.allow_recursion);
     #[cfg(feature = "postgres")]
@@ -122,7 +133,24 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     })?,
             );
         }
-        Some(principals)
+        let oidc = match &cfg.api.oidc {
+            None => None,
+            Some(oidc) => {
+                let secret = oidc
+                    .client_secret_env
+                    .as_ref()
+                    .map(|name| {
+                        std::env::var(name).ok().filter(|value| !value.is_empty()).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "api.oidc.client_secret_env references unset environment variable '{name}'"
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Some(crate::api::oidc::OidcProvider::new(oidc.clone(), secret)?)
+            }
+        };
+        Some((principals, oidc))
     } else {
         None
     };
@@ -375,13 +403,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // Create authoritative engine (used in authoritative and both modes)
     #[cfg(feature = "postgres")]
-    let mut bound_api: Option<(
-        tokio::net::TcpListener,
-        Vec<crate::api::auth::ApiPrincipal>,
-        sqlx::PgPool,
-        crate::auth::database::DatabaseSyncHealth,
-        SocketAddr,
-    )> = None;
+    let mut bound_api: Option<BoundApi> = None;
     #[cfg(feature = "postgres")]
     let forward_zones = crate::api::forward_zones::ForwardZoneControl::new(
         resolver.clone(),
@@ -466,12 +488,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     }
                 }));
 
-                if let Some(principals) = api_principals {
+                if let Some((principals, oidc)) = api_principals {
                     let address = cfg.api.address;
                     let listener = tokio::net::TcpListener::bind(address).await?;
                     bound_api = Some((
                         listener,
                         principals,
+                        oidc,
                         backend.pool(),
                         backend.sync_health(),
                         address,
@@ -1192,7 +1215,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     #[cfg(feature = "postgres")]
-    if let Some((listener, principals, pool, db_sync_health, address)) = bound_api {
+    if let Some((listener, principals, oidc, pool, db_sync_health, address)) = bound_api {
         let api_forward_zones = forward_zones.clone();
         let runtime_cache = cache.clone();
         let api_auth = auth_engine.clone();
@@ -1244,6 +1267,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             let result = crate::api::serve(
                 listener,
                 principals,
+                oidc,
                 pool,
                 runtime_cache,
                 api_auth,

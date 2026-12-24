@@ -67,3 +67,15 @@ address = "0.0.0.0:8080"
 # UI on 127.0.0.1 only. Do not publish 8080 without a TLS proxy in front.
 allow_plain_http_network = true
 token_env = "RDNS_API_TOKEN"
+
+# Optional: people sign in to the UI through an OpenID Connect provider, with
+# a role from their groups (docs/operations.md). The UI then needs HTTPS.
+# [api.oidc]
+# issuer = "https://id.example.com/realms/ops"
+# client_id = "secure-dns-manager"
+# client_secret_env = "RDNS_OIDC_CLIENT_SECRET"
+# redirect_uri = "https://dns.example.com/login/callback"
+#
+# [[api.oidc.roles]]
+# group = "dns-admins"
+# role = "admin"

@@ -2338,6 +2338,330 @@
           }
         }
       }
+    },
+    "/api/v1/auth/methods": {
+      "get": {
+        "operationId": "getAuthMethods",
+        "summary": "How a person can sign in to the web UI",
+        "security": [],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "No authentication: it is read before sign-in. Names the identity provider and nothing else.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "The sign-in methods.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthMethods"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/oidc/start": {
+      "post": {
+        "operationId": "startOidcSignIn",
+        "summary": "Get the URL of the identity provider to send the browser to",
+        "security": [],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "No authentication: it starts a sign-in. The browser makes state, nonce and the PKCE verifier, and keeps them.",
+        "x-resource-limit": "Request body at most 16 KiB; at most 8 sign-ins with the identity provider at once and 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartSignInRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The URL to open.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartSignInResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableContent"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/oidc/complete": {
+      "post": {
+        "operationId": "completeOidcSignIn",
+        "summary": "Redeem the code of the identity provider for a session token",
+        "security": [],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "non-idempotent",
+        "x-auth-policy": "No authentication: the code, the PKCE verifier and the nonce prove who signs in. 403 when no group of the user has a role. Audited.",
+        "x-resource-limit": "Request body at most 16 KiB; at most 8 sign-ins with the identity provider at once and 64 in-flight API requests.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteSignInRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The session. The token is shown only here.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteSignInResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableContent"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/session": {
+      "get": {
+        "operationId": "getCurrentSession",
+        "summary": "Who the caller is and what it may do",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Any valid Bearer token or session.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "The caller.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentSession"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteCurrentSession",
+        "summary": "Sign out: end the session this request is made with",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "idempotent-delete",
+        "x-auth-policy": "Any session, with role readonly or admin; it ends only itself. 404 for a configured token. Audited.",
+        "x-resource-limit": "At most 64 in-flight API requests.",
+        "responses": {
+          "204": {
+            "description": "The session is over.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "List the open sessions of people signed in through the identity provider, newest first",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "safe-read",
+        "x-auth-policy": "Requires a valid Bearer token with role readonly or admin that is not limited to zones. Tokens are never returned.",
+        "x-resource-limit": "At most 500 sessions; at most 64 in-flight API requests.",
+        "responses": {
+          "200": {
+            "description": "The open sessions.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sessions/{session_id}": {
+      "delete": {
+        "operationId": "revokeSession",
+        "summary": "End a session of any person",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-catalog-id": "SEC-015",
+        "x-idempotency": "idempotent-delete",
+        "x-auth-policy": "Requires a valid Bearer token with role admin that is not limited to zones. Audited.",
+        "x-resource-limit": "One session per request; at most 64 in-flight API requests.",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "description": "The id from listSessions.",
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "confirm",
+            "in": "query",
+            "required": true,
+            "description": "The id of the session, repeated (API-003).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The session is over.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/XRequestId"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/Overloaded"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5140,6 +5464,285 @@
             "minimum": 0
           }
         }
+      },
+      "AuthMethods": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "oidc"
+        ],
+        "properties": {
+          "oidc": {
+            "description": "null when no identity provider is configured.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OidcMethod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OidcMethod": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "display_name"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          }
+        }
+      },
+      "StartSignInRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state",
+          "nonce",
+          "code_challenge"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._~-]+$",
+            "description": "Random; the browser checks it on return."
+          },
+          "nonce": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._~-]+$",
+            "description": "Random; the ID token must repeat it."
+          },
+          "code_challenge": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 43,
+            "pattern": "^[A-Za-z0-9._~-]+$",
+            "description": "PKCE S256 challenge."
+          }
+        }
+      },
+      "StartSignInResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "authorization_url"
+        ],
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          }
+        }
+      },
+      "CompleteSignInRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "code_verifier",
+          "nonce"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "code_verifier": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._~-]+$",
+            "description": "PKCE verifier."
+          },
+          "nonce": {
+            "type": "string",
+            "minLength": 32,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._~-]+$",
+            "description": "The nonce the sign-in was started with."
+          }
+        }
+      },
+      "CompleteSignInResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "token",
+          "session"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Bearer token of the session."
+          },
+          "session": {
+            "$ref": "#/components/schemas/CurrentSession"
+          }
+        }
+      },
+      "ZoneRole": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "zone",
+          "role"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "admin",
+              "readonly"
+            ]
+          }
+        }
+      },
+      "CurrentSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "principal",
+          "kind",
+          "role",
+          "zones",
+          "session_id",
+          "expires_at_unix"
+        ],
+        "properties": {
+          "principal": {
+            "type": "string",
+            "description": "The name in the audit log. It starts with oidc: for a person."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "token",
+              "oidc"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "admin",
+              "readonly",
+              null
+            ],
+            "description": "The role on the whole server; null when it is limited to zones."
+          },
+          "zones": {
+            "type": "array",
+            "description": "Roles on single zones. The higher role counts where they overlap.",
+            "items": {
+              "$ref": "#/components/schemas/ZoneRole"
+            }
+          },
+          "session_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "expires_at_unix": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "principal",
+          "subject",
+          "role",
+          "zones",
+          "created_at_unix",
+          "expires_at_unix",
+          "current"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "principal": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string",
+            "description": "The user ID at the identity provider."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "admin",
+              "readonly",
+              null
+            ],
+            "description": "The role on the whole server; null when it is limited to zones."
+          },
+          "zones": {
+            "type": "array",
+            "description": "Roles on single zones. The higher role counts where they overlap.",
+            "items": {
+              "$ref": "#/components/schemas/ZoneRole"
+            }
+          },
+          "created_at_unix": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "expires_at_unix": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "current": {
+            "type": "boolean",
+            "description": "The session this request was made with."
+          }
+        }
+      },
+      "SessionList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "More than 500 sessions are open; the newest are listed."
+          }
+        }
       }
     },
     "responses": {
@@ -5231,6 +5834,24 @@
             "schema": {
               "type": "integer",
               "const": 1
+            }
+          }
+        }
+      },
+      "BadGateway": {
+        "description": "The identity provider cannot be reached or used (identity_provider_unavailable). The server log says why.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/XRequestId"
+          }
+        }
+      },
+      "UnprocessableContent": {
+        "description": "A field has a value of the wrong length or form (invalid_field_value).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
             }
           }
         }

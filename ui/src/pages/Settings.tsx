@@ -9,11 +9,13 @@ import { isMessageKey, useI18n, type Locale } from '../i18n/I18nProvider';
 import { useErrorText } from '../i18n/apiErrors';
 import { useTheme, type Theme } from '../components/ThemeProvider';
 import { useTableDensity, type TableDensity } from '../components/TableDensityProvider';
+import { SessionsSection } from '../components/SessionsSection';
 import { CapabilitiesTable } from '../components/CapabilitiesTable';
 import { serverModeText } from '../lib/capabilityText';
 import { useCapabilities } from '../lib/serverStatus';
 import { api } from '../lib/client';
 import { ifMatch, type SettingItem, type SettingsDocument } from '../lib/api';
+import { useAccess } from '../lib/access';
 import { isDemoMode } from '../lib/session';
 
 export function Settings() {
@@ -22,7 +24,8 @@ export function Settings() {
   const { theme, setTheme } = useTheme();
   const { density, setDensity } = useTableDensity();
   const capabilities = useCapabilities();
-  const demo = isDemoMode();
+  const access = useAccess();
+  const readOnly = !access.canWriteServer || isDemoMode();
   const queryClient = useQueryClient();
 
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
@@ -32,6 +35,7 @@ export function Settings() {
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: () => api<SettingsDocument>('/settings'),
+    enabled: !access.zonesOnly,
   });
 
   const updateSetting = useMutation({
@@ -99,7 +103,7 @@ export function Settings() {
             autoComplete="new-password"
             aria-label={t('serverSettingsSecretInputLabel', { key: item.key })}
             placeholder={t('serverSettingsSecretPlaceholder')}
-            disabled={demo || busy}
+            disabled={readOnly || busy}
             value={secretInput}
             onChange={event => setSecretDrafts(prev => ({ ...prev, [item.key]: event.target.value }))}
             className="h-8 min-w-[200px] rounded-control border border-line bg-surface px-2.5 font-mono text-xs text-ink outline-none focus:ring-2 focus:ring-accent"
@@ -108,7 +112,7 @@ export function Settings() {
             variant="secondary"
             size="sm"
             icon={<KeyRound />}
-            disabled={demo || busy || secretInput.length < 16}
+            disabled={readOnly || busy || secretInput.length < 16}
             onClick={() => updateSetting.mutate({
               key: item.key,
               payload: { action: 'rotate', value: secretInput },
@@ -122,7 +126,7 @@ export function Settings() {
               variant="danger-outline"
               size="sm"
               icon={<Trash2 />}
-              disabled={demo || busy}
+              disabled={readOnly || busy}
               onClick={() => updateSetting.mutate({
                 key: item.key,
                 payload: { action: 'clear' },
@@ -157,7 +161,7 @@ export function Settings() {
           aria-label={t('serverSettingsInputLabel', { key: item.key })}
           min={item.min ?? undefined}
           max={item.max ?? undefined}
-          disabled={demo || busy}
+          disabled={readOnly || busy}
           value={currentText}
           onChange={event => setDraftValues(prev => ({ ...prev, [item.key]: event.target.value }))}
           className="h-8 w-32 rounded-control border border-line bg-surface px-2.5 font-mono text-sm tabular-nums text-ink outline-none focus:ring-2 focus:ring-accent"
@@ -167,7 +171,7 @@ export function Settings() {
           variant="secondary"
           size="sm"
           icon={<Save />}
-          disabled={demo || busy || !valid}
+          disabled={readOnly || busy || !valid}
           onClick={() => updateSetting.mutate({
             key: item.key,
             payload: parsedNum,
@@ -203,7 +207,8 @@ export function Settings() {
         </select>
       </label>
     </Section>
-    <Section
+    {!access.zonesOnly && !isDemoMode() && <SessionsSection />}
+    {!access.zonesOnly && <Section
       title={t('serverSettingsTitle')}
       description={t('serverSettingsDescription', { precedence: precedenceText })}
       action={settingsDoc ? <span className="font-mono text-xs text-ink-muted">{t('serverSettingsRevision', { revision: settingsDoc.revision })}</span> : undefined}
@@ -234,7 +239,7 @@ export function Settings() {
           ))}
         </ul>
       )}
-    </Section>
+    </Section>}
     <Section title={t('serverCapabilities')} description={t('capabilitiesDescription')}>
       <p className="mb-3 text-xs text-ink-muted" data-server-settings-boundary>{t('capabilitiesReadOnlyNote')}</p>
       {capabilities.isPending ? <p className="text-sm text-ink-muted" role="status">{t('loadingCapabilities')}</p> : capabilities.isError ? <p className="text-sm text-danger-ink" role="alert">{t('capabilitiesUnavailable')}</p> : <>

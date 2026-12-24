@@ -27,6 +27,8 @@ This matrix describes the implemented management contract. It separates operatio
 | BIND zone file conversion | `POST /api/v1/imports/convert` | Import page, by choosing a zone file | `zones import convert` | `dns_convert_zone_file` | Read-only (`readonly` or `admin`); returns the JSON v1 document for import preview/apply ([grammar](api.md#bind-zone-file-import)) |
 | Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters. Server-wide and per-zone inventory and query counters: `GET /api/v1/stats` and `GET /api/v1/zones/{zone}/stats` (`rdns-admin stats`, `stats --zone`) |
 | Audit events | `GET /api/v1/audit` | Audit log page with zone/actor/action filters and cursor paging | `audit list` (`--zone`, `--actor`, `--action`, `--limit`, `--cursor`, `--all`) | `dns_list_audit_events` | Append-only PostgreSQL `audit_events` written transactionally on mutations; read-only across all four surfaces |
+| Caller and sign-in sessions | `GET` and `DELETE /api/v1/auth/session`, `GET /api/v1/auth/sessions`, `DELETE /api/v1/auth/sessions/{session_id}` | Name in the sidebar, sign out, open sessions in Settings | `auth whoami`, `auth sessions`, `auth revoke` | `dns_whoami`, `dns_list_sessions`, `dns_revoke_session` | Ending another person's session needs the admin role on the server ([rules](api.md#sign-in-with-an-identity-provider-sec-015)) |
+| Sign-in with an identity provider | `GET /api/v1/auth/methods`, `POST /api/v1/auth/oidc/start`, `POST /api/v1/auth/oidc/complete` | Sign-in page and expired-session notice | Not applicable | Not applicable | Needs a browser and a person; the CLI and MCP use configured tokens |
 | Theme and language | Not applicable | System/light/dark and Italian/English | Not applicable | Not applicable | Browser-local preferences, not server settings |
 | Read-only demo | Not applicable | Yes | Not applicable | Not applicable | Synthetic data; no network writes; not live-operation evidence |
 | Cache flush | `POST /api/v1/cache/flush` | Analytics page | `cache flush` | `dns_flush_cache` | Admin only and audited; flushes the whole recursive cache or one name |
@@ -37,7 +39,7 @@ This matrix describes the implemented management contract. It separates operatio
 ## Shared write rules
 
 - The REST API owns persistence and validation. The UI, CLI, and MCP adapters do not connect directly to PostgreSQL.
-- Every route requires Bearer authentication and returns an `X-Request-Id` correlation header. Tokens carry a role (`admin` or `readonly`): `readonly` tokens can call `GET`/`HEAD` routes, `POST /api/v1/imports/convert` and `POST /api/v1/imports/validate`, while all mutating routes require `admin` (otherwise HTTP 403).
+- Every route except the three sign-in routes requires Bearer authentication; every route returns an `X-Request-Id` correlation header. Tokens carry a role (`admin` or `readonly`): `readonly` tokens can call `GET`/`HEAD` routes, `POST /api/v1/imports/convert` and `POST /api/v1/imports/validate`, while all mutating routes require `admin` (otherwise HTTP 403).
 - Every committed mutation inserts an append-only row into PostgreSQL `audit_events` (`outcome = "committed"`) inside the same transaction; rolled-back writes leave no orphan audit entries. Forbidden RBAC attempts by authenticated `readonly` principals are persisted with `outcome = "denied"` (`action = "auth.denied"`), and unauthenticated 401 rejections emit structured `rdns::audit` logs. Bearer tokens, passwords, and raw RDATA fields are redacted by default before storage or logging (`SEC-007`).
 
 ## Observability, metrics, and query logging policy
@@ -122,6 +124,52 @@ The audit trail is append-only at two levels: `rdns_app` has no `UPDATE`, `DELET
 3. Start `rdns` with `RDNS_DATABASE_URL` for `rdns_app`. Before any listener binds, it compares the embedded migrations with `_sqlx_migrations` and exits non-zero, naming `rdns --migrate-only` and `RDNS_MIGRATE_DATABASE_URL`, when a migration is pending, failed or has another checksum. It also refuses a schema newer than the binary (an applied version it does not embed), for example after a binary rollback.
 
 Docker Compose runs these steps as the one-shot services `db-init` and `rdns-migrate`; `rdns` starts only after both completed successfully. The Helm chart runs step 2 as a `pre-install,pre-upgrade` hook Job from `migrations.existingSecret`; step 1 needs superuser access to the external database and stays an operator task. For systemd and FreeBSD rc.d, run steps 1 and 2 before `systemctl start rdns` or `service rdns start`, and again before starting an upgraded binary.
+
+## Sign-in with an identity provider
+
+Register a client at the provider, of type *web* or *confidential*, with the authorization code flow and this redirect URI: the public address of the web UI followed by `/login/callback`. Then add to `rdns.toml`:
+
+```toml
+[api.oidc]
+issuer = "https://id.example.com/realms/ops"
+client_id = "secure-dns-manager"
+client_secret_env = "RDNS_OIDC_CLIENT_SECRET"
+redirect_uri = "https://dns.example.com/login/callback"
+display_name = "Example ID"          # the name on the button
+
+# Everyone in this group administers the whole server.
+[[api.oidc.roles]]
+group = "dns-admins"
+role = "admin"
+
+# This group changes one zone and sees no other.
+[[api.oidc.roles]]
+group = "web-team"
+role = "admin"
+zones = ["shop.example.com"]
+```
+
+Put the secret in the environment of `rdns`, not in the file, and restart. A person in none of the groups cannot sign in.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `issuer` | required | The issuer exactly as the provider's `/.well-known/openid-configuration` states it, including a final `/` if there is one |
+| `client_secret_env` | none | Without it, the server is a public client protected by PKCE alone |
+| `scopes` | `["profile", "email"]` | Requested in addition to `openid`; some providers need `groups` here |
+| `groups_claim` | `groups` | The claim with the user's groups, in the ID token or in the userinfo answer |
+| `username_claim` | `preferred_username` | The name in the audit log. It is a label: a session belongs to the provider's user ID |
+| `session_minutes` | `480` | 5 to 1440. It also bounds how long a removed group keeps its role |
+| `ca_file` | system CAs | PEM bundle for a provider behind a private CA |
+
+Notes:
+
+- **The UI needs HTTPS** (or `localhost`): browsers offer the SHA-256 that PKCE needs only there. The issuer must be `https` too, except on loopback.
+- **Name resolution.** `rdns` finds the provider through the resolver of the operating system. If that is `rdns` itself, keep the provider's name in a zone or forwarder that works without a sign-in.
+- **Keycloak** sends no groups by default: add a *Group Membership* mapper with the claim name `groups` and *Full group path* off, or write the groups with their leading `/`.
+- **Authelia** needs `scopes = ["profile", "email", "groups"]`.
+- **Microsoft Entra ID** sends group object IDs, so use those as `group`. For a user in more than 200 groups it leaves the claim out, and the sign-in is refused: limit the claim to the groups assigned to the application, or use application roles with `groups_claim = "roles"`.
+- **Keep one configured admin token.** It works when the provider does not.
+- To remove someone at once, disable the account at the provider, then end the open sessions (`rdns-admin auth sessions`, `rdns-admin auth revoke <id>`). Signing out here does not end the session at the provider.
 
 ## Production deployment and hardening checklist
 

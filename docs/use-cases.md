@@ -101,6 +101,8 @@ address = "127.0.0.1:8080"
 token_env = "RDNS_API_TOKEN"
 ```
 
+To let a team sign in with its own accounts and change only its own zones, add an identity provider: see [Sign-in with an identity provider](operations.md#sign-in-with-an-identity-provider).
+
 ## Behind a load balancer or virtual IP
 
 Bind explicit physical or virtual IP addresses behind a load balancer or keepalived VIP after verifying health checks (`GET /api/v1/health`), failover behavior, and capacity for your environment:

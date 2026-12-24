@@ -19,6 +19,9 @@ const DDNS_KEY_NAME: &str = "ddns-key.test.";
 /// Base64 of the 32 octets "0123456789abcdef0123456789abcdef".
 const DDNS_SECRET_B64: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
+/// The client secret in tests/api/run.sh's Dex configuration.
+const OIDC_SECRET: &str = "oidc-test-client-secret";
+
 struct Api {
     child: Child,
     dir: PathBuf,
@@ -280,6 +283,7 @@ sandbox = false
             .env("RDNS_TEST_API_TOKEN", TOKEN)
             .env("RDNS_TEST_RO_TOKEN", RO_TOKEN)
             .env("RDNS_TEST_DDNS_SECRET", DDNS_SECRET_B64)
+            .env("RDNS_TEST_OIDC_SECRET", OIDC_SECRET)
             .env("RDNS_LOCK_PATH", dir.join("rdns.lock"));
         let child = cmd
             .stdout(log.try_clone().unwrap())
@@ -445,6 +449,12 @@ async fn every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zon
             Method::DELETE,
             "/api/v1/forward-zones/corp.example".to_string(),
         ),
+        (Method::GET, "/api/v1/auth/session".to_string()),
+        (Method::DELETE, "/api/v1/auth/session".to_string()),
+        (Method::GET, "/api/v1/auth/sessions".to_string()),
+        (Method::DELETE, "/api/v1/auth/sessions/1".to_string()),
+        // Shaped like a session token's route, but not a sign-in route.
+        (Method::GET, "/api/v1/auth/oidc".to_string()),
         (Method::POST, "/api/v1/imports/convert".to_string()),
         (Method::POST, "/api/v1/imports/validate".to_string()),
         (Method::POST, "/api/v1/imports".to_string()),
@@ -469,6 +479,7 @@ async fn every_route_requires_the_bearer_token_and_does_not_reveal_whether_a_zon
         for authorization in [
             None,
             Some("Bearer wrong-token-value"),
+            Some("Bearer rdns_session_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             Some(&*format!("Basic {TOKEN}")),
         ] {
             let mut request = api
@@ -11546,4 +11557,513 @@ async fn mgmt018_a_server_without_a_resolver_lists_forward_zones_but_stores_none
         )
         .await;
     assert_error(&refused, StatusCode::CONFLICT, "resolver_disabled", None);
+}
+
+/// Signs in through the real identity provider (Dex) that tests/api/run.sh
+/// starts. Its test connector signs in "Kilgore Trout", who is in the group
+/// "authors", without asking.
+struct SignIn {
+    state: String,
+    nonce: String,
+    verifier: String,
+    code: String,
+}
+
+impl Api {
+    async fn as_caller(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Reply {
+        let mut request = self.client.request(method, format!("{}{path}", self.base));
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let request_id = request_id_header(&response);
+        let text = response.text().await.unwrap();
+        Reply {
+            status,
+            etag: headers
+                .get("etag")
+                .map(|value| value.to_str().unwrap().to_string()),
+            request_id,
+            headers,
+            body: serde_json::from_str(&text).unwrap_or(Value::Null),
+            text,
+        }
+    }
+
+    async fn visit_provider(&self) -> SignIn {
+        use base64::Engine;
+        use sha2::Digest;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let random = |label: &str| b64.encode(sha2::Sha256::digest(unique(label)));
+        let (state, nonce, verifier) = (random("state"), random("nonce"), random("verifier"));
+        let started = self
+            .as_caller(
+                "",
+                Method::POST,
+                "/api/v1/auth/oidc/start",
+                Some(json!({
+                    "state": state, "nonce": nonce,
+                    "code_challenge": b64.encode(sha2::Sha256::digest(&verifier)),
+                })),
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+        // Follow the provider's redirects as a browser would, up to the
+        // address of the web UI.
+        let browser = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let mut url =
+            reqwest::Url::parse(started.body["authorization_url"].as_str().unwrap()).unwrap();
+        for _ in 0..10 {
+            if url
+                .as_str()
+                .starts_with("https://dns.example.com/login/callback?")
+            {
+                let query: std::collections::HashMap<_, _> =
+                    url.query_pairs().into_owned().collect();
+                assert_eq!(query["state"], state);
+                return SignIn {
+                    state,
+                    nonce,
+                    verifier,
+                    code: query["code"].clone(),
+                };
+            }
+            let response = browser.get(url.clone()).send().await.unwrap();
+            let status = response.status();
+            let location = response.headers().get("location").cloned();
+            let Some(location) = location else {
+                panic!(
+                    "the provider answered {status}: {}",
+                    response.text().await.unwrap()
+                );
+            };
+            url = url.join(location.to_str().unwrap()).unwrap();
+        }
+        panic!("the provider never sent the browser back");
+    }
+
+    async fn complete(&self, sign_in: &SignIn) -> Reply {
+        self.as_caller(
+            "",
+            Method::POST,
+            "/api/v1/auth/oidc/complete",
+            Some(json!({
+                "code": sign_in.code, "code_verifier": sign_in.verifier, "nonce": sign_in.nonce,
+            })),
+        )
+        .await
+    }
+
+    async fn sign_in(&self) -> String {
+        let sign_in = self.visit_provider().await;
+        let done = self.complete(&sign_in).await;
+        assert_eq!(done.status, StatusCode::CREATED, "{}", done.text);
+        done.body["token"].as_str().unwrap().to_string()
+    }
+}
+
+/// A server that trusts the test provider, with these roles.
+async fn start_with_oidc(roles: &str) -> Api {
+    let oidc = format!(
+        r#"
+[api.oidc]
+issuer = "{}"
+client_id = "rdns"
+client_secret_env = "RDNS_TEST_OIDC_SECRET"
+redirect_uri = "https://dns.example.com/login/callback"
+display_name = "Test ID"
+scopes = ["email", "groups"]
+username_claim = "email"
+{roles}
+"#,
+        required_env("RDNS_TEST_OIDC_ISSUER")
+    );
+    start_server("authoritative", false, &oidc).await.0
+}
+
+const SESSION: &str = "/api/v1/auth/session";
+const SESSIONS: &str = "/api/v1/auth/sessions";
+const PERSON: &str = "oidc:kilgore@kilgore.trout";
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn sec015_a_person_signs_in_with_a_role_per_zone_and_every_other_zone_is_closed() {
+    let name = unique("oidc");
+    let (own, read, closed) = (
+        format!("own-{name}.example"),
+        format!("read-{name}.example"),
+        format!("closed-{name}.example"),
+    );
+    let api = start_with_oidc(&format!(
+        r#"
+[[api.oidc.roles]]
+group = "authors"
+role = "admin"
+zones = ["{own}"]
+
+[[api.oidc.roles]]
+group = "authors"
+role = "readonly"
+zones = ["{read}", "{own}"]
+
+[[api.oidc.roles]]
+group = "somebody-else"
+role = "admin"
+"#
+    ))
+    .await;
+    for zone in [&own, &read, &closed] {
+        api.create_zone(&format!("{zone}.")).await;
+    }
+    let methods = api
+        .as_caller("", Method::GET, "/api/v1/auth/methods", None)
+        .await;
+    assert_eq!(methods.body, json!({"oidc": {"display_name": "Test ID"}}));
+
+    let sign_in = api.visit_provider().await;
+    assert_ne!(sign_in.state, sign_in.nonce);
+    let done = api.complete(&sign_in).await;
+    assert_eq!(done.status, StatusCode::CREATED, "{}", done.text);
+    assert_eq!(done.headers["cache-control"], "no-store");
+    let token = done.body["token"].as_str().unwrap().to_string();
+    // The code works once.
+    assert_error(
+        &api.complete(&sign_in).await,
+        StatusCode::BAD_REQUEST,
+        "sign_in_failed",
+        None,
+    );
+
+    let me = api.as_caller(&token, Method::GET, SESSION, None).await;
+    assert_eq!(me.body, done.body["session"]);
+    assert_eq!(me.body["principal"], PERSON);
+    assert_eq!(me.body["kind"], "oidc");
+    assert_eq!(me.body["role"], Value::Null);
+    assert_eq!(
+        me.body["zones"],
+        json!([
+            {"zone": format!("{own}."), "role": "admin"},
+            {"zone": format!("{read}."), "role": "readonly"},
+        ])
+    );
+
+    // The list shows only the zones of the person, across pages too.
+    let mut seen = Vec::new();
+    let mut path = "/api/v1/zones?limit=1".to_string();
+    loop {
+        let page = api.as_caller(&token, Method::GET, &path, None).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+        for item in page.body["items"].as_array().unwrap() {
+            seen.push(item["name"].as_str().unwrap().to_string());
+        }
+        match page.body["next_cursor"].as_str() {
+            Some(cursor) => path = format!("/api/v1/zones?limit=1&cursor={cursor}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, [format!("{own}."), format!("{read}.")]);
+
+    let record = |zone: &str| {
+        Some(json!({"name": format!("www.{zone}."), "rtype": "A", "ttl": 60, "rdata": "192.0.2.1"}))
+    };
+    let records = |zone: &str| format!("/api/v1/zones/{zone}/records");
+    let etag = api.zone(&own).await.etag.unwrap();
+    let written = api
+        .client
+        .post(format!("{}{}", api.base, records(&own)))
+        .bearer_auth(&token)
+        .header("If-Match", etag)
+        .json(&record(&own))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(written.status(), StatusCode::CREATED);
+    let readable = api
+        .as_caller(&token, Method::GET, &records(&read), None)
+        .await;
+    assert_eq!(readable.status, StatusCode::OK, "{}", readable.text);
+
+    // Everything else is refused, and a zone that exists looks like one that
+    // does not.
+    for (method, path, body) in [
+        (Method::POST, records(&read), record(&read)),
+        (
+            Method::DELETE,
+            format!("/api/v1/zones/{read}?confirm={read}"),
+            None,
+        ),
+        (Method::GET, records(&closed), None),
+        (Method::GET, records("missing.example"), None),
+        (Method::GET, format!("/api/v1/zones/www.{own}"), None),
+        (
+            Method::POST,
+            "/api/v1/zones".into(),
+            Some(json!({"name": "new.example."})),
+        ),
+        (Method::GET, "/api/v1/audit".into(), None),
+        (Method::GET, "/api/v1/settings".into(), None),
+        (Method::GET, "/api/v1/forward-zones".into(), None),
+        (Method::GET, "/api/v1/stats".into(), None),
+        (Method::GET, "/api/v1/jobs".into(), None),
+        (Method::POST, "/api/v1/imports".into(), Some(json!({}))),
+        (Method::POST, "/api/v1/cache/flush".into(), Some(json!({}))),
+        (Method::GET, SESSIONS.into(), None),
+        (Method::DELETE, format!("{SESSIONS}/1?confirm=1"), None),
+        (Method::GET, "/api/v1/no-such-route".into(), None),
+    ] {
+        let refused = api.as_caller(&token, method.clone(), &path, body).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            refused.text
+        );
+        assert_eq!(refused.body["code"], "forbidden");
+    }
+
+    // The audit log names the person; the digest and the token stay out.
+    let audit = api
+        .call(
+            Method::GET,
+            &format!("/api/v1/audit?actor={PERSON}&limit=100"),
+            None,
+            None,
+        )
+        .await;
+    let actions: Vec<&str> = audit.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap())
+        .collect();
+    for action in ["session.create", "record.create", "auth.denied"] {
+        assert!(actions.contains(&action), "{action} missing: {actions:?}");
+    }
+    assert!(!audit.text.contains(&token));
+
+    // Signing out ends the session at once.
+    let out = api.as_caller(&token, Method::DELETE, SESSION, None).await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT, "{}", out.text);
+    let after = api.as_caller(&token, Method::GET, SESSION, None).await;
+    assert_error(&after, StatusCode::UNAUTHORIZED, "unauthorized", None);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn sec015_sessions_are_listed_revoked_expire_and_follow_the_configuration() {
+    let admin = "\n[[api.oidc.roles]]\ngroup = \"authors\"\nrole = \"admin\"\n";
+    let api = start_with_oidc(admin).await;
+    let (first, second) = (api.sign_in().await, api.sign_in().await);
+    assert_ne!(first, second);
+    let id = |reply: &Reply| reply.body["session_id"].as_i64().unwrap();
+    let first_id = id(&api.as_caller(&first, Method::GET, SESSION, None).await);
+    let second_id = id(&api.as_caller(&second, Method::GET, SESSION, None).await);
+
+    // A person with the admin role on the server may do what a token may.
+    let list = api.as_caller(&first, Method::GET, SESSIONS, None).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    let current: Vec<(i64, bool)> = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_i64().unwrap(),
+                item["current"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(current[..2], [(second_id, false), (first_id, true)]);
+    assert!(!list.text.contains("rdns_session_"));
+
+    let path = format!("{SESSIONS}/{second_id}");
+    assert_error(
+        &api.call(Method::DELETE, &path, None, None).await,
+        StatusCode::PRECONDITION_REQUIRED,
+        "confirmation_required",
+        Some("confirm"),
+    );
+    assert_error(
+        &api.call(
+            Method::DELETE,
+            &format!("{path}?confirm={first_id}"),
+            None,
+            None,
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "confirmation_mismatch",
+        Some("confirm"),
+    );
+    let read_only = api
+        .as_caller(
+            RO_TOKEN,
+            Method::DELETE,
+            &format!("{path}?confirm={second_id}"),
+            None,
+        )
+        .await;
+    assert_error(&read_only, StatusCode::FORBIDDEN, "forbidden", None);
+    let confirmed = format!("{path}?confirm={second_id}");
+    let revoked = api.call(Method::DELETE, &confirmed, None, None).await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.text);
+    assert_error(
+        &api.call(Method::DELETE, &confirmed, None, None).await,
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        None,
+    );
+    let refused = api.as_caller(&second, Method::GET, SESSION, None).await;
+    assert_error(&refused, StatusCode::UNAUTHORIZED, "unauthorized", None);
+
+    // A configured token is not a session, and says who it is.
+    let me = api.as_caller(RO_TOKEN, Method::GET, SESSION, None).await;
+    assert_eq!(
+        me.body,
+        json!({
+            "principal": "auditor-ro", "kind": "token", "role": "readonly", "zones": [],
+            "session_id": null, "expires_at_unix": null,
+        })
+    );
+    let not_a_session = api.as_caller(RO_TOKEN, Method::DELETE, SESSION, None).await;
+    assert_error(
+        &not_a_session,
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        None,
+    );
+
+    // The database holds no token, and an expired session is refused.
+    let pool = migrate_pool().await;
+    let stored: String = sqlx::query_scalar("SELECT string_agg(s::text, ' ') FROM api_sessions s")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!stored.contains(&first));
+
+    // Another server on the database knows the session. When its
+    // configuration gives the group no role, the session is worth nothing.
+    let peer = start_with_oidc(admin).await;
+    let there = peer.as_caller(&first, Method::GET, SESSION, None).await;
+    assert_eq!(there.body["role"], "admin", "{}", there.text);
+    let without_role =
+        start_with_oidc("\n[[api.oidc.roles]]\ngroup = \"others\"\nrole = \"admin\"\n").await;
+    let refused = without_role
+        .as_caller(&first, Method::GET, SESSION, None)
+        .await;
+    assert_error(&refused, StatusCode::UNAUTHORIZED, "unauthorized", None);
+    let sign_in = without_role.visit_provider().await;
+    assert_error(
+        &without_role.complete(&sign_in).await,
+        StatusCode::FORBIDDEN,
+        "sign_in_not_allowed",
+        None,
+    );
+    let without_oidc = start().await;
+    let refused = without_oidc
+        .as_caller(&first, Method::GET, SESSION, None)
+        .await;
+    assert_error(&refused, StatusCode::UNAUTHORIZED, "unauthorized", None);
+
+    sqlx::query("UPDATE api_sessions SET expires_at = NOW() WHERE id = $1")
+        .bind(first_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = api.as_caller(&first, Method::GET, SESSION, None).await;
+    assert_error(&expired, StatusCode::UNAUTHORIZED, "unauthorized", None);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn sec015_a_stolen_code_and_a_malformed_sign_in_are_refused() {
+    let api =
+        start_with_oidc("\n[[api.oidc.roles]]\ngroup = \"authors\"\nrole = \"admin\"\n").await;
+    // A code is worth nothing without the PKCE verifier of its sign-in...
+    let mut stolen = api.visit_provider().await;
+    stolen.verifier = "A".repeat(43);
+    assert_error(
+        &api.complete(&stolen).await,
+        StatusCode::BAD_REQUEST,
+        "sign_in_failed",
+        None,
+    );
+    // ...and the nonce ties the ID token to it.
+    let mut other = api.visit_provider().await;
+    other.nonce = "B".repeat(43);
+    assert_error(
+        &api.complete(&other).await,
+        StatusCode::BAD_REQUEST,
+        "sign_in_failed",
+        None,
+    );
+
+    let start = "/api/v1/auth/oidc/start";
+    let good = "a".repeat(43);
+    for (field, value) in [
+        ("state", "short"),
+        ("nonce", "with space with space with space with"),
+        ("code_challenge", "too-short"),
+    ] {
+        let mut body = json!({"state": good, "nonce": good, "code_challenge": good});
+        body[field] = value.into();
+        assert_error(
+            &api.as_caller("", Method::POST, start, Some(body)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_field_value",
+            Some(field),
+        );
+    }
+    let large = api
+        .as_caller(
+            "",
+            Method::POST,
+            start,
+            Some(json!({"state": "a".repeat(17_000)})),
+        )
+        .await;
+    assert_error(
+        &large,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        None,
+    );
+    assert_eq!(large.body["params"]["max_bytes"], 16_384);
+    let wrong_method = api.as_caller("", Method::GET, start, None).await;
+    assert_error(
+        &wrong_method,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        None,
+    );
+
+    let without_oidc = start_server("authoritative", false, "").await.0;
+    let methods = without_oidc
+        .as_caller("", Method::GET, "/api/v1/auth/methods", None)
+        .await;
+    assert_eq!(methods.body, json!({"oidc": null}));
+    let body = json!({"state": good, "nonce": good, "code_challenge": good});
+    assert_error(
+        &without_oidc
+            .as_caller("", Method::POST, start, Some(body))
+            .await,
+        StatusCode::NOT_FOUND,
+        "oidc_not_configured",
+        None,
+    );
 }

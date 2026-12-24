@@ -24,7 +24,8 @@ pub(super) const MAX_ZONE_EXPORT_BYTES: usize = 1024 * 1024;
 /// One page of zones after the cursor key, in the order of one `ZoneSort`;
 /// `q` is an ASCII case-insensitive substring of the zone name. Parameters:
 /// $1 cursor name (NULL on the first page), $2 cursor active, $3 q, $4 the
-/// active filter, $5 limit. The keyset comparison lists the ORDER BY
+/// active filter, $5 limit, $6 the only zones the caller may see (NULL for
+/// all). The keyset comparison lists the ORDER BY
 /// columns in the same order, with `>` ascending and `<` descending; text
 /// compares bytewise (`COLLATE "C"`) in both, whatever the database
 /// collation. The SQL is static: one complete query per sort.
@@ -33,7 +34,7 @@ macro_rules! list_zones_sql {
         concat!(
             "SELECT id, name, soa_mname, soa_rname, soa_serial, soa_refresh, soa_retry, soa_expire, soa_minimum, soa_ttl, active, revision, format('\"zone-%s-revision-%s\"', id, revision) AS etag FROM zones WHERE ($1::text IS NULL OR ",
             $keyset,
-            ") AND ($3::text IS NULL OR strpos(lower(name COLLATE \"C\"), $3) > 0) AND ($4::boolean IS NULL OR active = $4) ORDER BY ",
+            ") AND ($3::text IS NULL OR strpos(lower(name COLLATE \"C\"), $3) > 0) AND ($4::boolean IS NULL OR active = $4) AND ($6::text[] IS NULL OR name = ANY($6)) ORDER BY ",
             $order,
             " LIMIT $5"
         )
@@ -64,6 +65,7 @@ fn list_zones_sql(sort: ZoneSort) -> &'static str {
 
 pub(super) async fn list_zones(
     State(state): State<ApiState>,
+    Extension(ctx): Extension<RequestContext>,
     ApiQuery(query): ApiQuery<ZoneListQuery>,
 ) -> Result<Json<Page<ZoneDto>>, ApiError> {
     let limit = pagination::page_size(query.limit)?;
@@ -85,6 +87,7 @@ pub(super) async fn list_zones(
         .bind(filters.q.as_deref())
         .bind(filters.active)
         .bind(i64::from(limit) + 1)
+        .bind(ctx.access.visible_zones())
         .fetch_all(&state.pool)
         .await
         .map_err(ApiError::internal)?;
