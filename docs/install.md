@@ -117,6 +117,37 @@ cargo install --path . --locked
 
 :::
 
+## HTTPS for the web UI
+
+The base Compose file publishes the UI over plain HTTP on `127.0.0.1` only. To open it from other machines, put HTTPS in front, because the browser sends the API token with every request. Add to `.env`:
+
+```sh
+RDNS_UI_HOST=dns.example.com   # name or IP address you type in the browser
+RDNS_UI_BIND=10.0.0.53         # address of this host; default 127.0.0.1
+RDNS_UI_TLS=internal           # see the table
+```
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.https.yml up --build -d
+```
+
+Then open `https://dns.example.com`. Pass both `-f` options to every later `docker compose` command.
+
+| `RDNS_UI_TLS` | Certificate | You need to |
+| --- | --- | --- |
+| `internal` (default) | From a CA that Caddy creates for this host | Trust that CA on each client |
+| `you@example.com` | From a public CA through ACME, renewed automatically | Have a public name and port 443 reachable from the internet |
+| `/certs/fullchain.pem /certs/privkey.pem` | Your own files, in `./certs` | Make root the owner of the key; after renewing, run `restart https` |
+
+For `internal`, export the CA certificate and import it on the clients:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.https.yml \
+  cp https:/data/caddy/pki/authorities/local/root.crt rdns-ui-ca.crt
+```
+
+Port 80 is not published, so `http://` does not redirect. Everyone who can reach port 443 sees the sign-in page: limit it to your management network with a firewall.
+
 FreeBSD builds enter Capsicum capability mode automatically when `security.sandbox = true`.
 
 ## Minimal configuration

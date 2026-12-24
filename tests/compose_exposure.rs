@@ -7,6 +7,7 @@
 //! every network that reaches the machine (REC-009).
 
 const COMPOSE: &str = include_str!("../docker-compose.yml");
+const COMPOSE_HTTPS: &str = include_str!("../docker-compose.https.yml");
 const DEPLOY_RDNS_TOML: &str = include_str!("../deploy/rdns.toml");
 const DOCKERFILE: &str = include_str!("../Dockerfile");
 const UI_DOCKERFILE: &str = include_str!("../ui/Dockerfile");
@@ -229,16 +230,8 @@ fn parse_cache_max_bytes(toml: &str) -> u64 {
     panic!("max_bytes not found in deploy/rdns.toml");
 }
 
-#[test]
-fn t3_compose_and_builds_are_hardened() {
-    let services = parse_services(COMPOSE);
-    assert!(
-        services.len() >= 3,
-        "expected at least 3 services in docker-compose.yml, found {}",
-        services.len()
-    );
-
-    for s in &services {
+fn assert_services_are_hardened(services: &[ServiceConfig]) {
+    for s in services {
         assert!(
             s.cap_drop.iter().any(|c| c == "ALL"),
             "service {} must drop ALL capabilities (cap_drop: [ALL]), found {:?}",
@@ -277,6 +270,39 @@ fn t3_compose_and_builds_are_hardened() {
             );
         }
     }
+}
+
+/// The HTTPS override adds one hardened service, and publishes only port 443,
+/// on loopback unless the operator chooses an address.
+#[test]
+fn https_override_is_hardened_and_publishes_only_https() {
+    let services = parse_services(COMPOSE_HTTPS);
+    assert_eq!(services.len(), 1, "{services:?}");
+    assert!(
+        services[0].image.is_some(),
+        "the proxy image must be pinned"
+    );
+    assert_services_are_hardened(&services);
+    assert_eq!(
+        published_ports(COMPOSE_HTTPS),
+        ["${RDNS_UI_BIND:-127.0.0.1}:443:443/tcp"]
+    );
+    assert!(
+        COMPOSE_HTTPS.contains("${RDNS_UI_HOST:?"),
+        "the override must refuse to start without a host name"
+    );
+}
+
+#[test]
+fn t3_compose_and_builds_are_hardened() {
+    let services = parse_services(COMPOSE);
+    assert!(
+        services.len() >= 3,
+        "expected at least 3 services in docker-compose.yml, found {}",
+        services.len()
+    );
+
+    assert_services_are_hardened(&services);
 
     // Dockerfile uses `cargo build --locked`
     assert!(

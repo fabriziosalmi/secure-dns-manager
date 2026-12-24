@@ -52,3 +52,4 @@ bench/results
 # above does not match.
 .claude
 **/target
+/certs/
