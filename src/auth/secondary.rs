@@ -600,6 +600,7 @@ impl SecondaryManager {
         let mut zones = HashMap::with_capacity(specs.len());
         for spec in specs {
             let key = spec.origin.to_dotted().to_ascii_lowercase();
+            catalog.mark_secondary(spec.origin.clone());
             zones.insert(
                 key,
                 SecondaryZoneRuntime {

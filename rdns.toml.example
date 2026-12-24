@@ -66,6 +66,14 @@ forwarders = []
 # address = "1.1.1.1:853"
 # server_name = "cloudflare-dns.com"
 # ca_file = "/etc/rdns/tls/custom-ca.pem"  # optional; defaults to system CA bundle
+# Per-domain forwarding: the most specific zone wins. Each zone takes one
+# transport: forwarders, dot_forwarders, doh_forwarders or doq_forwarders.
+# dnssec = false (default true) serves this zone without validating it, for an
+# unsigned private zone such as Active Directory; other names stay validated.
+# [[resolver.forward_zones]]
+# name = "corp.local"
+# forwarders = ["10.0.0.10", "10.0.0.11"]
+# dnssec = false
 # DNSSEC validation is enabled by default; set false only to opt out.
 # dnssec = false
 # RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.

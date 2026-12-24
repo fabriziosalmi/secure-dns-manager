@@ -7,7 +7,13 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **A forward zone can opt out of DNSSEC validation.** `dnssec = false` on a `[[resolver.forward_zones]]` entry serves an unsigned private zone, such as an Active Directory domain, as Insecure and without AD, like an RFC 7646 negative trust anchor. Until now such a zone answered SERVFAIL unless the public DNS proved it unsigned, and the only way out was to turn validation off for every name. The default is `true`, so existing configurations validate as before. Only data the zone's own forwarders return for names in that zone is exempt.
 - **HTTPS for the web UI in Docker Compose.** `docker-compose.https.yml`, used on top of the base file, runs Caddy in front of the UI on port 443 with a certificate from its own CA, from a public CA through ACME, or from your files. It binds to loopback unless `RDNS_UI_BIND` is set. The base file is unchanged.
+
+### Fixed
+- **A public denial no longer hides a forward zone.** A cached NXDOMAIN for `local.` answered every name in a forward zone `corp.local` (RFC 8020), and a public alias to a name in the zone could store the public path's NXDOMAIN under it. A cached denial now applies only to names that the same upstream path answers.
+- **Secondary zones survive a reload of the zone source.** With `source = "database"`, the periodic reconciliation removed every zone pulled through `[[authoritative.secondary_zones]]` within `reconcile_interval_secs` (5 seconds by default), because it has no row in PostgreSQL; with `source = "zone-files"`, `rdns-control reload-zones` and SIGHUP did the same. The zone came back only at its next SOA refresh. Now only the zone's own expire timer removes it.
+- **UI messages no longer stay on screen.** When the pointer passed quickly over a message such as "Record saved", its timer could stay paused, and the message covered the buttons under it until the page was reloaded.
 
 ## [4.0.0] - 2026-12-21
 
