@@ -157,6 +157,7 @@ export default defineConfig({
         text: 'Operate',
         items: [
           { text: 'Operations', link: '/operations' },
+          { text: 'Active Directory', link: '/active-directory' },
           { text: 'Backup and restore', link: '/backup-restore' },
           { text: 'TLS certificates', link: '/certmate-integration' }
         ]

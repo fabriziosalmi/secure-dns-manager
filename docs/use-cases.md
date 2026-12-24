@@ -44,6 +44,8 @@ dnssec = false
 
 The most specific zone wins. `dnssec` defaults to `true`, and an unsigned private zone then fails with `SERVFAIL` unless the public DNS proves it unsigned, which it cannot do for a name that does not exist there (`corp.local`) or for a zone whose own name is the forwarded one. With `dnssec = false` the zone's data is served without validation and without the AD bit, like a negative trust anchor (RFC 7646): anyone who can alter traffic between `rdns` and those servers can forge it. Data for other names is still validated, including names outside the zone that its servers return.
 
+The [Active Directory](/active-directory) page covers reverse zones, SRV records and a read-only copy.
+
 ## Authoritative zones from RFC 1035 files
 
 ```toml
