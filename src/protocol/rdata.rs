@@ -692,7 +692,11 @@ impl RData {
             // (RFC 3597 §4), so a received compression pointer is never
             // copied into another message where it would point elsewhere.
             _ => {
-                let data = decompress_raw_rdata(u16::from(rtype), buf, offset, rdata_end)?;
+                let type_code = u16::from(rtype);
+                let data = match decompress_raw_rdata(type_code, buf, offset, rdata_end) {
+                    Err(_) if is_retired_name_type(type_code) => buf[offset..rdata_end].to_vec(),
+                    result => result?,
+                };
                 Ok(Self::Raw {
                     type_code: u16::from(rtype),
                     data,
@@ -1080,9 +1084,23 @@ fn decompress_raw_rdata(
     Ok(decompressed)
 }
 
+/// NXT (retired by RFC 3755) and A6 (historic since RFC 6563). RDATA of these
+/// types that does not have their format is kept as opaque octets instead of
+/// being refused, so one such record cannot make a zone or a message fail.
+fn is_retired_name_type(type_code: u16) -> bool {
+    matches!(type_code, 30 | 38)
+}
+
 /// DNSSEC canonical form of opaque RDATA (RFC 4034 §6.2 as limited by RFC 3597
-/// §7 and RFC 6840 §5.1), or `None` for a type whose octets stay as they are.
+/// §7 and RFC 6840 §5.1), or `None` for RDATA whose octets stay as they are.
 fn canonicalize_raw_rdata(type_code: u16, data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    match downcase_raw_rdata_names(type_code, data) {
+        Err(_) if is_retired_name_type(type_code) => Ok(None),
+        result => result,
+    }
+}
+
+fn downcase_raw_rdata_names(type_code: u16, data: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     let Some((prefix_len, name_count)) = raw_rdata_name_layout(type_code, data) else {
         return Ok(None);
     };
@@ -1865,6 +1883,23 @@ mod tests {
                 data: data.clone(),
             };
             assert_eq!(canonical_form(&rdata), data);
+        }
+    }
+
+    #[test]
+    fn malformed_rdata_of_retired_types_stays_opaque() {
+        for type_code in [30, 38] {
+            for data in [
+                &[][..],
+                &[0xde, 0xad, 0xbe, 0xef],
+                &[1],
+                &[127, b'A', 5, b'B'],
+            ] {
+                let rtype = RecordType::from(type_code);
+                let rdata = RData::from_generic(rtype, data).unwrap();
+                assert_eq!(canonical_form(&rdata), data, "TYPE{type_code}");
+                assert_eq!(RData::decode(rtype, data, 0, data.len()).unwrap(), rdata);
+            }
         }
     }
 
