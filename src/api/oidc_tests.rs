@@ -3,18 +3,18 @@ use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ring::rand::SystemRandom;
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 const ISSUER: &str = "https://id.example.com";
-const NONCE: &str = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";
 const NOW: i64 = 1_800_000_000;
 
 // Tokens signed with another library (Python `cryptography`), so the check
 // does not rest on this crate alone. The private key was not kept.
+// Their nonce is not the one of this run, which is checked after the signature.
 // They are written in parts so that secret scanners do not report them.
 const RSA_MODULUS: &str = "ptcXFfy8gvUbAkz1szdlyoFSFyghOozNI152gmIai7Kw2P0MmqlSJ2ClmydYsrnmAQI0IfsxBxb1vmlzSChngsB7egk3q7GClSarvi0nzUKKMHnpZPpUlIr7ZLckQEbxLXanJRmatQ-Q71x0qcXBFVx0rSiSt9Aplx6maHAwxTVZKuanNVVFdD82jsYgGL1eHHiLNXT7AGJtOwwtvi0zZfCGhIflaQvuXi8Kc5D0U66qPt5DPRERY991NNGWO9I3RKPedKXS_YFBjC6eGn2eajGINPPQFza5TEuTSPhRsW3yaAY4mc2CG_KuIgmeUNfDtH_MUxw1ukfuZRcCZRYuFw";
 const RS256_TOKEN: &str = concat!(
@@ -27,6 +27,18 @@ const PS256_TOKEN: &str = concat!(
     ".eyJpc3MiOiAiaHR0cHM6Ly9pZC5leGFtcGxlLmNvbSIsICJhdWQiOiAicmRucyIsICJzdWIiOiAidXNlci0xIiwgIm5vbmNlIjogIm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5ubm5uIiwgImlhdCI6IDE4MDAwMDAwMDAsICJleHAiOiAxODAwMDAwMzAwfQ",
     ".Cwv-t5SBJg6bQf4parE1ibT6U6cYQjBC7KDDIsIZoge3Ugbm_216a4Md5JiB3B5PkTnHjOu0sAssHJi7H7ycKnDsa8O1SIWMx5KcBGPH6gbs4B2DKE1xL2wu4s9EQ3_3kbkXv8CrVwibJ51AzCMSduDcD139FAUt9wyQ9pXK8vPxiiqULmZOuKXP7zsXkGXv2BvqGdro6zwEgLGPJPrYmbgk3qY6pW1zmnXkOcLw8EUbx9bCFTZnBIka9tIr1OulLZmrmPVYnO_Qiq-uZEToeAx_pgjERuh3uGcMc0MECkSzHjKm4VzA-LgK6RJgXu12OEfm-fYngORNUVv-1cE6Eg",
 );
+
+fn random() -> String {
+    let mut bytes = [0u8; 32];
+    SystemRandom::new().fill(&mut bytes).unwrap();
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The nonce of every sign-in in this run.
+fn nonce() -> &'static str {
+    static NONCE: LazyLock<String> = LazyLock::new(random);
+    &NONCE
+}
 
 struct Signer(EcdsaKeyPair);
 
@@ -73,13 +85,13 @@ fn key_set(keys: Value) -> JwkSet {
 
 fn claims() -> Value {
     json!({
-        "iss": ISSUER, "aud": "rdns", "sub": "user-1", "nonce": NONCE,
+        "iss": ISSUER, "aud": "rdns", "sub": "user-1", "nonce": nonce(),
         "iat": NOW, "exp": NOW + 300,
     })
 }
 
 fn verify(token: &str, keys: &JwkSet) -> Result<Map<String, Value>, OidcError> {
-    verify_id_token(token, keys, ISSUER, "rdns", NONCE, NOW)
+    verify_id_token(token, keys, ISSUER, "rdns", nonce(), NOW)
 }
 
 #[test]
@@ -87,19 +99,24 @@ fn rsa_tokens_signed_elsewhere_verify_only_with_their_key_and_algorithm() {
     let rsa = json!({"kty": "RSA", "kid": "rsa", "n": RSA_MODULUS, "e": "AQAB"});
     // A key of an unknown kind does not spoil the set.
     let keys = key_set(json!([{"kty": "future", "kid": "rsa", "pub": "x"}, rsa]));
+    let signature_accepted = Err(rejected("the ID token answers another sign-in (nonce)"));
+    let signature_refused = Err(rejected(
+        "no signing key of the provider verifies the ID token",
+    ));
     for token in [RS256_TOKEN, PS256_TOKEN] {
-        assert_eq!(verify(token, &keys).unwrap()["sub"], "user-1");
+        assert_eq!(verify(token, &keys), signature_accepted);
         let (message, signature) = token.rsplit_once('.').unwrap();
         let mut bytes = URL_SAFE_NO_PAD.decode(signature).unwrap();
         bytes[100] ^= 1;
         let forged = format!("{message}.{}", URL_SAFE_NO_PAD.encode(bytes));
-        assert!(verify(&forged, &keys).is_err());
+        assert_eq!(verify(&forged, &keys), signature_refused);
     }
     for (member, value) in [("alg", "RS512"), ("use", "enc"), ("kid", "other")] {
         let mut key = rsa.clone();
         key[member] = value.into();
-        assert!(
-            verify(RS256_TOKEN, &key_set(json!([key]))).is_err(),
+        assert_eq!(
+            verify(RS256_TOKEN, &key_set(json!([key]))),
+            signature_refused,
             "{member}"
         );
     }
@@ -182,7 +199,7 @@ fn every_claim_of_the_id_token_is_checked() {
         json!({"iat": null}),
         json!({"nbf": NOW + 61}),
         json!({"nbf": "soon"}),
-        json!({"nonce": "another"}),
+        json!({"nonce": random()}),
         json!({"nonce": null}),
     ] {
         assert!(with(bad.clone()).is_err(), "{bad}");
@@ -322,7 +339,7 @@ roles = [{{ group = "dns", role = "admin" }}]
 
     fn will_say(&self, extra: Value) {
         let mut all = json!({
-            "iss": self.issuer, "aud": "rdns:ui", "sub": "user-1", "nonce": NONCE,
+            "iss": self.issuer, "aud": "rdns:ui", "sub": "user-1", "nonce": nonce(),
             "iat": unix_now(), "exp": unix_now() + 300,
         });
         for (name, value) in extra.as_object().unwrap() {
@@ -337,7 +354,7 @@ async fn the_browser_is_sent_to_the_provider_with_pkce_state_and_nonce() {
     let fake = FakeProvider::start().await;
     let url = fake
         .client(None)
-        .authorization_url("st", NONCE, "challenge")
+        .authorization_url("st", nonce(), "challenge")
         .await
         .unwrap();
     let url = Url::parse(&url).unwrap();
@@ -349,7 +366,7 @@ async fn the_browser_is_sent_to_the_provider_with_pkce_state_and_nonce() {
         ("redirect_uri", "https://dns.example.com/login/callback"),
         ("scope", "openid profile email"),
         ("state", "st"),
-        ("nonce", NONCE),
+        ("nonce", nonce()),
         ("code_challenge", "challenge"),
         ("code_challenge_method", "S256"),
     ] {
@@ -364,7 +381,7 @@ async fn a_code_is_redeemed_with_the_client_credentials_the_provider_accepts() {
     fake.will_say(json!({"preferred_username": "ada", "groups": ["dns", 7, "web"]}));
     let who = fake
         .client(Some("s:e c"))
-        .sign_in("code-1", "verifier", NONCE)
+        .sign_in("code-1", "verifier", nonce())
         .await
         .unwrap();
     assert_eq!(
@@ -377,11 +394,11 @@ async fn a_code_is_redeemed_with_the_client_credentials_the_provider_accepts() {
     );
     fake.behaviour.lock().unwrap().auth_methods = Some(json!(["client_secret_post"]));
     fake.client(Some("s:e c"))
-        .sign_in("code-2", "verifier", NONCE)
+        .sign_in("code-2", "verifier", nonce())
         .await
         .unwrap();
     fake.client(None)
-        .sign_in("code-3", "verifier", NONCE)
+        .sign_in("code-3", "verifier", nonce())
         .await
         .unwrap();
 
@@ -416,14 +433,14 @@ async fn missing_claims_come_from_userinfo_of_the_same_subject_only() {
     fake.will_say(json!({"groups": "dns"}));
     fake.behaviour.lock().unwrap().userinfo =
         json!({"sub": "user-1", "preferred_username": "ada", "groups": ["root"]});
-    let who = client.sign_in("c", "v", NONCE).await.unwrap();
+    let who = client.sign_in("c", "v", nonce()).await.unwrap();
     assert_eq!(who.name, "ada");
     // What the signed token says is never replaced.
     assert_eq!(who.groups, ["dns"]);
 
     fake.behaviour.lock().unwrap().userinfo = json!({"sub": "user-2", "preferred_username": "eve"});
     assert!(matches!(
-        client.sign_in("c", "v", NONCE).await,
+        client.sign_in("c", "v", nonce()).await,
         Err(OidcError::Rejected(_))
     ));
 }
@@ -434,7 +451,7 @@ async fn a_failure_is_told_apart_as_the_providers_or_the_sign_ins() {
     let client = fake.client(None);
     fake.will_say(json!({"preferred_username": "ada", "groups": []}));
     assert!(matches!(
-        client.sign_in("c", "v", "another-nonce").await,
+        client.sign_in("c", "v", &random()).await,
         Err(OidcError::Rejected(_))
     ));
 
@@ -443,7 +460,7 @@ async fn a_failure_is_told_apart_as_the_providers_or_the_sign_ins() {
         json!({"error": "invalid_grant", "error_description": "secret detail"}),
     ));
     assert!(matches!(
-        client.sign_in("c", "v", NONCE).await,
+        client.sign_in("c", "v", nonce()).await,
         Err(OidcError::Rejected(_))
     ));
     fake.behaviour.lock().unwrap().token_error = Some((
@@ -451,19 +468,22 @@ async fn a_failure_is_told_apart_as_the_providers_or_the_sign_ins() {
         json!({"error": "invalid_client", "error_description": "secret detail"}),
     ));
     assert_eq!(
-        client.sign_in("c", "v", NONCE).await,
+        client.sign_in("c", "v", nonce()).await,
         Err(provider("token_endpoint: HTTP 401 invalid_client"))
     );
 
     // A discovery document for another issuer is not used.
     fake.behaviour.lock().unwrap().issuer = Some("https://evil.example".into());
     assert!(matches!(
-        client.authorization_url("s", NONCE, "c").await,
+        client.authorization_url("s", nonce(), "c").await,
         Err(OidcError::Provider(_))
     ));
 
     let slots = client.sign_ins.acquire_many(8).await.unwrap();
-    assert_eq!(client.sign_in("c", "v", NONCE).await, Err(OidcError::Busy));
+    assert_eq!(
+        client.sign_in("c", "v", nonce()).await,
+        Err(OidcError::Busy)
+    );
     drop(slots);
 }
 
