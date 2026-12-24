@@ -1585,15 +1585,7 @@ pub(crate) fn build_edns_runtime(
     )?;
     let cookie_engine = match primary {
         Some(secret) => crate::protocol::cookie::CookieEngine::new(secret, previous),
-        None => {
-            let mut engine = crate::protocol::cookie::CookieEngine::random();
-            if let Some(prev) = previous {
-                let mut secret = [0u8; 16];
-                getrandom::fill(&mut secret).expect("OS CSPRNG must supply DNS cookie secret");
-                engine = crate::protocol::cookie::CookieEngine::new(secret, Some(prev));
-            }
-            engine
-        }
+        None => crate::protocol::cookie::CookieEngine::random_after(previous),
     };
 
     let mut rt = crate::protocol::edns::EdnsRuntime::from_config(cfg.udp_payload_size);

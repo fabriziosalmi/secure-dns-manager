@@ -26,7 +26,7 @@ use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{Question, RecordClass, RecordType};
 use crate::resolver::Resolver;
 use crate::rpz::RpzEngine;
-use crate::telemetry::{MetricsRegistry, QueryPath};
+use crate::telemetry::{CookieRequest, MetricsRegistry, QueryPath};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -960,9 +960,21 @@ pub(super) enum ClientEdnsAction {
 
 /// Evaluate RFC 7873/9018 DNS Cookies, RFC 5001 NSID, and RFC 7828
 /// `edns-tcp-keepalive` options present on a client query.
+///
+/// Also says what the query's COOKIE option held, if DNS cookies are enabled.
 pub(super) fn evaluate_client_edns(
     client_edns: Option<&EdnsOpt>,
     meta: ClientRequestMeta,
+) -> (ClientEdnsAction, Option<CookieRequest>) {
+    let mut cookie = None;
+    let action = client_edns_action(client_edns, meta, &mut cookie);
+    (action, cookie)
+}
+
+fn client_edns_action(
+    client_edns: Option<&EdnsOpt>,
+    meta: ClientRequestMeta,
+    cookie: &mut Option<CookieRequest>,
 ) -> ClientEdnsAction {
     let Some(opt) = client_edns else {
         return ClientEdnsAction::Continue {
@@ -1004,6 +1016,12 @@ pub(super) fn evaluate_client_edns(
                 }
             }
             edns::opt_code::COOKIE => {
+                // RFC 7873 §5.2: ignored where cookies are not enabled, and
+                // only the first of several options counts.
+                if seen_cookie || !rt.cookies_enabled {
+                    continue;
+                }
+                seen_cookie = true;
                 // RFC 7873 §5.2.2: option length MUST be 8 or 16..=40,
                 // otherwise MUST respond with FORMERR.
                 let len = option.data.len();
@@ -1012,16 +1030,20 @@ pub(super) fn evaluate_client_edns(
                         ..=crate::protocol::cookie::MAX_COMBINED_COOKIE_LEN)
                         .contains(&len)
                 {
+                    *cookie = Some(CookieRequest::Malformed);
                     return ClientEdnsAction::FormErr;
                 }
-                if seen_cookie || !rt.cookies_enabled {
-                    continue;
-                }
-                seen_cookie = true;
                 let Some(client_ip) = meta.client_ip else {
                     continue;
                 };
-                match rt.cookie_engine.validate(&option.data, client_ip) {
+                let validation = rt.cookie_engine.validate(&option.data, client_ip);
+                *cookie = Some(match validation {
+                    CookieValidation::Malformed => CookieRequest::Malformed,
+                    CookieValidation::ClientOnly { .. } => CookieRequest::ClientOnly,
+                    CookieValidation::InvalidServerCookie { .. } => CookieRequest::Invalid,
+                    CookieValidation::Valid { .. } => CookieRequest::Valid,
+                });
+                match validation {
                     CookieValidation::Malformed => return ClientEdnsAction::FormErr,
                     CookieValidation::Valid {
                         client_cookie,
@@ -1251,6 +1273,7 @@ fn set_client_response_edns(response: &mut Message, client_edns: Option<&EdnsOpt
 /// RFC 6891 §6.2: when an OPT is malformed, return FORMERR with the parsed
 /// question and an OPT in the response. For other malformed messages retain
 /// the minimal header-only FORMERR.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_formerr_fast(
     query_header: &Header,
     name: &DnsName,
@@ -1259,6 +1282,7 @@ pub(crate) fn build_formerr_fast(
     include_opt: bool,
     dnssec_ok: bool,
     recursion_available: bool,
+    response_options: &[EdnsOption],
 ) -> Vec<u8> {
     let mut response = Message::formerr(query_header.id);
     response.header.opcode = query_header.opcode;
@@ -1273,14 +1297,37 @@ pub(crate) fn build_formerr_fast(
     if include_opt {
         let mut opt = server_edns_opt();
         opt.dnssec_ok = dnssec_ok;
+        opt.options.extend_from_slice(response_options);
         response.edns = Some(opt);
     }
     response.encode()
 }
 
+/// The OPT for the reply to a zone transfer, NOTIFY or UPDATE request, with
+/// its COOKIE option (RFC 7873 §§5.2.3-5.2.5), or an error when the reply must
+/// be FORMERR. BADCOOKIE is for UDP and decided before such a request is run.
+pub(crate) fn reply_opt(wire: &[u8], client_ip: std::net::IpAddr) -> Result<Option<EdnsOpt>, ()> {
+    let Ok(Some(client)) = parse_edns_from_query(wire) else {
+        return Ok(None);
+    };
+    let meta = ClientRequestMeta {
+        client_ip: Some(client_ip),
+        is_udp: true,
+        tcp_keepalive_100ms: None,
+    };
+    let mut opt = server_edns_opt();
+    opt.dnssec_ok = client.dnssec_ok;
+    match evaluate_client_edns(Some(&client), meta).0 {
+        ClientEdnsAction::FormErr => return Err(()),
+        ClientEdnsAction::BadCookie { response_options }
+        | ClientEdnsAction::Continue { response_options } => opt.options = response_options,
+    }
+    Ok(Some(opt))
+}
+
 /// Append `opt` as a pseudo-RR to `buf` and increment the header's AR count.
 /// Used by fast-path builders that produce raw wire bytes directly.
-fn append_opt_and_bump_ar(buf: &mut Vec<u8>, opt: &EdnsOpt) {
+pub(crate) fn append_opt_and_bump_ar(buf: &mut Vec<u8>, opt: &EdnsOpt) {
     opt.encode_rr(buf);
     if buf.len() >= HEADER_SIZE {
         let ar = u16::from_be_bytes([buf[10], buf[11]]).saturating_add(1);
@@ -1895,6 +1942,7 @@ pub(crate) async fn handle_query_with_meta(
                             Some(&extracted.unsigned_message),
                             Some(&tsig_err),
                             a.transfer_policy().keyring(),
+                            meta.client_ip,
                         );
                     }
                 }
@@ -1906,6 +1954,7 @@ pub(crate) async fn handle_query_with_meta(
                     None,
                     None,
                     a.transfer_policy().keyring(),
+                    meta.client_ip,
                 );
             }
         }
@@ -1961,6 +2010,7 @@ async fn handle_query_with_meta_inner(
                     error.has_opt(),
                     error.dnssec_ok(),
                     recursion_allowed && resolver.is_some(),
+                    &[],
                 );
             }
             let mut response = Message::formerr(id);
@@ -2004,7 +2054,44 @@ async fn handle_query_with_meta_inner(
 
     // Evaluate client-scoped EDNS0 options (RFC 7873/9018 COOKIE, RFC 5001 NSID,
     // RFC 7828 edns-tcp-keepalive).
-    let response_options = match evaluate_client_edns(client_edns_ref, meta) {
+    let (action, cookie) = evaluate_client_edns(client_edns_ref, meta);
+    // RFC 7873 §5.4: a query without a question asks for a server cookie.
+    let cookie_query = Header::decode(buf)
+        .ok()
+        .filter(|header| {
+            header.opcode == crate::protocol::opcode::Opcode::Query
+                && (header.qd_count, header.an_count, header.ns_count) == (0, 0, 0)
+        })
+        .zip(cookie.filter(|cookie| *cookie != CookieRequest::Malformed));
+    let refused = match cookie_query {
+        Some((_, cookie)) => cookie == CookieRequest::Invalid,
+        None => matches!(action, ClientEdnsAction::BadCookie { .. }),
+    };
+    if let (Some(telemetry), Some(cookie)) = (telemetry, cookie) {
+        telemetry.record_cookie_request(cookie, refused);
+    }
+    if let (
+        Some((header, _)),
+        ClientEdnsAction::BadCookie { response_options }
+        | ClientEdnsAction::Continue { response_options },
+    ) = (&cookie_query, &action)
+    {
+        let mut opt = server_edns_opt();
+        opt.dnssec_ok = client_edns_ref.is_some_and(|opt| opt.dnssec_ok);
+        opt.options.clone_from(response_options);
+        let mut response = Message::formerr(header.id);
+        response.header.rcode = Rcode::NoError;
+        if refused {
+            response.header.rcode = Rcode::from(edns::BADCOOKIE_RCODE_LO);
+            opt.extended_rcode = edns::BADCOOKIE_EXTENDED_RCODE_HI;
+        }
+        response.header.rd = header.rd;
+        response.header.cd = header.cd;
+        response.header.ra = recursion_allowed && resolver.is_some();
+        response.edns = Some(opt);
+        return response.encode();
+    }
+    let response_options = match action {
         ClientEdnsAction::FormErr => {
             record_path(QueryPath::Malformed);
             if let Some((name, qtype, qclass, parsed_id, _)) = parse_query_fast(buf)
@@ -2019,6 +2106,7 @@ async fn handle_query_with_meta_inner(
                     true,
                     client_edns_ref.is_some_and(|opt| opt.dnssec_ok),
                     recursion_allowed && resolver.is_some(),
+                    &[],
                 );
             }
             let id = if buf.len() >= 2 {
@@ -2085,6 +2173,7 @@ async fn handle_query_with_meta_inner(
                 client_edns_ref.is_some(),
                 client_edns_ref.is_some_and(|opt| opt.dnssec_ok),
                 recursion_allowed && resolver.is_some(),
+                &response_options,
             );
         }
 
@@ -2722,6 +2811,16 @@ pub(crate) fn truncate_for_rrl_slip(response: &mut Vec<u8>, server_opt: Option<&
     if response.len() < HEADER_SIZE {
         return;
     }
+    // RFC 7873 §§5.2.3, 5.2.5: the reply to a query with a cookie has one.
+    let server_opt = server_opt.cloned().map(|mut opt| {
+        let sent = Message::decode(response).ok().and_then(|sent| sent.edns);
+        opt.options.extend(
+            sent.into_iter()
+                .flat_map(|sent| sent.options)
+                .filter(|option| option.code == edns::opt_code::COOKIE),
+        );
+        opt
+    });
     let qd = u16::from_be_bytes([response[4], response[5]]) as usize;
     let after_questions = (|| {
         let mut pos = HEADER_SIZE;
@@ -2748,7 +2847,7 @@ pub(crate) fn truncate_for_rrl_slip(response: &mut Vec<u8>, server_opt: Option<&
     response.truncate(end);
 
     if let Some(opt) = server_opt {
-        append_opt_and_bump_ar(response, opt);
+        append_opt_and_bump_ar(response, &opt);
     }
 }
 
@@ -6473,6 +6572,138 @@ mod edns_conformance_pack_tests {
         );
     }
 
+    fn cookie_with(data: &[u8]) -> EdnsOption {
+        EdnsOption {
+            code: opt_code::COOKIE,
+            data: data.to_vec(),
+        }
+    }
+
+    /// The option sent back for the COOKIE options of one query, and its RCODE.
+    async fn ask_with_cookies(
+        query: &[u8],
+        telemetry: &MetricsRegistry,
+        is_udp: bool,
+    ) -> (u16, Option<Vec<u8>>, Message) {
+        let meta = ClientRequestMeta {
+            client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            is_udp,
+            tcp_keepalive_100ms: None,
+        };
+        let cache = CacheStore::new(100, 60, 3600, 300);
+        let (auth, rpz) = (Some(make_auth()), RpzEngine::new());
+        let telemetry = Some(telemetry);
+        let wire =
+            handle_query_with_meta(query, &cache, &None, &auth, &rpz, false, telemetry, meta).await;
+        let response = Message::decode(&wire).unwrap();
+        let options = &response.edns.as_ref().unwrap().options;
+        let cookie = options.iter().find(|o| o.code == opt_code::COOKIE);
+        (
+            response.rcode_value(),
+            cookie.map(|option| option.data.clone()),
+            response.clone(),
+        )
+    }
+
+    fn without_question(query: &[u8]) -> Vec<u8> {
+        let mut query = Message::decode(query).unwrap();
+        query.questions.clear();
+        query.header.qd_count = 0;
+        query.encode()
+    }
+
+    /// RFC 7873 §5.4, over UDP and TCP and whatever `cookies_require_valid` says.
+    #[tokio::test]
+    async fn rfc7873_a_query_without_a_question_gets_or_checks_a_server_cookie() {
+        for cookies_require_valid in [false, true] {
+            let _guard = ScopedEdnsRuntime::install(EdnsRuntime {
+                cookies_require_valid,
+                ..EdnsRuntime::default()
+            });
+            let telemetry = MetricsRegistry::new();
+            for is_udp in [true, false] {
+                let ask = |options| {
+                    without_question(&make_query_with_options(
+                        "www.example.com.",
+                        RecordType::A,
+                        options,
+                    ))
+                };
+                let (rcode, learned, response) =
+                    ask_with_cookies(&ask(vec![cookie_with(&[1; 8])]), &telemetry, is_udp).await;
+                let learned = learned.unwrap();
+                assert_eq!((rcode, learned.len()), (0, 24));
+                assert_eq!(learned[..8], [1; 8]);
+                assert!(response.questions.is_empty() && response.answers.is_empty());
+
+                let (rcode, again, _) =
+                    ask_with_cookies(&ask(vec![cookie_with(&learned)]), &telemetry, is_udp).await;
+                assert_eq!((rcode, again.unwrap()), (0, learned));
+
+                let (rcode, fresh, _) =
+                    ask_with_cookies(&ask(vec![cookie_with(&[1; 24])]), &telemetry, is_udp).await;
+                assert_eq!((rcode, fresh.unwrap().len()), (23, 24));
+
+                // Without the option there is nothing to answer.
+                let (rcode, none, _) = ask_with_cookies(&ask(vec![]), &telemetry, is_udp).await;
+                assert_eq!((rcode, none), (u16::from(u8::from(Rcode::ServFail)), None));
+            }
+            for (request, count) in [
+                (CookieRequest::ClientOnly, 2),
+                (CookieRequest::Valid, 2),
+                (CookieRequest::Invalid, 2),
+                (CookieRequest::Malformed, 0),
+            ] {
+                assert_eq!(telemetry.cookie_requests_count(request), count);
+            }
+            assert_eq!(telemetry.badcookie_responses_count(), 2);
+        }
+    }
+
+    /// RFC 7873 §5.2: the first COOKIE option decides, and none does where
+    /// cookies are not enabled.
+    #[tokio::test]
+    async fn rfc7873_only_the_first_cookie_counts_and_only_when_enabled() {
+        let telemetry = MetricsRegistry::new();
+        let ask = |options| make_query_with_options("www.example.com.", RecordType::A, options);
+        {
+            let _guard = ScopedEdnsRuntime::install(EdnsRuntime::default());
+            let query = ask(vec![cookie_with(&[1; 8]), cookie_with(&[2; 7])]);
+            let (rcode, cookie, _) = ask_with_cookies(&query, &telemetry, true).await;
+            assert_eq!((rcode, &cookie.unwrap()[..8]), (0, &[1; 8][..]));
+            let query = ask(vec![cookie_with(&[2; 7]), cookie_with(&[1; 8])]);
+            assert_eq!(ask_with_cookies(&query, &telemetry, true).await.0, 1);
+            // An error reply to a query with a cookie has one too.
+            let query =
+                make_query_with_options("a.", RecordType::Unknown(128), vec![cookie_with(&[1; 8])]);
+            let (rcode, cookie, _) = ask_with_cookies(&query, &telemetry, true).await;
+            assert_eq!((rcode, cookie.unwrap().len()), (1, 24));
+        }
+        let _guard = ScopedEdnsRuntime::install(EdnsRuntime {
+            cookies_enabled: false,
+            ..EdnsRuntime::default()
+        });
+        let query = ask(vec![cookie_with(&[2; 7])]);
+        let (rcode, cookie, _) = ask_with_cookies(&query, &telemetry, true).await;
+        assert_eq!((rcode, cookie), (0, None));
+        assert_eq!(telemetry.cookie_requests_count(CookieRequest::Malformed), 1);
+    }
+
+    #[test]
+    fn rfc7873_an_rrl_slip_keeps_the_cookie() {
+        let query = make_query_with_options(
+            "www.example.com.",
+            RecordType::A,
+            vec![cookie_with(&[1; 24]), EdnsOption::nsid(b"big")],
+        );
+        let mut response = query;
+        response[2] |= 0x80;
+        truncate_for_rrl_slip(&mut response, Some(&server_edns_opt()));
+        let slip = Message::decode(&response).unwrap();
+        assert!(slip.header.tc);
+        assert_eq!(slip.edns.unwrap().options, vec![cookie_with(&[1; 24])]);
+    }
+
     #[tokio::test]
     async fn rfc5001_nsid_and_rfc7828_tcp_keepalive_conformance() {
         let rt = EdnsRuntime {
@@ -6923,6 +7154,7 @@ mod edns_conformance_pack_tests {
             crate::listener::udp::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
                 .unwrap();
         let udp_addr = udp_bound.local_addr().unwrap();
+        let udp_telemetry = Arc::new(crate::telemetry::MetricsRegistry::new());
         let udp_ctx = crate::listener::udp::UdpListenerContext {
             cache: cache.clone(),
             resolver: None,
@@ -6931,7 +7163,7 @@ mod edns_conformance_pack_tests {
             rate_limiter: crate::security::rate_limit::RateLimiter::new(1000),
             acl: crate::security::acl::RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]),
             inflight: Arc::new(tokio::sync::Semaphore::new(64)),
-            telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
+            telemetry: udp_telemetry.clone(),
             rrl: crate::security::rrl::ResponseRateLimiter::new(0),
         };
         let udp_task = tokio::spawn(crate::listener::udp::serve_sockets(
@@ -6961,8 +7193,30 @@ mod edns_conformance_pack_tests {
             shutdown_rx.clone(),
         ));
 
-        // 1. Live UDP: client-only cookie + NSID + TCP_KEEPALIVE -> BADCOOKIE (23), fresh 24B cookie, NSID, NO keepalive.
+        // 0. Live UDP: a cookie query without a question (RFC 7873 §5.4), counted once.
         let udp_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (options, expected) in [
+            (vec![cookie_with(&[1; 8])], 0),
+            (vec![cookie_with(&[1; 24])], 23),
+        ] {
+            let query = make_query_with_options("www.example.com.", RecordType::A, options);
+            let mut buf = [0; 512];
+            udp_client
+                .send_to(&without_question(&query), udp_addr)
+                .await
+                .unwrap();
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(2), udp_client.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                Message::decode(&buf[..len]).unwrap().rcode_value(),
+                expected
+            );
+        }
+
+        // 1. Live UDP: client-only cookie + NSID + TCP_KEEPALIVE -> BADCOOKIE (23), fresh 24B cookie, NSID, NO keepalive.
         let client_cookie = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
         let q1 = make_query_with_options(
             "www.example.com.",
@@ -7073,6 +7327,16 @@ mod edns_conformance_pack_tests {
             r3.edns.as_ref().unwrap().ede_codes(),
             vec![EdeCode::NotAuthoritative.as_u16()]
         );
+
+        // The sync and async paths together count each query once.
+        for (request, count) in [
+            (CookieRequest::ClientOnly, 2),
+            (CookieRequest::Invalid, 1),
+            (CookieRequest::Valid, 2),
+        ] {
+            assert_eq!(udp_telemetry.cookie_requests_count(request), count);
+        }
+        assert_eq!(udp_telemetry.badcookie_responses_count(), 2);
 
         // 4. Live TCP: client-only cookie + NSID + TCP_KEEPALIVE -> NOERROR (never BADCOOKIE),
         //    fresh 24B cookie, NSID, AND TCP_KEEPALIVE = 100 (10s).

@@ -229,7 +229,8 @@ cookies_enabled = true
 # BADCOOKIE (RCODE 23) with a fresh server cookie. TCP/DoT are never rejected.
 cookies_require_valid = false
 # Optional 32-hex-char (128-bit) shared secret for anycast clusters (supports
-# "env:VAR_NAME" or RDNS_COOKIE_SECRET). Random at startup if omitted.
+# "env:VAR_NAME" or RDNS_COOKIE_SECRET). If omitted, the server makes its own
+# and replaces it within a day.
 # cookie_secret = "env:RDNS_COOKIE_SECRET"
 # cookie_previous_secret = "env:RDNS_COOKIE_PREVIOUS_SECRET"
 # Optional RFC 5001 Name Server Identifier (NSID), disabled by default.

@@ -61,6 +61,8 @@ When `[metrics].enabled = true`, the server serves Prometheus text format (`0.0.
 | `rdns_stream_connections_active` / `rdns_stream_rejections_total` | gauge / counter | connections | `transport` (`tcp`,`dot`), `scope` (`listener`,`process`) |
 | `rdns_reloads_total` / `rdns_last_reload_timestamp_seconds` | counter / gauge | reloads / unix seconds | `component` (`rpz`,`tls`,`zones`), `result` (`ok`,`error`) |
 | `rdns_rpz_zone_rules` / `rdns_rpz_zone_hits_total` | gauge / counter | rules / hits | `zone` (configured RPZ zone names only) |
+| `rdns_dns_cookie_requests_total` | counter | queries | `result` (`malformed`,`client_only`,`invalid`,`valid`); queries with a DNS cookie, without dynamic updates and TCP zone transfers |
+| `rdns_dns_badcookie_responses_total` | counter | responses | none |
 | `rdns_process_start_time_seconds` | gauge | unix seconds | none |
 
 Metrics never attach client IPs, arbitrary QNAMEs, RDATA, bearer tokens, or other user-controlled values as labels.
@@ -170,6 +172,16 @@ Notes:
 - **Microsoft Entra ID** sends group object IDs, so use those as `group`. For a user in more than 200 groups it leaves the claim out, and the sign-in is refused: limit the claim to the groups assigned to the application, or use application roles with `groups_claim = "roles"`.
 - **Keep one configured admin token.** It works when the provider does not.
 - To remove someone at once, disable the account at the provider, then end the open sessions (`rdns-admin auth sessions`, `rdns-admin auth revoke <id>`). Signing out here does not end the session at the provider.
+
+## Changing the DNS cookie secret
+
+Without `[edns].cookie_secret` the server makes its own secret and replaces it within a day, so there is nothing to do.
+
+Servers that answer on the same address, such as an anycast group, need the same configured secret, which is never replaced automatically. RFC 7873 asks to change it at least every 36 days. Do it in three steps, so that every server accepts the cookies of the others throughout (RFC 9018 §5). `[edns]` is read only at startup: restart each server in every step.
+
+1. On every server, keep `cookie_secret` and set `cookie_previous_secret` to the **new** secret (`openssl rand -hex 16`).
+2. When all servers have it, swap the two values on every server.
+3. At least one hour after the last restart of step 2, remove `cookie_previous_secret` everywhere.
 
 ## Production deployment and hardening checklist
 

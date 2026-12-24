@@ -336,6 +336,35 @@ impl StreamRejectScope {
     }
 }
 
+/// The COOKIE option of a query (RFC 7873 §§5.2.2-5.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum CookieRequest {
+    Malformed = 0,
+    ClientOnly = 1,
+    Invalid = 2,
+    Valid = 3,
+}
+
+impl CookieRequest {
+    pub const COUNT: usize = 4;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Malformed,
+        Self::ClientOnly,
+        Self::Invalid,
+        Self::Valid,
+    ];
+
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::ClientOnly => "client_only",
+            Self::Invalid => "invalid",
+            Self::Valid => "valid",
+        }
+    }
+}
+
 /// DoT TLS handshake outcome (`WIRE-004`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -487,6 +516,8 @@ pub struct MetricsRegistry {
     reloads_err: [AtomicU64; ReloadComponent::COUNT],
     last_reload_unix_secs: [AtomicU64; ReloadComponent::COUNT],
     dot_handshakes: [AtomicU64; DotHandshakeOutcome::COUNT],
+    cookie_requests: [AtomicU64; CookieRequest::COUNT],
+    badcookie_responses: AtomicU64,
     dot_cert_not_after_unix_secs: AtomicU64,
     zone_queries: RwLock<HashMap<String, Arc<ZoneQueryCounters>>>,
 }
@@ -519,6 +550,8 @@ impl MetricsRegistry {
             reloads_err: [const { AtomicU64::new(0) }; ReloadComponent::COUNT],
             last_reload_unix_secs: [const { AtomicU64::new(0) }; ReloadComponent::COUNT],
             dot_handshakes: [const { AtomicU64::new(0) }; DotHandshakeOutcome::COUNT],
+            cookie_requests: [const { AtomicU64::new(0) }; CookieRequest::COUNT],
+            badcookie_responses: AtomicU64::new(0),
             dot_cert_not_after_unix_secs: AtomicU64::new(0),
             zone_queries: RwLock::new(HashMap::new()),
         }
@@ -623,6 +656,22 @@ impl MetricsRegistry {
 
     pub fn stream_rejections(&self, transport: StreamTransport, scope: StreamRejectScope) -> u64 {
         self.stream_rejections[transport as usize][scope as usize].load(Ordering::Relaxed)
+    }
+
+    /// Count a query with a COOKIE option and whether it got BADCOOKIE.
+    pub fn record_cookie_request(&self, request: CookieRequest, refused: bool) {
+        self.cookie_requests[request as usize].fetch_add(1, Ordering::Relaxed);
+        if refused {
+            self.badcookie_responses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn cookie_requests_count(&self, request: CookieRequest) -> u64 {
+        self.cookie_requests[request as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn badcookie_responses_count(&self) -> u64 {
+        self.badcookie_responses.load(Ordering::Relaxed)
     }
 
     #[inline]

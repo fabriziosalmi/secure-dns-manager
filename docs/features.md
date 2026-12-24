@@ -78,7 +78,7 @@ file = "/etc/rdns/rpz/blocklist.rpz"
 
 ## EDNS
 
-DNS cookies (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) and TCP keepalive (RFC 7828) are on by default. NSID (RFC 5001) and EDNS Client Subnet (RFC 7871) are off by default; with ECS enabled the server validates the option and answers with scope 0, so the cache is not split by client subnet.
+DNS cookies (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) and TCP keepalive (RFC 7828) are on by default. The resolver also uses cookies with the servers it queries over UDP and TCP; `[edns].cookies_enabled = false` turns them off on both sides. NSID (RFC 5001) and EDNS Client Subnet (RFC 7871) are off by default; with ECS enabled the server validates the option and answers with scope 0, so the cache is not split by client subnet.
 
 ## Sharded cache with serve-stale
 
