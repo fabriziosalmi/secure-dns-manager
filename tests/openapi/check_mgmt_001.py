@@ -2,6 +2,7 @@
 """Check the MGMT-001 capabilities contract against its Rust route and adapters."""
 
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,11 +28,10 @@ assert set(direction["required"]) == {"implementation", "state"}
 assert set(direction["properties"]["implementation"]["enum"]) == {"implemented", "partially_supported", "unsupported"}
 assert set(direction["properties"]["state"]["enum"]) == {"enabled", "disabled"}
 assert f'"{path}"' in api_source and "get(capabilities::get)" in api_source
-assert (
-    '"implemented"' in capabilities_source
-    and '"partially_supported"' in capabilities_source
-    and "server_version" in capabilities_source
-)
+reported = set(re.findall(r'\b(?:listener|upstream)\(\s*"(\w+)"', capabilities_source))
+assert "implemented" in reported
+assert reported <= set(direction["properties"]["implementation"]["enum"])
+assert "server_version" in capabilities_source
 assert "Capabilities" in cli_source and path in cli_source
 assert '"dns_capabilities"' in mcp_source and path in mcp_source
 

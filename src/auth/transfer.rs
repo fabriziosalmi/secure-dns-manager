@@ -392,7 +392,7 @@ fn is_longer_than_zone(incremental: &[ResourceRecord], zone: &Zone) -> bool {
     remaining > 0
 }
 
-fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
+pub(crate) fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
     let header = Header::decode(wire).ok()?;
     if header.qr {
         return None;

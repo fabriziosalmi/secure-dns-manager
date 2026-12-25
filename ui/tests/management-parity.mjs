@@ -2102,7 +2102,7 @@ try {
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
   assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(implemented\).*Not in use \(implemented\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });
-  assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
+  assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(implemented\).*Not in use \(implemented\)/i);
   assert.match((await dotCapability.textContent()) ?? '', /256/);
   assert.match((await dotCapability.textContent()) ?? '', /TLS handshake timeout \(s\)|Timeout handshake TLS \(s\)/);
   pass('authenticated Settings page renders live role-specific transport capabilities and limitations');

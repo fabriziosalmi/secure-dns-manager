@@ -674,6 +674,10 @@ impl ListenersConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(ref tls) = self.tls {
             validate_sni_certs("listeners.tls", &tls.sni_certs)?;
+            // RFC 7858 §3.1
+            if tls.addresses.iter().any(|address| address.port() == 53) {
+                anyhow::bail!("listeners.tls.addresses must not use port 53; the default is 853");
+            }
         }
         if let Some(ref doh) = self.doh {
             doh.validate()?;
@@ -1082,6 +1086,16 @@ impl ResolverConfig {
             if target.socket_addr()?.port() == 53 {
                 anyhow::bail!(
                     "doq_forwarders address {:?} must not use port 53; the default is 853",
+                    target.address
+                );
+            }
+        }
+        // RFC 7858 §3.1
+        let zone_targets = self.forward_zones.iter().map(|zone| &zone.dot_forwarders);
+        for target in zone_targets.flatten().chain(&self.dot_forwarders) {
+            if target.socket_addr()?.port() == 53 {
+                anyhow::bail!(
+                    "dot_forwarders address {:?} must not use port 53; the default is 853",
                     target.address
                 );
             }
@@ -3459,6 +3473,16 @@ server_name = "dns.quad9.net"
         let global = "[server]\nmode = \"resolver\"\n[[resolver.doq_forwarders]]\naddress = \"9.9.9.9:53\"\nserver_name = \"dns.quad9.net\"\n";
         let cfg: super::Config = toml::from_str(global).unwrap();
         assert!(cfg.validate().unwrap_err().to_string().contains("port 53"));
+
+        // RFC 7858 §3.1: the same holds for DoT.
+        for dot in [
+            "[server]\nmode = \"resolver\"\n[[resolver.dot_forwarders]]\naddress = \"9.9.9.9:53\"\nserver_name = \"dns.quad9.net\"\n",
+            "[server]\nmode = \"resolver\"\n[[resolver.forward_zones]]\nname = \"corp.local\"\n[[resolver.forward_zones.dot_forwarders]]\naddress = \"9.9.9.9:53\"\nserver_name = \"dns.quad9.net\"\n",
+            "[server]\nmode = \"resolver\"\n[listeners.tls]\naddresses = [\"127.0.0.1:53\"]\ncert = \"/c.pem\"\nkey = \"/k.pem\"\n",
+        ] {
+            let cfg: super::Config = toml::from_str(dot).unwrap();
+            assert!(cfg.validate().unwrap_err().to_string().contains("port 53"));
+        }
 
         // Break-test: empty forward zone.
         let empty = r#"

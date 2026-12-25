@@ -477,6 +477,35 @@ print("dot_concurrent_partial_frame_rst_profiles=" + str(len(profiles)))
 print("dot_concurrent_partial_frame_rst_recovery=passed")
 PY
 
+# RFC 7858 §3.4: the listener ends an idle connection with close_notify, and a
+# client that returns resumes its session.
+python3 - "$WORK_DIR/ca.crt" "$HOST_PORT" <<'PY'
+import socket
+import ssl
+import struct
+import sys
+
+context = ssl.create_default_context(cafile=sys.argv[1])
+port = int(sys.argv[2])
+question = b"\x03www\x0bdot-interop\x00" + struct.pack("!HH", 1, 1)
+query = struct.pack("!HHHHHH", 0x7858, 0x0100, 1, 0, 0, 0) + question
+session = None
+for expected in (False, True):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=15)
+    # Without close_notify the last read raises SSLEOFError.
+    with context.wrap_socket(
+        raw, server_hostname="dot.test", session=session, suppress_ragged_eofs=False
+    ) as stream:
+        stream.sendall(struct.pack("!H", len(query)) + query)
+        assert len(stream.recv(4096)) >= 2, "no answer"
+        assert stream.session_reused is expected, "unexpected session reuse"
+        session = stream.session
+        while stream.recv(4096):
+            pass
+print("dot_idle_close_notify=passed")
+print("dot_session_resumption=passed")
+PY
+
 # A separate resolver validates the server certificate and sends a real DNS
 # query over DoT. Its only stub authority is the local rDNS container on this
 # isolated Docker network; no recursive internet lookups are possible.

@@ -86,10 +86,8 @@ pub(crate) fn payload(input: &CapabilitiesInput<'_>) -> Value {
     }
 
     let dot_listener = match dot_addresses {
-        Some(addresses) if !addresses.is_empty() => {
-            listener("partially_supported", "enabled", addresses)
-        }
-        _ => listener("partially_supported", "disabled", &[]),
+        Some(addresses) if !addresses.is_empty() => listener("implemented", "enabled", addresses),
+        _ => listener("implemented", "disabled", &[]),
     };
     let dot_upstream_state = if resolver_enabled && dot_upstream_configured {
         "enabled"
@@ -395,7 +393,7 @@ mod tests {
         assert_eq!(value["transports"]["dot"]["listener"]["state"], "enabled");
         assert_eq!(
             value["transports"]["dot"]["listener"]["implementation"],
-            "partially_supported"
+            "implemented"
         );
         assert_eq!(
             value["transports"]["dot"]["upstream"]["implementation"],
@@ -473,7 +471,7 @@ mod tests {
         assert_eq!(value["transports"]["dot"]["listener"]["state"], "disabled");
         assert_eq!(
             value["transports"]["dot"]["listener"]["implementation"],
-            "partially_supported"
+            "implemented"
         );
         assert_eq!(value["transports"]["tcp"]["upstream"]["state"], "disabled");
     }

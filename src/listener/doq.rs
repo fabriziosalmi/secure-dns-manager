@@ -21,7 +21,6 @@ use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
 use crate::config::TlsSniCertConfig;
 use crate::protocol::edns::{EdnsOpt, opt_code};
-use crate::protocol::message::Message;
 use crate::telemetry::{
     DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
 };
@@ -535,11 +534,7 @@ async fn answer_query(wire: &[u8], src: SocketAddr, ctx: &StreamContext) -> Vec<
     );
     match tokio::time::timeout(super::effective_query_timeout(DOQ_QUERY_TIMEOUT), answer).await {
         Ok(response) => response,
-        // RFC 9250 §4.3.2: a failure is reported in a response.
-        Err(_) => match Message::decode(wire) {
-            Ok(query) => Message::servfail(&query).encode(),
-            Err(_) => Message::formerr(0).encode(),
-        },
+        Err(_) => super::timeout_response(wire),
     }
 }
 
@@ -649,6 +644,7 @@ mod tests {
     use crate::listener::PerSourceStreamLimiter;
     use crate::protocol::edns::EdnsOption;
     use crate::protocol::header::Header;
+    use crate::protocol::message::Message;
     use crate::protocol::name::DnsName;
     use crate::protocol::opcode::Opcode;
     use crate::protocol::rcode::Rcode;

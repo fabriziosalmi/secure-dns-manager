@@ -755,6 +755,8 @@ tests = [
   "listener::tls::shutdown_tests::wire004_dot_e2e_strict_pkix_alpn_pipelining_trust_rejection_and_hot_reload",
   "listener::tls::shutdown_tests::dot_listener_rejects_connection_257_while_256_handshakes_are_held",
   "listener::tls::shutdown_tests::shutdown_drains_tls_handshake_task",
+  "listener::tls::shutdown_tests::dot_connections_end_with_close_notify_and_sessions_are_resumed",
+  "listener::stream::tests::a_slow_query_does_not_delay_the_ones_that_follow_it",
   "listener::tls::shutdown_tests::dot_bind_sets_ipv6_only_on_v6_sockets",
   "listener::tls::shutdown_tests::reloadable_tls_acceptor_keeps_last_good_on_invalid_reload",
 ]

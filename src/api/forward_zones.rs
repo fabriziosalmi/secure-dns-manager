@@ -642,12 +642,12 @@ fn validate_forwarders(
                     "the address must be an IP address, or IP:port",
                 )
             })?;
-        // RFC 9250 §4.1.1
-        if transport == Transport::Doq && address.port() == 53 {
+        // RFC 7858 §3.1, RFC 9250 §4.1.1
+        if matches!(transport, Transport::Dot | Transport::Doq) && address.port() == 53 {
             return Err(invalid_forwarder(
                 index,
                 "address",
-                "DNS over QUIC must not use port 53; the default is 853",
+                "DNS over TLS and DNS over QUIC must not use port 53; the default is 853",
             ));
         }
         let given = |value: Option<String>| {
