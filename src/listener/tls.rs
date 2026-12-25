@@ -2,7 +2,7 @@ use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
 use crate::config::TlsSniCertConfig;
 use crate::telemetry::{
-    DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
+    DotHandshakeOutcome, QueryPath, StreamRejectScope, StreamTransport, Transport,
 };
 use arc_swap::ArcSwap;
 use rustls::ServerConfig;
@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -36,6 +36,16 @@ const DOT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for overall query resolution.
 const DOT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+static PROFILE: super::stream::StreamProfile = super::stream::StreamProfile {
+    name: "DoT",
+    log_name: "tls",
+    transport: Transport::Dot,
+    idle_timeout: DOT_IDLE_TIMEOUT,
+    read_timeout: DOT_READ_TIMEOUT,
+    write_timeout: DOT_WRITE_TIMEOUT,
+    query_timeout: DOT_QUERY_TIMEOUT,
+};
 
 /// Parse a single DER TLV element, returning `(tag, value_slice, rest)`.
 fn der_read_tlv(input: &[u8]) -> anyhow::Result<(u8, &[u8], &[u8])> {
@@ -276,6 +286,9 @@ pub(crate) fn build_rustls_server_config_with_sni(
         .with_cert_resolver(Arc::new(resolver));
     // Advertise configured ALPN tokens (RFC 7858 "dot" for DoT, "h2"/"http/1.1" for DoH, "doq" for DoQ).
     config.alpn_protocols = alpn_protocols.to_vec();
+    // RFC 7858 §3.4: clients can resume their sessions. Every connection takes
+    // two entries with TLS 1.3, so the default of 256 serves few clients.
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(4096);
 
     Ok((config, earliest_not_after))
 }
@@ -508,9 +521,13 @@ pub async fn serve_listener(
 
         let acceptor = acceptor.current();
         let ctx = ctx.clone();
-        let recursion_allowed = ctx.acl.is_allowed(src.ip());
+        let peer = super::stream::StreamPeer {
+            src,
+            recursion_allowed: ctx.acl.is_allowed(src.ip()),
+            listener_budget: semaphore.clone(),
+            shutdown: shutdown.clone(),
+        };
 
-        let (listener_budget, shutdown) = (semaphore.clone(), shutdown.clone());
         connections.spawn(async move {
             let _permits = (permit, process_permit, per_source_permit); // held until task completes
             let _active = ActiveStreamGuard::new(ctx.telemetry.clone(), StreamTransport::Dot);
@@ -536,16 +553,7 @@ pub async fn serve_listener(
                     }
                 };
 
-            if let Err(e) = handle_tls_connection(
-                tls_stream,
-                &ctx,
-                recursion_allowed,
-                src,
-                &listener_budget,
-                &shutdown,
-            )
-            .await
-            {
+            if let Err(e) = super::stream::serve_connection(tls_stream, ctx, peer, &PROFILE).await {
                 tracing::debug!(%src, error = %e, "DoT connection error");
             }
         });
@@ -555,106 +563,6 @@ pub async fn serve_listener(
     // established clients under the server coordinator's shared deadline.
     while connections.join_next().await.is_some() {}
     Ok(())
-}
-
-async fn handle_tls_connection(
-    mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    ctx: &StreamContext,
-    recursion_allowed: bool,
-    src: SocketAddr,
-    listener_budget: &Semaphore,
-    shutdown: &watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    loop {
-        // Per-query rate limit check
-        if !ctx.rate_limiter.check(src.ip()) {
-            ctx.telemetry.record_query_path(QueryPath::RateLimited);
-            // Rate limited — close connection
-            return Ok(());
-        }
-
-        let Some(buf) =
-            super::read_dns_stream_frame(&mut stream, DOT_IDLE_TIMEOUT, DOT_READ_TIMEOUT, "DoT")
-                .await?
-        else {
-            return Ok(());
-        };
-
-        // A response (QR=1) is never answered. Skip the frame and keep the
-        // connection for the queries that follow it.
-        if super::is_dns_response(&buf) {
-            continue;
-        }
-
-        let started = Instant::now();
-        if let Some(auth) = ctx.auth.as_ref()
-            && let Some(frames) = crate::auth::transfer::handle_stream_transfer(
-                &buf,
-                src.ip(),
-                Some(auth),
-                auth.transfer_policy(),
-            )
-        {
-            for mut frame in frames {
-                super::limit_dns_stream_response(&mut frame)?;
-                super::write_dns_stream_frame(&mut stream, &frame, DOT_WRITE_TIMEOUT, "DoT")
-                    .await?;
-                ctx.telemetry.record_query_response(
-                    Transport::Dot,
-                    RcodeClass::from_wire_response(&frame),
-                    started.elapsed(),
-                );
-                super::log_query(src, &buf, &frame, "tls");
-            }
-            continue;
-        }
-        let req_meta = super::ClientRequestMeta {
-            client_ip: Some(src.ip()),
-            is_udp: false,
-            tcp_keepalive_100ms: Some(super::stream_keepalive_100ms(
-                DOT_IDLE_TIMEOUT,
-                listener_budget,
-                &ctx.connection_budget,
-                shutdown,
-            )),
-        };
-        let mut response = match tokio::time::timeout(
-            super::effective_query_timeout(DOT_QUERY_TIMEOUT),
-            super::handle_update_or_query(
-                &buf,
-                &ctx.cache,
-                &ctx.resolver,
-                &ctx.auth,
-                &ctx.rpz,
-                recursion_allowed,
-                Some(&ctx.telemetry),
-                req_meta,
-            ),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(_) => {
-                tracing::debug!("DoT query resolution timed out");
-                continue; // Skip this query, wait for next
-            }
-        };
-
-        // Empty response = RPZ Drop — close connection silently
-        if response.is_empty() {
-            return Ok(());
-        }
-
-        super::limit_dns_stream_response(&mut response)?;
-        super::write_dns_stream_frame(&mut stream, &response, DOT_WRITE_TIMEOUT, "DoT").await?;
-
-        ctx.telemetry.record_query_response(
-            Transport::Dot,
-            RcodeClass::from_wire_response(&response),
-            started.elapsed(),
-        );
-        super::log_query(src, &buf, &response, "tls");
-    }
 }
 
 #[cfg(test)]
@@ -1075,6 +983,66 @@ mod shutdown_tests {
         let mut resp_buf = vec![0u8; usize::from(u16::from_be_bytes(resp_len))];
         stream.read_exact(&mut resp_buf).await.unwrap();
         Message::decode(&resp_buf).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dot_connections_end_with_close_notify_and_sessions_are_resumed() {
+        use rustls::pki_types::ServerName;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (ca, cert, key) =
+            generate_ca_and_leaf_dot_cert("dns.example.test", 1, "250101000000Z", "350101000000Z");
+        let (cert_path, key_path) = write_temp_cert_pair("resume", &cert, &key);
+        let acceptor =
+            super::ReloadableTlsAcceptor::from_files(cert_path.clone(), key_path).unwrap();
+        let listener = super::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = StreamContext {
+            cache: CacheStore::new(32, 60, 86400, 60),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            connection_budget: Arc::new(tokio::sync::Semaphore::new(8)),
+            per_source_budget: Arc::new(crate::listener::PerSourceStreamLimiter::default()),
+            telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
+        };
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let server = tokio::spawn(super::serve_listener(listener, acceptor, ctx, shutdown_rx));
+
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(ca.clone()))
+                .unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            for expected in [
+                rustls::HandshakeKind::Full,
+                rustls::HandshakeKind::Resumed,
+                rustls::HandshakeKind::Resumed,
+            ] {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut tls = connector
+                    .connect(ServerName::try_from("dns.example.test").unwrap(), tcp)
+                    .await
+                    .unwrap();
+                send_dot_query(&mut tls, 1, "www.example.test.").await;
+                assert_eq!(tls.get_ref().1.handshake_kind(), Some(expected));
+                // A zero-length message ends the connection. Without
+                // close_notify the read would fail with UnexpectedEof.
+                tls.write_all(&[0, 0]).await.unwrap();
+                assert_eq!(tls.read(&mut [0; 1]).await.unwrap(), 0);
+            }
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(cert_path.parent().unwrap());
     }
 
     #[tokio::test]

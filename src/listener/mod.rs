@@ -1,5 +1,6 @@
 pub mod doh;
 pub mod doq;
+mod stream;
 #[cfg(test)]
 mod stream_acl_tests;
 mod stream_context;
@@ -1324,6 +1325,20 @@ pub(crate) fn reply_opt(wire: &[u8], client_ip: std::net::IpAddr) -> Result<Opti
         | ClientEdnsAction::Continue { response_options } => opt.options = response_options,
     }
     Ok(Some(opt))
+}
+
+/// The answer to a query that took too long: a failure is reported rather than
+/// left to the client's own timeout (RFC 7766 §6.2.1.1, RFC 9250 §4.3.2).
+pub(crate) fn timeout_response(query: &[u8]) -> Vec<u8> {
+    match Message::decode(query) {
+        Ok(query) => Message::servfail(&query).encode(),
+        Err(_) => {
+            let id = query
+                .first_chunk::<2>()
+                .map_or(0, |id| u16::from_be_bytes(*id));
+            Message::formerr(id).encode()
+        }
+    }
 }
 
 /// Append `opt` as a pseudo-RR to `buf` and increment the header's AR count.

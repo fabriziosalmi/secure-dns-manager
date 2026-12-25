@@ -18,6 +18,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **DNS over TLS follows RFC 7858 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
+  - **Before you upgrade, check the ports.** DNS over TLS on port 53, which the RFC forbids, is refused in `[listeners.tls]` and in `dot_forwarders`, and the server does not start. The default port is 853. The API refuses it too; forward zones that it stored before keep working.
+  - With `dot_forwarders`, queries share one connection for each server instead of opening one each, which saves the TCP and TLS handshakes. A connection that the server closed or no longer answers on is replaced, and its queries are sent again.
+  - Queries that a client sends on one connection, over TLS or plain TCP, are processed at the same time and answered as soon as each answer is ready. Until now a slow query held up the ones after it. Dynamic updates and zone transfers still go one at a time.
+  - A query over TLS or TCP that times out gets SERVFAIL. Until now it got no answer.
+  - The listener ends a connection with a TLS close_notify, so that clients can tell the end from an attack.
 - **DNS over QUIC follows RFC 9250 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
   - **Before you upgrade, check the ports.** DNS over QUIC on port 53, which the RFC forbids, is refused in `[listeners.doq]` and in `doq_forwarders`, and the server does not start. The default port is 853. The API refuses it too; forward zones that it stored before keep working.
   - Zone transfers and NOTIFY work over DoQ when `[authoritative.transfer]` is enabled, with the same networks and TSIG keys as over TCP and DoT. Until now they got NOTIMP.

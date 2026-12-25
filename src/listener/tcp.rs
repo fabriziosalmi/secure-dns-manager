@@ -1,10 +1,10 @@
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
-use crate::telemetry::{QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport};
+use crate::telemetry::{QueryPath, StreamRejectScope, StreamTransport, Transport};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -23,6 +23,16 @@ const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for overall query resolution.
 const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+static PROFILE: super::stream::StreamProfile = super::stream::StreamProfile {
+    name: "TCP",
+    log_name: "tcp",
+    transport: Transport::Tcp,
+    idle_timeout: TCP_IDLE_TIMEOUT,
+    read_timeout: TCP_READ_TIMEOUT,
+    write_timeout: TCP_WRITE_TIMEOUT,
+    query_timeout: TCP_QUERY_TIMEOUT,
+};
 
 /// Bind and listen on the DNS/TCP socket.
 pub fn bind(addr: SocketAddr) -> anyhow::Result<std::net::TcpListener> {
@@ -134,21 +144,16 @@ pub async fn serve_listener_with_max_connections(
         };
 
         let ctx = ctx.clone();
-        let recursion_allowed = ctx.acl.is_allowed(src.ip());
-        let (listener_budget, shutdown) = (semaphore.clone(), shutdown.clone());
+        let peer = super::stream::StreamPeer {
+            src,
+            recursion_allowed: ctx.acl.is_allowed(src.ip()),
+            listener_budget: semaphore.clone(),
+            shutdown: shutdown.clone(),
+        };
         connections.spawn(async move {
             let _permits = (permit, process_permit, per_source_permit); // held until task completes
             let _active = ActiveStreamGuard::new(ctx.telemetry.clone(), StreamTransport::Tcp);
-            if let Err(e) = handle_connection_inner(
-                stream,
-                &ctx,
-                recursion_allowed,
-                src,
-                &listener_budget,
-                &shutdown,
-            )
-            .await
-            {
+            if let Err(e) = super::stream::serve_connection(stream, ctx, peer, &PROFILE).await {
                 tracing::debug!(%src, error = %e, "TCP connection error");
             }
         });
@@ -158,106 +163,6 @@ pub async fn serve_listener_with_max_connections(
     // server coordinator applies a shared, finite deadline to this listener.
     while connections.join_next().await.is_some() {}
     Ok(())
-}
-
-async fn handle_connection_inner(
-    mut stream: tokio::net::TcpStream,
-    ctx: &StreamContext,
-    recursion_allowed: bool,
-    src: SocketAddr,
-    listener_budget: &Semaphore,
-    shutdown: &watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    loop {
-        // Per-query rate limit check
-        if !ctx.rate_limiter.check(src.ip()) {
-            ctx.telemetry.record_query_path(QueryPath::RateLimited);
-            // Rate limited — close connection
-            return Ok(());
-        }
-
-        let Some(buf) =
-            super::read_dns_stream_frame(&mut stream, TCP_IDLE_TIMEOUT, TCP_READ_TIMEOUT, "TCP")
-                .await?
-        else {
-            return Ok(());
-        };
-
-        // A response (QR=1) is never answered. Skip the frame and keep the
-        // connection for the queries that follow it.
-        if super::is_dns_response(&buf) {
-            continue;
-        }
-
-        let started = Instant::now();
-        if let Some(auth) = ctx.auth.as_ref()
-            && let Some(frames) = crate::auth::transfer::handle_stream_transfer(
-                &buf,
-                src.ip(),
-                Some(auth),
-                auth.transfer_policy(),
-            )
-        {
-            for mut frame in frames {
-                super::limit_dns_stream_response(&mut frame)?;
-                super::write_dns_stream_frame(&mut stream, &frame, TCP_WRITE_TIMEOUT, "TCP")
-                    .await?;
-                ctx.telemetry.record_query_response(
-                    Transport::Tcp,
-                    RcodeClass::from_wire_response(&frame),
-                    started.elapsed(),
-                );
-                super::log_query(src, &buf, &frame, "tcp");
-            }
-            continue;
-        }
-        let req_meta = super::ClientRequestMeta {
-            client_ip: Some(src.ip()),
-            is_udp: false,
-            tcp_keepalive_100ms: Some(super::stream_keepalive_100ms(
-                TCP_IDLE_TIMEOUT,
-                listener_budget,
-                &ctx.connection_budget,
-                shutdown,
-            )),
-        };
-        let mut response = match tokio::time::timeout(
-            super::effective_query_timeout(TCP_QUERY_TIMEOUT),
-            super::handle_update_or_query(
-                &buf,
-                &ctx.cache,
-                &ctx.resolver,
-                &ctx.auth,
-                &ctx.rpz,
-                recursion_allowed,
-                Some(&ctx.telemetry),
-                req_meta,
-            ),
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(_) => {
-                tracing::debug!("TCP query resolution timed out");
-                continue; // Skip this query, wait for next
-            }
-        };
-
-        // Empty response = RPZ Drop — close connection silently
-        if response.is_empty() {
-            return Ok(());
-        }
-
-        super::limit_dns_stream_response(&mut response)?;
-        super::write_dns_stream_frame(&mut stream, &response, TCP_WRITE_TIMEOUT, "TCP").await?;
-
-        ctx.telemetry.record_query_response(
-            Transport::Tcp,
-            RcodeClass::from_wire_response(&response),
-            started.elapsed(),
-        );
-        super::log_query(src, &buf, &response, "tcp");
-    }
 }
 
 #[cfg(test)]

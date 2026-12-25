@@ -1,4 +1,4 @@
-//! Bounded, reusable TCP connections for recursive upstream queries.
+//! Bounded, reusable TCP and TLS connections for upstream queries.
 //!
 //! Each upstream has at most one pooled connection. A reader task correlates
 //! responses by DNS message ID, so concurrent callers can pipeline requests
@@ -7,6 +7,7 @@
 use crate::protocol::edns::EdnsOption;
 use crate::protocol::message::Message;
 use crate::protocol::opcode::Opcode;
+use crate::protocol::rcode::Rcode;
 use crate::protocol::record::Question;
 use crate::resolver::iterator::rand_id;
 use std::collections::HashMap;
@@ -25,6 +26,16 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a connection that the server asked to close is checked for
 /// queries that ended without an answer.
 const DRAIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Over TLS every query of the resolver goes through the pool, so only the
+/// process-wide limit applies to a connection.
+const MAX_IN_FLIGHT_PER_TLS_CONNECTION: usize = MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES;
+/// How long the peer may leave sent data unacknowledged before the kernel
+/// reports a TLS connection as broken, so that its queries can be retried.
+#[cfg(target_os = "linux")]
+const TLS_UNACKNOWLEDGED_TIMEOUT: Duration = Duration::from_secs(2);
+/// When a query whose caller has gone, for example because another upstream
+/// answered first, is forgotten.
+const ABANDONED_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_ID_SPACE: usize = 1 << 16;
 static GLOBAL_UPSTREAM_IN_FLIGHT: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES)));
@@ -32,6 +43,7 @@ static GLOBAL_UPSTREAM_IN_FLIGHT: LazyLock<Arc<Semaphore>> =
 type Pending = HashMap<u16, PendingQuery>;
 
 struct PendingQuery {
+    sent: tokio::time::Instant,
     response: oneshot::Sender<Result<Message, String>>,
     opcode: Opcode,
     questions: Vec<Question>,
@@ -73,6 +85,14 @@ struct PoolInner {
     /// Kept here because the pool is what all queries of a resolver share.
     cookies: super::cookies::CookieJar,
     connections: Mutex<HashMap<SocketAddr, Arc<PoolEntry>>>,
+    /// Set for DNS over TLS.
+    tls: Option<TlsPeer>,
+}
+
+/// How to authenticate the server of a DNS over TLS connection.
+pub(crate) struct TlsPeer {
+    pub connector: tokio_rustls::TlsConnector,
+    pub server_name: rustls::pki_types::ServerName<'static>,
 }
 
 /// One pooled connection slot per upstream. If its setup fails, the caller
@@ -105,14 +125,31 @@ struct TcpConnection {
     closed: Arc<AtomicBool>,
     partial_frame: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
+    last_read: LastRead,
+    /// Replace the connection when nothing arrives before a query times out.
+    replace_if_silent: bool,
+    max_in_flight: usize,
 }
+
+/// When the last message arrived on a connection.
+type LastRead = Arc<parking_lot::Mutex<tokio::time::Instant>>;
 
 impl TcpUpstreamPool {
     pub(crate) fn new() -> Self {
+        Self::with_tls(None)
+    }
+
+    /// A pool of DNS over TLS connections (RFC 7858).
+    pub(crate) fn over_tls(peer: TlsPeer) -> Self {
+        Self::with_tls(Some(peer))
+    }
+
+    fn with_tls(tls: Option<TlsPeer>) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 cookies: super::cookies::CookieJar::default(),
                 connections: Mutex::new(HashMap::new()),
+                tls,
             }),
         }
     }
@@ -191,7 +228,7 @@ impl TcpUpstreamPool {
 
         let initialized = match tokio::time::timeout_at(
             deadline,
-            initialize_entry(entry.clone(), server, deadline),
+            initialize_entry(entry.clone(), server, deadline, self.inner.tls.as_ref()),
         )
         .await
         {
@@ -261,6 +298,7 @@ async fn initialize_entry(
     entry: Arc<PoolEntry>,
     server: SocketAddr,
     deadline: tokio::time::Instant,
+    tls: Option<&TlsPeer>,
 ) -> anyhow::Result<Arc<TcpConnection>> {
     let failed = &entry.setup_failed;
     let connection = entry
@@ -269,12 +307,12 @@ async fn initialize_entry(
             if failed.load(Ordering::Acquire) {
                 anyhow::bail!("upstream TCP connection setup closed by a concurrent failure");
             }
-            let connected = tokio::time::timeout_at(deadline, TcpStream::connect(server))
+            let connected = tokio::time::timeout_at(deadline, connect(server, tls))
                 .await
                 .map_err(|_| anyhow::anyhow!("upstream TCP DNS query timed out"))
-                .and_then(|result| result.map_err(|error| UpstreamTcpConnectError(error).into()));
+                .and_then(|result| result);
             match connected {
-                Ok(stream) => Ok::<_, anyhow::Error>(TcpConnection::start(stream)),
+                Ok(connection) => Ok::<_, anyhow::Error>(connection),
                 Err(error) => {
                     failed.store(true, Ordering::Release);
                     Err(error)
@@ -288,14 +326,48 @@ async fn initialize_entry(
     Ok(connection.clone())
 }
 
+async fn connect(server: SocketAddr, tls: Option<&TlsPeer>) -> anyhow::Result<Arc<TcpConnection>> {
+    let stream = TcpStream::connect(server)
+        .await
+        .map_err(UpstreamTcpConnectError)?;
+    let Some(peer) = tls else {
+        return Ok(TcpConnection::start(stream));
+    };
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(&stream).set_tcp_user_timeout(Some(TLS_UNACKNOWLEDGED_TIMEOUT));
+    let stream = peer
+        .connector
+        .connect(peer.server_name.clone(), stream)
+        .await
+        .map_err(|error| anyhow::anyhow!("TLS handshake failed: {error}"))?;
+    Ok(TcpConnection::start_with(
+        stream,
+        MAX_IN_FLIGHT_PER_TLS_CONNECTION,
+        Some(ABANDONED_QUERY_TIMEOUT),
+    ))
+}
+
 impl TcpConnection {
     fn start(stream: TcpStream) -> Arc<Self> {
+        Self::start_with(stream, MAX_IN_FLIGHT_PER_CONNECTION, None)
+    }
+
+    fn start_with<S>(
+        stream: S,
+        max_in_flight: usize,
+        abandoned_after: Option<Duration>,
+    ) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
         let (reader, writer) = tokio::io::split(stream);
-        let (outgoing, outgoing_rx) = mpsc::channel(MAX_IN_FLIGHT_PER_CONNECTION);
+        let (outgoing, outgoing_rx) = mpsc::channel(max_in_flight);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let retired_ids = Arc::new(Mutex::new(RetiredIds::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let partial_frame = Arc::new(AtomicBool::new(false));
+        let last_read = Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now()));
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let writer_pending = pending.clone();
@@ -309,6 +381,18 @@ impl TcpConnection {
             let _ = writer_stop_tx.send(true);
         });
 
+        if let Some(abandoned_after) = abandoned_after {
+            tokio::spawn(forget_abandoned_queries(
+                pending.clone(),
+                retired_ids.clone(),
+                last_read.clone(),
+                stop_tx.clone(),
+                closed.clone(),
+                abandoned_after,
+            ));
+        }
+
+        let reader_last_read = last_read.clone();
         let reader_pending = pending.clone();
         let reader_closed = closed.clone();
         let reader_partial_frame = partial_frame.clone();
@@ -322,6 +406,7 @@ impl TcpConnection {
                 CONNECTION_IDLE_TIMEOUT,
                 reader_closed.clone(),
                 reader_partial_frame,
+                reader_last_read,
             )
             .await;
             reader_closed.store(true, Ordering::Release);
@@ -336,6 +421,9 @@ impl TcpConnection {
             closed,
             partial_frame,
             stop: stop_tx,
+            last_read,
+            replace_if_silent: abandoned_after.is_some(),
+            max_in_flight,
         })
     }
 
@@ -359,13 +447,14 @@ impl TcpConnection {
                     anyhow::bail!("upstream TCP connection is closed")
                 }
                 let retired_ids = self.retired_ids.lock().await;
-                if pending.len() >= MAX_IN_FLIGHT_PER_CONNECTION {
+                if pending.len() >= self.max_in_flight {
                     anyhow::bail!(
-                        "recursive upstream TCP in-flight limit ({MAX_IN_FLIGHT_PER_CONNECTION}) reached"
+                        "recursive upstream TCP in-flight limit ({}) reached",
+                        self.max_in_flight
                     );
                 }
                 let mut id = message.header.id;
-                for _ in 0..=MAX_IN_FLIGHT_PER_CONNECTION {
+                for _ in 0..=self.max_in_flight {
                     if !pending.contains_key(&id) && !retired_ids.contains(id) {
                         break;
                     }
@@ -389,6 +478,7 @@ impl TcpConnection {
                 pending.insert(
                     id,
                     PendingQuery {
+                        sent: tokio::time::Instant::now(),
                         response: response_tx,
                         opcode: expected_opcode,
                         questions: expected_questions,
@@ -432,12 +522,17 @@ impl TcpConnection {
                 Err(error)
             }
             Err(_) => {
+                let mut silent = false;
                 if let Some(id) = registered_id {
                     let mut pending = self.pending.lock().await;
                     self.retired_ids.lock().await.insert(id);
-                    pending.remove(&id);
+                    // Nothing at all has arrived since a query was sent: the
+                    // next one gets a new connection.
+                    let query = pending.remove(&id);
+                    silent = self.replace_if_silent
+                        && query.is_some_and(|query| *self.last_read.lock() < query.sent);
                 }
-                if self.partial_frame.load(Ordering::Acquire) {
+                if silent || self.partial_frame.load(Ordering::Acquire) {
                     self.closed.store(true, Ordering::Release);
                     let _ = self.stop.send(true);
                 }
@@ -479,6 +574,7 @@ async fn write_loop<W>(
 /// RFC 7828 §3.2.2: a timeout that the server announces is honored by closing
 /// the idle connection before it expires; after a timeout of 0 no query is
 /// sent any more and the connection closes once the pending ones are answered.
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<R>(
     mut reader: R,
     pending: Arc<Mutex<Pending>>,
@@ -487,12 +583,12 @@ async fn read_loop<R>(
     max_idle: Duration,
     closed: Arc<AtomicBool>,
     partial_frame: Arc<AtomicBool>,
+    last_read: LastRead,
 ) -> String
 where
     R: AsyncRead + Unpin,
 {
     let mut idle_timeout = max_idle;
-    let mut last_read = tokio::time::Instant::now();
     loop {
         if *stop.borrow() {
             break;
@@ -513,7 +609,7 @@ where
                     // Not idle while a query waits, unless nothing has arrived
                     // for the longest time allowed.
                     let requests = pending.lock().await;
-                    if requests.is_empty() || last_read.elapsed() >= max_idle {
+                    if requests.is_empty() || last_read.lock().elapsed() >= max_idle {
                         closed.store(true, Ordering::Release);
                         tracing::debug!("closing idle recursive upstream TCP connection");
                         let _ = stop_tx.send(true);
@@ -526,7 +622,7 @@ where
         match result {
             None => break,
             Some(Ok(message)) => {
-                last_read = tokio::time::Instant::now();
+                *last_read.lock() = tokio::time::Instant::now();
                 let id = message.header.id;
                 let announced = message.edns.as_ref().and_then(|opt| {
                     opt.options
@@ -541,6 +637,15 @@ where
                     {
                         let request = requests.remove(&id).expect("request was just found");
                         let _ = request.response.send(Ok(message));
+                    } else if message.header.qr
+                        && message.questions.is_empty()
+                        && message.header.rcode != Rcode::NoError
+                    {
+                        // RFC 7858 §3.3: only a Question section that is there
+                        // must match. Some servers leave it out of an error.
+                        let request = requests.remove(&id).expect("request was just found");
+                        let error = format!("the server answered {:?}", message.header.rcode);
+                        let _ = request.response.send(Err(error));
                     } else {
                         tracing::debug!(id, "ignoring mismatched recursive upstream TCP response");
                     }
@@ -575,6 +680,48 @@ where
     }
     let _ = stop_tx.send(true);
     "upstream TCP connection stopped".to_string()
+}
+
+/// Forget the queries whose caller has gone: they would keep their
+/// process-wide slot until an answer arrives. If nothing at all has arrived
+/// since one of them was sent, the connection is replaced.
+async fn forget_abandoned_queries(
+    pending: Arc<Mutex<Pending>>,
+    retired_ids: Arc<Mutex<RetiredIds>>,
+    last_read: LastRead,
+    stop: watch::Sender<bool>,
+    closed: Arc<AtomicBool>,
+    abandoned_after: Duration,
+) {
+    let mut stopped = stop.subscribe();
+    loop {
+        tokio::select! {
+            _ = stopped.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(abandoned_after / 4) => {}
+        }
+        let mut requests = pending.lock().await;
+        let last_read = *last_read.lock();
+        let mut silent = false;
+        let mut forgotten = Vec::new();
+        requests.retain(|id, query| {
+            let forget = query.response.is_closed() && query.sent.elapsed() >= abandoned_after;
+            if forget {
+                silent |= last_read < query.sent;
+                forgotten.push(*id);
+            }
+            !forget
+        });
+        if silent {
+            tracing::debug!("upstream TLS connection does not answer; closing it");
+            closed.store(true, Ordering::Release);
+            let _ = stop.send(true);
+            return;
+        }
+        if !forgotten.is_empty() {
+            let mut retired = retired_ids.lock().await;
+            forgotten.into_iter().for_each(|id| retired.insert(id));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -782,7 +929,7 @@ mod tests {
             drop(reserved);
             let entry = Arc::new(PoolEntry::new());
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            if initialize_entry(entry.clone(), server, deadline)
+            if initialize_entry(entry.clone(), server, deadline, None)
                 .await
                 .is_ok()
             {
@@ -792,7 +939,7 @@ mod tests {
                 break (entry, server, deadline, listener);
             }
         };
-        let second = initialize_entry(entry, server, deadline).await;
+        let second = initialize_entry(entry, server, deadline, None).await;
         let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(
             accepted.is_err(),
@@ -1468,6 +1615,9 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             partial_frame: Arc::new(AtomicBool::new(false)),
             stop: watch::channel(false).0,
+            last_read: Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())),
+            replace_if_silent: false,
+            max_in_flight: MAX_IN_FLIGHT_PER_CONNECTION,
         };
         let pending = connection.pending.clone();
         let pending_guard = pending.lock().await;
@@ -2333,6 +2483,7 @@ mod tests {
             Duration::from_millis(10),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())),
         ));
 
         tokio::time::timeout(Duration::from_secs(1), observer.changed())
@@ -3630,6 +3781,7 @@ mod tests {
             pending.lock().await.insert(
                 id,
                 PendingQuery {
+                    sent: tokio::time::Instant::now(),
                     response: response_tx,
                     opcode: Opcode::Query,
                     questions: query(id, "pending.example.").questions,
@@ -3644,6 +3796,9 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             partial_frame: Arc::new(AtomicBool::new(false)),
             stop: watch::channel(false).0,
+            last_read: Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())),
+            replace_if_silent: false,
+            max_in_flight: MAX_IN_FLIGHT_PER_CONNECTION,
         };
         let query_budget = Arc::new(Semaphore::new(1));
         let error = connection

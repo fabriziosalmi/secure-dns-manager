@@ -9,9 +9,10 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
+use super::tcp_pool::{TcpUpstreamPool, TlsPeer};
+use crate::protocol::edns::{EdnsOption, opt_code};
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -28,12 +29,13 @@ const SYSTEM_CA_BUNDLE_PATHS: &[&str] = &[
     "/usr/local/etc/openssl@3/cert.pem",
 ];
 
-/// Validated DNS-over-TLS upstream endpoint with prebuilt TLS client config.
+/// Validated DNS-over-TLS upstream endpoint. Its queries are pipelined on one
+/// connection (RFC 7858 §§3.3, 3.4), which its clones share.
 #[derive(Clone)]
 pub struct DotUpstreamTarget {
     pub addr: SocketAddr,
     pub server_name: ServerName<'static>,
-    connector: TlsConnector,
+    pool: TcpUpstreamPool,
 }
 
 impl std::fmt::Debug for DotUpstreamTarget {
@@ -103,8 +105,11 @@ fn build_target(
     config.alpn_protocols = vec![b"dot".to_vec()];
     Ok(DotUpstreamTarget {
         addr,
-        server_name,
-        connector: TlsConnector::from(Arc::new(config)),
+        server_name: server_name.clone(),
+        pool: TcpUpstreamPool::over_tls(TlsPeer {
+            connector: TlsConnector::from(Arc::new(config)),
+            server_name,
+        }),
     })
 }
 
@@ -194,6 +199,12 @@ async fn exchange_dot_query(
     getrandom::fill(&mut id_bytes).map_err(|e| anyhow::anyhow!("CSPRNG error: {e}"))?;
     let query_id = u16::from_be_bytes(id_bytes);
 
+    // RFC 7828 §3.2.1: ask how long the server keeps an idle connection.
+    let mut edns = super::outbound_query_edns(dnssec_ok);
+    edns.options.push(EdnsOption {
+        code: opt_code::TCP_KEEPALIVE,
+        data: Vec::new(),
+    });
     let query = Message {
         header: Header {
             id: query_id,
@@ -219,52 +230,26 @@ async fn exchange_dot_query(
         answers: Vec::new(),
         authority: Vec::new(),
         additional: Vec::new(),
-        edns: Some(super::outbound_query_edns(dnssec_ok)),
+        edns: Some(edns),
     };
-    let wire = query.encode();
-    let wire_len = u16::try_from(wire.len())
-        .map_err(|_| anyhow::anyhow!("DoT query exceeds 65535-byte DNS/TLS frame limit"))?;
-
-    let mut frame = Vec::with_capacity(2 + wire.len());
-    frame.extend_from_slice(&wire_len.to_be_bytes());
-    frame.extend_from_slice(&wire);
-
-    tokio::time::timeout(timeout, async {
-        let tcp = tokio::net::TcpStream::connect(target.addr).await?;
-        let _ = tcp.set_nodelay(true);
-        let mut tls = target
-            .connector
-            .connect(target.server_name.clone(), tcp)
-            .await
-            .map_err(|e| anyhow::anyhow!("DoT TLS handshake to {} failed: {e}", target.addr))?;
-
-        tls.write_all(&frame).await?;
-        tls.flush().await?;
-
-        let resp_len = tls.read_u16().await? as usize;
-        if resp_len == 0 {
-            anyhow::bail!("DoT upstream {} sent empty 0-byte DNS frame", target.addr);
-        }
-        let mut resp_buf = vec![0u8; resp_len];
-        tls.read_exact(&mut resp_buf).await?;
-
-        let response = Message::decode(&resp_buf)?;
-        if !super::forwarder::response_matches_query(&response, &query) {
-            anyhow::bail!(
-                "DoT upstream {} response did not match query ID/question (RFC 5452)",
-                target.addr
-            );
-        }
-        if response.header.tc {
-            anyhow::bail!(
-                "DoT upstream {} returned unexpected TC=1 over TLS",
-                target.addr
-            );
-        }
-        Ok(response)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("DoT upstream {} timed out", target.addr))?
+    let response = target
+        .pool
+        .query(target.addr, query.clone(), timeout)
+        .await
+        .map_err(|e| e.context(format!("DoT upstream {}", target.addr)))?;
+    if !super::forwarder::response_matches_query(&response, &query) {
+        anyhow::bail!(
+            "DoT upstream {} response did not match query ID/question (RFC 5452)",
+            target.addr
+        );
+    }
+    if response.header.tc {
+        anyhow::bail!(
+            "DoT upstream {} returned unexpected TC=1 over TLS",
+            target.addr
+        );
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -519,5 +504,218 @@ pub(super) mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    /// A DoT server that a test drives one connection at a time.
+    struct ScriptedServer {
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        target: DotUpstreamTarget,
+        _pki: EphemeralPki,
+    }
+
+    type ServerStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
+    impl ScriptedServer {
+        async fn start() -> Self {
+            let pki = generate_test_pki("dot-upstream.test");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = crate::listener::tls::build_rustls_server_config_with_sni(
+                &pki.server_cert,
+                &pki.server_key,
+                &[],
+                &[b"dot".to_vec()],
+            )
+            .unwrap();
+            let target = DotUpstreamTarget::new(
+                listener.local_addr().unwrap(),
+                "dot-upstream.test",
+                Some(&pki.ca_cert),
+            )
+            .unwrap();
+            Self {
+                listener,
+                acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config.0)),
+                target,
+                _pki: pki,
+            }
+        }
+
+        async fn accept(&self) -> ServerStream {
+            let (tcp, _) = self.listener.accept().await.unwrap();
+            self.acceptor.accept(tcp).await.unwrap()
+        }
+
+        async fn no_other_connection(&self) {
+            let other =
+                tokio::time::timeout(Duration::from_millis(100), self.listener.accept()).await;
+            assert!(other.is_err(), "the queries share one connection");
+        }
+
+        /// Ask for `name` in the background.
+        fn ask(&self, name: &str) -> tokio::task::JoinHandle<anyhow::Result<Message>> {
+            let (target, name) = (self.target.clone(), DnsName::from_str(name).unwrap());
+            tokio::spawn(async move {
+                let limit = Duration::from_secs(8);
+                exchange_dot_query(
+                    &name,
+                    RecordType::A,
+                    RecordClass::IN,
+                    &target,
+                    limit,
+                    false,
+                    false,
+                )
+                .await
+            })
+        }
+    }
+
+    async fn read_query(stream: &mut ServerStream) -> Message {
+        use tokio::io::AsyncReadExt;
+        let len = stream.read_u16().await.unwrap();
+        let mut wire = vec![0; len.into()];
+        stream.read_exact(&mut wire).await.unwrap();
+        Message::decode(&wire).unwrap()
+    }
+
+    async fn answer(stream: &mut ServerStream, query: &Message, change: impl Fn(&mut Message)) {
+        use tokio::io::AsyncWriteExt;
+        let mut response = query.clone();
+        response.header.qr = true;
+        response.edns = None;
+        change(&mut response);
+        let wire = response.encode();
+        stream.write_u16(wire.len() as u16).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot_queries_share_one_connection_and_take_answers_in_any_order() {
+        let server = ScriptedServer::start().await;
+        let names = ["a.test.", "b.test.", "c.test."];
+        let asked = names.map(|name| server.ask(name));
+        let mut stream = server.accept().await;
+        let mut queries = Vec::new();
+        for _ in names {
+            // All of them arrive before the first answer.
+            queries.push(read_query(&mut stream).await);
+        }
+        let ids: std::collections::HashSet<u16> =
+            queries.iter().map(|query| query.header.id).collect();
+        assert_eq!(ids.len(), names.len());
+        for query in &queries {
+            let options = &query.edns.as_ref().unwrap().options;
+            assert!(
+                options
+                    .iter()
+                    .any(|o| o.code == opt_code::TCP_KEEPALIVE && o.data.is_empty())
+            );
+        }
+        for query in queries.iter().rev() {
+            answer(&mut stream, query, |_| {}).await;
+        }
+        for (name, asked) in names.into_iter().zip(asked) {
+            let response = asked.await.unwrap().unwrap();
+            assert_eq!(response.questions[0].name, DnsName::from_str(name).unwrap());
+        }
+
+        // A later query uses the same connection.
+        let later = server.ask("later.test.");
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |_| {}).await;
+        later.await.unwrap().unwrap();
+        server.no_other_connection().await;
+    }
+
+    #[tokio::test]
+    async fn a_dot_connection_that_ends_is_replaced_and_resumes_the_session() {
+        use tokio::io::AsyncWriteExt;
+        let server = ScriptedServer::start().await;
+        let first = server.ask("first.test.");
+        let mut stream = server.accept().await;
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |_| {}).await;
+        first.await.unwrap().unwrap();
+
+        // It ends while a query waits: the query is sent again.
+        let second = server.ask("second.test.");
+        read_query(&mut stream).await;
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        let mut stream = server.accept().await;
+        assert_eq!(
+            stream.get_ref().1.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |_| {}).await;
+        second.await.unwrap().unwrap();
+
+        // It ends while it is idle.
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        let third = server.ask("third.test.");
+        let mut stream = server.accept().await;
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |_| {}).await;
+        third.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot_answers_that_do_not_fit_the_query_are_not_used() {
+        let server = ScriptedServer::start().await;
+        let asked = server.ask("asked.test.");
+        let mut stream = server.accept().await;
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |m| m.header.id ^= 1).await;
+        answer(&mut stream, &query, |m| {
+            m.questions[0].name = DnsName::from_str("other.test.").unwrap();
+        })
+        .await;
+        answer(&mut stream, &query, |m| {
+            m.questions[0].qtype = RecordType::MX
+        })
+        .await;
+        answer(&mut stream, &query, |m| m.header.aa = true).await;
+        assert!(asked.await.unwrap().unwrap().header.aa);
+
+        // An error without a question is the end of that query only.
+        let failed = server.ask("failed.test.");
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |m| {
+            m.questions.clear();
+            m.header.rcode = Rcode::FormErr;
+        })
+        .await;
+        let error = format!("{:#}", failed.await.unwrap().unwrap_err());
+        assert!(error.contains("FormErr"), "{error}");
+
+        // Truncation cannot happen over TLS.
+        let truncated = server.ask("truncated.test.");
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |m| m.header.tc = true).await;
+        assert!(truncated.await.unwrap().is_err());
+        server.no_other_connection().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_dot_connection_is_replaced_for_the_next_query() {
+        let server = ScriptedServer::start().await;
+        let abandoned = server.ask("abandoned.test.");
+        let mut stream = server.accept().await;
+        read_query(&mut stream).await;
+        abandoned.abort();
+
+        // The connection is still open, but nobody answers on it.
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let next = server.ask("next.test.");
+        let mut stream = tokio::time::timeout(Duration::from_secs(2), server.accept())
+            .await
+            .expect("a new connection");
+        let query = read_query(&mut stream).await;
+        answer(&mut stream, &query, |_| {}).await;
+        next.await.unwrap().unwrap();
     }
 }

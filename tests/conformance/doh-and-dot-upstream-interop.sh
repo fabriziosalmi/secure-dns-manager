@@ -255,6 +255,35 @@ dot_txt="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +time=5 +tries=1 secret.upstream-do
 echo "$dot_txt" | grep -q "dot-upstream-verified" || { echo "DoT upstream TXT failed: $dot_txt" >&2; exit 1; }
 echo "PASS dot_upstream_txt_verified"
 
+# Queries share one connection (RFC 7858 §3.4), and the resolver opens a new
+# one when the upstream has been restarted.
+dot_connections() {
+  # 0355 is port 853, 01 is ESTABLISHED.
+  docker exec "$RDNS_GOOD" cat /proc/net/tcp | awk '$3 ~ /:0355$/ && $4 == "01"' | wc -l
+}
+pids=()
+for i in $(seq 1 8); do
+  bind_dig @"$RDNS_GOOD_IP" -p 1053 +time=5 +tries=1 "q$i.upstream-dot.test." A \
+    > "$WORK_DIR/pipelined-$i.out" 2>&1 &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+for i in $(seq 1 8); do
+  grep -Eq "status: (NOERROR|NXDOMAIN)" "$WORK_DIR/pipelined-$i.out" || { cat "$WORK_DIR/pipelined-$i.out" >&2; exit 1; }
+done
+connections="$(dot_connections)"
+[[ "$connections" == 1 ]] || { echo "expected one DoT connection to Unbound, found $connections" >&2; exit 1; }
+echo "PASS dot_upstream_queries_share_one_connection"
+
+docker restart -t 1 "$UNBOUND_DOT" >/dev/null
+for _ in $(seq 1 40); do
+  bind_dig @"$UNBOUND_IP" -p 853 +tls +tls-ca=/tls/ca.crt +tls-hostname=unbound-dot.test +short +time=2 +tries=1 secret.upstream-dot.test. A 2>/dev/null | grep -q "198.51.100.42" && break
+  sleep 0.25
+done
+after_restart="$(bind_dig @"$RDNS_GOOD_IP" -p 1053 +time=5 +tries=1 after-restart.upstream-dot.test. A 2>&1)"
+echo "$after_restart" | grep -Eq "status: (NOERROR|NXDOMAIN)" || { echo "query after an upstream restart failed: $after_restart" >&2; exit 1; }
+echo "PASS dot_upstream_reconnects_after_restart"
+
 # 4. Negative break-test: wrong SNI/hostname on DoT upstream MUST fail closed (SERVFAIL).
 bad_sni_out="$(bind_dig @"$RDNS_BAD_IP" -p 1053 +time=5 +tries=1 secret.upstream-dot.test. A 2>&1)"
 echo "$bad_sni_out" | grep -q "status: SERVFAIL" || { echo "BREAK-TEST FAILED: wrong DoT upstream SNI did not fail closed with SERVFAIL: $bad_sni_out" >&2; exit 1; }
