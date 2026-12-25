@@ -10087,6 +10087,68 @@ async fn unvalidated_answers_keep_their_denial_proof_in_the_cache() {
     }
 }
 
+/// RFC 2181 §§5, 5.2: an RRset that arrives with different TTLs and repeated
+/// records leaves with one TTL, the lowest, and each record once, on the first
+/// answer and from the cache.
+#[tokio::test]
+async fn rfc2181_received_rrsets_are_sent_with_one_ttl_and_no_repeated_record() {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = upstream.local_addr().unwrap();
+    let record = |ttl: u32, last: u8| ResourceRecord {
+        name: DnsName::from_str("mixed.test").unwrap(),
+        rtype: RecordType::A,
+        rclass: RecordClass::IN,
+        ttl,
+        rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, last)),
+    };
+    let answers = vec![
+        record(900, 1),
+        record(120, 2),
+        record(600, 1),
+        record(3600, 3),
+    ];
+    let responder = tokio::spawn(async move {
+        let mut buffer = [0; 1500];
+        let (length, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+        let mut response = Message::decode(&buffer[..length]).unwrap();
+        response.header.qr = true;
+        response.header.ra = true;
+        response.answers = answers;
+        response.header.an_count = 4;
+        upstream
+            .send_to(&response.try_encode().unwrap(), peer)
+            .await
+            .unwrap();
+    });
+    let resolver = Resolver::new(
+        CacheStore::new(100, 0, 3600, 300),
+        vec![server],
+        8,
+        DnssecValidator::new(false),
+        false,
+        30,
+    );
+    // The upstream answers once: the second answer is from the cache.
+    for _ in 0..2 {
+        let answer = resolver
+            .resolve(
+                &DnsName::from_str("mixed.test").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                false,
+            )
+            .await;
+        let mut data: Vec<_> = answer.answers.iter().map(|rr| rr.rdata.clone()).collect();
+        data.sort_by_key(|rdata| format!("{rdata:?}"));
+        assert_eq!(data, [1, 2, 3].map(|last| record(0, last).rdata));
+        let ttl = answer.answers[0].ttl;
+        assert!((118..=120).contains(&ttl), "{ttl}");
+        assert!(answer.answers.iter().all(|rr| rr.ttl == ttl));
+        assert_eq!(answer.header.an_count, 3);
+    }
+    responder.await.unwrap();
+}
+
 /// Forged-response fixtures for the DNSSEC fail-open findings
 /// DNSSEC-A-1 to A-8 and A-10. Each forged shape is answered by a fake
 /// forwarder under a signed root -> example. hierarchy: a client without

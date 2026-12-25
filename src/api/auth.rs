@@ -5,6 +5,7 @@ use axum::http::{
 };
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -147,7 +148,7 @@ impl Access {
     /// shows only them) and what describes the server or its own session.
     fn role_for(&self, path: &str) -> Option<ApiRole> {
         if let Some(zone) = extract_zone_from_path(path) {
-            let zone = self.zones.get(&normalize_zone_scope(zone)).copied();
+            let zone = self.zones.get(&normalize_zone_scope(&zone)).copied();
             return higher(self.everywhere, zone);
         }
         self.everywhere.or_else(|| {
@@ -164,16 +165,25 @@ impl Access {
     }
 }
 
+/// One name has several spellings (`\065`, Unicode labels), so a zone is
+/// compared in the form that the handlers use to look it up.
 fn normalize_zone_scope(zone: &str) -> String {
-    zone.trim().trim_end_matches('.').to_ascii_lowercase()
+    super::validation::canonical_dns_name(zone, true)
+        .unwrap_or_else(|_| zone.trim().to_ascii_lowercase())
+        .trim_end_matches('.')
+        .to_string()
 }
 
-fn extract_zone_from_path(path: &str) -> Option<&str> {
+/// The zone of a request path, percent-decoded as the handlers receive it: the
+/// `/` of `0/25.2.0.192.in-addr.arpa` arrives as `%2F`.
+fn extract_zone_from_path(path: &str) -> Option<Cow<'_, str>> {
     for prefix in ["/api/v1/zones/", "/api/v1/secondary-zones/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let zone = rest.split('/').next().unwrap_or("");
             if !zone.is_empty() {
-                return Some(zone);
+                return percent_encoding::percent_decode_str(zone)
+                    .decode_utf8()
+                    .ok();
             }
         }
     }
@@ -622,6 +632,7 @@ mod tests {
             "/api/v1/imports",
             "/api/v1/secondary-zones",
             "/api/v1/zones/",
+            "/api/v1/zones/%ff.example.com",
         ] {
             assert_eq!(access.role_for(path), None, "{path}");
         }
@@ -633,6 +644,54 @@ mod tests {
         assert!(revoked.revoked);
         assert_eq!(revoked.access().role_for("/api/v1/zones"), admin);
         assert_eq!(revoked.access().visible_zones(), None);
+    }
+
+    /// The zone that is authorized is the zone that the handler opens,
+    /// however the path spells it.
+    #[test]
+    fn zone_scope_follows_every_spelling_of_the_zone_in_the_path() {
+        let zones = [
+            "0/25.2.0.192.in-addr.arpa",
+            "a\\.b.example",
+            "münchen.example",
+        ];
+        let access = ApiPrincipal::new("zone-bot", ApiRole::Admin, "t".repeat(32))
+            .unwrap()
+            .with_policy(None, false, &zones.map(String::from))
+            .access();
+        for zone in [
+            "0%2F25.2.0.192.in-addr.arpa",
+            "0%2f25.2.0.192.IN-ADDR.arpa.",
+            "%5C048%5C04725.2.0.192.in-addr.arpa",
+            "a%5C046b.example",
+            "a%5C.b.example",
+            "m%C3%BCnchen.example",
+            "xn--mnchen-3ya.example",
+        ] {
+            for path in [
+                format!("/api/v1/zones/{zone}/records"),
+                format!("/api/v1/secondary-zones/{zone}/refresh"),
+            ] {
+                assert_eq!(access.role_for(&path), Some(ApiRole::Admin), "{path}");
+            }
+        }
+        for zone in [
+            "0",
+            "0/25.2.0.192.in-addr.arpa",
+            "a.b.example",
+            "a%2Eb.example",
+        ] {
+            let path = format!("/api/v1/zones/{zone}/records");
+            assert_eq!(access.role_for(&path), None, "{path}");
+        }
+        assert_eq!(
+            access.visible_zones().unwrap(),
+            [
+                "0/25.2.0.192.in-addr.arpa.",
+                "a\\046b.example.",
+                "xn--mnchen-3ya.example."
+            ]
+        );
     }
 
     #[test]

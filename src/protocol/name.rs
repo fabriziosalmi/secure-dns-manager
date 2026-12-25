@@ -401,15 +401,7 @@ impl DnsName {
         }
         let mut output = String::new();
         for label in &self.wire_labels {
-            for &octet in label {
-                match octet {
-                    b'.' | b'\\' | b'"' | b';' | b'(' | b')' | b'@' | b'$' => {
-                        output.push_str(&format!("\\{octet:03}"))
-                    }
-                    0x21..=0x7e => output.push(char::from(octet)),
-                    _ => output.push_str(&format!("\\{octet:03}")),
-                }
-            }
+            push_label(&mut output, label);
             output.push('.');
         }
         output
@@ -520,22 +512,31 @@ fn parse_escape(input: &[u8], offset: usize) -> Result<(u8, usize), NameError> {
 /// Render a canonical label for diagnostics and subsequent `from_labels`
 /// transformations. Decimal escapes keep arbitrary octets unambiguous.
 fn format_label(label: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(label)
-        && !text
-            .bytes()
-            .any(|b| b == b'.' || b == b'\\' || !b.is_ascii_graphic())
-    {
-        return text.to_ascii_lowercase();
-    }
-    let mut output = String::new();
-    for &byte in label {
-        if byte.is_ascii_graphic() && byte != b'.' && byte != b'\\' {
-            output.push((byte as char).to_ascii_lowercase());
+    let mut output = String::with_capacity(label.len());
+    push_label(&mut output, label);
+    output.make_ascii_lowercase();
+    output
+}
+
+/// Append a label in presentation form. The octets that the zone-file
+/// tokenizer or the name parser would read differently are written `\DDD`.
+fn push_label(output: &mut String, label: &[u8]) {
+    for &octet in label {
+        if is_plain_octet(octet) {
+            output.push(char::from(octet));
         } else {
-            output.push_str(&format!("\\{byte:03}"));
+            output.push_str(&format!("\\{octet:03}"));
         }
     }
-    output
+}
+
+/// Whether an octet of a label means itself when it is written unescaped.
+pub(crate) fn is_plain_octet(octet: u8) -> bool {
+    octet.is_ascii_graphic()
+        && !matches!(
+            octet,
+            b'.' | b'\\' | b'"' | b';' | b'(' | b')' | b'@' | b'$'
+        )
 }
 
 impl std::fmt::Display for DnsName {

@@ -320,16 +320,27 @@ impl OnlineDnssecSigner {
     }
 
     fn bundle_path(&self, canonical_origin: &str) -> PathBuf {
-        let safe_name = canonical_origin.trim_end_matches('.').replace(
+        let name = canonical_origin.trim_end_matches('.');
+        let file = |stem: &str| self.policy.key_directory.join(format!("{stem}.keys.json"));
+        if name.is_empty() {
+            return file("root");
+        }
+        let encoded = percent_encoding::utf8_percent_encode(name, KEY_FILE_ENCODE_SET).to_string();
+        let path = file(&encoded);
+        if encoded == name || path.exists() {
+            return path;
+        }
+        // Earlier releases wrote `_` for such a character, so the zones `0/25`
+        // and `0_25` shared one file. Keep it for the zone it belongs to: new
+        // keys would break the DS record in the parent zone.
+        let earlier = file(&name.replace(
             |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.',
             "_",
-        );
-        let stem = if safe_name.is_empty() {
-            "root".to_string()
-        } else {
-            safe_name
-        };
-        self.policy.key_directory.join(format!("{stem}.keys.json"))
+        ));
+        if earlier.exists() && !belongs_to_another_zone(&earlier, canonical_origin) {
+            return earlier;
+        }
+        path
     }
 
     fn ensure_zone_keys_locked(
@@ -1184,6 +1195,25 @@ fn decode_bundle_json(
         .map_err(|e| anyhow::anyhow!("failed to parse DNSSEC key file {}: {e}", path.display()))
 }
 
+/// The characters of a zone name that are percent-encoded in its file name.
+const KEY_FILE_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_');
+
+/// Whether a key file names a zone other than `zone`. A file that cannot be
+/// read is not taken for another zone's, so that reading it reports the error.
+fn belongs_to_another_zone(path: &Path, zone: &str) -> bool {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_KEY_BUNDLE_BYTES).read_to_end(&mut raw))
+        .ok()
+        .and_then(|_| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value.get("zone")?.as_str().map(|owner| owner != zone))
+        .unwrap_or(false)
+}
+
 fn read_secure_key_bundle(
     path: &Path,
     expected_zone: &str,
@@ -1881,6 +1911,54 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// RFC 2181 §11: any label can name a zone. Its key file stays in the
+    /// key directory and is its own, and a file with the earlier name is kept.
+    #[test]
+    fn key_files_of_zones_with_unusual_labels_are_distinct_and_stay_in_their_directory() {
+        let key_dir = TempKeyDir::new();
+        let signer = || {
+            OnlineDnssecSigner::new(SigningPolicy {
+                key_directory: key_dir.0.clone(),
+                algorithm: SigningAlgorithm::Ed25519,
+                denial: DenialMode::Nsec,
+                signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+                inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+                resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+                dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                publish_cds: false,
+                zones: HashSet::new(),
+            })
+            .unwrap()
+        };
+        let keys = |zone: &str| {
+            let bundle = signer().ensure_zone_keys(&DnsName::from_str(zone).unwrap());
+            bundle.unwrap().keys[0].key_tag
+        };
+        let zones = [
+            ("0/25.test.", "0%2F25.test.keys.json"),
+            ("0_25.test.", "0_25.test.keys.json"),
+            (r"\.\./x.test.", "%5C046%5C046%2Fx.test.keys.json"),
+            (r"\000.test.", "%5C000.test.keys.json"),
+        ];
+        let tags = zones.map(|(zone, _)| keys(zone));
+        let mut files: Vec<_> = std::fs::read_dir(&key_dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let mut expected = zones.map(|(_, file)| file);
+        expected.sort_unstable();
+        assert_eq!(files, expected);
+        assert_eq!(zones.map(|(zone, _)| keys(zone)), tags);
+
+        // The file name of earlier releases, while no other zone owns it.
+        let earlier = key_dir.0.join("1_25.test.keys.json");
+        let tag = keys("1/25.test.");
+        std::fs::rename(key_dir.0.join("1%2F25.test.keys.json"), &earlier).unwrap();
+        assert_eq!(keys("1/25.test."), tag);
+        assert!(!key_dir.0.join("1%2F25.test.keys.json").exists());
     }
 
     #[test]

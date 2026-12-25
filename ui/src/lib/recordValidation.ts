@@ -50,24 +50,22 @@ function validIpv6(value: string): boolean {
   return sections.length === 2 ? count < 8 : count === 8;
 }
 
-function dnsWireLength(name: string): number | null {
-  if (name === '.') return 1;
-  const withoutFinalDot = name.endsWith('.') ? name.slice(0, -1) : name;
-  if (!withoutFinalDot) return null;
-  const labels = withoutFinalDot.split('.');
-  if (labels.some(label => !label || new TextEncoder().encode(label).length > 63)) return null;
-  const wireLength = labels.reduce((length, label) => length + 1 + new TextEncoder().encode(label).length, 1);
-  return wireLength <= 255 ? wireLength : null;
+/**
+ * The length of each label in octets, or null when the name cannot be written so.
+ * A label may hold any octet (RFC 2181 §11). In text, those that mean something
+ * else in a zone file are written \X or \DDD.
+ */
+function dnsLabelLengths(name: string): number[] | null {
+  if (!/^(?:[^\\\s";()@$]|\\(?:25[0-5]|2[0-4]\d|[01]\d\d|[^\d\s]))+$/.test(name)) return null;
+  const labels = name.replace(/\\(?:\d{3}|[^\d])/g, 'x').replace(/\.$/, '').split('.');
+  const lengths = labels.map(label => new TextEncoder().encode(label).length);
+  return lengths.every(length => length > 0 && length <= 63) ? lengths : null;
 }
 
 function validOwnerName(name: string): boolean {
-  if (dnsWireLength(name) === null || name === '.') return false;
-  const labels = name.endsWith('.') ? name.slice(0, -1).split('.') : name.split('.');
-  return labels.every(label => {
-    const validCharacters = label === '*' || [...new TextEncoder().encode(label)].every(byte =>
-      (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte === 45 || byte === 95);
-    return validCharacters && !label.startsWith('-') && !label.endsWith('-');
-  });
+  const lengths = dnsLabelLengths(name);
+  return lengths !== null && /^[\x21-\x7e]+$/.test(name)
+    && lengths.reduce((total, length) => total + length + 1, 1) <= 255;
 }
 
 function validBase64(value: string): boolean {

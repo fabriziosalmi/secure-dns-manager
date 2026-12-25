@@ -326,9 +326,21 @@ fn validate_transfer_record(origin: &DnsName, rr: &ResourceRecord) -> anyhow::Re
     Ok(())
 }
 
-/// Add a transferred record. A duplicate is ignored (RFC 5936 §2.2).
-fn add_transferred(zone: &mut Zone, rr: ResourceRecord) -> anyhow::Result<()> {
+/// Add a transferred record. A duplicate is ignored (RFC 5936 §2.2). If the
+/// primary gives the records of an RRset different TTLs, all of them get the
+/// lowest (RFC 2181 §5.2).
+fn add_transferred(zone: &mut Zone, mut rr: ResourceRecord) -> anyhow::Result<()> {
     let owner = rr.name.clone();
+    if rr.rtype != RecordType::RRSIG
+        && let Some(rrset) = zone.rrsets.get_mut(&(rr.name.clone(), rr.rtype, rr.rclass))
+        && rrset.ttl != rr.ttl
+    {
+        rr.ttl = rr.ttl.min(rrset.ttl);
+        rrset.ttl = rr.ttl;
+        for record in &mut rrset.records {
+            record.ttl = rr.ttl;
+        }
+    }
     match zone.add_record(rr) {
         Ok(()) | Err(ZoneRecordError::DuplicateRdata) => Ok(()),
         Err(e) => anyhow::bail!("transferred record {owner} rejected: {e}"),
@@ -1039,6 +1051,39 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    /// RFC 2181 §5.2: a primary that sends one RRset with different TTLs does
+    /// not lose the zone; every record gets the lowest.
+    #[test]
+    fn rfc2181_transferred_rrset_with_different_ttls_gets_the_lowest() {
+        let origin = DnsName::from_str("ttl.test").unwrap();
+        let soa = crate::protocol::rdata::SoaData {
+            mname: origin.clone(),
+            rname: origin.clone(),
+            serial: 1,
+            refresh: 1,
+            retry: 1,
+            expire: 1,
+            minimum: 1,
+        };
+        for ttls in [[300, 60, 900], [60, 300, 900], [900, 300, 60]] {
+            let mut zone = Zone::new(origin.clone(), soa.clone(), 300);
+            for (last, ttl) in (1u8..).zip(ttls) {
+                let record = ResourceRecord {
+                    name: origin.clone(),
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl,
+                    rdata: RData::A([192, 0, 2, last].into()),
+                };
+                add_transferred(&mut zone, record).unwrap();
+            }
+            let rrset = zone.lookup(&origin, RecordType::A).unwrap();
+            assert_eq!(rrset.ttl, 60);
+            assert_eq!(rrset.records.len(), 3);
+            assert!(rrset.records.iter().all(|record| record.ttl == 60));
+        }
     }
 
     #[test]

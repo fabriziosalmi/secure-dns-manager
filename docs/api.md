@@ -139,7 +139,7 @@ The supported grammar:
 | --- | --- |
 | `$ORIGIN`, `$TTL`, `@`, relative names | Supported. The document has absolute names. |
 | Omitted owner, class or TTL | Supported. Without `$TTL`, a record takes the last TTL written before it. If the SOA record comes before any TTL, its minimum is the default for the file. BIND does the same. |
-| TTL units (`1h30m`), parentheses, comments, quoted strings, `\.` and `\DDD` escapes | Supported, but a record name may only have letters, digits, hyphens and underscores, or a `*` as its first label. Comments are not kept. |
+| TTL units (`1h30m`), parentheses, comments, quoted strings, `\.` and `\DDD` escapes | Supported, also in record names. Comments are not kept. |
 | RFC 3597 `TYPEnnn`, `CLASS1` and `\# length hex` | Supported |
 | `$INCLUDE`, `$GENERATE` and other directives | Refused. Expand them first with `named-compilezone -o flat.zone example.com db.example.com`. |
 | Classes other than `IN`, types the server cannot store, names outside the zone | Refused |
@@ -270,8 +270,8 @@ Status is the HTTP status the code is returned with.
 | `dns_name_too_long` | 400 | A DNS name exceeds 255 octets. `params.max`. |
 | `dns_label_too_long` | 400 | A DNS label exceeds 63 octets. `params.max`. |
 | `dns_name_empty_label` | 400 | A DNS name contains an empty label (two dots in a row). |
-| `invalid_dns_label` | 400 | A label contains a character other than a letter, digit, `-` or `_`. `params.label`. |
-| `dns_label_hyphen` | 400 | A label begins or ends with a hyphen. `params.label`. |
+| `invalid_dns_label` | 400 | A label contains an invalid escape, or a space, a control character or one of `" ; ( ) @ $` without a backslash before it; or an internationalized label is not valid IDNA2008. `params.label`. |
+| `dns_label_hyphen` | 400 | An internationalized label begins or ends with a hyphen. `params.label`. |
 | `root_name_not_allowed` | 400 | The root name `.` is not allowed in this field. |
 | `name_outside_zone` | 400 | The record owner is not inside the zone. |
 | `invalid_record_type` | 400 | The record type is not a known mnemonic or `TYPE####` code. |
@@ -417,8 +417,8 @@ CLI: `rdns-admin auth whoami`, `auth sessions` and `auth revoke`. MCP: `dns_whoa
 
 - **Input form**: accepts ASCII labels, Unicode U-labels, RFC 5891 A-labels (`xn--...`), and raw non-IDNA DNS labels (`_dmarc`, `_443._tcp`, wildcard `*`).
 - **Storage and wire form**: all names are normalized under UTS #46 NonTransitional (`ß` maps to `xn--zca`, NFC/NFD inputs normalize identically) and persisted/served as canonical lowercase ASCII A-labels with a trailing dot (`xn--mnchen-3ya.example.`).
-- **Non-IDNA raw labels**: pure-ASCII labels outside the `xn--` prefix bypass application hostname checks so underscore service names and wildcards are never rejected.
-- **Invalid labels**: malformed or non-canonical Punycode A-labels, RFC 5893 BiDi violations, non-ASCII dot separators (`U+3002`, `U+FF0E`, `U+FF61`), leading/trailing hyphens, empty labels, and labels exceeding 63 octets after Punycode encoding are rejected with `400` (`invalid_dns_label`, `dns_label_too_long`, `dns_label_hyphen`, `dns_name_empty_label`).
+- **Non-IDNA raw labels**: pure-ASCII labels outside the `xn--` prefix may hold any octet (RFC 2181 §11): `_dmarc`, `*`, `-a`, or the `0/25` of an RFC 2317 reverse zone. In text, a dot, a backslash, a space, a control character, a non-ASCII octet and `" ; ( ) @ $` are written with an escape, `\X` or `\DDD`, and are stored and returned as `\DDD`: `first\.last` becomes `first\046last`. In a URL, percent-encode the name: `/api/v1/zones/0%2F25.2.0.192.in-addr.arpa`.
+- **Invalid labels**: malformed or non-canonical Punycode A-labels, RFC 5893 BiDi violations, non-ASCII dot separators (`U+3002`, `U+FF0E`, `U+FF61`), leading/trailing hyphens in internationalized labels, empty labels, and labels exceeding 63 octets after Punycode encoding are rejected with `400` (`invalid_dns_label`, `dns_label_too_long`, `dns_label_hyphen`, `dns_name_empty_label`).
 - **U-label display**: `protocol::idna_profile::display_unicode_dns_name` renders valid A-labels as NFC U-labels while preserving raw labels verbatim and round-tripping losslessly back to the exact A-label.
 
 ## Architecture guarantees and catalog propagation bound (`ARCH-001` to `ARCH-004`, `AUTH-007`)

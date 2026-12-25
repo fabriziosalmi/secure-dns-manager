@@ -1172,8 +1172,9 @@ mod error_contract_tests {
         };
         for (field, value, code) in [
             ("name", json!("bad..name."), "dns_name_empty_label"),
-            ("name", json!("bad/name."), "invalid_dns_label"),
-            ("name", json!("-bad.example."), "dns_label_hyphen"),
+            ("name", json!("bad name."), "invalid_dns_label"),
+            ("soa_rname", json!("me@example.com."), "invalid_dns_label"),
+            ("name", json!("xn--bad-.example."), "dns_label_hyphen"),
             (
                 "name",
                 json!(format!("{}.example.", "a".repeat(64))),
@@ -1190,10 +1191,10 @@ mod error_contract_tests {
         let label = send(json_request(
             "POST",
             "/api/v1/zones",
-            &body("name", json!("bad/name.")),
+            &body("name", json!("bad name.")),
         ))
         .await;
-        assert_eq!(label.body["params"]["label"], "bad/name");
+        assert_eq!(label.body["params"]["label"], "bad name");
         let long = send(json_request(
             "POST",
             "/api/v1/zones",

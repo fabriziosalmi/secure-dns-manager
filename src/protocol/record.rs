@@ -391,9 +391,47 @@ fn decode_wire_rdata(
     }
 }
 
+/// Give every record of an RRset the lowest TTL among them (RFC 2181 §5.2),
+/// and drop repeated records (RFC 2181 §5). RRSIG records form one set for
+/// each type they cover, because their TTL is that of the covered RRset (RFC
+/// 4034 §3).
+#[allow(dead_code)]
+pub(crate) fn unify_rrsets(records: &mut Vec<ResourceRecord>) {
+    use std::collections::{HashMap, HashSet};
+
+    if records.len() < 2 {
+        return;
+    }
+    let key = |record: &ResourceRecord| {
+        let covered = match &record.rdata {
+            RData::Raw { data, .. } if record.rtype == RecordType::RRSIG => {
+                data.first_chunk::<2>().copied()
+            }
+            _ => None,
+        };
+        (record.name.clone(), record.rtype, record.rclass, covered)
+    };
+    // For each set, the lowest TTL and the RDATA seen, in canonical form.
+    let mut sets: HashMap<_, (u32, HashSet<Vec<u8>>)> = HashMap::new();
+    records.retain(|record| {
+        let (ttl, seen) = sets
+            .entry(key(record))
+            .or_insert_with(|| (record.ttl, HashSet::new()));
+        *ttl = record.ttl.min(*ttl);
+        let mut rdata = Vec::new();
+        record.rdata.try_encode_canonical(&mut rdata).is_err() || seen.insert(rdata)
+    });
+    for record in records {
+        if let Some((ttl, _)) = sets.get(&key(record)) {
+            record.ttl = *ttl;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RecordClass, RecordType, ResourceRecord};
+    use super::{RecordClass, RecordType, ResourceRecord, unify_rrsets};
+    use crate::protocol::name::DnsName;
     use crate::protocol::rdata::RData;
 
     /// Root-owned RR of `rtype` with the given TTL and empty-or-A RDATA.
@@ -405,6 +443,55 @@ mod tests {
         wire.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         wire.extend_from_slice(rdata);
         wire
+    }
+
+    #[test]
+    fn rfc2181_rrsets_get_one_ttl_and_no_repeated_record() {
+        let record = |name: &str, rtype: RecordType, ttl: u32, rdata: RData| ResourceRecord {
+            name: DnsName::from_str(name).unwrap(),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl,
+            rdata,
+        };
+        let a = |name: &str, ttl: u32, last: u8| {
+            record(name, RecordType::A, ttl, RData::A([192, 0, 2, last].into()))
+        };
+        let rrsig = |ttl: u32, covered: u8| {
+            let type_code = u16::from(RecordType::RRSIG);
+            let data = vec![0, covered, 9];
+            record(
+                "a.test",
+                RecordType::RRSIG,
+                ttl,
+                RData::Raw { type_code, data },
+            )
+        };
+        let mut records = vec![
+            a("a.test", 300, 1),
+            a("b.test", 900, 1),
+            a("A.test", 60, 2),
+            a("a.test", 30, 1),
+            rrsig(300, 1),
+            rrsig(3600, 15),
+            a("a.test", 600, 3),
+        ];
+        unify_rrsets(&mut records);
+        assert_eq!(
+            records,
+            [
+                a("a.test", 30, 1),
+                a("b.test", 900, 1),
+                a("a.test", 30, 2),
+                rrsig(300, 1),
+                rrsig(3600, 15),
+                a("a.test", 30, 3),
+            ]
+        );
+        assert_eq!(
+            records.iter().map(|record| record.ttl).collect::<Vec<_>>(),
+            [30, 900, 30, 300, 3600, 30]
+        );
     }
 
     #[test]

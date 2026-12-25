@@ -303,6 +303,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc4343-bind-interop.sh
+      - name: RFC 2181 any label and reply source address vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2181-bind-interop.sh
       - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

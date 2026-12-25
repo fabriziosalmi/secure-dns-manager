@@ -915,6 +915,7 @@ state = "verified"
 tests = [
   "protocol::idna_profile::tests::rr010_u_label_normalization_a_label_storage_and_display_round_trip",
   "protocol::idna_profile::tests::rr010_non_idna_raw_dns_labels_are_accepted_without_hostname_rejection",
+  "protocol::idna_profile::tests::rfc2181_any_octets_are_accepted_in_a_label",
   "protocol::idna_profile::tests::rr010_rejects_malformed_a_labels_bidi_violations_dot_injection_and_overlong_punycode",
 ]
 break_tests = [
@@ -925,7 +926,7 @@ harness = [
 ]
 note = "Code: src/protocol/idna_profile.rs; src/api/validation.rs (canonical_dns_name); docs/api.md (IDNA profile)."
 gaps = '''
-Verified as written: documented RFC 5890/5891 UTS #46 NonTransitional IDNA profile normalizes U-labels (including NFC/NFD equivalence and NonTransitional ß) into canonical lowercase A-labels for storage and wire serving, preserves raw non-IDNA DNS labels (_dmarc, _443._tcp, *) without hostname rejection, provides lossless U-label display round-trip, and rejects malformed Punycode, BiDi violations, non-ASCII dot injection, and >63-octet Punycode labels across unit tests and live API/wire tests.'''
+Verified as written: documented RFC 5890/5891 UTS #46 NonTransitional IDNA profile normalizes U-labels (including NFC/NFD equivalence and NonTransitional ß) into canonical lowercase A-labels for storage and wire serving, preserves raw non-IDNA DNS labels (_dmarc, _443._tcp, *, 0/25, any escaped octet) without hostname rejection, provides lossless U-label display round-trip, and rejects malformed Punycode, BiDi violations, non-ASCII dot injection, and >63-octet Punycode labels across unit tests and live API/wire tests.'''
 
 [[requirement]]
 id = "RR-011"

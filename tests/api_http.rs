@@ -9326,6 +9326,90 @@ async fn rr010_idna_zone_and_raw_dns_labels_roundtrip_across_api_and_wire() {
     );
 }
 
+/// RFC 2181 §11: a zone and its records may have any octets in their labels,
+/// here the zone of an RFC 2317 classless reverse delegation.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rfc2181_labels_with_any_octets_are_stored_managed_and_served() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("0/25.{}.in-addr.arpa.", unique("rfc2181"));
+    let segment = zone.trim_end_matches('.').replace('/', "%2F");
+    let created = api
+        .call(
+            Method::POST,
+            "/api/v1/zones",
+            Some(json!({
+                "name": zone,
+                "soa_mname": "ns1.example.",
+                "soa_rname": "first\\.last.example.",
+                "active": false
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    assert_eq!(created.body["name"], zone);
+    assert_eq!(created.body["soa_rname"], "first\\046last.example.");
+    let mut etag = created.etag.unwrap();
+
+    // Text to send, text stored, target.
+    for (owner, stored, rtype, rdata) in [
+        ("", "", "NS", "ns1.example."),
+        ("1.", "1.", "PTR", "host1.example."),
+        ("-a-.", "-a-.", "PTR", "host2.example."),
+        ("B\\.c\\ d.", "b\\046c\\032d.", "PTR", "host3.example."),
+        ("\\221\\000.", "\\221\\000.", "PTR", "host4.example."),
+    ] {
+        let record = api
+            .call(
+                Method::POST,
+                &format!("/api/v1/zones/{segment}/records"),
+                Some(json!({
+                    "name": format!("{owner}{zone}"),
+                    "rtype": rtype,
+                    "rclass": "IN",
+                    "ttl": 300,
+                    "rdata": rdata,
+                    "active": true
+                })),
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(record.status, StatusCode::CREATED, "{}", record.text);
+        assert_eq!(record.body["name"], format!("{stored}{zone}"));
+        etag = record.etag.unwrap();
+    }
+    let active = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{segment}"),
+            Some(json!({ "active": true })),
+            Some(&etag),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{}", active.text);
+
+    let mut answered = false;
+    for _ in 0..40 {
+        let (answers, rcode, aa) = dns_answers(dns_port, &format!("1.{zone}"), 12);
+        if rcode == 0 && aa && answers.len() == 1 {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(answered, "1.{zone} was not answered");
+
+    let audit = api
+        .call(Method::GET, "/api/v1/audit?limit=5", None, None)
+        .await;
+    assert!(
+        audit.text.contains(&format!("\"zone_name\":\"{zone}\"")),
+        "{}",
+        audit.text
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL: run tests/api/run.sh"]
 async fn arch001_dns_query_path_answers_from_memory_while_postgres_is_exclusively_locked() {

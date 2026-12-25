@@ -9,6 +9,7 @@ use super::auth::RequestContext;
 use super::error::{ApiError, ErrorCode};
 use super::extract::ApiQuery;
 use super::pagination::{self, Page};
+use super::validation::canonical_dns_name;
 use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,10 @@ pub(super) fn sanitize_detail(value: Value) -> Value {
 pub(super) fn extract_zone_from_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/api/v1/zones/")?;
     let segment = rest.split('/').next().filter(|s| !s.is_empty())?;
+    let segment = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+    if let Ok(zone) = canonical_dns_name(&segment, true) {
+        return Some(zone);
+    }
     let trimmed = segment.trim().trim_end_matches('.');
     if trimmed.is_empty() {
         return None;
@@ -588,6 +593,10 @@ mod tests {
         assert_eq!(
             extract_zone_from_path("/api/v1/zones/example.test."),
             Some("example.test.".to_string())
+        );
+        assert_eq!(
+            extract_zone_from_path("/api/v1/zones/0%2F25.2.0.192.in-addr.arpa/records"),
+            Some("0/25.2.0.192.in-addr.arpa.".to_string())
         );
         assert_eq!(extract_zone_from_path("/api/v1/zones"), None);
         assert_eq!(extract_zone_from_path("/api/v1/imports"), None);
