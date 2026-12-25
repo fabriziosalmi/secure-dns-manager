@@ -479,7 +479,9 @@ impl AuthEngine {
 
         // RFC 1035 specifies A additional processing for MX, NS, and SRV;
         // RFC 3596 extends those lookups to AAAA. RFC 1183 specifies A for
-        // AFSDB and A/X25/ISDN for RT. Only in-zone names are eligible here.
+        // AFSDB and A/X25/ISDN for RT. The address may come from a wildcard.
+        // Only in-zone names are eligible: a resolver discards the data of
+        // another zone (RFC 2181 §5.4.1), and BIND does not send it either.
         let mut additional = Vec::new();
         let mut seen_additional = std::collections::HashSet::new();
         for rr in &answers {
@@ -508,6 +510,11 @@ impl AuthEngine {
                 }
                 if let Some(rrset) = zone.lookup(hostname, *additional_type) {
                     additional.extend(rrset.records.clone());
+                } else if zone.find_cut(hostname).is_none()
+                    && let Some(source) = zone.wildcard_source(hostname)
+                    && let Some(rrset) = zone.lookup(&source, *additional_type)
+                {
+                    additional.extend(synthesize(rrset, hostname));
                 }
             }
         }
@@ -971,9 +978,11 @@ fn append_signatures(
     let mut signatures = Vec::new();
     for (owner, covered_type) in rrsets {
         let source = match synthesized {
-            Some((qname, wildcard)) if *qname == owner => wildcard,
-            _ => &owner,
+            Some((qname, wildcard)) if *qname == owner => Some(wildcard.clone()),
+            // An additional address that comes from a wildcard.
+            _ => zone.wildcard_source(&owner),
         };
+        let source = source.as_ref().unwrap_or(&owner);
         let Some(rrset) = zone.lookup(source, RecordType::RRSIG) else {
             continue;
         };
@@ -1194,6 +1203,62 @@ ns2 IN  A   192.0.2.2
             panic!("expected authoritative SRV answer");
         };
         assert!(root_target.additional.is_empty());
+    }
+
+    /// RFC 3596 §3: the relevant addresses the zone has, also when the target
+    /// takes them from a wildcard (RFC 4592 §3.3).
+    #[test]
+    fn rfc3596_additional_addresses_can_come_from_a_wildcard() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let mut zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns\nns IN A 192.0.2.53\n*.hosts IN A 192.0.2.80\n*.hosts IN AAAA 2001:db8::80\nnone.hosts IN TXT x\n_sip._tcp IN SRV 1 2 5060 a.hosts\nmail IN MX 10 none.hosts\nmail IN MX 20 below.none.hosts\n",
+            &origin,
+        )
+        .unwrap();
+        let mut signature = vec![0; 40];
+        signature[1] = 1; // covers A
+        signature[3] = 3; // labels
+        signature[18] = 0; // signer: the root
+        zone.add_record(ResourceRecord {
+            name: DnsName::from_str("*.hosts.example.com.").unwrap(),
+            rtype: RecordType::RRSIG,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::Raw {
+                type_code: u16::from(RecordType::RRSIG),
+                data: signature,
+            },
+        })
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let additional = |owner: &str, rtype, dnssec_ok| {
+            let name = DnsName::from_str(owner).unwrap();
+            match engine.query(&name, rtype, RecordClass::IN, dnssec_ok) {
+                AuthResult::Answer(response) => response
+                    .additional
+                    .iter()
+                    .map(|rr| (rr.name.to_dotted(), rr.rtype))
+                    .collect::<Vec<_>>(),
+                AuthResult::NotAuthoritative => panic!("not authoritative"),
+            }
+        };
+        let target = |rtype| ("a.hosts.example.com.".to_string(), rtype);
+        assert_eq!(
+            additional("_sip._tcp.example.com.", RecordType::SRV, false),
+            [target(RecordType::A), target(RecordType::AAAA)]
+        );
+        assert_eq!(
+            additional("_sip._tcp.example.com.", RecordType::SRV, true),
+            [
+                target(RecordType::A),
+                target(RecordType::AAAA),
+                target(RecordType::RRSIG)
+            ]
+        );
+        // A name that exists hides the wildcard, for itself and below it.
+        assert_eq!(additional("mail.example.com.", RecordType::MX, false), []);
     }
 
     #[test]

@@ -19,6 +19,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **An SRV target can take its address from a wildcard (RFC 2782, RFC 3596).** A zone with such a record, for example `_sip._tcp SRV 1 2 5060 a.hosts` with `*.hosts A 192.0.2.80`, was refused as a whole when loaded from a file, and so was the record in the API. Answers for NS, MX and SRV now also carry the addresses that a wildcard gives to the target.
 - **The server follows RFC 2181 in full.**
   - On a host with several IP addresses and a listener on `0.0.0.0` or `[::]`, a UDP reply could leave from another address than the one that was asked, and clients dropped it. On Linux the reply now comes from the address of the question. On FreeBSD and macOS, list each address in `udp`.
   - Records of one RRset that arrive from another server with different TTLs are now sent and cached with the lowest one, and repeated records once. A secondary zone with such an RRset was refused as a whole; it now loads.

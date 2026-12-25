@@ -407,14 +407,20 @@ impl Zone {
                 if srv.target == DnsName::root() || !self.contains_name(&srv.target) {
                     continue;
                 }
-                if self.find_delegation(&srv.target).is_some() {
-                    continue;
+                match self.find_cut(&srv.target) {
+                    Some(ZoneCut::Delegation(_)) => continue,
+                    Some(ZoneCut::Dname(_)) => return Err(ZoneRecordError::SrvTargetAlias),
+                    None => {}
                 }
-                if self.lookup(&srv.target, RecordType::CNAME).is_some() {
+                // A target that does not exist can take its data from a
+                // wildcard (RFC 4592 §3.3).
+                let wildcard = self.wildcard_source(&srv.target);
+                let source = wildcard.as_ref().unwrap_or(&srv.target);
+                if self.lookup(source, RecordType::CNAME).is_some() {
                     return Err(ZoneRecordError::SrvTargetAlias);
                 }
-                if self.lookup(&srv.target, RecordType::A).is_none()
-                    && self.lookup(&srv.target, RecordType::AAAA).is_none()
+                if self.lookup(source, RecordType::A).is_none()
+                    && self.lookup(source, RecordType::AAAA).is_none()
                 {
                     return Err(ZoneRecordError::SrvTargetMissingAddress);
                 }
@@ -525,29 +531,6 @@ impl Zone {
         // Check if the name ends with the origin labels
         let offset = name_labels.len() - origin_labels.len();
         &name_labels[offset..] == origin_labels
-    }
-
-    /// Find NS records for a delegation point (if any) between the query name and the zone origin.
-    pub fn find_delegation(&self, name: &DnsName) -> Option<&RRSet> {
-        let origin_len = self.origin.labels().len();
-        let name_labels = name.labels();
-
-        // Walk from zone origin down to the query name looking for NS records
-        // Skip the zone apex (that's not a delegation)
-        for i in (origin_len + 1)..=name_labels.len() {
-            let candidate_labels = &name_labels[name_labels.len() - i..];
-            let candidate = match DnsName::from_labels(candidate_labels) {
-                Ok(name) => name,
-                Err(_) => continue,
-            };
-            if candidate == self.origin {
-                continue;
-            }
-            if let Some(ns_rrset) = self.lookup(&candidate, RecordType::NS) {
-                return Some(ns_rrset);
-            }
-        }
-        None
     }
 
     /// Walk from the apex down to `name` and return the first node that
@@ -892,6 +875,40 @@ mod tests {
         let mut external = test_zone();
         external.add_record(srv("sip.external.net")).unwrap();
         assert_eq!(external.validate_srv_targets(), Ok(()));
+    }
+
+    /// A wildcard gives the target its address (RFC 4592 §3.3), or makes it
+    /// an alias; so does a DNAME above it.
+    #[test]
+    fn rfc2782_srv_targets_follow_wildcards_and_dnames() {
+        use crate::auth::zone_parser::parse_zone_str;
+        let load = |records: &str| {
+            let text = format!(
+                "$TTL 60\n@ IN SOA ns.other.test. h.other.test. 1 60 60 60 60\n@ IN NS ns.other.test.\n{records}"
+            );
+            parse_zone_str(&text, &DnsName::from_str("example.com").unwrap())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let srv = "_a._tcp IN SRV 0 0 1 x.w\n";
+        for valid in [
+            "*.w IN A 192.0.2.1\n",
+            "*.w IN AAAA 2001:db8::1\n",
+            "w IN NS ns.other.test.\n",
+        ] {
+            assert_eq!(load(&format!("{srv}{valid}")), Ok(()), "{valid}");
+        }
+        for (invalid, reason) in [
+            ("*.w IN CNAME h.other.test.\n", "alias"),
+            ("w IN DNAME h.other.test.\n", "alias"),
+            ("*.w IN TXT t\n", "A or AAAA"),
+            // The name exists, so the wildcard does not apply.
+            ("*.w IN A 192.0.2.1\nx.w IN TXT t\n", "A or AAAA"),
+            ("*.w IN A 192.0.2.1\ny.x.w IN A 192.0.2.1\n", "A or AAAA"),
+        ] {
+            let error = load(&format!("{srv}{invalid}")).unwrap_err();
+            assert!(error.contains(reason), "{invalid}: {error}");
+        }
     }
 
     #[test]
