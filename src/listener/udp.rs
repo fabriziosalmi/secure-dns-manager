@@ -66,6 +66,9 @@ fn apply_rrl(
     };
     match ctx.rrl.check(src, qname_hash, rcode) {
         RrlDecision::Allow => true,
+        // Only a client that has the key gets a signed reply, so the source is
+        // not forged; and cutting the reply would break its signature.
+        _ if crate::auth::transfer::is_signed(response) => true,
         RrlDecision::Slip => {
             super::truncate_for_rrl_slip(response, server_opt);
             ctx.telemetry.record_query_path(QueryPath::RrlSlipped);
@@ -2976,6 +2979,45 @@ mod shutdown_tests {
             .expect("TCP listener should stop")
             .expect("TCP listener task should join")
             .expect("TCP listener should shut down cleanly");
+    }
+
+    #[test]
+    fn apply_rrl_never_cuts_or_drops_a_signed_reply() {
+        use crate::protocol::tsig::{TsigAlgorithm, TsigKey, sign_request};
+        use crate::security::rrl::RrlConfig;
+
+        let ctx = QueryContext {
+            cache: CacheStore::new(16, 60, 3600, 300),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all_for_test(),
+            inflight: Arc::new(Semaphore::new(1)),
+            telemetry: Arc::new(MetricsRegistry::new()),
+            rrl: ResponseRateLimiter::from_config(RrlConfig {
+                responses_per_second: 1,
+                slip: 2,
+                ipv4_prefix_len: 24,
+                ipv6_prefix_len: 56,
+            }),
+        };
+        let name = DnsName::from_str("signed.example.").unwrap();
+        let key = TsigKey::new(name, TsigAlgorithm::HmacSha256, vec![7; 32]).unwrap();
+        let query = [0u8; 12];
+        let mut signed = query.to_vec();
+        sign_request(&mut signed, &key).unwrap();
+        let source: SocketAddr = "203.0.113.78:53000".parse().unwrap();
+        let mut limited = 0;
+        for _ in 0..8 {
+            let mut reply = signed.clone();
+            assert!(apply_rrl(&ctx, &source, &query, &mut reply, None));
+            assert_eq!(reply, signed);
+            let mut unsigned = query.to_vec();
+            let sent = apply_rrl(&ctx, &source, &query, &mut unsigned, None);
+            limited += usize::from(!sent || unsigned != query);
+        }
+        assert!(limited > 0);
     }
 
     #[test]

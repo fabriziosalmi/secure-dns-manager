@@ -612,7 +612,7 @@ pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) ->
         Err(()) => (None, true),
     };
     let (raw_header, unsigned_wire, verified_tsig) =
-        match super::transfer::verify_request_tsig(wire, policy, opt.as_ref()) {
+        match super::transfer::verify_request_tsig(wire, policy, client_ip) {
             Ok(verified) => verified,
             Err(reply) => return Some(reply),
         };

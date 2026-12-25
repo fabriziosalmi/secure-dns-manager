@@ -96,6 +96,8 @@ opaque IN TYPE62347 \# 0
 svc  IN SVCB 1 Host.Example.
 svc  IN SVCB 1 host.example.
 srv  IN SRV 1 2 3 Host.Example.
+; Longer than the changes, so that BIND sends an incremental transfer.
+$GENERATE 1-40 bulk$ A 192.0.2.$
 ZONE
 
 cat > "$WORK_DIR/bind/named.conf" <<NAMED
@@ -107,6 +109,8 @@ options {
     dnssec-validation no;
     allow-query { any; };
     notify explicit;
+    # One record in each message: the last new SOA of an IXFR ends a message.
+    transfer-format one-answer;
 };
 
 key "xfr-sec.test." {
@@ -266,6 +270,8 @@ opaque IN TYPE731 \# 6 abcd ( ef 01 23 45 )
 opaque IN TYPE62347 \# 0
 svc  IN SVCB 1 Host.Example.
 srv  IN SRV 1 2 3 Host.Example.
+; Longer than the changes, so that BIND sends an incremental transfer.
+$GENERATE 1-40 bulk$ A 192.0.2.$
 ZONE
 mv "$WORK_DIR/bind/zones/secondary-interop.test.db.tmp" "$WORK_DIR/bind/zones/secondary-interop.test.db"
 
@@ -298,6 +304,7 @@ grep -q "status: NXDOMAIN" <<< "$old_ans" || { echo "rDNS secondary still serves
 
 rdns_logs="$(docker logs "$RDNS_GOOD" 2>&1)"
 grep -q "Inbound NOTIFY received for secondary zone" <<< "$rdns_logs" || { echo "rDNS logs missing inbound NOTIFY wakeup: $rdns_logs" >&2; exit 1; }
+grep -q "TransferredIxfr" <<< "$rdns_logs" || { echo "rDNS did not apply an incremental transfer: $rdns_logs" >&2; exit 1; }
 echo "PASS rdns_secondary_notify_triggered_sync_v2"
 
 echo "PASS secondary-zone-bind-interop (BIND 9.20.30 primary -> rDNS secondary AXFR/IXFR/NOTIFY/TSIG verified)"

@@ -5,8 +5,9 @@ set -Eeuo pipefail
 #   - RFC 5936 AXFR (multi-message TCP framing)
 #   - RFC 1995 IXFR (delta journal + UDP single-SOA hint)
 #   - RFC 1996 NOTIFY (outbound also_notify to BIND 9 secondary + inbound NOTIFY)
-#   - RFC 8945 TSIG (HMAC-SHA256 / SHA384 / SHA512, chained multi-message signing,
-#     env:VAR secret loading, fail-closed BADKEY/BADSIG/REFUSED)
+#   - RFC 8945 TSIG (HMAC-SHA1 / SHA256 / SHA384 / SHA512 and truncated MACs,
+#     chained multi-message signing, env:VAR secret loading, fail-closed
+#     BADKEY/BADSIG/REFUSED, signed truncation over UDP)
 #
 # Uses pinned ISC BIND 9.20.30 both as a real secondary nameserver (`named`)
 # and as an independent wire client (`dig -y`).
@@ -73,6 +74,7 @@ if [[ -z "$SUBNET" ]]; then
 fi
 
 # Ephemeral base64 TSIG test keys (32 bytes each), generated at runtime and passed via env:VAR.
+TSIG_SECRET_1="$(openssl rand -base64 32)"
 TSIG_SECRET_256="$(openssl rand -base64 32)"
 TSIG_SECRET_384="$(openssl rand -base64 32)"
 TSIG_SECRET_512="$(openssl rand -base64 32)"
@@ -96,6 +98,9 @@ lines = [
     "@ IN NS ns1.xfr-interop.test.",
     "ns1 IN A 192.0.2.10",
     "www IN A 192.0.2.80",
+    "AaCase IN A 192.0.2.81",
+    "aacase IN TXT lower",
+    "wide IN TXT " + '"' + "w" * 200 + '" "' + "w" * 190 + '"',
     "removed IN A 192.0.2.99",
 ]
 for i in range(220):
@@ -118,6 +123,9 @@ lines = [
     "@ IN NS ns1.xfr-interop.test.",
     "ns1 IN A 192.0.2.10",
     "www IN A 192.0.2.80",
+    "AaCase IN A 192.0.2.81",
+    "aacase IN TXT lower",
+    "wide IN TXT " + '"' + "w" * 200 + '" "' + "w" * 190 + '"',
     "v2 IN A 192.0.2.202",
 ]
 for i in range(220):
@@ -151,7 +159,13 @@ allow_transfer = ["${SUBNET}"]
 allow_notify = ["${SUBNET}"]
 also_notify = ["${BIND_IP}:5353"]
 require_tsig = true
+allow_hmac_sha1 = true
 notify_tsig_key = "xfr-sha256.test."
+
+[[authoritative.transfer.tsig_keys]]
+name = "xfr-sha1.test."
+algorithm = "hmac-sha1"
+secret = "env:RDNS_TSIG_1"
 
 [[authoritative.transfer.tsig_keys]]
 name = "xfr-sha256.test."
@@ -173,7 +187,7 @@ zone = "xfr-interop.test."
 allow_transfer = ["${SUBNET}"]
 allow_notify = ["${SUBNET}"]
 also_notify = ["${BIND_IP}:5353"]
-tsig_keys = ["xfr-sha256.test.", "xfr-sha384.test.", "xfr-sha512.test."]
+tsig_keys = ["xfr-sha1.test.", "xfr-sha256.test.", "xfr-sha384.test.", "xfr-sha512.test."]
 require_tsig = true
 notify_tsig_key = "xfr-sha256.test."
 
@@ -213,6 +227,7 @@ zone "xfr-interop.test." {
 NAMED
 
 docker run -d --name "$RDNS_CONTAINER" --network "$NETWORK" --ip "$RDNS_IP" \
+  -e "RDNS_TSIG_1=${TSIG_SECRET_1}" \
   -e "RDNS_TSIG_256=${TSIG_SECRET_256}" \
   -e "RDNS_TSIG_384=${TSIG_SECRET_384}" \
   -e "RDNS_TSIG_512=${TSIG_SECRET_512}" \
@@ -251,14 +266,17 @@ bad_key="$(bind_dig @"$RDNS_IP" -p 1053 -y "hmac-sha256:unknown-key.test.:${TSIG
 echo "$bad_key" | grep -qiE "BADKEY|Transfer failed|NOTAUTH" || { echo "AXFR with unknown TSIG key was not rejected: $bad_key" >&2; exit 1; }
 echo "PASS axfr_unknown_tsig_key_rejected"
 
-# 2. Multi-message AXFR with HMAC-SHA256, HMAC-SHA384, and HMAC-SHA512.
+# 2. Multi-message AXFR with every algorithm, and with truncated request MACs.
 for spec in \
+  "hmac-sha1:xfr-sha1.test.:${TSIG_SECRET_1}" \
+  "hmac-sha1-96:xfr-sha1.test.:${TSIG_SECRET_1}" \
+  "hmac-sha256-128:xfr-sha256.test.:${TSIG_SECRET_256}" \
   "hmac-sha256:xfr-sha256.test.:${TSIG_SECRET_256}" \
   "hmac-sha384:xfr-sha384.test.:${TSIG_SECRET_384}" \
   "hmac-sha512:xfr-sha512.test.:${TSIG_SECRET_512}"
 do
   axfr_out="$(bind_dig @"$RDNS_IP" -p 1053 -y "$spec" +time=5 +tries=1 xfr-interop.test. AXFR 2>&1)"
-  grep -q "Transfer failed" <<< "$axfr_out" && { echo "AXFR failed for $spec: $axfr_out" >&2; exit 1; }
+  grep -qiE "Transfer failed|Couldn't verify|tsig verify failure" <<< "$axfr_out" && { echo "AXFR failed for $spec: $axfr_out" >&2; exit 1; }
   grep -q "www.xfr-interop.test." <<< "$axfr_out" || { echo "AXFR missing www for $spec" >&2; exit 1; }
   grep -q "bulk-219.xfr-interop.test." <<< "$axfr_out" || { echo "AXFR missing bulk-219 for $spec" >&2; exit 1; }
   soa_count="$(grep -cE '^xfr-interop\.test\..*\bSOA\b' <<< "$axfr_out")"
@@ -266,8 +284,39 @@ do
     echo "AXFR expected opening+closing SOA (2), got $soa_count for $spec" >&2
     exit 1
   fi
+  # RFC 5936 §3.4: name compression keeps the letter case of each owner.
+  if ! grep -qE '^AaCase\.xfr-interop\.test\..*\bA\b' <<< "$axfr_out" \
+    || ! grep -qE '^aacase\.xfr-interop\.test\..*\bTXT\b' <<< "$axfr_out"; then
+    echo "AXFR changed the letter case of an owner for $spec" >&2
+    exit 1
+  fi
   echo "PASS multi_message_axfr_tsig alg=${spec%%:*}"
 done
+
+# RFC 8945 §5.2.4: a MAC the RFC allows but the server does not: signed BADTRUNC.
+short_mac="$(bind_dig @"$RDNS_IP" -p 1053 -y "hmac-sha1-80:xfr-sha1.test.:${TSIG_SECRET_1}" +time=3 +tries=1 xfr-interop.test. SOA 2>&1 || true)"
+grep -q "BADTRUNC" <<< "$short_mac" || { echo "80-bit HMAC-SHA1 was not refused with BADTRUNC: $short_mac" >&2; exit 1; }
+echo "PASS short_mac_badtrunc"
+
+# RFC 8945 §5.3: an answer that does not fit with its TSIG is cut to the
+# question, signed, with TC=1; over TCP it is whole.
+wide_query() {
+  bind_dig @"$RDNS_IP" -p 1053 -y "hmac-sha256:xfr-sha256.test.:${TSIG_SECRET_256}" \
+    +bufsize=512 +time=3 +tries=1 "$@" wide.xfr-interop.test. TXT 2>&1
+}
+wide_udp="$(wide_query +ignore)"
+if ! grep -qE "flags:.* tc[; ]" <<< "$wide_udp" || ! grep -q "ANSWER: 0" <<< "$wide_udp" \
+  || ! grep -q "status: NOERROR" <<< "$wide_udp" || ! grep -qE "TSIG.*NOERROR" <<< "$wide_udp" \
+  || grep -qiE "Couldn't verify|tsig verify failure" <<< "$wide_udp"; then
+  echo "Truncated UDP answer is not a signed question with TC=1: $wide_udp" >&2
+  exit 1
+fi
+wide_tcp="$(wide_query)"
+if ! grep -q "ANSWER: 1" <<< "$wide_tcp" || grep -qiE "Couldn't verify|tsig verify failure" <<< "$wide_tcp"; then
+  echo "TCP retry of the truncated answer failed: $wide_tcp" >&2
+  exit 1
+fi
+echo "PASS signed_truncation_over_udp"
 
 # 3. Start real BIND 9.20.30 secondary and verify automatic initial AXFR from rDNS.
 docker run -d --name "$BIND_CONTAINER" --network "$NETWORK" --ip "$BIND_IP" \
@@ -357,4 +406,4 @@ notify_noauth="$(bind_dig @"$RDNS_IP" -p 1053 +opcode=NOTIFY +time=3 +tries=1 xf
 echo "$notify_noauth" | grep -qE "status: (REFUSED|NOTAUTH)" || { echo "Unauthenticated inbound NOTIFY was not rejected: $notify_noauth" >&2; exit 1; }
 echo "PASS inbound_notify_unauthenticated_rejected"
 
-echo "PASS zone-transfer-tsig-bind-interop (AXFR, IXFR, NOTIFY, TSIG HMAC-SHA256/384/512 verified with BIND 9.20.30)"
+echo "PASS zone-transfer-tsig-bind-interop (AXFR, IXFR, NOTIFY, TSIG HMAC-SHA1/256/384/512 verified with BIND 9.20.30)"

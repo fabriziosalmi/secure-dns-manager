@@ -10,7 +10,7 @@ use super::catalog::ZoneCatalog;
 use super::transfer::{
     QTYPE_AXFR, QTYPE_IXFR, serial_ge, serial_gt, zone_non_soa_records_sorted, zone_soa_record,
 };
-use super::zone::{MAX_RECORDS_PER_ZONE, Zone};
+use super::zone::{MAX_RECORDS_PER_ZONE, Zone, ZoneRecordError};
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -19,7 +19,7 @@ use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord}
 use crate::protocol::tsig::{TsigKey, TsigResponseVerifier, sign_request};
 use crate::protocol::{Opcode, Rcode};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,6 +40,14 @@ pub struct SecondaryZoneSpec {
     pub tsig_key: Option<TsigKey>,
     pub min_refresh_secs: u32,
     pub max_refresh_secs: u32,
+}
+
+/// Request to check a secondary zone now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondaryWakeup {
+    pub origin: DnsName,
+    /// The host that sent the NOTIFY; `None` for a request of the operator.
+    pub source: Option<IpAddr>,
 }
 
 /// Result of a single synchronization attempt against a primary.
@@ -198,65 +206,78 @@ async fn read_tcp_frame(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>
     Ok(Some(buf))
 }
 
-/// Probe a primary's apex SOA over UDP (falling back to TCP on TC=1 or UDP error).
-/// When `tsig_key` is configured, an unsigned or invalidly signed response is rejected.
+/// Send the SOA query over UDP and wait for its response: any other packet and
+/// any response without a valid TSIG is ignored until the timeout (RFC 5452
+/// §9.1, RFC 8945 §5.4). `None` means that the caller must use TCP.
+async fn probe_soa_over_udp(
+    primary: SocketAddr,
+    txid: u16,
+    wire: &[u8],
+    signed: Option<(&TsigKey, &[u8])>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let bind_addr = if primary.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
+    sock.send_to(wire, primary).await?;
+    let deadline = tokio::time::Instant::now() + SOA_PROBE_TIMEOUT;
+    let mut buf = vec![0u8; 4096];
+    while let Ok(received) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+        let (len, peer) = received?;
+        let packet = &buf[..len];
+        let answers_us = peer == primary
+            && Header::decode(packet).is_ok_and(|header| header.qr && header.id == txid);
+        if !answers_us {
+            continue;
+        }
+        if packet[2] & 0x02 != 0 {
+            return Ok(None);
+        }
+        let Some((key, mac)) = signed else {
+            return Ok(Some(packet.to_vec()));
+        };
+        match TsigResponseVerifier::new(key.clone(), mac.to_vec())
+            .verify_next_at(packet, now_unix_secs())
+        {
+            Ok(unsigned) => return Ok(Some(unsigned)),
+            Err(error) => {
+                tracing::warn!(%primary, %error, "Ignored an SOA response with an invalid TSIG");
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Probe a primary's apex SOA over UDP (falling back to TCP on TC=1, timeout or
+/// UDP error). When `tsig_key` is configured, an unsigned or invalidly signed
+/// response is rejected.
 pub async fn query_primary_soa(
     origin: &DnsName,
     primary: SocketAddr,
     tsig_key: Option<&TsigKey>,
 ) -> anyhow::Result<SoaData> {
     let (expected_txid, wire, req_mac) = build_soa_query(origin, tsig_key)?;
-    let bind_addr = if primary.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-
-    let resp_wire = match async {
-        let sock = UdpSocket::bind(bind_addr).await?;
-        sock.send_to(&wire, primary).await?;
-        let mut buf = vec![0u8; 4096];
-        // RFC 5452: enforce exact primary source SocketAddr on UDP SOA probe.
-        let (n, peer) = tokio::time::timeout(SOA_PROBE_TIMEOUT, sock.recv_from(&mut buf))
-            .await
-            .map_err(|_| anyhow::anyhow!("UDP SOA probe timed out"))??;
-        if peer != primary {
-            anyhow::bail!(
-                "UDP SOA probe received packet from unexpected source {peer} (expected {primary})"
-            );
-        }
-        buf.truncate(n);
-        Ok::<Vec<u8>, anyhow::Error>(buf)
-    }
-    .await
-    {
-        Ok(buf)
-            if buf.len() >= 12
-                && (buf[2] & 0x80) != 0
-                && (buf[2] & 0x02) == 0
-                && u16::from_be_bytes([buf[0], buf[1]]) == expected_txid =>
-        {
-            buf
-        }
+    let signed = tsig_key.map(|key| (key, req_mac.as_slice()));
+    let unsigned = match probe_soa_over_udp(primary, expected_txid, &wire, signed).await {
+        Ok(Some(unsigned)) => unsigned,
         _ => {
             let mut stream =
                 tokio::time::timeout(TRANSFER_CONNECT_TIMEOUT, TcpStream::connect(primary))
                     .await
                     .map_err(|_| anyhow::anyhow!("TCP SOA probe connect timed out"))??;
             write_tcp_frame(&mut stream, &wire).await?;
-            read_tcp_frame(&mut stream)
+            let response = read_tcp_frame(&mut stream)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("TCP SOA probe closed without response"))?
+                .ok_or_else(|| anyhow::anyhow!("TCP SOA probe closed without response"))?;
+            match signed {
+                Some((key, mac)) => TsigResponseVerifier::new(key.clone(), mac.to_vec())
+                    .verify_next_at(&response, now_unix_secs())
+                    .map_err(|e| anyhow::anyhow!("SOA TSIG verification failed: {e}"))?,
+                None => response,
+            }
         }
-    };
-
-    let unsigned = if let Some(key) = tsig_key {
-        let mut verifier = TsigResponseVerifier::new(key.clone(), req_mac);
-        verifier
-            .verify_next_at(&resp_wire, now_unix_secs())
-            .map_err(|e| anyhow::anyhow!("SOA TSIG verification failed: {e:?}"))?
-    } else {
-        resp_wire
     };
 
     let msg = Message::decode(&unsigned)
@@ -303,6 +324,59 @@ fn validate_transfer_record(origin: &DnsName, rr: &ResourceRecord) -> anyhow::Re
         );
     }
     Ok(())
+}
+
+/// Add a transferred record. A duplicate is ignored (RFC 5936 §2.2).
+fn add_transferred(zone: &mut Zone, rr: ResourceRecord) -> anyhow::Result<()> {
+    let owner = rr.name.clone();
+    match zone.add_record(rr) {
+        Ok(()) | Err(ZoneRecordError::DuplicateRdata) => Ok(()),
+        Err(e) => anyhow::bail!("transferred record {owner} rejected: {e}"),
+    }
+}
+
+/// Finds the last record of an AXFR or IXFR response while it arrives.
+#[derive(Default)]
+struct TransferProgress {
+    opening_serial: Option<u32>,
+    records: usize,
+    /// SOAs of the difference sequences (RFC 1995 §4) so far; 0 in a full zone.
+    difference_soas: usize,
+    complete: bool,
+}
+
+impl TransferProgress {
+    fn observe(&mut self, origin: &DnsName, rr: &ResourceRecord) -> anyhow::Result<()> {
+        if self.complete {
+            anyhow::bail!("transfer for {origin} has records after its closing SOA");
+        }
+        self.records += 1;
+        let serial = match &rr.rdata {
+            RData::SOA(soa) if rr.name == *origin => Some(soa.serial),
+            _ => None,
+        };
+        let Some(opening) = self.opening_serial else {
+            if serial.is_none() {
+                anyhow::bail!("transfer for {origin} did not start with its SOA record");
+            }
+            self.opening_serial = serial;
+            return Ok(());
+        };
+        let Some(serial) = serial else {
+            return Ok(());
+        };
+        if self.difference_soas > 0 || (self.records == 2 && serial != opening) {
+            // Old and new SOA alternate: the closing SOA is where an old one
+            // would be, and the last new SOA has the same serial.
+            self.difference_soas += 1;
+            self.complete = serial == opening && self.difference_soas % 2 == 1;
+        } else if serial == opening {
+            self.complete = true;
+        } else {
+            anyhow::bail!("transfer for {origin} contains SOA {serial} inside zone {opening}");
+        }
+        Ok(())
+    }
 }
 
 /// Apply streamed AXFR or RFC 1995 IXFR answer records to produce a validated `Zone`.
@@ -364,7 +438,11 @@ pub fn apply_transfer_records(
             anyhow::bail!("received IXFR delta for {origin} without a base zone");
         };
         let old_serial = cur.soa.serial;
-        let mut working = zone_non_soa_records_sorted(cur);
+        let mut working: HashMap<(DnsName, RecordType), Vec<ResourceRecord>> = HashMap::new();
+        for rr in zone_non_soa_records_sorted(cur) {
+            let rrset = working.entry((rr.name.clone(), rr.rtype)).or_default();
+            rrset.push(rr);
+        }
         let mut idx = 0usize;
         let mut expected_from = old_serial;
         let mut total_deleted = 0usize;
@@ -388,13 +466,10 @@ pub fn apply_transfer_records(
                     break;
                 }
                 let del_rr = &body[idx];
-                if let Some(pos) = working.iter().position(|r| {
-                    r.name == del_rr.name
-                        && r.rtype == del_rr.rtype
-                        && r.rclass == del_rr.rclass
-                        && r.rdata == del_rr.rdata
-                }) {
-                    working.swap_remove(pos);
+                if let Some(rrset) = working.get_mut(&(del_rr.name.clone(), del_rr.rtype))
+                    && let Some(pos) = rrset.iter().position(|r| r.rdata == del_rr.rdata)
+                {
+                    rrset.remove(pos);
                     total_deleted += 1;
                 }
                 idx += 1;
@@ -415,8 +490,14 @@ pub fn apply_transfer_records(
                     break;
                 }
                 validate_transfer_record(origin, &body[idx])?;
-                working.push(body[idx].clone());
-                total_added += 1;
+                let rr = body[idx].clone();
+                let rrset = working.entry((rr.name.clone(), rr.rtype)).or_default();
+                if let Some(same) = rrset.iter_mut().find(|r| r.rdata == rr.rdata) {
+                    *same = rr;
+                } else {
+                    rrset.push(rr);
+                    total_added += 1;
+                }
                 idx += 1;
             }
         }
@@ -428,9 +509,8 @@ pub fn apply_transfer_records(
         }
 
         let mut zone = Zone::new(origin.clone(), final_soa.clone(), final_soa_ttl);
-        for rr in working {
-            zone.add_record(rr)
-                .map_err(|e| anyhow::anyhow!("IXFR record rejected for {origin}: {e}"))?;
+        for rr in working.into_values().flatten() {
+            add_transferred(&mut zone, rr)?;
         }
         return Ok((
             Some(zone),
@@ -445,21 +525,19 @@ pub fn apply_transfer_records(
 
     // Full AXFR (or IXFR full-zone fallback): build a fresh Zone from all non-SOA records.
     let mut zone = Zone::new(origin.clone(), final_soa.clone(), final_soa_ttl);
-    let mut count = 0usize;
     for rr in body {
         if rr.name == *origin && matches!(rr.rdata, RData::SOA(_)) {
             continue;
         }
         validate_transfer_record(origin, rr)?;
-        zone.add_record(rr.clone())
-            .map_err(|e| anyhow::anyhow!("AXFR record rejected for {origin}: {e}"))?;
-        count += 1;
+        add_transferred(&mut zone, rr.clone())?;
     }
+    let records = zone.rrsets.values().map(|rrset| rrset.records.len()).sum();
     Ok((
         Some(zone),
         SecondarySyncOutcome::TransferredAxfr {
             serial: final_serial,
-            records: count,
+            records,
         },
     ))
 }
@@ -479,7 +557,7 @@ async fn run_tcp_transfer(
 
     let mut verifier = tsig_key.map(|k| TsigResponseVerifier::new(k.clone(), req_mac));
     let mut all_records: Vec<ResourceRecord> = Vec::new();
-    let mut opening_soa_serial: Option<u32> = None;
+    let mut progress = TransferProgress::default();
     let mut total_bytes = 0usize;
 
     for msg_idx in 0..MAX_TRANSFER_MESSAGES {
@@ -492,9 +570,8 @@ async fn run_tcp_transfer(
         }
 
         let unsigned = if let Some(ref mut v) = verifier {
-            v.verify_next_at(&frame, now_unix_secs()).map_err(|e| {
-                anyhow::anyhow!("TSIG verification failed on frame {msg_idx}: {e:?}")
-            })?
+            v.verify_next_at(&frame, now_unix_secs())
+                .map_err(|e| anyhow::anyhow!("TSIG verification failed on frame {msg_idx}: {e}"))?
         } else {
             frame
         };
@@ -519,36 +596,30 @@ async fn run_tcp_transfer(
             if all_records.len() >= MAX_RECORDS_PER_ZONE {
                 anyhow::bail!("transfer for {origin} exceeded {MAX_RECORDS_PER_ZONE} records");
             }
-            if opening_soa_serial.is_none()
-                && rr.name == *origin
-                && let RData::SOA(ref soa) = rr.rdata
-            {
-                opening_soa_serial = Some(soa.serial);
-            }
+            progress.observe(origin, &rr)?;
             all_records.push(rr);
         }
 
-        // Check termination:
-        // 1. Single-SOA response in first message when current_zone is already up to date.
+        // One SOA that is not newer than ours is a complete IXFR response.
         if msg_idx == 0
-            && all_records.len() == 1
+            && progress.records == 1
             && let Some(cur) = current_zone
-            && let Some(serial) = opening_soa_serial
+            && let Some(serial) = progress.opening_serial
             && serial_ge(cur.soa.serial, serial)
         {
-            break;
+            progress.complete = true;
         }
-        // 2. Closing SOA matching opening SOA serial (after at least 2 records).
-        if all_records.len() >= 2
-            && let Some(open_serial) = opening_soa_serial
-            && let Some(last) = all_records.last()
-            && last.name == *origin
-            && matches!(&last.rdata, RData::SOA(s) if s.serial == open_serial)
-        {
+        if progress.complete {
             break;
         }
     }
 
+    if !progress.complete {
+        anyhow::bail!("transfer for {origin} ended before its closing SOA");
+    }
+    if verifier.is_some_and(|v| !v.ends_signed()) {
+        anyhow::bail!("the last message of the transfer for {origin} has no TSIG");
+    }
     apply_transfer_records(origin, current_zone, all_records)
 }
 
@@ -575,6 +646,28 @@ pub async fn pull_zone_from_primary(
     }
 }
 
+/// The queued wakeups as one entry for each zone, with every host that sent one.
+fn group_wakeups(queued: Vec<SecondaryWakeup>) -> Vec<(String, Vec<IpAddr>)> {
+    let mut zones: Vec<(String, Vec<IpAddr>)> = Vec::new();
+    for wakeup in queued {
+        let key = wakeup.origin.to_dotted().to_ascii_lowercase();
+        let index = zones
+            .iter()
+            .position(|(zone, _)| *zone == key)
+            .unwrap_or_else(|| {
+                zones.push((key, Vec::new()));
+                zones.len() - 1
+            });
+        let sources = &mut zones[index].1;
+        if let Some(source) = wakeup.source.map(|ip| ip.to_canonical())
+            && !sources.contains(&source)
+        {
+            sources.push(source);
+        }
+    }
+    zones
+}
+
 struct SecondaryZoneRuntime {
     spec: SecondaryZoneSpec,
     last_sync: Option<Instant>,
@@ -587,14 +680,14 @@ struct SecondaryZoneRuntime {
 pub struct SecondaryManager {
     catalog: ZoneCatalog,
     zones: HashMap<String, SecondaryZoneRuntime>,
-    notify_rx: mpsc::Receiver<DnsName>,
+    notify_rx: mpsc::Receiver<SecondaryWakeup>,
 }
 
 impl SecondaryManager {
     pub fn new(
         catalog: ZoneCatalog,
         specs: Vec<SecondaryZoneSpec>,
-    ) -> (Self, mpsc::Sender<DnsName>) {
+    ) -> (Self, mpsc::Sender<SecondaryWakeup>) {
         let (tx, rx) = mpsc::channel(256);
         let now = Instant::now();
         let mut zones = HashMap::with_capacity(specs.len());
@@ -649,7 +742,7 @@ impl SecondaryManager {
                 }
 
                 for key in due_keys {
-                    self.sync_zone_key(&key, false).await;
+                    self.sync_zone_key(&key, &[]).await;
                 }
 
                 // Recompute next wakeup after sync attempts.
@@ -668,14 +761,22 @@ impl SecondaryManager {
                             break;
                         }
                     }
-                    Some(notified_origin) = self.notify_rx.recv() => {
-                        let key = notified_origin.to_dotted().to_ascii_lowercase();
-                        if self.zones.contains_key(&key) {
-                            tracing::info!(
-                                zone = %notified_origin,
-                                "Inbound NOTIFY received for secondary zone; triggering immediate sync"
-                            );
-                            self.sync_zone_key(&key, true).await;
+                    Some(first) = self.notify_rx.recv() => {
+                        // RFC 1996 §4.4: every copy that arrived during a
+                        // transfer is one more check of the zone, not many.
+                        let mut queued = vec![first];
+                        while let Ok(next) = self.notify_rx.try_recv() {
+                            queued.push(next);
+                        }
+                        for (key, sources) in group_wakeups(queued) {
+                            if self.zones.contains_key(&key) {
+                                tracing::info!(
+                                    zone = %key,
+                                    ?sources,
+                                    "Inbound NOTIFY received for secondary zone; triggering immediate sync"
+                                );
+                                self.sync_zone_key(&key, &sources).await;
+                            }
                         }
                     }
                     _ = tokio::time::sleep(sleep_dur) => {}
@@ -684,12 +785,17 @@ impl SecondaryManager {
         })
     }
 
-    async fn sync_zone_key(&mut self, key: &str, force_pull: bool) {
+    /// Check the zone with its primaries and transfer it when it changed. The
+    /// ones that sent a NOTIFY (`notified_by`) come first and are all asked:
+    /// the others may not have the change yet (RFC 1996 §3.11).
+    async fn sync_zone_key(&mut self, key: &str, notified_by: &[IpAddr]) {
         let Some(rt) = self.zones.get_mut(key) else {
             return;
         };
         let origin = rt.spec.origin.clone();
-        let primaries = rt.spec.primaries.clone();
+        let notified = |primary: &SocketAddr| notified_by.contains(&primary.ip().to_canonical());
+        let mut primaries = rt.spec.primaries.clone();
+        primaries.sort_by_key(|primary| !notified(primary));
         let tsig_key = rt.spec.tsig_key.clone();
         let min_r = rt.spec.min_refresh_secs;
         let max_r = rt.spec.max_refresh_secs;
@@ -699,26 +805,24 @@ impl SecondaryManager {
             .filter(|z| z.origin == origin);
 
         let mut last_err: Option<anyhow::Error> = None;
-        for primary in primaries {
-            // When we already have a local zone and this is a periodic refresh (not a NOTIFY),
-            // probe the primary SOA first to avoid unnecessary TCP transfer connections.
-            if !force_pull && let Some(ref cur) = current_arc {
+        let mut unchanged: Option<SoaData> = None;
+        for primary in primaries.iter().copied() {
+            if unchanged.is_some() && !notified(&primary) {
+                break;
+            }
+            // When we already have a local zone, probe the primary SOA first to
+            // avoid unnecessary TCP transfer connections.
+            if let Some(ref cur) = current_arc {
                 match query_primary_soa(&origin, primary, tsig_key.as_ref()).await {
                     Ok(remote_soa) if !serial_gt(remote_soa.serial, cur.soa.serial) => {
-                        let now = Instant::now();
-                        let refresh = remote_soa.refresh.clamp(min_r, max_r);
-                        rt.last_sync = Some(now);
-                        rt.next_attempt = now + Duration::from_secs(u64::from(refresh));
-                        rt.expires_at =
-                            Some(now + Duration::from_secs(u64::from(remote_soa.expire.max(60))));
                         tracing::debug!(
                             zone = %origin,
                             %primary,
                             serial = cur.soa.serial,
-                            next_refresh_secs = refresh,
                             "Secondary zone is up to date"
                         );
-                        return;
+                        unchanged = Some(remote_soa);
+                        continue;
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -765,6 +869,15 @@ impl SecondaryManager {
                     last_err = Some(e);
                 }
             }
+        }
+
+        if let Some(soa) = unchanged {
+            let now = Instant::now();
+            let refresh = soa.refresh.clamp(min_r, max_r);
+            rt.last_sync = Some(now);
+            rt.next_attempt = now + Duration::from_secs(u64::from(refresh));
+            rt.expires_at = Some(now + Duration::from_secs(u64::from(soa.expire.max(60))));
+            return;
         }
 
         // All primaries failed: schedule retry using SOA retry (clamped) or min_refresh_secs.
@@ -831,12 +944,12 @@ mod tests {
     async fn secondary_axfr_then_ixfr_and_tsig_fail_closed_break_test() {
         let origin = DnsName::from_str("sec-unit.test.").unwrap();
         let z1 = parse_zone_str(
-            "$ORIGIN sec-unit.test.\n$TTL 300\n@ IN SOA ns1.sec-unit.test. hostmaster.sec-unit.test. 10 3600 600 86400 120\n@ IN NS ns1.sec-unit.test.\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.80\nold IN A 192.0.2.99\n",
+            "$ORIGIN sec-unit.test.\n$TTL 300\n@ IN SOA ns1.sec-unit.test. hostmaster.sec-unit.test. 10 3600 600 86400 120\n@ IN NS ns1.sec-unit.test.\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.80\nlong IN TXT \"a zone longer than its changes, so that the primary sends them and not the whole zone\"\nold IN A 192.0.2.99\n",
             &origin,
         )
         .unwrap();
         let z2 = parse_zone_str(
-            "$ORIGIN sec-unit.test.\n$TTL 300\n@ IN SOA ns1.sec-unit.test. hostmaster.sec-unit.test. 11 3600 600 86400 120\n@ IN NS ns1.sec-unit.test.\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.80\nv2 IN A 192.0.2.202\n",
+            "$ORIGIN sec-unit.test.\n$TTL 300\n@ IN SOA ns1.sec-unit.test. hostmaster.sec-unit.test. 11 3600 600 86400 120\n@ IN NS ns1.sec-unit.test.\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.80\nlong IN TXT \"a zone longer than its changes, so that the primary sends them and not the whole zone\"\nv2 IN A 192.0.2.202\n",
             &origin,
         )
         .unwrap();
@@ -991,6 +1104,240 @@ mod tests {
         assert!(
             err.to_string().contains("non-zone-data"),
             "expected non-zone-data rejection, got: {err}"
+        );
+    }
+
+    fn soa(serial: u32) -> ResourceRecord {
+        let name = |text: &str| DnsName::from_str(text).unwrap();
+        ResourceRecord {
+            name: name("xfr-in.test."),
+            rtype: RecordType::SOA,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::SOA(SoaData {
+                mname: name("ns1.xfr-in.test."),
+                rname: name("admin.xfr-in.test."),
+                serial,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            }),
+        }
+    }
+
+    fn a(owner: &str, last: u8) -> ResourceRecord {
+        ResourceRecord {
+            name: DnsName::from_str(&format!("{owner}.xfr-in.test.")).unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A([192, 0, 2, last].into()),
+        }
+    }
+
+    /// Serve every TCP connection with the messages of `script`, one per item;
+    /// the first message has the ID of the request, and so do the others.
+    async fn scripted_primary(script: Vec<Vec<ResourceRecord>>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request = read_tcp_frame(&mut stream).await.unwrap().unwrap();
+                for answers in &script {
+                    let mut reply = Message::decode(&request).unwrap();
+                    reply.header.qr = true;
+                    reply.authority.clear();
+                    reply.answers = answers.clone();
+                    if write_tcp_frame(&mut stream, &reply.encode()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn transfers_accept_one_record_per_message_and_ignore_duplicates() {
+        let origin = DnsName::from_str("xfr-in.test.").unwrap();
+        let single = |records: &[ResourceRecord]| -> Vec<Vec<ResourceRecord>> {
+            records.iter().map(|rr| vec![rr.clone()]).collect()
+        };
+        let addresses = |zone: &Zone, owner: &str| {
+            zone.lookup(&a(owner, 0).name, RecordType::A)
+                .map_or(0, |rrset| rrset.records.len())
+        };
+
+        // The records of an RRset need not be together (RFC 5936 §2.2).
+        let axfr = single(&[soa(1), a("w", 1), a("x", 1), a("w", 2), a("w", 1), soa(1)]);
+        let primary = scripted_primary(axfr).await;
+        let (zone, outcome) = run_tcp_transfer(&origin, primary, None, None)
+            .await
+            .unwrap();
+        let zone = zone.unwrap();
+        assert_eq!(
+            outcome,
+            SecondarySyncOutcome::TransferredAxfr {
+                serial: 1,
+                records: 3
+            }
+        );
+        assert_eq!((addresses(&zone, "w"), addresses(&zone, "x")), (2, 1));
+
+        // The last new SOA of an IXFR is not its closing SOA, even alone at
+        // the end of a message.
+        let ixfr = single(&[
+            soa(3),
+            soa(1),
+            a("x", 1),
+            soa(2),
+            a("y", 1),
+            a("w", 2),
+            soa(2),
+            a("y", 1),
+            soa(3),
+            a("z", 1),
+            soa(3),
+        ]);
+        let primary = scripted_primary(ixfr).await;
+        let (zone, outcome) = run_tcp_transfer(&origin, primary, Some(&zone), None)
+            .await
+            .unwrap();
+        let zone = zone.unwrap();
+        assert_eq!(
+            outcome,
+            SecondarySyncOutcome::TransferredIxfr {
+                old_serial: 1,
+                new_serial: 3,
+                deleted: 2,
+                added: 2
+            }
+        );
+        let counts = ["w", "x", "y", "z"].map(|owner| addresses(&zone, owner));
+        assert_eq!(counts, [2, 0, 0, 1]);
+
+        for (script, reason) in [
+            (vec![vec![soa(1), a("w", 1)]], "ended before"),
+            (vec![vec![soa(1), soa(1), a("w", 1)]], "after its closing"),
+            (
+                vec![vec![soa(2), a("w", 1), soa(1), a("w", 2), soa(2)]],
+                "inside zone",
+            ),
+            (vec![vec![a("w", 1), soa(1)]], "did not start"),
+        ] {
+            let primary = scripted_primary(script).await;
+            let error = run_tcp_transfer(&origin, primary, None, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn soa_probe_ignores_packets_that_are_not_the_signed_response() {
+        let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = primary.local_addr().unwrap();
+        let origin = DnsName::from_str("xfr-in.test.").unwrap();
+        let name = DnsName::from_str("probe-key.test.").unwrap();
+        let key = TsigKey::new(name, TsigAlgorithm::HmacSha256, vec![3; 32]).unwrap();
+        let mut ring = TsigKeyRing::new();
+        ring.insert(key.clone());
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = primary.recv_from(&mut buf).await.unwrap();
+            let request = crate::protocol::tsig::extract_tsig(&buf[..len])
+                .unwrap()
+                .unwrap();
+            let verified = crate::protocol::tsig::verify_request(&request, &ring).unwrap();
+            let mut reply = Message::decode(&request.unsigned_message).unwrap();
+            reply.header.qr = true;
+            reply.answers = vec![soa(9)];
+            let forged = reply.encode();
+            primary.send_to(&forged, peer).await.unwrap();
+            reply.answers = vec![soa(5)];
+            let mut signed = reply.encode();
+            crate::protocol::tsig::TsigResponseSigner::from_verified(&verified)
+                .sign_next(&mut signed)
+                .unwrap();
+            let mut wrong_id = signed.clone();
+            wrong_id[0] ^= 1;
+            primary.send_to(&wrong_id, peer).await.unwrap();
+            primary.send_to(&signed, peer).await.unwrap();
+        });
+        let found = query_primary_soa(&origin, addr, Some(&key)).await.unwrap();
+        assert_eq!(found.serial, 5);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_notify_asks_the_primary_that_sent_it_first() {
+        // Two primaries on two addresses; each counts the SOA queries it gets.
+        let origin = DnsName::from_str("xfr-in.test.").unwrap();
+        let mut primaries = Vec::new();
+        let mut counters = Vec::new();
+        for ip in ["127.0.0.1:0", "127.0.0.2:0"] {
+            let socket = UdpSocket::bind(ip).await.unwrap();
+            primaries.push(socket.local_addr().unwrap());
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            counters.push(count.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut reply = Message::decode(&buf[..len]).unwrap();
+                    reply.header.qr = true;
+                    reply.answers = vec![soa(1)];
+                    let _ = socket.send_to(&reply.encode(), peer).await;
+                }
+            });
+        }
+        let catalog = ZoneCatalog::new();
+        let RData::SOA(data) = soa(1).rdata else {
+            unreachable!()
+        };
+        catalog.insert(Zone::new(origin.clone(), data, 300));
+        let spec = SecondaryZoneSpec {
+            origin: origin.clone(),
+            primaries: primaries.clone(),
+            tsig_key: None,
+            min_refresh_secs: 60,
+            max_refresh_secs: 3600,
+        };
+        let (mut manager, _tx) = SecondaryManager::new(catalog, vec![spec]);
+        let mut asked = async |sources: &[IpAddr]| {
+            for count in &counters {
+                count.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+            manager.sync_zone_key("xfr-in.test.", sources).await;
+            [0, 1].map(|i: usize| counters[i].load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let (first, second) = (primaries[0].ip(), primaries[1].ip());
+        assert_eq!(asked(&[]).await, [1, 0]);
+        assert_eq!(asked(&[second]).await, [0, 1]);
+        assert_eq!(asked(&[second, first]).await, [1, 1]);
+        assert_eq!(asked(&["192.0.2.9".parse().unwrap()]).await, [1, 0]);
+    }
+
+    #[test]
+    fn queued_notifies_for_one_zone_become_one_check() {
+        let wakeup = |zone: &str, source: Option<&str>| SecondaryWakeup {
+            origin: DnsName::from_str(zone).unwrap(),
+            source: source.map(|ip| ip.parse().unwrap()),
+        };
+        let groups = group_wakeups(vec![
+            wakeup("one.test.", Some("192.0.2.1")),
+            wakeup("two.test.", None),
+            wakeup("ONE.test.", Some("::ffff:192.0.2.1")),
+            wakeup("one.test.", Some("192.0.2.2")),
+        ]);
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            groups,
+            [
+                ("one.test.".into(), vec![ip("192.0.2.1"), ip("192.0.2.2")]),
+                ("two.test.".into(), vec![]),
+            ]
         );
     }
 

@@ -55,11 +55,33 @@ thread_local! {
 pub const MAX_COMPRESSION_OFFSET: u16 = 0x3FFF;
 
 /// Compression state threaded through a single message encode. Maps a
-/// lowercased label suffix to the byte offset where that suffix begins
-/// in the output buffer. Use `CompressionMap::default()` at the start of
-/// every message encode — never reuse across messages.
-pub type CompressionMap =
-    std::collections::HashMap<Vec<Vec<u8>>, u16, crate::fasthash::FxBuildHasher>;
+/// label suffix (lowercased unless letter case is preserved) to the byte
+/// offset where that suffix begins in the output buffer. Start every message
+/// encode with a new map — never reuse across messages.
+#[derive(Default)]
+pub struct CompressionMap {
+    offsets: std::collections::HashMap<Vec<Vec<u8>>, u16, crate::fasthash::FxBuildHasher>,
+    preserve_case: bool,
+}
+
+impl CompressionMap {
+    /// A map that points a name only to an earlier one with the same letter
+    /// case (RFC 5936 §3.4).
+    pub fn preserving_case() -> Self {
+        Self {
+            preserve_case: true,
+            ..Self::default()
+        }
+    }
+
+    fn key(&self, labels: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        if self.preserve_case {
+            labels.to_vec()
+        } else {
+            canonical_labels(labels)
+        }
+    }
+}
 
 impl PartialEq for DnsName {
     fn eq(&self, other: &Self) -> bool {
@@ -322,9 +344,8 @@ impl DnsName {
         let mut match_idx = self.wire_labels.len();
         let mut match_offset: Option<u16> = None;
         for i in 0..self.wire_labels.len() {
-            // Probe with a borrowed label suffix, avoiding a temporary allocation.
-            let canonical_suffix = canonical_labels(&self.wire_labels[i..]);
-            if let Some(&off) = map.get(&canonical_suffix) {
+            let suffix = map.key(&self.wire_labels[i..]);
+            if let Some(&off) = map.offsets.get(&suffix) {
                 match_idx = i;
                 match_offset = Some(off);
                 break;
@@ -338,7 +359,8 @@ impl DnsName {
         for i in 0..match_idx {
             let here = buf.len();
             if here <= MAX_COMPRESSION_OFFSET as usize {
-                map.insert(canonical_labels(&self.wire_labels[i..]), here as u16);
+                let suffix = map.key(&self.wire_labels[i..]);
+                map.offsets.insert(suffix, here as u16);
             }
             let label = &self.wire_labels[i];
             buf.push(label.len() as u8);
@@ -683,6 +705,31 @@ mod tests {
     }
 
     #[test]
+    fn case_preserving_compression_points_only_to_the_same_case() {
+        let encode = |mut map: CompressionMap| {
+            let mut buf = Vec::new();
+            for name in ["Host.Example.", "host.Example.", "www.Example."] {
+                DnsName::from_str(name)
+                    .unwrap()
+                    .encode_compressed(&mut buf, &mut map);
+            }
+            let mut names = Vec::new();
+            let mut pos = 0;
+            while pos < buf.len() {
+                let (name, consumed) = DnsName::decode(&buf, pos).unwrap();
+                names.push(name.wire_labels().concat());
+                pos += consumed;
+            }
+            (names, buf.len())
+        };
+        let (names, len) = encode(CompressionMap::preserving_case());
+        assert_eq!(names, [&b"HostExample"[..], b"hostExample", b"wwwExample"]);
+        // "Example." is still shared: 14, then two of label + pointer.
+        assert_eq!(len, 14 + 7 + 6);
+        assert_eq!(encode(CompressionMap::default()).0[1], b"HostExample");
+    }
+
+    #[test]
     fn compress_first_name_is_uncompressed() {
         let name = DnsName::from_str("example.com").unwrap();
         let mut map = CompressionMap::default();
@@ -691,10 +738,10 @@ mod tests {
         assert_eq!(buf, b"\x07example\x03com\x00");
         // Suffixes recorded for later reuse.
         assert_eq!(
-            map.get(&vec![b"example".to_vec(), b"com".to_vec()]),
+            map.offsets.get(&vec![b"example".to_vec(), b"com".to_vec()]),
             Some(&0)
         );
-        assert_eq!(map.get(&vec![b"com".to_vec()]), Some(&8));
+        assert_eq!(map.offsets.get(&vec![b"com".to_vec()]), Some(&8));
     }
 
     #[test]
@@ -776,7 +823,7 @@ mod tests {
         // Encoded as uncompressed (13 bytes: 7+1 + 3+1 + 1).
         assert_eq!(buf.len() - before, 13);
         // No entries recorded — all positions were ≥ 0x4000.
-        assert!(map.is_empty());
+        assert!(map.offsets.is_empty());
     }
 
     #[test]

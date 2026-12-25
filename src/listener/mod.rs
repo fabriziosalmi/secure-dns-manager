@@ -1915,7 +1915,7 @@ pub(crate) async fn handle_query_with_meta(
                     a.transfer_policy().keyring(),
                 ) {
                     Ok(verified) => {
-                        let mut resp = handle_query_with_meta_inner(
+                        let resp = handle_query_with_meta_inner(
                             &extracted.unsigned_message,
                             cache,
                             resolver,
@@ -1926,21 +1926,22 @@ pub(crate) async fn handle_query_with_meta(
                             meta,
                         )
                         .await;
-                        if !resp.is_empty() {
-                            let mut signer =
-                                crate::protocol::tsig::TsigResponseSigner::from_verified(&verified);
-                            if let Err(err) = signer.sign_next(&mut resp) {
-                                tracing::error!(error = %err, "failed to TSIG-sign DNS response; dropping unsigned frame");
-                                return Vec::new();
-                            }
+                        if resp.is_empty() {
+                            return resp;
                         }
-                        return resp;
+                        let limit = if meta.is_udp {
+                            let edns = parse_edns_from_query(buf).ok().flatten();
+                            effective_udp_response_size(edns.as_ref())
+                        } else {
+                            usize::from(u16::MAX)
+                        };
+                        return crate::auth::transfer::sign_reply(resp, &verified, limit);
                     }
                     Err(tsig_err) => {
                         return crate::auth::transfer::build_tsig_error_reply(
                             buf,
                             Some(&extracted.unsigned_message),
-                            Some(&tsig_err),
+                            &tsig_err,
                             a.transfer_policy().keyring(),
                             meta.client_ip,
                         );
@@ -1948,11 +1949,11 @@ pub(crate) async fn handle_query_with_meta(
                 }
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(tsig_err) => {
                 return crate::auth::transfer::build_tsig_error_reply(
                     buf,
                     None,
-                    None,
+                    &tsig_err,
                     a.transfer_policy().keyring(),
                     meta.client_ip,
                 );
@@ -7604,7 +7605,7 @@ mod edns_conformance_pack_tests {
                 },
                 HashMap::new(),
             )
-            .with_on_notify(Arc::new(move |_| {
+            .with_on_notify(Arc::new(move |_, _| {
                 notify_hits_cb.fetch_add(1, Ordering::SeqCst);
             })),
         );
@@ -7712,7 +7713,11 @@ mod edns_conformance_pack_tests {
         let catalog = ZoneCatalog::new();
         let origin = DnsName::from_str("tsig-soa.test.").unwrap();
         let zone = zone_parser::parse_zone_str(
-            "$ORIGIN tsig-soa.test.\n$TTL 300\n@ IN SOA ns1.tsig-soa.test. hostmaster.tsig-soa.test. 2026121701 3600 900 604800 120\n@ IN NS ns1.tsig-soa.test.\n",
+            &format!(
+                "$ORIGIN tsig-soa.test.\n$TTL 300\n@ IN SOA ns1.tsig-soa.test. hostmaster.tsig-soa.test. 2026121701 3600 900 604800 120\n@ IN NS ns1.tsig-soa.test.\nbig IN TXT \"{}\" \"{}\"\n",
+                "a".repeat(200),
+                "b".repeat(200)
+            ),
             &origin,
         )
         .unwrap();
@@ -7798,7 +7803,7 @@ mod edns_conformance_pack_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut verifier = TsigResponseVerifier::new(key, req_mac);
+        let mut verifier = TsigResponseVerifier::new(key.clone(), req_mac);
         let unsigned_resp = verifier
             .verify_next_at(&resp_wire, now_unix)
             .expect("ordinary TSIG-signed SOA query must receive a valid TSIG-signed response");
@@ -7833,5 +7838,39 @@ mod edns_conformance_pack_tests {
         let bad_msg = Message::decode(&bad_extracted.unsigned_message).unwrap();
         assert_eq!(bad_msg.header.rcode, Rcode::NotAuth);
         assert_eq!(bad_extracted.record.error, 16); // BADSIG
+
+        // 3. An answer that fits 512 octets alone but not with its TSIG becomes
+        // the question with TC=1, signed (RFC 8945 §5.3). TCP gets it all.
+        for (is_udp, edns) in [(true, false), (true, true), (false, false)] {
+            let mut query = Message::decode(&make_soa_query(
+                7,
+                &DnsName::from_str("big.tsig-soa.test.").unwrap(),
+            ))
+            .unwrap();
+            query.questions[0].qtype = RecordType::TXT;
+            query.edns = edns.then(|| EdnsOpt {
+                udp_payload_size: 512,
+                ..EdnsOpt::default()
+            });
+            let mut wire = query.encode();
+            let mac = sign_request(&mut wire, &key).unwrap();
+            let meta = ClientRequestMeta {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                is_udp,
+                tcp_keepalive_100ms: None,
+            };
+            let reply =
+                handle_query_with_meta(&wire, &cache, &None, &auth, &rpz, false, None, meta).await;
+            let unsigned = TsigResponseVerifier::new(key.clone(), mac)
+                .verify_next_at(&reply, now_unix)
+                .unwrap();
+            let message = Message::decode(&unsigned).unwrap();
+            assert_eq!(message.header.rcode, Rcode::NoError);
+            assert_eq!(message.questions, query.questions);
+            assert_eq!(message.header.tc, is_udp);
+            assert_eq!(message.answers.len(), usize::from(!is_udp));
+            assert_eq!(message.edns.is_some(), edns);
+            assert!(!is_udp || reply.len() <= 512);
+        }
     }
 }

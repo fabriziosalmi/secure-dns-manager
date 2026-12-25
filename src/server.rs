@@ -504,7 +504,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
             let mut transfer_policy = cfg.authoritative.transfer.build_policy()?;
             let mut secondary_notify_tx: Option<
-                tokio::sync::mpsc::Sender<crate::protocol::name::DnsName>,
+                tokio::sync::mpsc::Sender<crate::auth::secondary::SecondaryWakeup>,
             > = None;
             let mut secondary_specs_for_engine: Vec<crate::auth::secondary::SecondaryZoneSpec> =
                 Vec::new();
@@ -566,9 +566,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 let cb_sec_tx = secondary_notify_tx.clone();
                 let has_file_reload = reloadable_zone_files.is_some();
                 transfer_policy =
-                    transfer_policy.with_on_notify(std::sync::Arc::new(move |origin| {
+                    transfer_policy.with_on_notify(std::sync::Arc::new(move |origin, source| {
                         if let Some(ref tx) = cb_sec_tx {
-                            let _ = tx.try_send(origin.clone());
+                            let wakeup = crate::auth::secondary::SecondaryWakeup {
+                                origin: origin.clone(),
+                                source: Some(source),
+                            };
+                            if tx.try_send(wakeup).is_err() {
+                                tracing::warn!(
+                                    zone = %origin,
+                                    "secondary zone queue is full; the refresh timer will pick up the change"
+                                );
+                            }
                         }
                         if has_file_reload {
                             *cb_zone.lock() = origin.to_dotted();
@@ -626,51 +635,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             }
             let transfer_policy = std::sync::Arc::new(transfer_policy);
             if transfer_policy.is_enabled() {
-                let (notify_tx, mut notify_rx) =
+                let (notify_tx, notify_rx) =
                     tokio::sync::mpsc::channel::<crate::protocol::name::DnsName>(256);
                 catalog.set_notify_sender(notify_tx);
-                let worker_policy = transfer_policy.clone();
-                let mut worker_shutdown = shutdown_rx.clone();
-                handles.push(tokio::spawn(async move {
-                    loop {
-                        let origin = tokio::select! {
-                            biased;
-                            _ = worker_shutdown.changed() => {
-                                if *worker_shutdown.borrow() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            maybe = notify_rx.recv() => match maybe {
-                                Some(o) => o,
-                                None => break,
-                            },
-                        };
-                        let (targets, key) = worker_policy.notify_targets_for(&origin);
-                        for target in targets {
-                            match crate::auth::transfer::send_notify_udp(
-                                &origin,
-                                target,
-                                key.as_ref(),
-                            )
-                            .await
-                            {
-                                Ok(rcode) => tracing::info!(
-                                    zone = %origin,
-                                    %target,
-                                    ?rcode,
-                                    "Sent RFC 1996 NOTIFY to secondary"
-                                ),
-                                Err(err) => tracing::warn!(
-                                    zone = %origin,
-                                    %target,
-                                    error = %err,
-                                    "Outbound RFC 1996 NOTIFY failed"
-                                ),
-                            }
-                        }
-                    }
-                }));
+                handles.push(tokio::spawn(crate::auth::notify::run_outbound_notify(
+                    transfer_policy.clone(),
+                    notify_rx,
+                    shutdown_rx.clone(),
+                    crate::auth::notify::NotifySchedule::BACKGROUND,
+                )));
                 info!("Authoritative zone transfers (AXFR/IXFR/NOTIFY/TSIG) enabled");
             }
             if let Some(ref signer) = online_signer {
