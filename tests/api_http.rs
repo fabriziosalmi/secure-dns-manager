@@ -5146,6 +5146,10 @@ async fn t3_srv_target_validation_oracle() {
         format!("_sip._tcp.{zone}"),
         format!("_web._tcp.{zone}"),
         format!("noaddr.{zone}"),
+        // A wildcard, and names that hide it.
+        format!("*.wild.{zone}"),
+        format!("a.wild.{zone}"),
+        format!("b.a.wild.{zone}"),
     ];
 
     let templates = [
@@ -5159,6 +5163,8 @@ async fn t3_srv_target_validation_oracle() {
         ("SRV", "10 60 5060 outside.example.net.".to_string()),
         ("SRV", "10 60 5060 .".to_string()),
         ("SRV", format!("10 60 5060 noaddr.{zone}")),
+        ("SRV", format!("10 60 5060 a.wild.{zone}")),
+        ("SRV", format!("10 60 5060 c.a.wild.{zone}")),
     ];
 
     let mut records = vec![

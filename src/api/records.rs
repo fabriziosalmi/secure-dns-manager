@@ -657,6 +657,32 @@ fn rtypes_target_matches(rec: &RecordTargetInfo<'_>, target: &DnsName) -> bool {
     rec.active && DnsName::from_str(rec.name).is_ok_and(|name| name == *target)
 }
 
+/// Whether the zone has SRV records and a wildcard or DNAME, before or after
+/// the write. Any name can then decide what an SRV target resolves to, because
+/// a name that exists hides the wildcard: the whole zone has to be checked.
+async fn target_may_be_synthesized(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    zone_id: i64,
+    old: Option<&RecordTargetInfo<'_>>,
+    new: Option<&RecordTargetInfo<'_>>,
+    exclude_id: Option<i64>,
+) -> Result<bool, ApiError> {
+    let written = || old.into_iter().chain(new).filter(|record| record.active);
+    let synthesizes = written().any(|r| r.name.starts_with("*.") || r.rtype == "DNAME");
+    let is_srv = written().any(|record| record.rtype == "SRV");
+    sqlx::query_scalar::<_, bool>(
+        "SELECT ($3 OR EXISTS(SELECT 1 FROM records WHERE zone_id=$1 AND rtype='SRV' AND active=TRUE AND ($2::BIGINT IS NULL OR id<>$2))) \
+         AND ($4 OR EXISTS(SELECT 1 FROM records WHERE zone_id=$1 AND (name LIKE '*.%' OR rtype='DNAME') AND active=TRUE AND ($2::BIGINT IS NULL OR id<>$2)))",
+    )
+    .bind(zone_id)
+    .bind(exclude_id)
+    .bind(is_srv)
+    .bind(synthesizes)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ApiError::internal)
+}
+
 pub(super) async fn validate_srv_targets_targeted(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     zone_id: i64,
@@ -667,6 +693,11 @@ pub(super) async fn validate_srv_targets_targeted(
 ) -> Result<(), ApiError> {
     let origin = DnsName::from_str(zone_name)
         .map_err(|error| ApiError::internal(format!("stored zone name is invalid: {error}")))?;
+
+    if target_may_be_synthesized(tx, zone_id, old.as_ref(), new.as_ref(), exclude_id).await? {
+        return validate_srv_targets_in_zone(tx, zone_id, zone_name, exclude_id, new.as_ref())
+            .await;
+    }
 
     let mut touched_names = Vec::new();
     let mut check_srv_targeting_touched = false;
@@ -811,7 +842,7 @@ pub(super) async fn validate_srv_targets_in_zone(
     zone_id: i64,
     zone_name: &str,
     exclude_id: Option<i64>,
-    replacement: Option<&CreateRecord>,
+    replacement: Option<&RecordTargetInfo<'_>>,
 ) -> Result<(), ApiError> {
     let origin = DnsName::from_str(zone_name)
         .map_err(|error| ApiError::internal(format!("stored zone name is invalid: {error}")))?;
@@ -865,35 +896,42 @@ pub(super) async fn validate_srv_targets_in_zone(
         })?;
     }
     if let Some(replacement) = replacement.filter(|record| record.active) {
-        let rtype = parse_rtype(&replacement.rtype).map_err(|error| {
+        let rtype = parse_rtype(replacement.rtype).map_err(|error| {
             ApiError::internal(format!("validated record type became invalid: {error}"))
         })?;
+        let name = DnsName::from_str(replacement.name).map_err(|error| {
+            ApiError::internal(format!("validated record name became invalid: {error}"))
+        })?;
         let record = ResourceRecord {
-            name: DnsName::from_str(&replacement.name).map_err(|error| {
-                ApiError::internal(format!("validated record name became invalid: {error}"))
-            })?,
+            ttl: zone.lookup(&name, rtype).map_or(0, |rrset| rrset.ttl),
+            name,
             rtype,
-            rclass: parse_rclass(&replacement.rclass).map_err(|error| {
-                ApiError::internal(format!("validated record class became invalid: {error}"))
-            })?,
-            ttl: u32::try_from(replacement.ttl).map_err(|error| {
-                ApiError::internal(format!("validated record TTL became invalid: {error}"))
-            })?,
-            rdata: parse_rdata_str(rtype, &replacement.rdata).map_err(|error| {
+            rclass: zone.rclass,
+            rdata: parse_rdata_str(rtype, replacement.rdata).map_err(|error| {
                 ApiError::internal(format!("validated record RDATA became invalid: {error}"))
             })?,
         };
-        zone.add_record(record).map_err(|error| match error {
-            ZoneRecordError::ZoneLimit => {
-                ApiError::zone_record_limit_exceeded("zone record limit exceeded")
-                    .with_param("max", crate::auth::zone::MAX_RECORDS_PER_ZONE)
+        match zone.add_record(record) {
+            // The caller reports a duplicate as such.
+            Ok(()) | Err(ZoneRecordError::DuplicateRdata) => {}
+            Err(ZoneRecordError::ZoneLimit) => {
+                return Err(
+                    ApiError::zone_record_limit_exceeded("zone record limit exceeded")
+                        .with_param("max", crate::auth::zone::MAX_RECORDS_PER_ZONE),
+                );
             }
-            ZoneRecordError::RrsetLimit => {
-                ApiError::rrset_limit_exceeded("name", "rrset record limit exceeded")
-                    .with_param("max", crate::auth::zone::MAX_RECORDS_PER_RRSET)
+            Err(ZoneRecordError::RrsetLimit) => {
+                return Err(
+                    ApiError::rrset_limit_exceeded("name", "rrset record limit exceeded")
+                        .with_param("max", crate::auth::zone::MAX_RECORDS_PER_RRSET),
+                );
             }
-            _ => ApiError::internal(format!("validated zone update is invalid: {error}")),
-        })?;
+            Err(error) => {
+                return Err(ApiError::internal(format!(
+                    "validated zone update is invalid: {error}"
+                )));
+            }
+        }
     }
     zone.validate_srv_targets().map_err(|error| match error {
         ZoneRecordError::SrvTargetAlias | ZoneRecordError::SrvTargetMissingAddress => {
