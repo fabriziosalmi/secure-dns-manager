@@ -434,7 +434,7 @@ fn direct_config() -> IterationConfig {
     IterationConfig {
         max_depth: 5,
         timeout: Duration::from_secs(5),
-        dnssec_ok: false,
+        validating: false,
         qname_minimization: false,
         delegation_cache: None,
         answer_cache: None,

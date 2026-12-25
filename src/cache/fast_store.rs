@@ -221,37 +221,6 @@ impl FastCacheStore {
         None
     }
 
-    /// Look up a fresh entry that `usable` accepts. An entry it rejects (for
-    /// example one fetched without DO for a DO=1 client) counts as a miss
-    /// and stays in the cache until a new answer replaces it.
-    pub fn lookup_where(
-        &self,
-        key: &CacheKey,
-        usable: impl Fn(&CacheEntry) -> bool,
-    ) -> Option<Arc<CacheEntry>> {
-        let entry = {
-            let shard = self.inner.shards[Self::shard_idx(key)].read();
-            shard
-                .get(key)
-                .filter(|entry| !entry.is_expired())
-                .map(Arc::clone)
-        };
-        match entry {
-            Some(entry) if usable(&entry) => {
-                self.inner.hits.fetch_add(1, Ordering::Relaxed);
-                Some(entry)
-            }
-            Some(_) => {
-                self.inner.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            // Absent or expired: the ordinary lookup counts the miss and
-            // removes an expired entry when serve-stale is off. An entry
-            // inserted meanwhile must still pass `usable`.
-            None => self.lookup(key).filter(|entry| usable(entry)),
-        }
-    }
-
     /// Read a fresh entry for resolver-internal minimization decisions without
     /// counting protocol cache hits or misses. An expired value is left for
     /// the normal lookup or periodic expiry path to remove.
@@ -745,29 +714,6 @@ mod tests {
         let stats = store.stats();
         assert_eq!(stats.hits, 0);
         assert_eq!(stats.misses, 0);
-    }
-
-    /// An entry the caller rejects (for example one fetched without DO for a
-    /// DO=1 client) is a miss and stays cached for the clients it suits.
-    #[test]
-    fn lookup_where_counts_a_rejected_entry_as_a_miss_and_keeps_it() {
-        let store = FastCacheStore::new(1000, 0, 86400, 300);
-        let key = make_key("example.com");
-        store.insert(
-            key.clone(),
-            make_entry("example.com", Ipv4Addr::new(1, 2, 3, 4), 30),
-        );
-
-        assert!(store.lookup_where(&key, |entry| entry.dnssec_ok).is_none());
-        assert_eq!((store.stats().hits, store.stats().misses), (0, 1));
-        assert!(store.lookup_where(&key, |entry| !entry.dnssec_ok).is_some());
-        assert_eq!((store.stats().hits, store.stats().misses), (1, 1));
-        assert!(
-            store
-                .lookup_where(&make_key("missing.example"), |_| true)
-                .is_none()
-        );
-        assert_eq!((store.stats().hits, store.stats().misses), (1, 2));
     }
 
     #[test]

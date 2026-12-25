@@ -53,10 +53,6 @@ pub struct CacheEntry {
     /// DNS64-synthesized AAAA data whose validating source proofs are no
     /// longer represented by the served answer RRsets.
     pub dns64_synthesized: bool,
-    /// The upstream query that produced this entry set the EDNS DO bit, so
-    /// the entry holds the DNSSEC records a DO=1 client expects. An entry
-    /// fetched without DO is not served to a DO=1 client.
-    pub dnssec_ok: bool,
     /// Earliest RRSIG expiration (RFC 4034 serial time) among the records
     /// of a validated entry. Past it, the cached validation state no longer
     /// holds and the entry is not served to a validating client.
@@ -310,7 +306,6 @@ impl CacheEntry {
             negative_rcode,
             validation_status: None,
             dns64_synthesized: false,
-            dnssec_ok: false,
             signatures_expire_at: None,
             trust_anchor_fingerprint: 0,
             original_ttl: ttl,

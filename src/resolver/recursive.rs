@@ -718,10 +718,10 @@ impl Resolver {
 
     fn iteration_config(
         &self,
-        dnssec_ok: bool,
+        validating: bool,
         validate_intermediate_responses: bool,
     ) -> super::iterator::IterationConfig {
-        let intermediate_response_validator = if dnssec_ok && validate_intermediate_responses {
+        let intermediate_response_validator = if validating && validate_intermediate_responses {
             let resolver = self.clone();
             Some(Arc::new(move |name, rtype, response| {
                 let resolver = resolver.clone();
@@ -735,7 +735,7 @@ impl Resolver {
         super::iterator::IterationConfig {
             max_depth: self.inner.max_depth,
             timeout: self.inner.query_timeout,
-            dnssec_ok,
+            validating,
             qname_minimization: self.inner.qname_minimization,
             delegation_cache: Some(self.inner.delegation_cache.clone()),
             answer_cache: Some(self.inner.cache.clone()),
@@ -936,7 +936,6 @@ impl Resolver {
         rclass: RecordClass,
         prefix: Dns64Prefix,
         ttl_ceiling: u32,
-        upstream_dnssec_ok: bool,
         validate_dnssec: bool,
     ) -> Result<Dns64Synthesis, Box<Message>> {
         use crate::protocol::rdata::RData;
@@ -952,12 +951,9 @@ impl Resolver {
         };
 
         for _ in 0..MAX_CNAME_HOPS {
-            let a_resp = if upstream_dnssec_ok {
-                self.resolve_with_dnssec_ok(&qname, RecordType::A, rclass, false, true)
-                    .await
-            } else {
-                self.resolve(&qname, RecordType::A, rclass, false).await
-            };
+            let a_resp = self
+                .resolve_with_dnssec_ok(&qname, RecordType::A, rclass, false, true)
+                .await;
             if validate_dnssec {
                 let status = self.validate_response(&qname, RecordType::A, &a_resp).await;
                 match status {
@@ -1381,7 +1377,6 @@ impl Resolver {
         rtype: RecordType,
         rclass: RecordClass,
         target: &ForwardZoneTarget,
-        dnssec_ok: bool,
         checking_disabled: bool,
     ) -> anyhow::Result<Message> {
         match target {
@@ -1392,7 +1387,7 @@ impl Resolver {
                     rclass,
                     servers,
                     self.inner.query_timeout,
-                    dnssec_ok,
+                    true,
                     checking_disabled,
                 )
                 .await
@@ -1404,7 +1399,7 @@ impl Resolver {
                     rclass,
                     targets,
                     self.inner.query_timeout,
-                    dnssec_ok,
+                    true,
                     checking_disabled,
                 )
                 .await
@@ -1416,7 +1411,7 @@ impl Resolver {
                     rclass,
                     targets,
                     self.inner.query_timeout,
-                    dnssec_ok,
+                    true,
                     checking_disabled,
                 )
                 .await
@@ -1428,7 +1423,7 @@ impl Resolver {
                     rclass,
                     targets,
                     self.inner.query_timeout,
-                    dnssec_ok,
+                    true,
                     checking_disabled,
                 )
                 .await
@@ -1436,7 +1431,8 @@ impl Resolver {
         }
     }
 
-    /// Resolve a DNS query. Checks cache first, then resolves recursively or forwards.
+    /// Resolve a query of a client that did not set DO.
+    #[cfg(test)]
     pub fn resolve<'a>(
         &'a self,
         name: &'a DnsName,
@@ -1783,9 +1779,6 @@ impl Resolver {
         // Check cache
         let key = CacheKey::new(name.clone(), rtype, rclass);
         let nxdomain_key = CacheKey::nxdomain(name.clone(), rclass);
-        // An entry fetched without DO lacks the DNSSEC records a DO=1 client
-        // expects (RFC 4035 section 3.2.1); it is a miss for that client.
-        let usable_for_client = |entry: &CacheEntry| !client_dnssec_ok || entry.dnssec_ok;
         let validation_required = request_dnssec && !checking_disabled && rclass == RecordClass::IN;
         let current_anchor_fp = if validation_required {
             self.current_trust_anchor_fingerprint().await
@@ -1797,20 +1790,10 @@ impl Resolver {
         } else {
             self.inner
                 .cache
-                .lookup_where(&key, usable_for_client)
+                .lookup(&key)
+                .or_else(|| self.inner.cache.lookup(&nxdomain_key))
                 .or_else(|| {
-                    self.inner
-                        .cache
-                        .lookup_where(&nxdomain_key, usable_for_client)
-                })
-                .or_else(|| {
-                    self.cached_nxdomain_cut(
-                        name,
-                        rclass,
-                        validation_required,
-                        current_anchor_fp,
-                        usable_for_client,
-                    )
+                    self.cached_nxdomain_cut(name, rclass, validation_required, current_anchor_fp)
                 })
         };
         if let Some(entry) = cached_entry {
@@ -1978,7 +1961,6 @@ impl Resolver {
         rclass: RecordClass,
         validation_required: bool,
         current_anchor_fp: u64,
-        usable_for_client: impl Fn(&CacheEntry) -> bool,
     ) -> Option<Arc<CacheEntry>> {
         let labels = name.labels();
         for first_label in 1..labels.len() {
@@ -2002,7 +1984,6 @@ impl Resolver {
                 && entry.authority.iter().any(|record| {
                     record.rtype == RecordType::SOA && ancestor.is_subdomain_of(&record.name)
                 })
-                && usable_for_client(&entry)
                 && (!validation_required
                     || current_anchor_fp == 0
                     || (entry
@@ -2026,7 +2007,6 @@ impl Resolver {
         client_dnssec_ok: bool,
     ) -> Message {
         let request_dnssec = self.inner.dnssec_validator.is_enabled();
-        let upstream_dnssec_ok = request_dnssec || client_dnssec_ok;
         let dnssec_passthrough = client_dnssec_ok && checking_disabled;
         let dns64_forbidden = client_dnssec_ok
             && checking_disabled
@@ -2055,15 +2035,8 @@ impl Resolver {
             checking_disabled || (validation_required && !self.is_validation_exempt(name, name));
         let result = if let Some(forward_zone) = self.match_forward_zone(name) {
             tracing::debug!(name = %name, "Using forward zone");
-            self.forward_to_zone_target(
-                name,
-                rtype,
-                rclass,
-                &forward_zone.target,
-                upstream_dnssec_ok,
-                forward_cd,
-            )
-            .await
+            self.forward_to_zone_target(name, rtype, rclass, &forward_zone.target, forward_cd)
+                .await
         } else if !self.has_global_forwarders() {
             if rclass != RecordClass::IN {
                 let mut refused = self.build_servfail(name, rtype, rclass);
@@ -2073,13 +2046,12 @@ impl Resolver {
             self.resolve_recursive(
                 name,
                 rtype,
-                upstream_dnssec_ok,
                 request_dnssec && !checking_disabled,
                 dnssec_passthrough,
             )
             .await
         } else {
-            self.resolve_forwarded(name, rtype, rclass, forward_cd, upstream_dnssec_ok)
+            self.resolve_forwarded(name, rtype, rclass, forward_cd)
                 .await
         };
         let result = result.map(|mut response| {
@@ -2165,7 +2137,6 @@ impl Resolver {
                             rclass,
                             prefix,
                             ttl_ceiling,
-                            upstream_dnssec_ok,
                             request_dnssec && !checking_disabled,
                         )
                         .await
@@ -2189,7 +2160,6 @@ impl Resolver {
                             &response,
                             ValidationStatus::Indeterminate,
                             false,
-                            upstream_dnssec_ok,
                             0,
                         );
                     }
@@ -2266,7 +2236,6 @@ impl Resolver {
                             rclass,
                             prefix,
                             synthesis_ttl_ceiling,
-                            upstream_dnssec_ok,
                             request_dnssec && !checking_disabled,
                         )
                         .await
@@ -2358,7 +2327,6 @@ impl Resolver {
                         &response,
                         status,
                         synthesized_dns64,
-                        upstream_dnssec_ok,
                         anchor_fp,
                     );
                 }
@@ -2429,7 +2397,6 @@ impl Resolver {
                             rclass,
                             prefix,
                             600,
-                            upstream_dnssec_ok,
                             request_dnssec && !checking_disabled,
                         )
                         .await
@@ -2452,7 +2419,6 @@ impl Resolver {
                             &response,
                             ValidationStatus::Indeterminate,
                             false,
-                            upstream_dnssec_ok,
                             0,
                         );
                     }
@@ -3277,17 +3243,10 @@ impl Resolver {
         rtype: RecordType,
     ) -> Result<Message, ChainValidationError> {
         let response = if let Some(forward_zone) = self.match_forward_zone(name) {
-            self.forward_to_zone_target(
-                name,
-                rtype,
-                RecordClass::IN,
-                &forward_zone.target,
-                true,
-                true,
-            )
-            .await
+            self.forward_to_zone_target(name, rtype, RecordClass::IN, &forward_zone.target, true)
+                .await
         } else if self.has_global_forwarders() {
-            self.resolve_forwarded(name, rtype, RecordClass::IN, true, true)
+            self.resolve_forwarded(name, rtype, RecordClass::IN, true)
                 .await
         } else {
             let root_hints = self.effective_root_hints();
@@ -3339,11 +3298,11 @@ impl Resolver {
         &self,
         name: &DnsName,
         rtype: RecordType,
-        dnssec_ok: bool,
         validate_responses: bool,
         bypass_answer_cache: bool,
     ) -> anyhow::Result<Message> {
-        let mut iteration_config = self.iteration_config(dnssec_ok, validate_responses);
+        let validating = self.inner.dnssec_validator.is_enabled();
+        let mut iteration_config = self.iteration_config(validating, validate_responses);
         if bypass_answer_cache {
             iteration_config.answer_cache = None;
         }
@@ -3385,7 +3344,7 @@ impl Resolver {
                     rtype,
                     &root_hints,
                     {
-                        let mut config = self.iteration_config(dnssec_ok, validate_responses);
+                        let mut config = self.iteration_config(validating, validate_responses);
                         if bypass_answer_cache {
                             config.answer_cache = None;
                         }
@@ -3433,7 +3392,6 @@ impl Resolver {
         rtype: RecordType,
         rclass: RecordClass,
         checking_disabled: bool,
-        dnssec_ok: bool,
     ) -> anyhow::Result<Message> {
         if !self.inner.doq_forwarders.is_empty() {
             return super::doq_upstream::forward_doq(
@@ -3442,7 +3400,7 @@ impl Resolver {
                 rclass,
                 &self.inner.doq_forwarders,
                 self.inner.query_timeout,
-                dnssec_ok,
+                true,
                 checking_disabled,
             )
             .await;
@@ -3454,7 +3412,7 @@ impl Resolver {
                 rclass,
                 &self.inner.doh_forwarders,
                 self.inner.query_timeout,
-                dnssec_ok,
+                true,
                 checking_disabled,
             )
             .await;
@@ -3466,7 +3424,7 @@ impl Resolver {
                 rclass,
                 &self.inner.dot_forwarders,
                 self.inner.query_timeout,
-                dnssec_ok,
+                true,
                 checking_disabled,
             )
             .await;
@@ -3477,7 +3435,7 @@ impl Resolver {
             rclass,
             &self.inner.forwarders,
             self.inner.query_timeout,
-            dnssec_ok,
+            true,
             checking_disabled,
             &self.inner.tcp_upstream_pool,
         )
@@ -3503,21 +3461,18 @@ impl Resolver {
             response,
             validation_status,
             dns64_synthesized,
-            true,
             anchor_fp,
         );
     }
 
     /// Cache a successful DNS response with bailiwick validation.
-    /// `dnssec_ok` records whether the upstream query set DO, so the entry
-    /// carries the DNSSEC records a DO=1 client expects.
+    /// The entry keeps the DNSSEC records, for the clients that set DO.
     fn cache_upstream_response(
         &self,
         key: &CacheKey,
         response: &Message,
         validation_status: ValidationStatus,
         dns64_synthesized: bool,
-        dnssec_ok: bool,
         trust_anchor_fingerprint: u64,
     ) {
         // A zero entry or byte budget means no response can be retained. Skip
@@ -3678,7 +3633,7 @@ impl Resolver {
         // RFC 2308 §§5, 6: without validation the proof stays as well, for the
         // DO=1 clients that validate it. A signature must place it in a zone
         // that contains a name of the answer.
-        let relayed = dnssec_ok && !self.inner.dnssec_validator.is_enabled();
+        let relayed = !self.inner.dnssec_validator.is_enabled();
         let signed_in_answering_zone = |proof: &ResourceRecord| {
             response.authority.iter().any(|rr| {
                 rr.name == proof.name
@@ -3764,7 +3719,6 @@ impl Resolver {
             .is_enabled()
             .then_some(validation_status);
         entry.dns64_synthesized = dns64_synthesized;
-        entry.dnssec_ok = dnssec_ok;
         entry.signatures_expire_at = signatures_expire_at;
         entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
 
@@ -3808,7 +3762,6 @@ impl Resolver {
                 .dnssec_validator
                 .is_enabled()
                 .then_some(validation_status);
-            target_entry.dnssec_ok = dnssec_ok;
             target_entry.signatures_expire_at = signatures_expire_at;
             target_entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
             let target_key = if response.header.rcode == Rcode::NxDomain {
@@ -3907,10 +3860,8 @@ impl Resolver {
             // removes it for clients that did not ask for DNSSEC records.
             authority: if crate::protocol::minimal_keep_authority(entry.negative) {
                 entry.authority_with_adjusted_ttl()
-            } else if entry.validation_status.is_some() || entry.dnssec_ok {
-                entry.denial_proof_with_adjusted_ttl()
             } else {
-                Vec::new()
+                entry.denial_proof_with_adjusted_ttl()
             },
             additional: Vec::new(),
             edns: None,
@@ -4169,13 +4120,16 @@ fn message_records(message: &Message) -> Vec<ResourceRecord> {
 
 /// RFC 4035 §3.2.1: a recursive name server must remove DNSSEC
 /// authentication records when the client did not set DO, while preserving
-/// any DNSSEC RR type the client explicitly asked for.
+/// any DNSSEC RR type the client explicitly asked for. ANY asks for all the
+/// types in the answer section (RFC 3225 §3).
 fn strip_authenticating_dnssec_rrs(response: &mut Message, requested_type: RecordType) {
     let should_keep = |record: &ResourceRecord| {
         !crate::cache::entry::is_dnssec_authentication_type(record.rtype)
             || record.rtype == requested_type
     };
-    response.answers.retain(should_keep);
+    if requested_type != RecordType::ANY {
+        response.answers.retain(should_keep);
+    }
     response.authority.retain(should_keep);
     response.additional.retain(should_keep);
     response.header.an_count = response.answers.len() as u16;
