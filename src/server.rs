@@ -196,18 +196,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let _expiry_handle = cache.clone().spawn_expiry_task(Duration::from_secs(60));
 
     // Parse forwarder addresses
-    let forwarders: Vec<SocketAddr> = cfg
-        .resolver
-        .forwarders
-        .iter()
-        .filter_map(|s| {
-            if s.contains(':') {
-                s.parse().ok()
-            } else {
-                format!("{}:53", s).parse().ok()
-            }
-        })
-        .collect();
+    let forwarders = cfg.resolver.forwarder_addrs()?;
 
     // Parse RFC 7858 DNS-over-TLS forwarder targets (strict PKIX)
     let mut dot_forwarders = Vec::with_capacity(cfg.resolver.dot_forwarders.len());
