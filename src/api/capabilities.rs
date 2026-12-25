@@ -107,10 +107,8 @@ pub(crate) fn payload(input: &CapabilitiesInput<'_>) -> Value {
         "disabled"
     };
     let doh_listener = match doh_addresses {
-        Some(addresses) if !addresses.is_empty() => {
-            listener("partially_supported", "enabled", addresses)
-        }
-        _ => listener("partially_supported", "disabled", &[]),
+        Some(addresses) if !addresses.is_empty() => listener("implemented", "enabled", addresses),
+        _ => listener("implemented", "disabled", &[]),
     };
     let effective_doh_path = doh_path.unwrap_or(crate::listener::doh::DEFAULT_DOH_PATH);
     let doq_listener = match doq_addresses {
@@ -408,7 +406,7 @@ mod tests {
         assert_eq!(value["transports"]["dot"]["upstream"]["state"], "enabled");
         assert_eq!(
             value["transports"]["doh"]["listener"]["implementation"],
-            "partially_supported"
+            "implemented"
         );
         assert_eq!(value["transports"]["doh"]["listener"]["state"], "enabled");
         assert_eq!(value["transports"]["doh"]["path"], "/dns-query");
@@ -614,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             enabled["transports"]["doh"]["listener"]["implementation"],
-            "partially_supported"
+            "implemented"
         );
         assert_eq!(
             enabled["transports"]["doh"]["listener"]["state"],

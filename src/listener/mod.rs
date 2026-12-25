@@ -992,8 +992,9 @@ fn client_edns_action(
 
     for option in &opt.options {
         match option.code {
-            // RFC 7828 §3.3.1: ignored over UDP, whatever it holds.
-            edns::opt_code::TCP_KEEPALIVE if meta.is_udp => {}
+            // RFC 7828 §3.3.1: ignored over UDP, whatever it holds. It does
+            // not apply to DoH either (RFC 8484 §10).
+            edns::opt_code::TCP_KEEPALIVE if meta.tcp_keepalive_100ms.is_none() => {}
             edns::opt_code::TCP_KEEPALIVE => {
                 // RFC 7828 §3.2.1: clients MUST specify OPTION-LENGTH of 0.
                 if !option.data.is_empty() {

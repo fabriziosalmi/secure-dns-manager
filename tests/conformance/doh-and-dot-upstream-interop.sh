@@ -154,13 +154,14 @@ fi
 echo "PASS unbound_dot_upstream_ready"
 
 # 2. Local authoritative zone for rDNS.
-cat > "$WORK_DIR/zones/doh-local.test.zone" <<'ZONE'
-$ORIGIN doh-local.test.
-$TTL 240
+cat > "$WORK_DIR/zones/doh-local.test.zone" <<ZONE
+\$ORIGIN doh-local.test.
+\$TTL 240
 @    IN SOA ns1.doh-local.test. hostmaster.doh-local.test. 2026121701 3600 900 604800 120
 @    IN NS  ns1.doh-local.test.
 ns1  IN A   192.0.2.53
 www  IN A   192.0.2.84
+wide IN TXT "$(printf 'w%.0s' {1..200})" "$(printf 'x%.0s' {1..200})" "$(printf 'w%.0s' {1..200})" "$(printf 'x%.0s' {1..200})" "$(printf 'w%.0s' {1..200})" "$(printf 'x%.0s' {1..200})" "$(printf 'w%.0s' {1..200})" "$(printf 'x%.0s' {1..200})"
 ZONE
 
 write_rdns_cfg() {
@@ -275,10 +276,10 @@ import sys
 port = int(sys.argv[1])
 ca_file = sys.argv[2]
 
-def build_query(name: str, qtype: int = 1, qid: int = 0x1234) -> bytes:
-    header = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+def build_query(name: str, qtype: int = 1, qid: int = 0x1234, opt: bytes = b"") -> bytes:
+    header = struct.pack("!HHHHHH", qid, 0x0100, 1, 0, 0, 1 if opt else 0)
     qname = b"".join(bytes([len(p)]) + p.encode() for p in name.strip(".").split(".")) + b"\x00"
-    return header + qname + struct.pack("!HH", qtype, 1)
+    return header + qname + struct.pack("!HH", qtype, 1) + opt
 
 def make_conn() -> http.client.HTTPSConnection:
     ctx = ssl.create_default_context(cafile=ca_file)
@@ -337,6 +338,32 @@ assert resp.getheader("Content-Type", "").startswith("application/dns-message")
 assert "max-age=" in resp.getheader("Cache-Control", "")
 assert socket.inet_aton("192.0.2.84") in body, "expected 192.0.2.84 RDATA in DoH GET response"
 print("PASS doh_http_get_authoritative")
+
+# RFC 8484 §5.1: a negative answer is fresh for the SOA MINIMUM (120) at most,
+# also when it comes from the upstream.
+def post(wire: bytes):
+    conn = make_conn()
+    conn.request("POST", "/dns-query", body=wire, headers={"Host": "doh.test", "Content-Type": "application/dns-message"})
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    assert resp.status == 200, f"POST expected 200, got {resp.status}"
+    return body, resp.getheader("Cache-Control", "")
+
+body, cc = post(build_query("missing.upstream-dot.test."))
+assert body[3] & 0x0F == 3, f"expected NXDOMAIN, got {body[:12]!r}"
+max_age = int(cc.removeprefix("max-age="))
+assert 0 < max_age <= 120, f"negative answer is fresh for longer than MINIMUM: {cc!r}"
+print(f"PASS doh_negative_freshness_bounded_by_soa_minimum Cache-Control={cc}")
+
+# RFC 8484 §6 and §10: the EDNS payload size (512) and edns-tcp-keepalive (with
+# data, which RFC 7828 forbids) do not matter; a cookie answer is private.
+options = struct.pack("!HHH", 11, 2, 100) + struct.pack("!HH", 10, 8) + b"\x01" * 8
+opt = b"\x00" + struct.pack("!HHIH", 41, 512, 0, len(options)) + options
+body, cc = post(build_query("wide.doh-local.test.", 16, 0, opt))
+assert body[3] & 0x0F == 0 and not body[2] & 0x02 and len(body) > 1600, f"unexpected answer of {len(body)} bytes: {body[:12]!r}"
+assert cc == "private, max-age=240", f"unexpected Cache-Control: {cc!r}"
+print("PASS doh_ignores_edns_payload_size_and_keepalive")
 
 # 404 wrong path
 conn = make_conn()

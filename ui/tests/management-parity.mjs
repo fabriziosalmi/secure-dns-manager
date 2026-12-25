@@ -1690,7 +1690,7 @@ try {
   assert.equal(capabilities.data.transports.udp.listener.state, 'enabled');
   assert.equal(capabilities.data.transports.dot.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.dot.upstream.state, 'disabled');
-  assert.equal(capabilities.data.transports.doh.listener.implementation, 'partially_supported');
+  assert.equal(capabilities.data.transports.doh.listener.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.listener.state, 'disabled');
   assert.equal(capabilities.data.transports.doh.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.upstream.state, 'disabled');
@@ -2096,7 +2096,7 @@ try {
   assert.match((await tcpCapability.textContent()) ?? '', /768/);
   assert.match((await tcpCapability.textContent()) ?? '', /512/);
   const dohCapability = page.getByRole('row').filter({ hasText: 'DOH' });
-  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
+  assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(implemented\).*Not in use \(implemented\)/i);
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
   assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });

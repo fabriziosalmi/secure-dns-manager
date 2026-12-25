@@ -5,9 +5,9 @@
 //! - `POST /dns-query` with `Content-Type: application/dns-message` and raw
 //!   wire body capped at 65,535 bytes (RFC 8484 §4.1).
 //! - `GET /dns-query?dns=<base64url-without-padding>` (RFC 8484 §4.1, §6).
-//! - RFC 8484 §5.1 `Cache-Control: max-age=<min_ttl>` derived from the minimum
-//!   answer/authority TTL of `NOERROR`/`NXDOMAIN` responses (`max-age=0` on
-//!   errors or empty TTL sets).
+//! - RFC 8484 §5.1 `Cache-Control: max-age=<min_ttl>` from the TTLs of
+//!   `NOERROR`/`NXDOMAIN` responses (`max-age=0` on errors), and `private` for
+//!   a response with a DNS cookie.
 //! - Shared process-wide 768 stream connection cap, per-source stream cap,
 //!   per-listener cap (256), TLS handshake timeout (5 s), HTTP/1.1 header/idle
 //!   timeout (10 s), bounded body read timeout (5 s), per-query rate limiter,
@@ -17,8 +17,10 @@
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
 use super::tls::ReloadableTlsAcceptor;
+use crate::protocol::edns::opt_code;
 use crate::protocol::message::Message;
 use crate::protocol::rcode::Rcode;
+use crate::protocol::rdata::RData;
 use crate::telemetry::{
     DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
 };
@@ -328,22 +330,37 @@ fn extract_get_dns_wire(query: Option<&str>) -> Result<Vec<u8>, &'static str> {
     Ok(decoded)
 }
 
-/// Compute RFC 8484 §5.1 HTTP `Cache-Control: max-age=<min_ttl>` value from the
-/// wire DNS response. Only `NOERROR` and `NXDOMAIN` answers carry positive
-/// cache lifetimes; error responses always emit `max-age=0`.
-pub(crate) fn compute_doh_cache_max_age(wire: &[u8]) -> u32 {
+/// The `Cache-Control` value for a DNS response (RFC 8484 §5.1).
+///
+/// The lifetime is the smallest TTL of the Answer section. An SOA in the
+/// Authority section marks a negative answer, also at the end of a CNAME
+/// chain, and limits it to the smaller of its TTL and MINIMUM (RFC 2308 §5).
+/// Without either, as in a referral, the Authority TTLs count. Errors and
+/// truncated answers are not reused.
+fn cache_control(wire: &[u8]) -> String {
     let Ok(msg) = Message::decode(wire) else {
-        return 0;
+        return "max-age=0".into();
     };
-    if !matches!(msg.header.rcode, Rcode::NoError | Rcode::NxDomain) {
-        return 0;
-    }
-    msg.answers
+    let reusable = matches!(msg.header.rcode, Rcode::NoError | Rcode::NxDomain) && !msg.header.tc;
+    let negative = msg.authority.iter().filter_map(|rr| match &rr.rdata {
+        RData::SOA(soa) => Some(rr.ttl.min(soa.minimum)),
+        _ => None,
+    });
+    let max_age = msg
+        .answers
         .iter()
-        .chain(msg.authority.iter())
         .map(|rr| rr.ttl)
+        .chain(negative)
         .min()
-        .unwrap_or(0)
+        .or_else(|| msg.authority.iter().map(|rr| rr.ttl).min())
+        .filter(|_| reusable)
+        .unwrap_or(0);
+    // A server cookie is bound to the address of one client.
+    let has_cookie = msg
+        .edns
+        .is_some_and(|opt| opt.options.iter().any(|o| o.code == opt_code::COOKIE));
+    let scope = if has_cookie { "private, " } else { "" };
+    format!("{scope}max-age={max_age}")
 }
 
 async fn handle_doh_request(
@@ -498,8 +515,7 @@ async fn handle_doh_request(
         );
     }
 
-    let max_age = compute_doh_cache_max_age(&response);
-    let cache_control = format!("max-age={max_age}");
+    let cache_control = cache_control(&response);
     state.ctx.telemetry.record_query_response(
         Transport::Doh,
         RcodeClass::from_wire_response(&response),
@@ -522,12 +538,11 @@ mod tests {
     use crate::auth::ZoneCatalog;
     use crate::cache::CacheStore;
     use crate::listener::PerSourceStreamLimiter;
-    use crate::protocol::edns::{EdnsOpt, EdnsOption, opt_code};
+    use crate::protocol::edns::{EdnsOpt, EdnsOption};
     use crate::protocol::header::Header;
     use crate::protocol::name::DnsName;
     use crate::protocol::opcode::Opcode;
-    use crate::protocol::rdata::RData;
-    use crate::protocol::record::{Question, RecordClass, RecordType};
+    use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
     use crate::rpz::RpzEngine;
     use crate::security::acl::RecursionAcl;
     use crate::security::rate_limit::RateLimiter;
@@ -669,7 +684,7 @@ mod tests {
         };
         if with_cookie_and_keepalive {
             msg.edns = Some(EdnsOpt {
-                udp_payload_size: 1232,
+                udp_payload_size: 512,
                 extended_rcode: 0,
                 version: 0,
                 dnssec_ok: false,
@@ -679,14 +694,63 @@ mod tests {
                         code: opt_code::COOKIE,
                         data: vec![1, 2, 3, 4, 5, 6, 7, 8],
                     },
+                    // RFC 8484 §10: not applicable to DoH, so its data,
+                    // which RFC 7828 forbids, does not matter.
                     EdnsOption {
                         code: opt_code::TCP_KEEPALIVE,
-                        data: Vec::new(),
+                        data: vec![0, 100],
                     },
                 ],
             });
         }
         msg.encode()
+    }
+
+    #[test]
+    fn rfc8484_freshness_lifetime_follows_answer_ttls_and_soa_minimum() {
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "$ORIGIN doh.test.\n@ 3600 IN SOA ns1.doh.test. hostmaster.doh.test. 1 3600 600 86400 300\n@ 20 IN NS ns1.doh.test.\n",
+            &DnsName::from_str("doh.test.").unwrap(),
+        )
+        .unwrap();
+        let record = |rtype, ttl, rdata| ResourceRecord {
+            name: zone.origin.clone(),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl,
+            rdata,
+        };
+        let a = |ttl| record(RecordType::A, ttl, RData::A(Ipv4Addr::LOCALHOST));
+        let ns = |ttl| record(RecordType::NS, ttl, RData::NS(zone.origin.clone()));
+        let soa = |ttl| record(RecordType::SOA, ttl, RData::SOA(zone.soa.clone()));
+        let control = |rcode, tc, answers, authority| {
+            let mut message = Message::formerr(0);
+            message.header.rcode = rcode;
+            message.header.tc = tc;
+            message.answers = answers;
+            message.authority = authority;
+            cache_control(&message.encode())
+        };
+        let ok = Rcode::NoError;
+        for (rcode, tc, answers, authority, expected) in [
+            // The smallest Answer TTL, whatever the other sections hold.
+            (ok, false, vec![a(600), a(30)], vec![ns(20)], 30),
+            // No answer: never more than MINIMUM (300), nor than the SOA TTL.
+            (ok, false, vec![], vec![soa(3600)], 300),
+            (Rcode::NxDomain, false, vec![], vec![soa(120)], 120),
+            // A negative answer at the end of a CNAME chain.
+            (Rcode::NxDomain, false, vec![a(900)], vec![soa(3600)], 300),
+            (ok, false, vec![], vec![ns(20)], 20),
+            (ok, false, vec![], vec![], 0),
+            (Rcode::ServFail, false, vec![a(600)], vec![], 0),
+            (ok, true, vec![a(600)], vec![], 0),
+        ] {
+            assert_eq!(
+                control(rcode, tc, answers, authority),
+                format!("max-age={expected}")
+            );
+        }
+        assert_eq!(cache_control(b"not DNS"), "max-age=0");
     }
 
     #[tokio::test]
@@ -701,7 +765,7 @@ mod tests {
 
         let catalog = ZoneCatalog::new();
         let zone = crate::auth::zone_parser::parse_zone_str(
-            "$ORIGIN doh.test.\n@ 300 IN SOA ns1.doh.test. hostmaster.doh.test. 2026041701 3600 600 86400 300\n@ 300 IN NS ns1.doh.test.\nwww 180 IN A 203.0.113.44\n",
+            &format!("$ORIGIN doh.test.\n@ 300 IN SOA ns1.doh.test. hostmaster.doh.test. 2026041701 3600 600 86400 300\n@ 300 IN NS ns1.doh.test.\nwww 180 IN A 203.0.113.44\nwide 60 IN TXT {}\n", format!("\"{}\" ", "w".repeat(200)).repeat(8)),
             &DnsName::from_str("doh.test.").unwrap(),
         )
         .unwrap();
@@ -759,7 +823,7 @@ mod tests {
         );
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
-            "max-age=180"
+            "private, max-age=180"
         );
         let body = resp.bytes().await.unwrap();
         let parsed = Message::decode(&body).unwrap();
@@ -783,6 +847,19 @@ mod tests {
                 .any(|o| o.code == opt_code::TCP_KEEPALIVE),
             "edns-tcp-keepalive must never be emitted over DoH"
         );
+
+        // RFC 8484 §6: the EDNS payload size of 512 in the query is ignored.
+        let resp_wide = client
+            .post(format!("{base_url}/dns-query"))
+            .header("content-type", "application/dns-message")
+            .body(build_query_wire("wide.doh.test.", RecordType::TXT, true))
+            .send()
+            .await
+            .unwrap();
+        let body = resp_wide.bytes().await.unwrap();
+        let parsed = Message::decode(&body).unwrap();
+        assert!(body.len() > 1600 && !parsed.header.tc, "{}", body.len());
+        assert_eq!(parsed.answers.len(), 1);
 
         // 1b. An RFC 2136 UPDATE over DoH is not implemented and changes
         // nothing, also when the zone accepts updates from this client.
@@ -890,7 +967,7 @@ mod tests {
         // Telemetry recorded under Transport::Doh
         assert_eq!(
             telemetry.queries_count(Transport::Doh, RcodeClass::NoError),
-            2
+            3
         );
 
         let _ = shutdown_tx.send(true);
