@@ -2663,6 +2663,8 @@ fn truncate_message(
         }
     }
 
+    let has_glue = is_referral && !additional_groups.is_empty();
+
     let mut current_size = initial_wire_len;
 
     // Step 1: Drop whole optional RRsets starting from the end of the message.
@@ -2746,6 +2748,14 @@ fn truncate_message(
             &authority_groups,
             &additional_groups,
         );
+        encoded = encode_message(message);
+    }
+
+    // RFC 9471 §3.2 warns that zones whose name servers depend on each other
+    // fail to resolve without sibling glue. TC=1 lets the client get it when
+    // the referral has no address left at all.
+    if has_glue && additional_groups.is_empty() && !message.header.tc {
+        message.header.tc = true;
         encoded = encode_message(message);
     }
 
@@ -2886,7 +2896,7 @@ pub(crate) fn truncate_for_rrl_slip(response: &mut Vec<u8>, server_opt: Option<&
 /// Implements RFC 2181 §9: TC is set only when required data is cut.
 /// Implements RFC 2181 §5: whole RRsets are dropped, never partial RRsets.
 /// Implements RFC 9471 §3.1 / §3.2: referral in-domain glue is required,
-/// sibling glue is optional.
+/// sibling glue is optional as long as some glue is left.
 pub(crate) fn truncate_udp_response(
     response: &mut Vec<u8>,
     effective_size: usize,

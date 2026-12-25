@@ -735,22 +735,27 @@ impl AuthEngine {
             }
         }
 
-        let mut additional = Vec::new();
-
-        // Add glue records for NS targets that are within this zone
-        for rr in &ns_rrset.records {
-            if let RData::NS(ref ns_name) = rr.rdata
-                && zone.contains_name(ns_name)
-            {
-                // Add A records for this NS
-                if let Some(a_rrset) = zone.lookup(ns_name, RecordType::A) {
-                    additional.extend(a_rrset.records.clone());
-                }
-                if let Some(aaaa_rrset) = zone.lookup(ns_name, RecordType::AAAA) {
-                    additional.extend(aaaa_rrset.records.clone());
-                }
-            }
-        }
+        // RFC 9471 §3: all the glue that this zone has. Glue of name servers
+        // inside the delegated zone goes first, so that a message that is
+        // too large loses the other glue before it.
+        let (in_domain, sibling): (Vec<&DnsName>, Vec<&DnsName>) = ns_rrset
+            .records
+            .iter()
+            .filter_map(|record| match &record.rdata {
+                RData::NS(server) if zone.contains_name(server) => Some(server),
+                _ => None,
+            })
+            .partition(|server| server.is_subdomain_of(&ns_rrset.name));
+        let additional: Vec<ResourceRecord> = in_domain
+            .into_iter()
+            .chain(sibling)
+            .flat_map(|server| {
+                [RecordType::A, RecordType::AAAA]
+                    .into_iter()
+                    .filter_map(|rtype| zone.lookup(server, rtype))
+            })
+            .flat_map(|rrset| rrset.records.iter().cloned())
+            .collect();
 
         Message {
             header: Header {
@@ -2952,6 +2957,69 @@ ns NSEC example.com. A RRSIG NSEC
             false,
         );
         assert!(matches!(result, AuthResult::NotAuthoritative));
+    }
+
+    #[test]
+    fn rfc9471_referral_has_all_glue_with_in_domain_glue_first() {
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "\
+$TTL 300
+@ SOA ns1 hostmaster 1 3600 900 604800 120
+@ NS ns1
+ns1 A 192.0.2.1
+del NS ns.sibling
+del NS ns1
+del NS ns.elsewhere.test.
+del NS noglue.del
+del NS del
+del NS NS2.DEL
+del A 192.0.2.10
+ns2.del A 192.0.2.20
+ns2.del A 192.0.2.21
+ns2.del AAAA 2001:db8::20
+sibling NS ns.sibling
+ns.sibling A 192.0.2.30
+ns.sibling AAAA 2001:db8::30
+unrelated.del A 192.0.2.99
+",
+            &DnsName::from_str("example.com").unwrap(),
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        for qtype in [RecordType::A, RecordType::NS, RecordType::ANY] {
+            let AuthResult::Answer(referral) = engine.query(
+                &DnsName::from_str("del.example.com").unwrap(),
+                qtype,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("a zone cut gives a referral");
+            };
+            assert!(!referral.header.aa);
+            assert!(referral.answers.is_empty());
+            assert_eq!(referral.authority.len(), 6);
+            let mut glue: Vec<(String, RecordType)> = referral
+                .additional
+                .iter()
+                .map(|record| (record.name.to_dotted(), record.rtype))
+                .collect();
+            assert_eq!(usize::from(referral.header.ar_count), glue.len());
+            glue[..4].sort_by_key(|(name, rtype)| (name.clone(), u16::from(*rtype)));
+            glue[4..].sort_by_key(|(name, rtype)| (name.clone(), u16::from(*rtype)));
+            let expected = [
+                ("del.example.com.", RecordType::A),
+                ("ns2.del.example.com.", RecordType::A),
+                ("ns2.del.example.com.", RecordType::A),
+                ("ns2.del.example.com.", RecordType::AAAA),
+                ("ns.sibling.example.com.", RecordType::A),
+                ("ns.sibling.example.com.", RecordType::AAAA),
+                ("ns1.example.com.", RecordType::A),
+            ]
+            .map(|(name, rtype)| (name.to_string(), rtype));
+            assert_eq!(glue, expected);
+        }
     }
 
     #[test]
