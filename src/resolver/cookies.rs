@@ -10,7 +10,6 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 /// RFC 9018 §3: how long no cookie goes to a server that does not support them.
@@ -19,6 +18,9 @@ const UNSUPPORTED_FOR: Duration = Duration::from_secs(300);
 const CLIENT_COOKIE_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 const MAX_SERVERS: usize = 8192;
 const BADCOOKIE: u16 = 23;
+/// RFC 5452 §9.3: after this many datagrams that do not answer the query,
+/// somebody is probably guessing, and the query goes over TCP.
+const MAX_WRONG_RESPONSES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Known {
@@ -225,9 +227,9 @@ pub(super) struct UdpExchange {
 
 /// Send `query` over UDP and wait for its answer until `deadline`.
 ///
-/// RFC 5452 §§9.1, 9.2: each attempt uses a new socket on a port that the
-/// system picks, connected to the server, and accepts only a response with
-/// the ID and question of the query. RFC 7873 §5.3: a response with a wrong
+/// RFC 5452 §§9.1, 9.2: each attempt uses a new socket on a random port,
+/// connected to the server, and accepts only a response with the ID and
+/// question of the query. RFC 7873 §5.3: a response with a wrong
 /// cookie is discarded, BADCOOKIE is retried once with the new cookie, and
 /// then, or when an expected cookie is missing, the query goes over TCP.
 /// `may_retry` is asked before a second query is sent.
@@ -235,24 +237,19 @@ pub(super) async fn exchange_udp(
     mut query: Message,
     server: SocketAddr,
     deadline: Instant,
-    jar: &CookieJar,
+    pool: &super::tcp_pool::TcpUpstreamPool,
     may_retry: impl Fn() -> bool,
 ) -> anyhow::Result<UdpExchange> {
+    let jar = pool.cookies();
     let mut buf = vec![0u8; 4096];
     let mut retried = false;
     loop {
-        let socket = UdpSocket::bind(if server.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        })
-        .await?;
-        socket.connect(server).await?;
+        let socket = pool.sources().udp_socket(server).await?;
         let cookie = jar.prepare(&mut query, server, socket.local_addr()?.ip());
         socket.send(&query.encode()).await?;
 
         let received = tokio::time::timeout_at(deadline, async {
-            loop {
+            for _ in 0..MAX_WRONG_RESPONSES {
                 let len = socket.recv(&mut buf).await?;
                 let Ok(response) = Message::decode(&buf[..len]) else {
                     continue;
@@ -262,13 +259,24 @@ pub(super) async fn exchange_udp(
                 }
                 match jar.judge(server, cookie, &response) {
                     Verdict::Discard => {}
-                    verdict => return Ok::<_, std::io::Error>((response, verdict)),
+                    verdict => return Ok::<_, std::io::Error>(Some((response, verdict))),
                 }
             }
+            Ok(None)
         })
         .await;
         let (response, verdict) = match received {
-            Ok(received) => received?,
+            Ok(received) => match received? {
+                Some(received) => received,
+                None => {
+                    tracing::warn!(%server, "Got only wrong responses, possibly forged; asking over TCP");
+                    return Ok(UdpExchange {
+                        query,
+                        cookie,
+                        response: None,
+                    });
+                }
+            },
             Err(elapsed) => {
                 jar.no_answer(server, cookie);
                 return Err(elapsed.into());
@@ -306,7 +314,7 @@ mod tests {
     use crate::protocol::record::RecordType;
     use crate::resolver::tcp_pool::TcpUpstreamPool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, UdpSocket};
 
     /// What the fake server does with one query.
     #[derive(Clone, Copy)]

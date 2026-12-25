@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Choose where the resolver's queries leave from.** `outgoing_addresses` in `[resolver]` lists the local addresses to use, and `outgoing_avoid_ports` the UDP ports to leave to other services.
 - **TSIG keys with HMAC-SHA1, for old peers.** They are refused unless `allow_hmac_sha1 = true` in `[authoritative.transfer]`; use HMAC-SHA256 wherever the peer supports it. The server also logs a warning for a TSIG secret shorter than its algorithm needs.
 - **Sign-in with an identity provider, with roles per zone.** With the new `[api.oidc]` section, people sign in to the web UI through an OpenID Connect provider, and their groups give them `admin` or `readonly` on the whole server or on single zones. The UI shows only what the role allows, and the server checks every request. Sessions last 8 hours by default, are stored as hashes in PostgreSQL, and are listed and ended in Settings, with `rdns-admin auth` or through MCP; sign-ins and sign-outs are audited. Two-factor authentication stays with the provider. Without the section nothing changes, and configured tokens keep working. Migration `20261224000200` adds the table.
 - `GET /api/v1/auth/session`, `rdns-admin auth whoami` and the MCP tool `dns_whoami` say who a token is and what it may do. A token limited to zones can now list its zones with `GET /api/v1/zones`.
@@ -18,6 +19,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **The resolver defends itself against forged answers as RFC 5452 asks.**
+  - **Before you upgrade, check two things.** Queries now leave from any UDP port from 1024 up, not only from the range of the operating system (32768 to 60999 on Linux). If a firewall allows only that range as source, open the rest. If another service on the host needs a fixed UDP port, list it in `outgoing_avoid_ports`. Ports in `net.ipv4.ip_local_reserved_ports` stay excluded.
+  - Equal queries that arrive together are sent to a server once, and again after a second without an answer. Until now each was sent, which gave a forged answer more chances to match one.
+  - After ten wrong responses to one query, the server logs a warning and asks over TCP.
 - **DNS over TLS follows RFC 7858 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
   - **Before you upgrade, check the ports.** DNS over TLS on port 53, which the RFC forbids, is refused in `[listeners.tls]` and in `dot_forwarders`, and the server does not start. The default port is 853. The API refuses it too; forward zones that it stored before keep working.
   - With `dot_forwarders`, queries share one connection for each server instead of opening one each, which saves the TCP and TLS handshakes. A connection that the server closed or no longer answers on is replaced, and its queries are sent again.

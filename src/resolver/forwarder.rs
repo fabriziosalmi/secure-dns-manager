@@ -143,18 +143,19 @@ async fn exchange_forwarder_query(
     timeout: Duration,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    let exchange = super::cookies::exchange_udp(
-        query,
-        server,
-        tokio::time::Instant::now() + timeout,
-        tcp_pool.cookies(),
-        || true,
-    )
-    .await?;
-    match exchange.response {
-        Some(response) => Ok(response),
-        None => retry_over_tcp(exchange.query, exchange.cookie, server, timeout, tcp_pool).await,
-    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let exchange = async |query| {
+        let sent = super::cookies::exchange_udp(query, server, deadline, tcp_pool, || true).await?;
+        if let Some(response) = sent.response {
+            return Ok(response);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        retry_over_tcp(sent.query, sent.cookie, server, remaining, tcp_pool).await
+    };
+    tcp_pool
+        .outstanding()
+        .ask(query, server, deadline, exchange)
+        .await
 }
 
 fn build_forwarder_query(
@@ -200,9 +201,8 @@ fn build_forwarder_query(
 
 /// One forwarded exchange over UDP, retried over TCP when truncated.
 ///
-/// RFC 5452 §9.2: each query uses a new UDP socket on an ephemeral port
-/// chosen at random by the operating system and a random 16-bit ID, so both
-/// change on every query and nothing is reused for the life of the process.
+/// RFC 5452 §9.2: each query uses a new UDP socket on a random port and a
+/// random 16-bit ID, so both change on every query and nothing is reused for the life of the process.
 /// The socket is connected to the forwarder, so the kernel delivers only
 /// datagrams from the queried address and port, and a datagram completes
 /// the exchange only when its ID, QR bit, opcode and question match the
