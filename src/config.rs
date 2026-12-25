@@ -690,6 +690,10 @@ impl DoqListenerConfig {
         if self.addresses.is_empty() {
             anyhow::bail!("listeners.doq.addresses must not be empty");
         }
+        // RFC 9250 §4.1.1
+        if self.addresses.iter().any(|address| address.port() == 53) {
+            anyhow::bail!("listeners.doq.addresses must not use port 53; the default is 853");
+        }
         if !(1..=1024).contains(&self.max_concurrent_streams) {
             anyhow::bail!(
                 "listeners.doq.max_concurrent_streams ({}) must be in 1..=1024",
@@ -1070,6 +1074,17 @@ impl ResolverConfig {
         }
         for zone in &self.forward_zones {
             zone.validate()?;
+        }
+        // RFC 9250 §4.1.1. Checked for the file only: a zone that the API
+        // stored before this rule must not keep the others from loading.
+        let zone_targets = self.forward_zones.iter().map(|zone| &zone.doq_forwarders);
+        for target in zone_targets.flatten().chain(&self.doq_forwarders) {
+            if target.socket_addr()?.port() == 53 {
+                anyhow::bail!(
+                    "doq_forwarders address {:?} must not use port 53; the default is 853",
+                    target.address
+                );
+            }
         }
         Ok(())
     }
@@ -3332,6 +3347,12 @@ key = "/etc/rdns/doq.key"
 "#;
         let cfg: super::Config = toml::from_str(valid).unwrap();
         cfg.validate().expect("valid multi-cert SNI config");
+        let doq_on_53: super::Config =
+            toml::from_str(&valid.replace("127.0.0.1:853", "127.0.0.1:53")).unwrap();
+        assert!(
+            doq_on_53.listeners.doq.is_some() && doq_on_53.validate().is_err(),
+            "RFC 9250 §4.1.1 forbids DoQ on port 53"
+        );
         assert_eq!(
             cfg.listeners.tls.as_ref().unwrap().sni_certs[0]
                 .normalized_server_name()
@@ -3430,6 +3451,14 @@ server_name = "dns.quad9.net"
         )
         .unwrap();
         assert!(!opted_out.resolver.forward_zones[0].dnssec);
+
+        // RFC 9250 §4.1.1: DoQ must not use UDP port 53, as client or server.
+        let zone = valid.replace("\"9.9.9.9\"", "\"9.9.9.9:53\"");
+        let cfg: super::Config = toml::from_str(&zone).unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("port 53"));
+        let global = "[server]\nmode = \"resolver\"\n[[resolver.doq_forwarders]]\naddress = \"9.9.9.9:53\"\nserver_name = \"dns.quad9.net\"\n";
+        let cfg: super::Config = toml::from_str(global).unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("port 53"));
 
         // Break-test: empty forward zone.
         let empty = r#"

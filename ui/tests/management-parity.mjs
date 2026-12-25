@@ -1694,6 +1694,8 @@ try {
   assert.equal(capabilities.data.transports.doh.listener.state, 'disabled');
   assert.equal(capabilities.data.transports.doh.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.upstream.state, 'disabled');
+  assert.equal(capabilities.data.transports.doq.listener.implementation, 'implemented');
+  assert.equal(capabilities.data.transports.doq.listener.state, 'disabled');
   assert.equal(capabilities.data.transports.doq.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doq.upstream.state, 'disabled');
   const cliCapabilities = cli(['capabilities']);
@@ -2098,7 +2100,7 @@ try {
   const dohCapability = page.getByRole('row').filter({ hasText: 'DOH' });
   assert.match((await dohCapability.textContent()) ?? '', /doh\s*Not in use \(implemented\).*Not in use \(implemented\)/i);
   const doqCapability = page.getByRole('row').filter({ hasText: 'DOQ' });
-  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
+  assert.match((await doqCapability.textContent()) ?? '', /doq\s*Not in use \(implemented\).*Not in use \(implemented\)/i);
   const dotCapability = page.getByRole('row').filter({ hasText: 'DOT' });
   assert.match((await dotCapability.textContent()) ?? '', /dot\s*Not in use \(partially supported\).*Not in use \(implemented\)/i);
   assert.match((await dotCapability.textContent()) ?? '', /256/);

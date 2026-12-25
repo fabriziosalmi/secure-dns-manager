@@ -9,6 +9,8 @@ set -Eeuo pipefail
 #       2. End-to-end DoQ -> rDNS -> RFC 7858 DoT -> pinned Unbound 1.26.2
 #       3. Negative break-test: wrong TLS hostname MUST fail closed
 #       4. Live SIGHUP certificate rotation without restarting rDNS
+#       5. Knot DNS as a secondary that transfers a zone over DoQ (RFC 9250 §5.7)
+#       6. Knot DNS as the DoQ upstream of the rDNS resolver
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 KNOT_IMAGE="cznic/knot@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775"
@@ -29,7 +31,9 @@ chmod 0755 "$WORK_DIR"
 
 UNBOUND_DOT="unbound-doq-upstream-$$"
 RDNS_DOQ="rdns-doq-server-$$"
-CONTAINERS=("$UNBOUND_DOT" "$RDNS_DOQ")
+KNOT_SECONDARY="knot-doq-secondary-$$"
+RDNS_FORWARDER="rdns-doq-forwarder-$$"
+CONTAINERS=("$UNBOUND_DOT" "$RDNS_DOQ" "$KNOT_SECONDARY" "$RDNS_FORWARDER")
 
 cleanup() {
   local exit_code=$?
@@ -64,6 +68,7 @@ if (( OWN_IMAGE == 1 )); then
 fi
 
 docker network create --internal "$NETWORK" >/dev/null
+SUBNET="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NETWORK")"
 
 mkdir -p "$WORK_DIR/tls" "$WORK_DIR/zones" "$WORK_DIR/unbound"
 chmod 0755 "$WORK_DIR/tls" "$WORK_DIR/zones" "$WORK_DIR/unbound"
@@ -100,6 +105,7 @@ EXT
 
 issue_leaf_cert "doq.test" "doq"
 issue_leaf_cert "unbound-dot.test" "unbound-dot"
+issue_leaf_cert "knot-doq.test" "knot-doq"
 chmod 0644 "$WORK_DIR/tls/ca.crt"
 
 # 1. Start Unbound 1.26.2 with DoT-only listener on port 853.
@@ -162,6 +168,10 @@ ns1  IN A   192.0.2.53
 www  IN A   192.0.2.92
 www  IN TXT "doq-rfc9250-verified"
 ZONE
+# Enough records for a transfer in several messages.
+for i in $(seq 1 3000); do
+  echo "host${i} IN TXT \"record number ${i} of the zone doq-local.test\""
+done >> "$WORK_DIR/zones/doq-local.test.zone"
 
 cat > "$WORK_DIR/rdns.toml" <<CONFIG
 [server]
@@ -184,6 +194,10 @@ idle_timeout_secs = 30
 [authoritative]
 source = "zone-files"
 directory = "/etc/rdns/zones"
+
+[authoritative.transfer]
+enabled = true
+allow_transfer = ["${SUBNET}"]
 
 [resolver]
 dnssec = false
@@ -280,4 +294,88 @@ if (( reloaded == 0 )); then
 fi
 echo "PASS doq_hot_cert_reload_sighup_verified"
 
-echo "PASS doq-knot-interop (RFC 9250 DoQ listener + hot cert reload + DoT upstream verified with Knot DNS 3.6.3 kdig + Unbound 1.26.2)"
+# 7. Knot DNS transfers the zone over DoQ, and authenticates the server.
+cat > "$WORK_DIR/knot.conf" <<CONF
+server:
+    rundir: "/tmp"
+    listen: 0.0.0.0@1053
+    listen-quic: 0.0.0.0@853
+    key-file: "/tls/knot-doq.key"
+    cert-file: "/tls/knot-doq.crt"
+    ca-file: "/tls/ca.crt"
+log:
+  - target: stderr
+    any: info
+database:
+    storage: "/tmp"
+remote:
+  - id: rdns
+    address: ${RDNS_IP}@853
+    quic: on
+    cert-hostname: doq-reloaded.test
+template:
+  - id: default
+    storage: "/tmp"
+zone:
+  - domain: doq-local.test
+    master: rdns
+CONF
+chmod 0644 "$WORK_DIR/knot.conf"
+docker run -d --name "$KNOT_SECONDARY" --network "$NETWORK" \
+  -v "$WORK_DIR/tls:/tls:ro" -v "$WORK_DIR/knot.conf:/knot.conf:ro" \
+  --entrypoint knotd "$KNOT_IMAGE" -c /knot.conf >/dev/null
+KNOT_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$KNOT_SECONDARY")"
+
+last=""
+for _ in $(seq 1 40); do
+  last="$(knot_kdig @"$KNOT_IP" -p 1053 +short +time=2 +retry=0 host3000.doq-local.test. TXT 2>/dev/null || true)"
+  [[ "$last" == *"record number 3000 "* ]] && break
+  sleep 0.25
+done
+[[ "$last" == *"record number 3000 "* ]] || { echo "Knot did not transfer the zone over DoQ: $last" >&2; exit 1; }
+docker logs "$KNOT_SECONDARY" 2>&1 | grep "AXFR, incoming.*QUIC" \
+  || { echo "The transfer to Knot was not over QUIC" >&2; exit 1; }
+echo "PASS doq_knot_secondary_transfer_verified"
+
+# 8. rDNS forwards to Knot over DoQ, on one connection for all queries.
+cat > "$WORK_DIR/forwarder.toml" <<CONFIG
+[server]
+mode = "resolver"
+
+[listeners]
+udp = ["0.0.0.0:1053"]
+tcp = ["0.0.0.0:1053"]
+
+[resolver]
+dnssec = false
+
+[[resolver.doq_forwarders]]
+address = "${KNOT_IP}"
+server_name = "knot-doq.test"
+ca_file = "/etc/rdns/tls/ca.crt"
+
+[security]
+allow_recursion = ["0.0.0.0/0"]
+CONFIG
+docker run -d --name "$RDNS_FORWARDER" --network "$NETWORK" \
+  -v "$WORK_DIR/forwarder.toml:/etc/rdns/rdns.toml:ro" \
+  -v "$WORK_DIR/tls:/etc/rdns/tls:ro" \
+  "$IMAGE" -c /etc/rdns/rdns.toml >/dev/null
+FORWARDER_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_FORWARDER")"
+
+forwarded=""
+for _ in $(seq 1 40); do
+  forwarded="$(knot_kdig @"$FORWARDER_IP" -p 1053 +time=2 +retry=0 www.doq-local.test. A 2>/dev/null || true)"
+  [[ "$forwarded" == *"192.0.2.92"* ]] && break
+  sleep 0.25
+done
+[[ "$forwarded" == *"192.0.2.92"* ]] || { echo "Forwarding to Knot over DoQ failed: $forwarded" >&2; exit 1; }
+for i in 1 2 3; do
+  forwarded="$(knot_kdig @"$FORWARDER_IP" -p 1053 +short +time=3 +retry=0 "host${i}.doq-local.test." TXT)"
+  [[ "$forwarded" == *"record number ${i} "* ]] || { echo "Forwarded query ${i} failed: $forwarded" >&2; exit 1; }
+done
+forwarded="$(knot_kdig @"$FORWARDER_IP" -p 1053 +time=3 +retry=0 missing.doq-local.test. A)"
+[[ "$forwarded" == *"status: NXDOMAIN"* ]] || { echo "Forwarded NXDOMAIN failed: $forwarded" >&2; exit 1; }
+echo "PASS doq_forwarding_to_knot_verified"
+
+echo "PASS doq-knot-interop (RFC 9250 DoQ listener + hot cert reload + DoT upstream + zone transfer + DoQ upstream verified with Knot DNS 3.6.3 kdig + Unbound 1.26.2)"
