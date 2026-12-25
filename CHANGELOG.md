@@ -18,6 +18,14 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **DNS over QUIC follows RFC 9250 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
+  - **Before you upgrade, check the ports.** DNS over QUIC on port 53, which the RFC forbids, is refused in `[listeners.doq]` and in `doq_forwarders`, and the server does not start. The default port is 853. The API refuses it too; forward zones that it stored before keep working.
+  - Zone transfers and NOTIFY work over DoQ when `[authoritative.transfer]` is enabled, with the same networks and TSIG keys as over TCP and DoT. Until now they got NOTIMP.
+  - Datagrams are padded to the largest size of the path, in both directions, so that their size does not tell which name was asked. This uses more bandwidth.
+  - A client that breaks the protocol, for example with a TCP keepalive option or two queries on one stream, has its connection closed with `DOQ_PROTOCOL_ERROR`. Until now it got an answer, or only the stream was reset.
+  - A query that the client cancels is no longer resolved to the end, and a query that times out gets SERVFAIL instead of a reset stream.
+  - Once half of the listener's connections are in use, new clients must prove their address first, so that packets with forged sources cannot take the rest.
+  - With `doq_forwarders`, queries that arrive together share one connection, and a connection that the server closed or no longer answers on is replaced. Until now queries could fail for up to 30 seconds after such a server restarted. A truncated answer makes the resolver try the next server.
 - **DNS over HTTPS follows RFC 8484 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
   - With `doh_forwarders`, the time that an answer spent in HTTP caches (the `Age` header) is subtracted from its TTLs. Until now such an answer could be served for longer than its zone allows. A truncated answer from an upstream makes the resolver try the next one.
   - The `max-age` of a negative answer is never longer than the MINIMUM field of its SOA record, and the `max-age` of a positive answer no longer depends on the other sections. An answer with a DNS cookie is marked `private`.

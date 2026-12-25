@@ -642,6 +642,14 @@ fn validate_forwarders(
                     "the address must be an IP address, or IP:port",
                 )
             })?;
+        // RFC 9250 §4.1.1
+        if transport == Transport::Doq && address.port() == 53 {
+            return Err(invalid_forwarder(
+                index,
+                "address",
+                "DNS over QUIC must not use port 53; the default is 853",
+            ));
+        }
         let given = |value: Option<String>| {
             value
                 .map(|value| value.trim().to_string())
@@ -816,6 +824,11 @@ mod tests {
                 Transport::Doq,
                 forwarder("192.0.2.1", Some("not a name"), None),
                 "server_name",
+            ),
+            (
+                Transport::Doq,
+                forwarder("192.0.2.1:53", Some("dns.example"), None),
+                "address",
             ),
             (
                 Transport::Doh,

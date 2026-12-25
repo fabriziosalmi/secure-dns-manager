@@ -6,8 +6,11 @@
 //! - Two-octet big-endian length prefix followed by the DNS message on both
 //!   query and response, terminated with QUIC stream FIN (RFC 9250 §4.2.1).
 //! - 0-RTT early data disabled (`max_early_data_size = 0`, RFC 9250 §4.5).
-//! - RFC 9250 §4.3 application error codes (`DOQ_NO_ERROR`, `DOQ_INTERNAL_ERROR`,
-//!   `DOQ_PROTOCOL_ERROR`, `DOQ_REQUEST_CANCELLED`, `DOQ_EXCESSIVE_LOAD`).
+//! - A protocol error closes the connection with `DOQ_PROTOCOL_ERROR` (§4.3.3);
+//!   a query that the client cancels is abandoned (§4.3.1).
+//! - Every datagram with application data is padded to the path MTU (§5.4).
+//! - Zone transfers and NOTIFY under the same policy as over TCP and DoT (§5.7).
+//! - Address validation with Retry packets while the listener is busy (§5.3).
 //! - Shared process-wide 768 stream connection cap, per-source stream cap,
 //!   per-listener cap (256), per-connection concurrent stream cap (default 64),
 //!   rate limiting, recursion ACL, hot TLS certificate reload via
@@ -17,6 +20,8 @@
 use super::StreamContext;
 use super::stream_context::ActiveStreamGuard;
 use crate::config::TlsSniCertConfig;
+use crate::protocol::edns::{EdnsOpt, opt_code};
+use crate::protocol::message::Message;
 use crate::telemetry::{
     DotHandshakeOutcome, QueryPath, RcodeClass, StreamRejectScope, StreamTransport, Transport,
 };
@@ -41,6 +46,13 @@ pub const DEFAULT_DOQ_IDLE_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum DNS wire payload accepted over DoQ (RFC 9250 §4.2.1 / RFC 1035).
 pub const MAX_DNS_WIRE_SIZE: usize = 65_535;
+
+/// Flow control windows (RFC 9250 §5.8). A client sends one message of at most
+/// 65,537 octets on each stream, so the QUIC defaults would only let it make
+/// the server buffer more. The stream window is larger than a message so that
+/// a stream that is too long is seen.
+const DOQ_STREAM_RECEIVE_WINDOW: u32 = 128 * 1024;
+const DOQ_CONNECTION_RECEIVE_WINDOW: u32 = 1024 * 1024;
 
 /// RFC 9250 §4.3 application error codes.
 pub const DOQ_NO_ERROR: u32 = 0x0;
@@ -85,6 +97,10 @@ fn build_quinn_server_config(
         .try_into()
         .map_err(|e| anyhow::anyhow!("invalid DoQ idle timeout: {e}"))?;
     transport.max_idle_timeout(Some(idle));
+    transport.stream_receive_window(VarInt::from_u32(DOQ_STREAM_RECEIVE_WINDOW));
+    transport.receive_window(VarInt::from_u32(DOQ_CONNECTION_RECEIVE_WINDOW));
+    // RFC 9250 §5.4: hide the size of the messages.
+    transport.pad_to_mtu(true);
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
@@ -265,6 +281,15 @@ pub async fn serve_listener_with_max_connections(
 
         let src = incoming.remote_address();
 
+        if !incoming.remote_address_validated()
+            && needs_address_validation(semaphore.available_permits(), max_connections)
+        {
+            if let Err(error) = incoming.retry() {
+                error.into_incoming().refuse();
+            }
+            continue;
+        }
+
         if !ctx.rate_limiter.check(src.ip()) {
             ctx.telemetry.record_query_path(QueryPath::RateLimited);
             tracing::debug!(%src, "DoQ connection rate-limited before handshake");
@@ -360,6 +385,14 @@ pub async fn serve_listener_with_max_connections(
     Ok(())
 }
 
+/// RFC 9250 §5.3: once half of the listener's connections are in use, a client
+/// must first prove its address with a Retry packet (RFC 9000 §8.1.2), so that
+/// packets with forged sources cannot take the rest. Before that, the extra
+/// round trip would only slow clients down.
+fn needs_address_validation(available: usize, max_connections: usize) -> bool {
+    available < max_connections.div_ceil(2)
+}
+
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     if *shutdown.borrow() {
         return;
@@ -402,9 +435,10 @@ async fn handle_doq_connection(
         };
 
         let ctx = ctx.clone();
+        let stream_conn = conn.clone();
         streams.spawn(async move {
             let _permit = permit;
-            handle_doq_stream(send, recv, src, ctx).await;
+            handle_doq_stream(stream_conn, send, recv, src, ctx).await;
         });
     }
 
@@ -421,170 +455,200 @@ async fn handle_doq_connection(
     }
 }
 
+/// Why a stream gave no query to answer.
+enum NoQuery {
+    /// A fatal error of the client (RFC 9250 §4.3.3).
+    ProtocolError(&'static str),
+    /// The client reset the stream before it sent all of the query.
+    Cancelled,
+    ConnectionLost,
+}
+
+/// Read the one query of a stream, up to the FIN (RFC 9250 §4.2).
+async fn read_query(recv: &mut quinn::RecvStream) -> Result<Vec<u8>, NoQuery> {
+    use NoQuery::ProtocolError;
+    use quinn::{ReadError, ReadToEndError};
+
+    let read = recv.read_to_end(2 + MAX_DNS_WIRE_SIZE);
+    let mut framed = match tokio::time::timeout(DOQ_READ_TIMEOUT, read).await {
+        Ok(Ok(framed)) => framed,
+        Ok(Err(ReadToEndError::TooLong)) => {
+            return Err(ProtocolError("more than one message on a stream"));
+        }
+        Ok(Err(ReadToEndError::Read(ReadError::Reset(_)))) => return Err(NoQuery::Cancelled),
+        Ok(Err(ReadToEndError::Read(_))) => return Err(NoQuery::ConnectionLost),
+        Err(_) => return Err(ProtocolError("no FIN after the query")),
+    };
+    let declared = match framed.first_chunk::<2>() {
+        Some(len) => usize::from(u16::from_be_bytes(*len)),
+        None => return Err(ProtocolError("FIN before the end of the message")),
+    };
+    let wire = framed.split_off(2);
+    if wire.len() < declared {
+        return Err(ProtocolError("FIN before the end of the message"));
+    }
+    if wire.len() > declared {
+        return Err(ProtocolError("more than one message on a stream"));
+    }
+    if wire.len() < crate::protocol::header::HEADER_SIZE {
+        return Err(ProtocolError("message without a DNS header"));
+    }
+    if super::is_dns_response(&wire) {
+        return Err(ProtocolError("response in place of a query"));
+    }
+    // A Message ID other than 0 is a protocol error too, but the RFC only says
+    // SHOULD, and Knot DNS as a secondary sends one in its requests over QUIC.
+    // The query is answered with its own ID.
+    if has_tcp_keepalive(super::parse_edns_from_query(&wire).ok().flatten().as_ref()) {
+        return Err(ProtocolError("edns-tcp-keepalive option"));
+    }
+    Ok(wire)
+}
+
+/// RFC 9250 §5.5.2: this option must not be in any message over DoQ.
+pub(crate) fn has_tcp_keepalive(edns: Option<&EdnsOpt>) -> bool {
+    edns.is_some_and(|opt| {
+        opt.options
+            .iter()
+            .any(|option| option.code == opt_code::TCP_KEEPALIVE)
+    })
+}
+
+/// The answer to an ordinary query. It is empty for an RPZ Drop action.
+async fn answer_query(wire: &[u8], src: SocketAddr, ctx: &StreamContext) -> Vec<u8> {
+    let answer = super::handle_query_with_meta(
+        wire,
+        &ctx.cache,
+        &ctx.resolver,
+        &ctx.auth,
+        &ctx.rpz,
+        ctx.acl.is_allowed(src.ip()),
+        Some(&ctx.telemetry),
+        super::ClientRequestMeta {
+            client_ip: Some(src.ip()),
+            // QUIC validates the client's address in the handshake, so there
+            // is no BADCOOKIE challenge as over UDP (RFC 7873 §5.2.3).
+            is_udp: false,
+            // RFC 9250 §5.5.2: edns-tcp-keepalive MUST NOT be sent over DoQ.
+            tcp_keepalive_100ms: None,
+        },
+    );
+    match tokio::time::timeout(super::effective_query_timeout(DOQ_QUERY_TIMEOUT), answer).await {
+        Ok(response) => response,
+        // RFC 9250 §4.3.2: a failure is reported in a response.
+        Err(_) => match Message::decode(wire) {
+            Ok(query) => Message::servfail(&query).encode(),
+            Err(_) => Message::formerr(0).encode(),
+        },
+    }
+}
+
 async fn handle_doq_stream(
+    conn: quinn::Connection,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     src: SocketAddr,
     ctx: Arc<StreamContext>,
 ) {
-    let started = Instant::now();
+    let stopped = send.stopped();
+    let abort = tokio::select! {
+        biased;
+        // RFC 9250 §4.3.1: a client that sends STOP_SENDING has cancelled the
+        // query. A lost connection ends its queries too (§4.4).
+        _ = stopped => Some(DOQ_NO_ERROR),
+        abort = serve_doq_stream(&conn, &mut send, &mut recv, src, &ctx) => abort,
+    };
+    if let Some(code) = abort {
+        let _ = send.reset(VarInt::from_u32(code));
+    }
+}
 
-    // RFC 9250 §4.2.1: client sends a 2-octet big-endian length prefix followed
-    // by the exact DNS wire message and then sends FIN on the stream.
-    let framed = match tokio::time::timeout(
-        DOQ_READ_TIMEOUT,
-        recv.read_to_end(2 + MAX_DNS_WIRE_SIZE + 1),
-    )
-    .await
-    {
-        Ok(Ok(buf)) => buf,
-        Ok(Err(_)) | Err(_) => {
+/// Answer the query of one stream. Returns the error code to reset the stream
+/// with when the answer was not sent in full.
+async fn serve_doq_stream(
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    src: SocketAddr,
+    ctx: &StreamContext,
+) -> Option<u32> {
+    let started = Instant::now();
+    let wire = match read_query(recv).await {
+        Ok(wire) => wire,
+        Err(NoQuery::ProtocolError(reason)) => {
             ctx.telemetry.record_query_path(QueryPath::Malformed);
             ctx.telemetry.record_query_response(
                 Transport::Doq,
                 RcodeClass::FormErr,
                 started.elapsed(),
             );
-            let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
-            return;
+            tracing::debug!(%src, reason, "DoQ protocol error; closing the connection");
+            conn.close(VarInt::from_u32(DOQ_PROTOCOL_ERROR), reason.as_bytes());
+            return None;
         }
+        // RFC 9250 §4.3.1: the reply to a reset is a reset.
+        Err(NoQuery::Cancelled) => return Some(DOQ_NO_ERROR),
+        Err(NoQuery::ConnectionLost) => return None,
     };
-
-    if framed.len() < 2 {
-        ctx.telemetry.record_query_path(QueryPath::Malformed);
-        ctx.telemetry
-            .record_query_response(Transport::Doq, RcodeClass::FormErr, started.elapsed());
-        let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
-        return;
-    }
-
-    let declared_len = u16::from_be_bytes([framed[0], framed[1]]) as usize;
-    // Reject empty frames, truncated frames, or trailing bytes after the DNS message.
-    if declared_len < crate::protocol::header::HEADER_SIZE || framed.len() != 2 + declared_len {
-        ctx.telemetry.record_query_path(QueryPath::Malformed);
-        ctx.telemetry
-            .record_query_response(Transport::Doq, RcodeClass::FormErr, started.elapsed());
-        let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
-        return;
-    }
-
-    let wire = &framed[2..];
-
-    if super::is_dns_response(wire) {
-        ctx.telemetry.record_query_path(QueryPath::Malformed);
-        ctx.telemetry
-            .record_query_response(Transport::Doq, RcodeClass::FormErr, started.elapsed());
-        let _ = send.reset(VarInt::from_u32(DOQ_PROTOCOL_ERROR));
-        return;
-    }
 
     if !ctx.rate_limiter.check(src.ip()) {
         ctx.telemetry.record_query_path(QueryPath::RateLimited);
-        let _ = send.reset(VarInt::from_u32(DOQ_EXCESSIVE_LOAD));
-        return;
+        return Some(DOQ_EXCESSIVE_LOAD);
     }
 
-    let recursion_allowed = ctx.acl.is_allowed(src.ip());
-    let query_timeout = super::effective_query_timeout(DOQ_QUERY_TIMEOUT);
-    let mut response = match tokio::time::timeout(
-        query_timeout,
-        super::handle_query_with_meta(
-            wire,
-            &ctx.cache,
-            &ctx.resolver,
-            &ctx.auth,
-            &ctx.rpz,
-            recursion_allowed,
-            Some(&ctx.telemetry),
-            super::ClientRequestMeta {
-                client_ip: Some(src.ip()),
-                // RFC 9250 §4.2.2 / RFC 7873 §5.2.3: QUIC validates client address
-                // during handshake; do not challenge DoQ with UDP BADCOOKIE.
-                is_udp: false,
-                // RFC 9250 §5.5.2: edns-tcp-keepalive MUST NOT be sent over DoQ.
-                tcp_keepalive_100ms: None,
-            },
-        ),
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(_) => {
-            ctx.telemetry.record_query_response(
-                Transport::Doq,
-                RcodeClass::ServFail,
-                started.elapsed(),
-            );
-            let _ = send.reset(VarInt::from_u32(DOQ_INTERNAL_ERROR));
-            return;
-        }
+    let transfer = ctx.auth.as_ref().and_then(|auth| {
+        crate::auth::transfer::handle_stream_transfer(
+            &wire,
+            src.ip(),
+            Some(auth),
+            auth.transfer_policy(),
+        )
+    });
+    let responses = match transfer {
+        Some(messages) => messages,
+        None => vec![answer_query(&wire, src, ctx).await],
     };
-
-    if response.is_empty() {
-        // RPZ Drop action produces an empty wire buffer.
+    if responses.iter().all(Vec::is_empty) {
+        // An RPZ Drop action: there is no answer and nothing went wrong.
         ctx.telemetry
             .record_query_response(Transport::Doq, RcodeClass::Refused, started.elapsed());
-        super::log_query(src, wire, &response, "doq");
-        let _ = send.reset(VarInt::from_u32(DOQ_REQUEST_CANCELLED));
-        return;
+        super::log_query(src, &wire, &[], "doq");
+        return Some(DOQ_NO_ERROR);
     }
 
-    if super::limit_dns_stream_response(&mut response).is_err() {
-        ctx.telemetry.record_query_response(
-            Transport::Doq,
-            RcodeClass::ServFail,
-            started.elapsed(),
-        );
-        let _ = send.reset(VarInt::from_u32(DOQ_INTERNAL_ERROR));
-        return;
-    }
-
-    let resp_len = match u16::try_from(response.len()) {
-        Ok(n) => n,
-        Err(_) => {
+    for mut response in responses {
+        if super::limit_dns_stream_response(&mut response).is_err() {
             ctx.telemetry.record_query_response(
                 Transport::Doq,
                 RcodeClass::ServFail,
                 started.elapsed(),
             );
-            let _ = send.reset(VarInt::from_u32(DOQ_INTERNAL_ERROR));
-            return;
+            return Some(DOQ_INTERNAL_ERROR);
         }
-    };
-
-    let mut out = Vec::with_capacity(2 + response.len());
-    out.extend_from_slice(&resp_len.to_be_bytes());
-    out.extend_from_slice(&response);
-
-    let write_res = tokio::time::timeout(DOQ_WRITE_TIMEOUT, async {
-        send.write_all(&out).await?;
-        send.finish().map_err(std::io::Error::other)?;
-        Ok::<(), std::io::Error>(())
-    })
-    .await;
-
-    if write_res.is_err() || matches!(write_res, Ok(Err(_))) {
-        let _ = send.reset(VarInt::from_u32(DOQ_INTERNAL_ERROR));
-        return;
+        if let Err(error) =
+            super::write_dns_stream_frame(send, &response, DOQ_WRITE_TIMEOUT, "DoQ").await
+        {
+            tracing::debug!(%src, %error, "DoQ response not sent");
+            return Some(DOQ_INTERNAL_ERROR);
+        }
+        ctx.telemetry.record_query_response(
+            Transport::Doq,
+            RcodeClass::from_wire_response(&response),
+            started.elapsed(),
+        );
+        super::log_query(src, &wire, &response, "doq");
     }
-
-    ctx.telemetry.record_query_response(
-        Transport::Doq,
-        RcodeClass::from_wire_response(&response),
-        started.elapsed(),
-    );
-    super::log_query(src, wire, &response, "doq");
+    let _ = send.finish();
+    None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::ZoneCatalog;
     use crate::cache::CacheStore;
     use crate::listener::PerSourceStreamLimiter;
-    use crate::protocol::edns::{EdnsOpt, EdnsOption, opt_code};
+    use crate::protocol::edns::EdnsOption;
     use crate::protocol::header::Header;
-    use crate::protocol::message::Message;
     use crate::protocol::name::DnsName;
     use crate::protocol::opcode::Opcode;
     use crate::protocol::rcode::Rcode;
@@ -792,49 +856,155 @@ mod tests {
     }
 
     async fn doq_exchange(conn: &quinn::Connection, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut messages = doq_messages(conn, wire).await?;
+        anyhow::ensure!(messages.len() == 1, "{} responses", messages.len());
+        Ok(messages.remove(0).encode())
+    }
+
+    struct TestServer {
+        addr: SocketAddr,
+        client: Endpoint,
+        stop: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+        _cert: EphemeralDoqCert,
+    }
+
+    impl TestServer {
+        fn start(ctx: StreamContext, max_connections: usize) -> Self {
+            let cert = generate_ephemeral_doq_cert();
+            let config = ReloadableDoqConfig::from_files(
+                cert.server_cert.clone(),
+                cert.server_key.clone(),
+                DEFAULT_DOQ_MAX_CONCURRENT_STREAMS,
+                Duration::from_secs(DEFAULT_DOQ_IDLE_TIMEOUT_SECS),
+            )
+            .unwrap();
+            let socket = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = socket.local_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                serve_listener_with_max_connections(socket, config, ctx, stopped, max_connections)
+                    .await
+                    .unwrap();
+            });
+            let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client.set_default_client_config(build_doq_client_config(&cert.ca_cert));
+            Self {
+                addr,
+                client,
+                stop,
+                task,
+                _cert: cert,
+            }
+        }
+
+        async fn connect(&self) -> quinn::Connection {
+            self.connect_to(self.addr).await
+        }
+
+        async fn connect_to(&self, addr: SocketAddr) -> quinn::Connection {
+            let connecting = self.client.connect(addr, "doq.test").unwrap();
+            connecting.await.unwrap()
+        }
+
+        async fn stop(self) {
+            let _ = self.stop.send(true);
+            self.task.await.unwrap();
+        }
+    }
+
+    fn framed(wire: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(wire.len()).unwrap();
+        [&len.to_be_bytes(), wire].concat()
+    }
+
+    /// Send `stream` and return the reason with which the server closes the
+    /// connection for it.
+    async fn protocol_error(conn: &quinn::Connection, stream: &[u8]) -> String {
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let _ = send.write_all(stream).await;
+        let _ = send.finish();
+        let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        match closed.expect("the server must close the connection") {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, VarInt::from_u32(DOQ_PROTOCOL_ERROR));
+                String::from_utf8(close.reason.to_vec()).unwrap()
+            }
+            other => panic!("expected DOQ_PROTOCOL_ERROR, got {other:?}"),
+        }
+    }
+
+    async fn wait_for_resets(conn: &quinn::Connection, count: u64) {
+        let resets = async {
+            while conn.stats().frame_rx.reset_stream < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), resets)
+            .await
+            .expect("the server must reset the stream");
+    }
+
+    /// Forward datagrams of any number of clients, and count the Retry packets
+    /// (RFC 9000 §17.2.5) of the server.
+    async fn retry_counting_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicU64>) {
+        let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let retries = Arc::new(AtomicU64::new(0));
+        let client = Arc::new(Mutex::new(None));
+        let (count, last, up, down) = (
+            retries.clone(),
+            client.clone(),
+            (front.clone(), back.clone()),
+            (back, front),
+        );
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65_535];
+            while let Ok((n, from)) = up.0.recv_from(&mut buf).await {
+                *client.lock() = Some(from);
+                let _ = up.1.send_to(&buf[..n], server).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 65_535];
+            while let Ok(n) = down.0.recv(&mut buf).await {
+                if buf[0] & 0xf0 == 0xf0 {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                let to = *last.lock();
+                if let Some(to) = to {
+                    let _ = down.1.send_to(&buf[..n], to).await;
+                }
+            }
+        });
+        (addr, retries)
+    }
+
+    /// All the messages of the response on one stream.
+    async fn doq_messages(conn: &quinn::Connection, wire: &[u8]) -> anyhow::Result<Vec<Message>> {
         let (mut send, mut recv) = conn.open_bi().await?;
-        let len = u16::try_from(wire.len())?;
-        send.write_all(&len.to_be_bytes()).await?;
-        send.write_all(wire).await?;
+        send.write_all(&framed(wire)).await?;
         send.finish()?;
-        let raw = recv.read_to_end(2 + MAX_DNS_WIRE_SIZE).await?;
-        anyhow::ensure!(raw.len() >= 2, "response too short");
-        let resp_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
-        anyhow::ensure!(raw.len() == 2 + resp_len, "response framing mismatch");
-        Ok(raw[2..].to_vec())
+        let raw = recv.read_to_end(16 * 1024 * 1024).await?;
+        let mut rest = raw.as_slice();
+        let mut messages = Vec::new();
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let len = usize::from(u16::from_be_bytes(*len));
+            messages.push(Message::decode(&tail[..len])?);
+            rest = &tail[len..];
+        }
+        Ok(messages)
     }
 
     #[tokio::test]
     async fn doq_listener_serves_rfc9250_queries_multiplexing_and_protocol_errors() {
-        let cert = generate_ephemeral_doq_cert();
-        let doq_cfg = ReloadableDoqConfig::from_files(
-            cert.server_cert.clone(),
-            cert.server_key.clone(),
-            DEFAULT_DOQ_MAX_CONCURRENT_STREAMS,
-            Duration::from_secs(DEFAULT_DOQ_IDLE_TIMEOUT_SECS),
-        )
-        .unwrap();
-        let client_cfg = build_doq_client_config(&cert.ca_cert);
-
-        let sock = bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let server_addr = sock.local_addr().unwrap();
         let (ctx, telemetry) = test_stream_context();
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let conn = server.connect().await;
 
-        let server_task = tokio::spawn(async move {
-            serve_listener(sock, doq_cfg, ctx, stop_rx).await.unwrap();
-        });
-
-        let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        client_ep.set_default_client_config(client_cfg);
-        let conn = client_ep
-            .connect(server_addr, "doq.test")
-            .unwrap()
-            .await
-            .unwrap();
-
-        // 1. Standard RFC 9250 §4.2.1 query with Query ID 0 + edns-tcp-keepalive (MUST NOT be echoed).
-        let q = build_a_query("www.doq.test.", 0, true);
+        // 1. Standard RFC 9250 §4.2.1 query with Query ID 0.
+        let q = build_a_query("www.doq.test.", 0, false);
         let resp_bytes = doq_exchange(&conn, &q).await.unwrap();
         let resp = Message::decode(&resp_bytes).unwrap();
         assert_eq!(resp.header.id, 0);
@@ -845,15 +1015,6 @@ mod tests {
             resp.answers[0].rdata,
             RData::A("192.0.2.92".parse().unwrap())
         );
-        // RFC 9250 §5.5.2: edns-tcp-keepalive MUST NOT be emitted over DoQ.
-        if let Some(opt) = &resp.edns {
-            assert!(
-                !opt.options
-                    .iter()
-                    .any(|o| o.code == opt_code::TCP_KEEPALIVE),
-                "RFC 9250 §5.5.2 forbids edns-tcp-keepalive over DoQ"
-            );
-        }
 
         // 1b. An RFC 2136 UPDATE over DoQ is not implemented and changes
         // nothing, also when the zone accepts updates from this client.
@@ -874,6 +1035,12 @@ mod tests {
             "an UPDATE over DoQ must not change the zone"
         );
 
+        // 1c. A non-zero Message ID, which Knot DNS sends, is tolerated.
+        let with_id = build_a_query("www.doq.test.", 0x1234, false);
+        let reply = Message::decode(&doq_exchange(&conn, &with_id).await.unwrap()).unwrap();
+        assert_eq!(reply.header.id, 0x1234);
+        assert_eq!(reply.header.rcode, Rcode::NoError);
+
         // 2. Concurrent multiplexed streams on the same QUIC connection.
         let q1 = build_a_query("www.doq.test.", 0, false);
         let q2 = build_a_query("www.doq.test.", 0, false);
@@ -888,29 +1055,245 @@ mod tests {
         assert_eq!(Message::decode(&r2).unwrap().header.rcode, Rcode::NoError);
         assert_eq!(Message::decode(&r3).unwrap().header.rcode, Rcode::NxDomain);
 
-        // 3. Malformed framing (trailing byte after declared length) -> DOQ_PROTOCOL_ERROR (0x2).
-        let (mut bad_send, mut bad_recv) = conn.open_bi().await.unwrap();
-        let mut bad_frame = Vec::new();
-        bad_frame.extend_from_slice(&(q.len() as u16).to_be_bytes());
-        bad_frame.extend_from_slice(&q);
-        bad_frame.push(0xFF); // illegal trailing octet
-        bad_send.write_all(&bad_frame).await.unwrap();
-        bad_send.finish().unwrap();
-        let err = bad_recv.read_to_end(1024).await.unwrap_err();
-        match err {
-            quinn::ReadToEndError::Read(quinn::ReadError::Reset(code)) => {
-                assert_eq!(code, VarInt::from_u32(DOQ_PROTOCOL_ERROR));
-            }
-            other => panic!("expected DOQ_PROTOCOL_ERROR reset, got {other:?}"),
-        }
+        // 3. A second message on a stream is fatal (RFC 9250 §4.3.3).
+        assert_eq!(
+            protocol_error(&conn, &[framed(&q), framed(&q)].concat()).await,
+            "more than one message on a stream"
+        );
 
         // 4. Telemetry recorded under Transport::Doq.
         assert!(telemetry.queries_count(Transport::Doq, RcodeClass::NoError) >= 3);
         assert!(telemetry.queries_count(Transport::Doq, RcodeClass::NxDomain) >= 1);
         assert!(telemetry.queries_count(Transport::Doq, RcodeClass::FormErr) >= 1);
 
-        conn.close(VarInt::from_u32(DOQ_NO_ERROR), b"done");
-        let _ = stop_tx.send(true);
-        server_task.await.unwrap();
+        server.stop().await;
+    }
+
+    /// RFC 9250 §4.3.3: these errors close the connection.
+    #[tokio::test]
+    async fn protocol_errors_close_the_connection() {
+        let (ctx, telemetry) = test_stream_context();
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let query = build_a_query("www.doq.test.", 0, false);
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        let cases = [
+            (
+                framed(&build_a_query("www.doq.test.", 0, true)),
+                "edns-tcp-keepalive option",
+            ),
+            (framed(&response), "response in place of a query"),
+            (
+                framed(&query)[..20].to_vec(),
+                "FIN before the end of the message",
+            ),
+            (vec![0], "FIN before the end of the message"),
+            (Vec::new(), "FIN before the end of the message"),
+            (framed(&[0; 5]), "message without a DNS header"),
+            (vec![0; 70_000], "more than one message on a stream"),
+        ];
+        let errors = cases.len() as u64;
+        for (stream, reason) in cases {
+            let conn = server.connect().await;
+            assert_eq!(protocol_error(&conn, &stream).await, reason);
+        }
+        assert_eq!(
+            telemetry.queries_count(Transport::Doq, RcodeClass::FormErr),
+            errors
+        );
+
+        // Streams that the server never accepts are refused by QUIC itself.
+        let conn = server.connect().await;
+        let uni = tokio::time::timeout(Duration::from_millis(200), conn.open_uni()).await;
+        assert!(uni.is_err(), "a unidirectional stream must not open");
+        server.stop().await;
+    }
+
+    /// RFC 9250 §4.3.1: a cancelled query is abandoned and its stream reset,
+    /// and the connection goes on.
+    #[tokio::test]
+    async fn a_cancelled_query_is_abandoned() {
+        // A forwarder that never answers keeps the query busy.
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut ctx, telemetry) = test_stream_context();
+        ctx.resolver = Some(crate::resolver::Resolver::new(
+            ctx.cache.clone(),
+            vec![silent.local_addr().unwrap()],
+            16,
+            crate::dnssec::DnssecValidator::new(false),
+            false,
+            30,
+        ));
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let conn = server.connect().await;
+
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let query = framed(&build_a_query("slow.example.", 0, false));
+        send.write_all(&query).await.unwrap();
+        send.finish().unwrap();
+        let mut packet = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut packet))
+            .await
+            .expect("the query must reach the forwarder")
+            .unwrap();
+        recv.stop(VarInt::from_u32(DOQ_REQUEST_CANCELLED)).unwrap();
+        wait_for_resets(&conn, 1).await;
+
+        // RESET_STREAM before the FIN, with half of the query sent.
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&query[..10]).await.unwrap();
+        send.reset(VarInt::from_u32(DOQ_REQUEST_CANCELLED)).unwrap();
+        assert!(matches!(
+            recv.read_to_end(100).await,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+        ));
+
+        let q = build_a_query("www.doq.test.", 0, false);
+        let reply = Message::decode(&doq_exchange(&conn, &q).await.unwrap()).unwrap();
+        assert_eq!(reply.header.rcode, Rcode::NoError);
+        assert_eq!(
+            telemetry.queries_count(Transport::Doq, RcodeClass::ServFail),
+            0,
+            "nothing is answered for a cancelled query"
+        );
+        server.stop().await;
+    }
+
+    /// RFC 9250 §5.4: the size of a datagram does not tell the size of the
+    /// message in it.
+    #[tokio::test]
+    async fn datagrams_with_answers_are_padded() {
+        let (ctx, _) = test_stream_context();
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let conn = server.connect().await;
+        // The handshake and the path MTU probes are over after a while.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for name in ["www.doq.test.", "a-much-longer-name-than-that.doq.test."] {
+            let before = conn.stats().udp_rx;
+            doq_exchange(&conn, &build_a_query(name, 0, false))
+                .await
+                .unwrap();
+            let after = conn.stats().udp_rx;
+            let datagrams = after.datagrams - before.datagrams;
+            let bytes = after.bytes - before.bytes;
+            assert!(datagrams >= 1);
+            assert_eq!(
+                bytes,
+                datagrams * u64::from(conn.stats().path.current_mtu),
+                "{name}: {bytes} octets in {datagrams} datagrams"
+            );
+        }
+        server.stop().await;
+    }
+
+    /// RFC 9250 §5.7: concurrent AXFR and IXFR on one connection.
+    #[tokio::test]
+    async fn zone_transfers_run_concurrently_on_one_connection() {
+        use crate::auth::transfer::{TransferPolicy, ZoneTransferRule};
+        use crate::protocol::tsig::TsigKeyRing;
+
+        let records: String = (0..6000)
+            .map(|i| format!("host{i} IN TXT \"record number {i} of the zone\"\n"))
+            .collect();
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            &format!(
+                "$ORIGIN xfr.test.\n$TTL 300\n@ IN SOA ns1.xfr.test. admin.xfr.test. 5 3600 600 86400 300\n@ IN NS ns1.xfr.test.\n{records}"
+            ),
+            &DnsName::from_str("xfr.test.").unwrap(),
+        )
+        .unwrap();
+        let soa = zone.soa.clone();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = |allowed: &str| {
+            let rule = ZoneTransferRule {
+                allow_transfer: RecursionAcl::from_cidrs(&[allowed.into()]),
+                ..Default::default()
+            };
+            let policy = TransferPolicy::new(true, TsigKeyRing::new(), rule, Default::default());
+            crate::auth::AuthEngine::new(catalog.clone()).with_transfer_policy(Arc::new(policy))
+        };
+        let request = |qtype: u16, serial: Option<u32>| {
+            let mut query = Message::decode(&build_a_query("xfr.test.", 0, false)).unwrap();
+            query.questions[0].qtype = RecordType::from(qtype);
+            if let Some(serial) = serial {
+                let mut soa = soa.clone();
+                soa.serial = serial;
+                query.header.ns_count = 1;
+                query
+                    .authority
+                    .push(crate::protocol::record::ResourceRecord {
+                        name: DnsName::from_str("xfr.test.").unwrap(),
+                        rtype: RecordType::SOA,
+                        rclass: RecordClass::IN,
+                        ttl: 300,
+                        rdata: RData::SOA(soa),
+                    });
+            }
+            query.encode()
+        };
+        let (axfr, ixfr, current) = (
+            request(252, None),
+            request(251, Some(4)),
+            request(251, Some(5)),
+        );
+
+        let (mut ctx, telemetry) = test_stream_context();
+        ctx.auth = Some(engine("127.0.0.1/32"));
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let conn = server.connect().await;
+        let (a1, a2, i1, i2, up_to_date) = tokio::try_join!(
+            doq_messages(&conn, &axfr),
+            doq_messages(&conn, &axfr),
+            doq_messages(&conn, &ixfr),
+            doq_messages(&conn, &ixfr),
+            doq_messages(&conn, &current),
+        )
+        .unwrap();
+        for messages in [&a1, &a2, &i1, &i2] {
+            assert!(messages.len() > 1, "a transfer in several messages");
+            let answers: Vec<_> = messages.iter().flat_map(|m| &m.answers).collect();
+            // SOA, NS, 6000 TXT, SOA.
+            assert_eq!(answers.len(), 6003);
+            assert_eq!(answers[0].rtype, RecordType::SOA);
+            assert_eq!(answers[6002].rtype, RecordType::SOA);
+            assert!(messages.iter().all(|m| m.header.id == 0));
+        }
+        assert_eq!(up_to_date.len(), 1);
+        assert_eq!(up_to_date[0].answers.len(), 1);
+        assert!(telemetry.queries_count(Transport::Doq, RcodeClass::NoError) >= 5);
+        server.stop().await;
+
+        // The policy of the zone applies as over TCP.
+        let (mut ctx, _) = test_stream_context();
+        ctx.auth = Some(engine("192.0.2.1/32"));
+        let server = TestServer::start(ctx, MAX_DOQ_CONNECTIONS);
+        let refused = doq_messages(&server.connect().await, &axfr).await.unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].header.rcode, Rcode::Refused);
+        server.stop().await;
+    }
+
+    /// RFC 9250 §5.3: a busy listener validates addresses with Retry packets.
+    #[tokio::test]
+    async fn a_busy_listener_sends_retry_packets() {
+        assert!(!needs_address_validation(256, 256));
+        assert!(!needs_address_validation(128, 256));
+        assert!(needs_address_validation(127, 256));
+        assert!(!needs_address_validation(1, 1));
+
+        let (ctx, _) = test_stream_context();
+        let server = TestServer::start(ctx, 4);
+        let (relay, retries) = retry_counting_relay(server.addr).await;
+        let mut open = Vec::new();
+        for expected_retries in [0, 0, 0, 1] {
+            let before = retries.load(Ordering::Relaxed);
+            let conn = server.connect_to(relay).await;
+            let q = build_a_query("www.doq.test.", 0, false);
+            doq_exchange(&conn, &q).await.unwrap();
+            assert_eq!(retries.load(Ordering::Relaxed) - before, expected_retries);
+            open.push(conn);
+        }
+        server.stop().await;
     }
 }
