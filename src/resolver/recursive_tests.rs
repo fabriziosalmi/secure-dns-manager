@@ -9912,6 +9912,181 @@ fn build_cached_response_keeps_authority_on_negative() {
     assert!(msg.additional.is_empty());
 }
 
+/// A resolver without validation, an SOA record and a fake RRSIG record.
+fn unvalidated_cache_fixture() -> (
+    Resolver,
+    impl Fn(&str, u32) -> ResourceRecord,
+    impl Fn(&ResourceRecord, &str) -> ResourceRecord,
+) {
+    let resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 3600),
+        vec![],
+        5,
+        DnssecValidator::new(false),
+        false,
+        30,
+    );
+    let soa = |zone: &str, minimum: u32| ResourceRecord {
+        name: DnsName::from_str(zone).unwrap(),
+        rtype: RecordType::SOA,
+        rclass: RecordClass::IN,
+        ttl: 900,
+        rdata: RData::SOA(crate::protocol::rdata::SoaData {
+            mname: DnsName::from_str("ns.example.test").unwrap(),
+            rname: DnsName::from_str("hostmaster.example.test").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 900,
+            expire: 604800,
+            minimum,
+        }),
+    };
+    let sign = |covered: &ResourceRecord, zone: &str| {
+        let mut data = u16::from(covered.rtype).to_be_bytes().to_vec();
+        data.extend_from_slice(&[15, covered.name.labels().len() as u8]);
+        data.extend_from_slice(&[0; 14]);
+        DnsName::from_str(zone).unwrap().encode(&mut data);
+        data.extend_from_slice(&[1, 2, 3, 4]);
+        ResourceRecord {
+            rtype: RecordType::RRSIG,
+            rdata: RData::Raw {
+                type_code: u16::from(RecordType::RRSIG),
+                data,
+            },
+            ..covered.clone()
+        }
+    };
+    (resolver, soa, sign)
+}
+
+/// A response to `name` as the cache receives it.
+fn response_to_cache(
+    name: &str,
+    rcode: Rcode,
+    answers: Vec<ResourceRecord>,
+    authority: Vec<ResourceRecord>,
+) -> (CacheKey, Message) {
+    let name = DnsName::from_str(name).unwrap();
+    let mut response = super::super::iterator::build_query(1, &name, RecordType::A, true);
+    response.header.qr = true;
+    response.header.rcode = rcode;
+    response.header.an_count = answers.len() as u16;
+    response.header.ns_count = authority.len() as u16;
+    response.answers = answers;
+    response.authority = authority;
+    (
+        CacheKey::new(name, RecordType::A, RecordClass::IN),
+        response,
+    )
+}
+
+/// RFC 2308 §§5, 6: an answer from the cache always has the SOA, so a
+/// negative answer whose only SOA is of another zone is not cached.
+#[tokio::test]
+async fn rfc2308_soa_of_another_zone_does_not_make_a_negative_answer_cacheable() {
+    let (resolver, soa, _) = unvalidated_cache_fixture();
+    for (index, rcode) in [Rcode::NxDomain, Rcode::NoError].into_iter().enumerate() {
+        for (zone, cached) in [
+            ("other.test", false),
+            ("below.absent.example.test", false),
+            ("example.test", true),
+        ] {
+            let name = format!("absent{index}.example.test").replace("absent0", "absent");
+            let zone = zone.replace("absent", name.split('.').next().unwrap());
+            let (key, response) = response_to_cache(&name, rcode, vec![], vec![soa(&zone, 300)]);
+            resolver.cache_upstream_response(
+                &key,
+                &response,
+                ValidationStatus::Insecure,
+                false,
+                false,
+                0,
+            );
+            assert_eq!(
+                resolver.inner.cache.stats().entries,
+                index + usize::from(cached),
+                "{rcode:?} with the SOA of {zone}"
+            );
+        }
+        let name = DnsName::from_str(if index == 0 {
+            "absent.example.test"
+        } else {
+            "absent1.example.test"
+        });
+        let answer = resolver
+            .resolve(&name.unwrap(), RecordType::A, RecordClass::IN, false)
+            .await;
+        assert_eq!(answer.header.rcode, rcode);
+        assert_eq!(answer.authority[0].rtype, RecordType::SOA);
+    }
+}
+
+/// RFC 2308 §§5, 6 and RFC 4035 §3.1.3: without validation the denial proof
+/// is cached too, because a DO=1 client may validate it.
+#[tokio::test]
+async fn unvalidated_answers_keep_their_denial_proof_in_the_cache() {
+    let (resolver, soa, sign) = unvalidated_cache_fixture();
+    let zone = "example.test";
+    let nsec = test_nsec_record("a.example.test", "z.example.test", &[1, 46, 47]);
+    // Not signed, and signed by a zone that has nothing to do with the name.
+    let unsigned = test_nsec_record("b.example.test", "c.example.test", &[1]);
+    let foreign = test_nsec_record("a.other.test", "z.other.test", &[1, 46, 47]);
+    let soa = soa(zone, 300);
+    let proof = vec![
+        soa.clone(),
+        sign(&soa, zone),
+        nsec.clone(),
+        sign(&nsec, zone),
+        unsigned,
+        foreign.clone(),
+        sign(&foreign, "other.test"),
+    ];
+    let address = ResourceRecord {
+        name: DnsName::from_str("wildcard.example.test").unwrap(),
+        rtype: RecordType::A,
+        rclass: RecordClass::IN,
+        ttl: 300,
+        rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+    };
+    let cases = [
+        ("absent.example.test", Rcode::NxDomain, vec![], 4),
+        ("nodata.example.test", Rcode::NoError, vec![], 4),
+        (
+            "wildcard.example.test",
+            Rcode::NoError,
+            vec![address.clone(), sign(&address, zone)],
+            2,
+        ),
+    ];
+    for (name, rcode, answers, kept) in cases {
+        let (key, response) = response_to_cache(name, rcode, answers, proof.clone());
+        resolver.cache_upstream_response(
+            &key,
+            &response,
+            ValidationStatus::Insecure,
+            false,
+            true,
+            0,
+        );
+        let hit = resolver
+            .resolve_with_dnssec_ok(&key.name, RecordType::A, RecordClass::IN, false, true)
+            .await;
+        assert_eq!(hit.header.rcode, rcode, "{name}");
+        assert!(!hit.header.ad);
+        assert_eq!(hit.authority.len(), kept, "{name}: {:?}", hit.authority);
+        assert!(hit.authority.iter().any(|rr| rr.rdata == nsec.rdata));
+        // The NSEC is the shortest-lived record of a negative answer.
+        assert!(
+            hit.authority
+                .iter()
+                .all(|rr| rr.name.is_subdomain_of(&soa.name))
+        );
+        if kept == 4 {
+            assert!(hit.authority.iter().all(|rr| rr.ttl <= nsec.ttl), "{name}");
+        }
+    }
+}
+
 /// Forged-response fixtures for the DNSSEC fail-open findings
 /// DNSSEC-A-1 to A-8 and A-10. Each forged shape is answered by a fake
 /// forwarder under a signed root -> example. hierarchy: a client without

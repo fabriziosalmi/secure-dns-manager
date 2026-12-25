@@ -1562,6 +1562,9 @@ fn encode_cached_wire(
     let answers = select(&entry.answers);
     let authority = if keep_authority {
         select(&entry.authority)
+    } else if keep_dnssec_records && entry.dnssec_ok {
+        // RFC 4035 §3.1.3.3: the proof of a wildcard expansion.
+        entry.denial_proof()
     } else {
         Vec::new()
     };
@@ -6229,6 +6232,68 @@ mod cached_wire_tests {
 
     /// Negative (NXDOMAIN) entries keep the SOA in authority; the precompute
     /// must carry it and patch its TTL too.
+    /// RFC 4035 §3.1.3.3: a wildcard answer from the cache has the NSEC that
+    /// proves the expansion for a DO=1 client, and only for that client.
+    #[test]
+    fn positive_entry_keeps_its_denial_proof_for_do_clients() {
+        use crate::protocol::rdata::RData;
+        use crate::protocol::record::ResourceRecord;
+        let name = DnsName::from_str("wildcard.example.test").unwrap();
+        let record = |rtype: RecordType, rdata: RData| ResourceRecord {
+            name: name.clone(),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata,
+        };
+        let raw = |rtype: RecordType, data: Vec<u8>| {
+            let type_code = u16::from(rtype);
+            record(rtype, RData::Raw { type_code, data })
+        };
+        let mut signature = u16::from(RecordType::NSEC).to_be_bytes().to_vec();
+        signature.extend_from_slice(&[0; 17]);
+        signature.push(1);
+        let mut entry = crate::cache::entry::CacheEntry::new(
+            vec![record(RecordType::A, RData::A([192, 0, 2, 1].into()))],
+            vec![
+                record(RecordType::NS, RData::NS(name.clone())),
+                raw(RecordType::NSEC, vec![0, 0, 1, 0x40]),
+                raw(RecordType::RRSIG, signature),
+            ],
+            vec![],
+            300,
+            false,
+            Rcode::NoError,
+        );
+        entry.dnssec_ok = true;
+        let answer = |dnssec_ok: bool| {
+            let opt = crate::protocol::edns::EdnsOpt {
+                dnssec_ok,
+                ..Default::default()
+            };
+            let context = CachedResponseContext {
+                id: 1,
+                rd: true,
+                recursion_available: true,
+                checking_disabled: false,
+            };
+            let wire = build_cached_response_fast_with_options(
+                &entry,
+                context,
+                &name,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&opt),
+                &[],
+            );
+            Message::decode(&wire).unwrap()
+        };
+        let types: Vec<_> = answer(true).authority.iter().map(|rr| rr.rtype).collect();
+        assert_eq!(types, [RecordType::NSEC, RecordType::RRSIG]);
+        assert_eq!(answer(false).answers.len(), 1);
+        assert!(answer(false).authority.is_empty());
+    }
+
     #[test]
     fn negative_entry_keeps_authority() {
         use crate::protocol::rdata::SoaData;

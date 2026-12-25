@@ -688,12 +688,12 @@ fn cache_intermediate_response(
         return;
     }
 
-    // A negative entry keeps its SOA and denial proof; a validated positive
-    // entry keeps the NSEC or NSEC3 proof of a wildcard expansion, so a DO=1
+    // A negative entry keeps its SOA and denial proof; a positive entry that
+    // was validated or fetched with DO keeps the NSEC or NSEC3 proof of a wildcard expansion, so a DO=1
     // client gets it on a cache hit (RFC 4035 section 3.1.3.3).
     let kept_types: &[RecordType] = if negative {
         &[RecordType::SOA, RecordType::NSEC, RecordType::NSEC3]
-    } else if validation_status.is_some() {
+    } else if validation_status.is_some() || dnssec_ok {
         &[RecordType::NSEC, RecordType::NSEC3]
     } else {
         &[]

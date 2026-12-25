@@ -183,13 +183,23 @@ impl CacheEntry {
             .saturating_add(records * size_of::<u32>() + 16)
     }
 
-    /// The NSEC and NSEC3 records of the authority section and the RRSIGs
-    /// that cover them, with TTLs adjusted to the remaining time: the proof
-    /// of a wildcard expansion that a validated positive entry keeps.
+    /// `denial_proof` with TTLs adjusted to the remaining time.
     pub fn denial_proof_with_adjusted_ttl(&self) -> Vec<ResourceRecord> {
+        let remaining = self.remaining_ttl();
+        let mut proof = self.denial_proof();
+        for record in &mut proof {
+            record.ttl = remaining;
+        }
+        proof
+    }
+
+    /// The NSEC and NSEC3 records of the authority section and the RRSIGs
+    /// that cover them: the proof of a wildcard expansion that a positive
+    /// entry fetched with DO keeps.
+    pub fn denial_proof(&self) -> Vec<ResourceRecord> {
         let is_denial = |rtype: RecordType| matches!(rtype, RecordType::NSEC | RecordType::NSEC3);
-        self.authority_with_adjusted_ttl()
-            .into_iter()
+        self.authority
+            .iter()
             .filter(|record| {
                 is_denial(record.rtype)
                     || match &record.rdata {
@@ -200,6 +210,7 @@ impl CacheEntry {
                         _ => false,
                     }
             })
+            .cloned()
             .collect()
     }
 

@@ -789,6 +789,13 @@ alias-nodata 300 IN CNAME www.neg.example.test.
                 .find(|rr| rr.rtype == RecordType::SOA)
                 .expect("signed negative answer carries SOA");
             assert_eq!(soa.ttl, RFC9077_TTL);
+            // RFC 2308 §3: the TTL of its signature is trimmed in line.
+            let signature = decoded
+                .authority
+                .iter()
+                .find(|rr| covered_type(rr) == Some(RecordType::SOA))
+                .expect("signed negative answer carries the RRSIG of the SOA");
+            assert_eq!(signature.ttl, soa.ttl);
             for rr in decoded.authority.iter().filter(|rr| {
                 matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3)
                     || matches!(covered_type(rr), Some(RecordType::NSEC | RecordType::NSEC3))
