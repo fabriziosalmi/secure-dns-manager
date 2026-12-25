@@ -15,6 +15,7 @@
 //! sent (RFC 2136 §3.5): with `source = "database"` that is one PostgreSQL
 //! transaction. A server without a store answers NOTIMP.
 
+use super::cds;
 use super::engine::AuthEngine;
 use super::transfer::{TransferPolicy, serial_gt, zone_non_soa_records_sorted};
 use super::zone::Zone;
@@ -404,6 +405,24 @@ pub fn plan_update(zone: &Zone, update: &PreparedUpdate) -> Result<Option<Zone>,
                     owner = %up.name,
                     rtype = ?up.rtype,
                     reason,
+                    "Ignored an RFC 2136 update RR"
+                );
+                continue;
+            }
+            if matches!(up.rtype, cds::CDS_TYPE | cds::CDNSKEY_TYPE)
+                && cds::mixes_delete(
+                    working
+                        .iter()
+                        .filter(|r| r.name == up.name && r.rtype == up.rtype && r.rdata != *rdata)
+                        .map(|r| &r.rdata)
+                        .chain(std::iter::once(rdata)),
+                )
+            {
+                tracing::info!(
+                    zone = %zone.origin,
+                    owner = %up.name,
+                    rtype = ?up.rtype,
+                    reason = "a delete signal is the only record of its RRset (RFC 8078 section 4)",
                     "Ignored an RFC 2136 update RR"
                 );
                 continue;
@@ -1095,6 +1114,38 @@ mod tests {
 
     fn rdatas(zone: &Zone, owner: &str, rtype: RecordType) -> Vec<RData> {
         zone_rrset_records(zone, &DnsName::from_str(owner).unwrap(), rtype)
+    }
+
+    /// RFC 8078 §4: a delete signal never shares its RRset. An update that
+    /// first deletes the RRset replaces it.
+    #[tokio::test]
+    async fn a_cds_delete_signal_is_not_added_beside_other_cds_records() {
+        let origin = DnsName::from_str("rules.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN rules.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 10 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\n@ IN CDS \\# 5 00010f0307\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let delete = cds::CDS_DELETE;
+        let add = ("rules.test.", 59, 1, 300, &delete[..]);
+        let stored = |catalog: &ZoneCatalog| {
+            rdatas(
+                &catalog.find_zone(&origin).unwrap(),
+                "rules.test.",
+                cds::CDS_TYPE,
+            )
+        };
+        let update = encode_raw_update(51, "rules.test.", &[], &[add]);
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        assert_eq!(stored(&catalog).len(), 1);
+        assert!(!cds::is_delete(&stored(&catalog)[0]));
+
+        let clear = ("rules.test.", 59, 255, 0, &[][..]);
+        let update = encode_raw_update(52, "rules.test.", &[], &[clear, add]);
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        assert_eq!(stored(&catalog).len(), 1);
+        assert!(cds::is_delete(&stored(&catalog)[0]));
     }
 
     /// RFC 3597 §6: names in an SVCB record compare with their case, names in

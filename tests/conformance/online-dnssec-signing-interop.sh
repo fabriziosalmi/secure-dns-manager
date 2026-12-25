@@ -156,6 +156,8 @@ write_unsigned_zone "$WORK_DIR/ecdsa-nsec3/zones/ecdsa-nsec3.test.zone" "ecdsa-n
 write_rdns_config "$WORK_DIR/ecdsa-nsec3/rdns.toml" "ecdsa-p256-sha256" "nsec3" "false"
 
 write_unsigned_zone "$WORK_DIR/ed25519-optout/zones/ed25519-optout.test.zone" "ed25519-optout.test."
+# This zone asks its parent to remove the DS records (RFC 8078 section 4).
+echo '@ IN CDS 0 0 0 0' >> "$WORK_DIR/ed25519-optout/zones/ed25519-optout.test.zone"
 write_rdns_config "$WORK_DIR/ed25519-optout/rdns.toml" "ed25519" "nsec3" "true"
 
 start_rdns() {
@@ -278,6 +280,12 @@ run_delv_suite() {
   local ta_file="$3"
   local bad_ta_file="$4"
   local label="$5"
+  local expect_cds=" 2 "
+  local expect_cdnskey="257 3"
+  if [[ "$label" == "ed25519-optout" ]]; then
+    expect_cds="CDS[[:space:]]0 0 0 00$"
+    expect_cdnskey="CDNSKEY[[:space:]]0 3 0 AA=="
+  fi
 
   for transport in "" "+tcp"; do
     local tname="udp"
@@ -293,8 +301,8 @@ run_delv_suite() {
       "mixed-host.${zone}:TYPE62347:414243" \
       "${zone}:SOA:2026121701" \
       "${zone}:DNSKEY:257 3" \
-      "${zone}:CDNSKEY:257 3" \
-      "${zone}:CDS: 2 "
+      "${zone}:CDNSKEY:${expect_cdnskey}" \
+      "${zone}:CDS:${expect_cds}"
     do
       IFS=: read -r qname qtype expect <<< "$spec"
       out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" +rtrace $transport "$qname" "$qtype" 2>&1)"

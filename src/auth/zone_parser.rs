@@ -1077,7 +1077,8 @@ pub(crate) fn parse_rdata(
                 && flags == 0
                 && protocol == 3
                 && algorithm == 0
-                && tokens[3..] == ["0"];
+                // RFC 8078 §4 writes the key as 0; dig and BIND write its Base64.
+                && matches!(tokens[3..], ["0" | "AA=="]);
             if rtype == RecordType::Unknown(60) && algorithm == 0 && !is_cdnskey_delete {
                 return Err("CDNSKEY algorithm 0 is valid only for the exact delete signal".into());
             }
@@ -1115,7 +1116,7 @@ pub(crate) fn parse_rdata(
                 && key_tag == 0
                 && algorithm == 0
                 && digest_type == 0
-                && tokens[3..] == ["0"];
+                && matches!(tokens[3..], ["0" | "00"]);
             if rtype == RecordType::Unknown(59)
                 && (algorithm == 0 || digest_type == 0)
                 && !is_cds_delete
@@ -3642,6 +3643,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// `dig` and BIND write the delete signals with the octet of the digest or
+    /// key.
+    #[test]
+    fn delete_signals_parse_in_every_spelling() {
+        let parse = |code, tokens: &[&str]| {
+            parse_rdata(RecordType::Unknown(code), tokens, &DnsName::root())
+        };
+        for (code, tokens) in [
+            (59, &["0", "0", "0", "00"][..]),
+            (59, &["\\#", "5", "0000000000"]),
+            (60, &["0", "3", "0", "AA=="]),
+            (60, &["\\#", "5", "0000030000"]),
+        ] {
+            assert!(
+                crate::auth::cds::is_delete(&parse(code, tokens).unwrap()),
+                "TYPE{code} {tokens:?}"
+            );
+        }
+        assert!(parse(59, &["0", "0", "0", "0000"]).is_err());
     }
 
     #[test]

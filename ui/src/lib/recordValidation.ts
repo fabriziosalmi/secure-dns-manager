@@ -190,7 +190,7 @@ function validateDsDigest(fields: Fields): MessageKey | null {
 }
 
 function validateCds(fields: Fields): MessageKey | null {
-  const isDelete = fields.keyTag === '0' && fields.algorithm === '0' && fields.digestType === '0' && fields.digest === '0';
+  const isDelete = fields.keyTag === '0' && fields.algorithm === '0' && fields.digestType === '0' && ['0', '00'].includes(fields.digest ?? '');
   if (isDelete) return null;
   if (fields.algorithm === '0' || fields.digestType === '0') return 'invalidCdsDeleteSignal';
   return validateDsDigest(fields);
@@ -202,7 +202,7 @@ function validateDnskey(fields: Fields): MessageKey | null {
 }
 
 function validateCdnskey(fields: Fields): MessageKey | null {
-  const isDelete = fields.flags === '0' && fields.protocol === '3' && fields.algorithm === '0' && fields.publicKey === '0';
+  const isDelete = fields.flags === '0' && fields.protocol === '3' && fields.algorithm === '0' && ['0', 'AA=='].includes(fields.publicKey ?? '');
   if (isDelete) return null;
   if (fields.algorithm === '0') return 'invalidCdnskeyDeleteSignal';
   return validateDnskey(fields);

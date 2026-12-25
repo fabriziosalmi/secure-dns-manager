@@ -93,14 +93,18 @@ impl ZoneCatalog {
     }
 
     fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
-        let signer = self.signer.read().clone();
-        let Some(signer) = signer else {
-            return Ok(zone);
-        };
-        if !signer.should_sign(&zone.origin) {
-            return Ok(zone);
+        let signer = self
+            .signer
+            .read()
+            .clone()
+            .filter(|signer| signer.should_sign(&zone.origin));
+        for problem in super::cds::problems(&zone, signer.is_some()) {
+            tracing::warn!(zone = %zone.origin, problem, "CDS or CDNSKEY records need attention");
         }
-        signer.sign_zone(&zone)
+        match signer {
+            Some(signer) => signer.sign_zone(&zone),
+            None => Ok(zone),
+        }
     }
 
     /// Re-sign any loaded zone whose RRSIGs are approaching expiration,

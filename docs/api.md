@@ -304,6 +304,7 @@ Status is the HTTP status the code is returned with.
 | `last_apex_ns` | 409 | The last active apex NS of an active zone cannot be removed; deactivate the zone first. |
 | `cname_conflict` | 409 (record write), 400 (import) | A CNAME shares its owner with other active data. `params.owner` in an import. |
 | `dname_conflict` | 409 (record write), 400 (import) | Active data would exist below an active DNAME owner, or one owner would hold two DNAME records (RFC 6672 §2.4). NSEC3 records and their RRSIGs are exempt. |
+| `cds_delete_conflict` | 409 (record write), 400 (import) | A CDS or CDNSKEY delete signal (`0 0 0 0`, `0 3 0 0`) must be the only active record of its type at its name (RFC 8078 §4). `params.owner` in an import. |
 | `rrset_ttl_mismatch` | 409 (record write), 400 (import) | The records of one active RRset must use the same TTL. |
 | `srv_target_alias` | 409 | An SRV target in the zone is an alias. |
 | `srv_target_missing_address` | 409 | An SRV target in the zone has no A or AAAA record. |

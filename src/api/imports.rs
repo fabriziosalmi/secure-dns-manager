@@ -1088,6 +1088,14 @@ fn validate_complete_zone(zone: &ImportZone, records: &[ImportRecord]) -> Result
     serving.validate_dname_owners().map_err(|error| {
         ApiError::bad_request_field(ErrorCode::DnameConflict, "records", error.to_string())
     })?;
+    if let Some(owner) = crate::auth::cds::owner_mixing_delete(&serving) {
+        return Err(ApiError::bad_request_field(
+            ErrorCode::CdsDeleteConflict,
+            "records",
+            format!("the CDS or CDNSKEY delete signal at {owner} must be the only active record of its type (RFC 8078 section 4)"),
+        )
+        .with_param("owner", owner.to_dotted()));
+    }
     if zone.active {
         let apex_has_ns = records.iter().any(|record| {
             record.active
