@@ -79,6 +79,12 @@ forwarders = []
 # RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.
 qname_minimization = true
 max_recursion_depth = 30
+# Queries to other servers leave from random UDP ports from 1024 up (RFC 5452).
+# List the ports, or ranges, that other services on this host need.
+# outgoing_avoid_ports = ["1812-1813", "51820"]
+# Addresses of this host that queries leave from; the default is the choice of
+# the operating system.
+# outgoing_addresses = ["192.0.2.53", "2001:db8::53"]
 # DNS64 (RFC 6147): synthesize AAAA from A records for v6-only clients
 # behind a NAT64 translator. dns64_prefix must match the translator's
 # prefix; RFC 6052 allows /32, /40, /48, /56, /64, and /96

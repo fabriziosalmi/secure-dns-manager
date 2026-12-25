@@ -430,6 +430,16 @@ impl Resolver {
         Ok(())
     }
 
+    /// Choose the addresses and ports that plain DNS queries leave from,
+    /// before this resolver is shared with listeners or other tasks.
+    pub fn set_sources(&mut self, sources: super::outgoing::Sources) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!("query sources must be configured before sharing the resolver")
+        })?;
+        inner.tcp_upstream_pool = TcpUpstreamPool::with_sources(sources);
+        Ok(())
+    }
+
     /// Configure RFC 7858 DNS-over-TLS upstream forwarders before this resolver
     /// is shared with listeners or other tasks. When non-empty, global
     /// forwarding runs exclusively over TLS with strict PKIX verification.

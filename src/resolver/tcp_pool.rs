@@ -84,6 +84,8 @@ pub(crate) struct TcpUpstreamPool {
 struct PoolInner {
     /// Kept here because the pool is what all queries of a resolver share.
     cookies: super::cookies::CookieJar,
+    outstanding: super::outgoing::OutstandingQueries,
+    sources: super::outgoing::Sources,
     connections: Mutex<HashMap<SocketAddr, Arc<PoolEntry>>>,
     /// Set for DNS over TLS.
     tls: Option<TlsPeer>,
@@ -136,18 +138,25 @@ type LastRead = Arc<parking_lot::Mutex<tokio::time::Instant>>;
 
 impl TcpUpstreamPool {
     pub(crate) fn new() -> Self {
-        Self::with_tls(None)
+        Self::with_sources(super::outgoing::Sources::default())
+    }
+
+    /// A pool for queries that leave from `sources`, over UDP as well.
+    pub(crate) fn with_sources(sources: super::outgoing::Sources) -> Self {
+        Self::build(sources, None)
     }
 
     /// A pool of DNS over TLS connections (RFC 7858).
     pub(crate) fn over_tls(peer: TlsPeer) -> Self {
-        Self::with_tls(Some(peer))
+        Self::build(super::outgoing::Sources::default(), Some(peer))
     }
 
-    fn with_tls(tls: Option<TlsPeer>) -> Self {
+    fn build(sources: super::outgoing::Sources, tls: Option<TlsPeer>) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 cookies: super::cookies::CookieJar::default(),
+                outstanding: super::outgoing::OutstandingQueries::default(),
+                sources,
                 connections: Mutex::new(HashMap::new()),
                 tls,
             }),
@@ -156,6 +165,14 @@ impl TcpUpstreamPool {
 
     pub(super) fn cookies(&self) -> &super::cookies::CookieJar {
         &self.inner.cookies
+    }
+
+    pub(super) fn outstanding(&self) -> &super::outgoing::OutstandingQueries {
+        &self.inner.outstanding
+    }
+
+    pub(super) fn sources(&self) -> &super::outgoing::Sources {
+        &self.inner.sources
     }
 
     pub(crate) async fn query(
@@ -228,7 +245,7 @@ impl TcpUpstreamPool {
 
         let initialized = match tokio::time::timeout_at(
             deadline,
-            initialize_entry(entry.clone(), server, deadline, self.inner.tls.as_ref()),
+            initialize_entry(entry.clone(), server, deadline, &self.inner),
         )
         .await
         {
@@ -298,7 +315,7 @@ async fn initialize_entry(
     entry: Arc<PoolEntry>,
     server: SocketAddr,
     deadline: tokio::time::Instant,
-    tls: Option<&TlsPeer>,
+    pool: &PoolInner,
 ) -> anyhow::Result<Arc<TcpConnection>> {
     let failed = &entry.setup_failed;
     let connection = entry
@@ -307,7 +324,7 @@ async fn initialize_entry(
             if failed.load(Ordering::Acquire) {
                 anyhow::bail!("upstream TCP connection setup closed by a concurrent failure");
             }
-            let connected = tokio::time::timeout_at(deadline, connect(server, tls))
+            let connected = tokio::time::timeout_at(deadline, connect(server, pool))
                 .await
                 .map_err(|_| anyhow::anyhow!("upstream TCP DNS query timed out"))
                 .and_then(|result| result);
@@ -326,11 +343,13 @@ async fn initialize_entry(
     Ok(connection.clone())
 }
 
-async fn connect(server: SocketAddr, tls: Option<&TlsPeer>) -> anyhow::Result<Arc<TcpConnection>> {
-    let stream = TcpStream::connect(server)
+async fn connect(server: SocketAddr, pool: &PoolInner) -> anyhow::Result<Arc<TcpConnection>> {
+    let stream = pool
+        .sources
+        .tcp_stream(server)
         .await
         .map_err(UpstreamTcpConnectError)?;
-    let Some(peer) = tls else {
+    let Some(peer) = &pool.tls else {
         return Ok(TcpConnection::start(stream));
     };
     let _ = stream.set_nodelay(true);
@@ -929,9 +948,14 @@ mod tests {
             drop(reserved);
             let entry = Arc::new(PoolEntry::new());
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            if initialize_entry(entry.clone(), server, deadline, None)
-                .await
-                .is_ok()
+            if initialize_entry(
+                entry.clone(),
+                server,
+                deadline,
+                &TcpUpstreamPool::new().inner,
+            )
+            .await
+            .is_ok()
             {
                 continue;
             }
@@ -939,7 +963,7 @@ mod tests {
                 break (entry, server, deadline, listener);
             }
         };
-        let second = initialize_entry(entry, server, deadline, None).await;
+        let second = initialize_entry(entry, server, deadline, &TcpUpstreamPool::new().inner).await;
         let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(
             accepted.is_err(),

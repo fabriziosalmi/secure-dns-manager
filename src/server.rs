@@ -343,6 +343,13 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 resolver.set_doq_forwarders(doq_forwarders)?;
             }
             resolver = resolver.with_telemetry(telemetry.clone());
+            let mut sources = crate::resolver::outgoing::Sources::new(
+                &cfg.resolver.outgoing_addresses,
+                &cfg.resolver.outgoing_avoid_ports,
+            )?;
+            sources.avoid_reserved_ports();
+            sources.check_addresses();
+            resolver.set_sources(sources)?;
             if cfg.resolver.query_timeout_ms != 0 {
                 resolver.set_query_timeout(Duration::from_millis(cfg.resolver.query_timeout_ms))?;
             }

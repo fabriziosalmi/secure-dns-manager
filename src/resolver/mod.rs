@@ -7,6 +7,7 @@ pub mod forwarder;
 #[cfg(test)]
 mod iterative_tests;
 pub mod iterator;
+pub mod outgoing;
 pub mod recursive;
 pub(crate) mod tcp_pool;
 

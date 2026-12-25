@@ -884,6 +884,16 @@ pub struct ResolverConfig {
     #[serde(default = "default_max_recursion_depth")]
     pub max_recursion_depth: u8,
 
+    /// Local addresses that plain DNS queries leave from (RFC 5452 §9.2).
+    /// Without one for an address family, the operating system chooses.
+    #[serde(default)]
+    pub outgoing_addresses: Vec<std::net::IpAddr>,
+
+    /// UDP ports, or ranges such as `"4000-4010"`, that queries never leave
+    /// from. Every other port from 1024 up can be used.
+    #[serde(default)]
+    pub outgoing_avoid_ports: Vec<String>,
+
     /// Per-domain forwarding: queries matching a zone name are forwarded
     /// to zone-specific upstream servers instead of the global forwarders.
     #[serde(default)]
@@ -1059,6 +1069,10 @@ impl DoqForwarderConfig {
 
 impl ResolverConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        crate::resolver::outgoing::Sources::new(
+            &self.outgoing_addresses,
+            &self.outgoing_avoid_ports,
+        )?;
         for target in &self.dot_forwarders {
             target.validate()?;
         }
@@ -2087,6 +2101,8 @@ impl Default for ResolverConfig {
             dnssec_trust_anchor_state_file: None,
             qname_minimization: true,
             max_recursion_depth: 30,
+            outgoing_addresses: Vec::new(),
+            outgoing_avoid_ports: Vec::new(),
             forward_zones: Vec::new(),
             dns64: false,
             dns64_prefix: default_dns64_prefix(),
@@ -2550,6 +2566,8 @@ impl Config {
                 "forward_zones_count": self.resolver.forward_zones.len(),
                 "dnssec": self.resolver.dnssec,
                 "qname_minimization": self.resolver.qname_minimization,
+                "outgoing_addresses": self.resolver.outgoing_addresses,
+                "outgoing_avoid_ports": self.resolver.outgoing_avoid_ports,
             },
             "authoritative": {
                 "database": self.authoritative.database.as_ref().map(|db| serde_json::json!({

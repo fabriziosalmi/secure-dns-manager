@@ -22,6 +22,24 @@ max_recursion_depth = 30
 
 `[[resolver.forward_zones]]` sends a domain to its own servers. An unsigned private zone, such as Active Directory, needs `dnssec = false` on its entry; see [Configuration examples](/use-cases#forward-a-private-zone-to-its-own-servers). With PostgreSQL and the management API, forward zones can also be changed [without a restart](/api#forward-zones-mgmt-018).
 
+### Defenses against forged answers
+
+Every plain DNS query to another server leaves from a random UDP port between 1024 and 65535 with a random ID, and carries a DNS cookie where the server supports them (RFC 5452, RFC 7873). Equal queries that arrive together are sent once. When a query gets ten wrong responses, somebody is probably guessing: the server logs a warning and asks over TCP.
+
+Two settings are for hosts with other services or several addresses:
+
+```toml
+[resolver]
+# UDP ports that queries must not take, because another service on this host
+# may need them, for example RADIUS or a VPN.
+outgoing_avoid_ports = ["1812-1813", "51820"]
+# Addresses of this host that queries leave from. Several addresses make a
+# forged answer harder still. Default: the operating system chooses.
+outgoing_addresses = ["192.0.2.53", "192.0.2.54", "2001:db8::53"]
+```
+
+Ports in the Linux setting `net.ipv4.ip_local_reserved_ports` are avoided too. A firewall must let the queries out from any source port, and a NAT device in front of the server must not renumber the ports in order.
+
 ## Authoritative server
 
 Serve zones from RFC 1035 zone files or from a PostgreSQL backend. PostgreSQL `LISTEN/NOTIFY` drives hot zone reloads without restart, backed by periodic revision reconciliation as a recovery path.

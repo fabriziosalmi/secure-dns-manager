@@ -75,13 +75,25 @@ async fn exchange_server_query(
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let exchange =
-        super::cookies::exchange_udp(query, server, deadline, tcp_pool.cookies(), || {
-            SHARED_OUTBOUND_QUERY_BUDGET
-                .try_with(|budget| reserve_outbound_query_attempt(budget))
-                .unwrap_or(true)
-        })
-        .await?;
+    let exchange = async |query| exchange_with_server(query, server, deadline, tcp_pool).await;
+    tcp_pool
+        .outstanding()
+        .ask(query, server, deadline, exchange)
+        .await
+}
+
+async fn exchange_with_server(
+    query: Message,
+    server: SocketAddr,
+    deadline: tokio::time::Instant,
+    tcp_pool: &TcpUpstreamPool,
+) -> anyhow::Result<Message> {
+    let exchange = super::cookies::exchange_udp(query, server, deadline, tcp_pool, || {
+        SHARED_OUTBOUND_QUERY_BUDGET
+            .try_with(|budget| reserve_outbound_query_attempt(budget))
+            .unwrap_or(true)
+    })
+    .await?;
     if let Some(response) = exchange.response {
         return Ok(response);
     }
@@ -2000,6 +2012,25 @@ mod tests {
             wrong_id.header.id = query.header.id.wrapping_add(1);
             server_socket
                 .send_to(&answer(&wrong_id, Ipv4Addr::new(198, 51, 100, 65)), peer)
+                .await
+                .unwrap();
+            // Right source and ID, another question.
+            let changes: [fn(&mut Message); 4] = [
+                |m| m.questions[0].name = DnsName::from_str("other.example.").unwrap(),
+                |m| m.questions[0].qtype = RecordType::AAAA,
+                |m| m.questions[0].qclass = RecordClass::CH,
+                |m| m.questions.clear(),
+            ];
+            for change in changes {
+                let forged = answer(&query, Ipv4Addr::new(198, 51, 100, 67));
+                let mut forged = Message::decode(&forged).unwrap();
+                change(&mut forged);
+                server_socket.send_to(&forged.encode(), peer).await.unwrap();
+            }
+            // The same port of another address.
+            let other_address = UdpSocket::bind(("127.0.0.2", server.port())).await.unwrap();
+            other_address
+                .send_to(&answer(&query, Ipv4Addr::new(198, 51, 100, 68)), peer)
                 .await
                 .unwrap();
             // Same IP, different port, matching ID: an off-path spoof.
