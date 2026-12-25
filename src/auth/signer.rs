@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha384};
 use zeroize::Zeroizing;
 
+use crate::auth::cds::{self, CDNSKEY_TYPE, CDS_TYPE};
 use crate::auth::zone::Zone;
 use crate::dnssec::algorithms::{
     Algorithm, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL, DigestType, DnskeyData,
@@ -34,8 +35,6 @@ use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordType, ResourceRecord};
 
 const NSEC3PARAM_TYPE: RecordType = RecordType::Unknown(51);
-const CDS_TYPE: RecordType = RecordType::Unknown(59);
-const CDNSKEY_TYPE: RecordType = RecordType::Unknown(60);
 
 /// Default signature validity (14 days, RFC 6781 operational norm).
 pub const DEFAULT_SIGNATURE_VALIDITY_SECS: u32 = 1_209_600;
@@ -543,8 +542,7 @@ impl OnlineDnssecSigner {
                     | RecordType::NSEC
                     | RecordType::NSEC3
             ) || rrset.rtype == NSEC3PARAM_TYPE
-                || rrset.rtype == CDS_TYPE
-                || rrset.rtype == CDNSKEY_TYPE
+                || (matches!(rrset.rtype, CDS_TYPE | CDNSKEY_TYPE) && rrset.name == origin)
             {
                 continue;
             }
@@ -585,9 +583,27 @@ impl OnlineDnssecSigner {
             });
         }
 
-        // 2b. Emit RFC 7344 / RFC 8078 CDS (TYPE 59) and CDNSKEY (TYPE 60) for active KSKs.
+        // 2b. Emit RFC 7344 / RFC 8078 CDS (TYPE 59) and CDNSKEY (TYPE 60) for active KSKs,
+        //     or the RFC 8078 §4 delete signal when the zone data asks for it. Either
+        //     stored record is enough: both types are published and match (RFC 7344 §4).
         let mut cds_cdnskey_records: Vec<ResourceRecord> = Vec::new();
-        if self.policy.publish_cds {
+        if let Some(ttl) = cds::delete_request_ttl(zone) {
+            for (rtype, data) in [
+                (CDS_TYPE, cds::CDS_DELETE),
+                (CDNSKEY_TYPE, cds::CDNSKEY_DELETE),
+            ] {
+                cds_cdnskey_records.push(ResourceRecord {
+                    name: origin.clone(),
+                    rtype,
+                    rclass: zone.rclass,
+                    ttl,
+                    rdata: RData::Raw {
+                        type_code: u16::from(rtype),
+                        data: data.to_vec(),
+                    },
+                });
+            }
+        } else if self.policy.publish_cds {
             for key in &active_ksks {
                 let dk = key.dnskey_data()?;
                 let dk_wire = dk.to_rdata();
@@ -1958,6 +1974,98 @@ mod tests {
         let resigned = disabled_signer.sign_zone_at(&signed, now + 60).unwrap();
         assert!(resigned.lookup(&origin, CDS_TYPE).is_none());
         assert!(resigned.lookup(&origin, CDNSKEY_TYPE).is_none());
+    }
+
+    /// RFC 8078 §4: a stored delete signal replaces the synthesized records in
+    /// both types, survives a re-sign of the signed snapshot, and ends when
+    /// the zone data no longer has it.
+    #[test]
+    fn a_stored_delete_signal_is_published_signed_in_both_types() {
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let now = 1_776_000_000u32;
+        for publish_cds in [true, false] {
+            let key_dir = TempKeyDir::new();
+            let signer = OnlineDnssecSigner::new(SigningPolicy {
+                key_directory: key_dir.0.clone(),
+                algorithm: SigningAlgorithm::Ed25519,
+                denial: DenialMode::Nsec,
+                signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+                inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+                resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+                dnskey_ttl: DEFAULT_DNSKEY_TTL,
+                publish_cds,
+                zones: HashSet::new(),
+            })
+            .unwrap();
+            let record = |owner: &str, rtype: RecordType, data: &[u8]| ResourceRecord {
+                name: DnsName::from_str(owner).unwrap(),
+                rtype,
+                rclass: RecordClass::IN,
+                ttl: 120,
+                rdata: RData::Raw {
+                    type_code: u16::from(rtype),
+                    data: data.to_vec(),
+                },
+            };
+            let bootstrap = "_dsboot.other.test._signal.ns1.signed.test.";
+            let mut zone = unsigned_sample_zone();
+            zone.add_record(record("signed.test.", CDS_TYPE, &cds::CDS_DELETE))
+                .unwrap();
+            // An RFC 9615 record for another zone is ordinary data.
+            zone.add_record(record(bootstrap, CDS_TYPE, &[0, 1, 15, 2, 7]))
+                .unwrap();
+
+            let ksks: Vec<_> = signer
+                .ensure_zone_keys(&origin)
+                .unwrap()
+                .keys
+                .iter()
+                .filter(|key| key.role == KeyRole::Ksk)
+                .map(|key| key.dnskey_data().unwrap())
+                .collect();
+            let first = signer.sign_zone_at(&zone, now).unwrap();
+            let again = signer.sign_zone_at(&first, now + 60).unwrap();
+            for signed in [&first, &again] {
+                for (rtype, wire) in [
+                    (CDS_TYPE, cds::CDS_DELETE),
+                    (CDNSKEY_TYPE, cds::CDNSKEY_DELETE),
+                ] {
+                    let rrset = signed.lookup(&origin, rtype).unwrap();
+                    assert_eq!(rrset.records, vec![record("signed.test.", rtype, &wire)]);
+                    let signatures: Vec<ResourceRecord> = signed
+                        .lookup(&origin, RecordType::RRSIG)
+                        .unwrap()
+                        .records
+                        .iter()
+                        .filter(|rr| match &rr.rdata {
+                            RData::Raw { data, .. } => RrsigData::from_rdata(data)
+                                .is_some_and(|sig| sig.type_covered == u16::from(rtype)),
+                            _ => false,
+                        })
+                        .cloned()
+                        .collect();
+                    verify_rrset_with_trusted_keys(
+                        &origin,
+                        &rrset.records,
+                        &signatures,
+                        &ksks,
+                        now + 60,
+                    )
+                    .unwrap();
+                }
+                let bootstrap = DnsName::from_str(bootstrap).unwrap();
+                assert!(signed.lookup(&bootstrap, CDS_TYPE).is_some());
+                assert!(signed.lookup(&bootstrap, RecordType::RRSIG).is_some());
+            }
+
+            let withdrawn = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
+            assert_eq!(
+                withdrawn
+                    .lookup(&origin, CDS_TYPE)
+                    .map_or(0, |rrset| rrset.records.len()),
+                if publish_cds { 2 } else { 0 }
+            );
+        }
     }
 
     #[test]

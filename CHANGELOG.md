@@ -17,6 +17,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **A zone signed online can ask its parent to remove the DS records (RFC 8078).** A `CDS 0 0 0 0` or `CDNSKEY 0 3 0 0` record at the apex is now published, signed, in both types. Until now the signer dropped it without a message and kept publishing the records of its keys. **Before you upgrade, delete any such record that you do not mean:** a parent that reads it removes the DS records. [How to turn DNSSEC off for a zone](docs/operations.md#turning-dnssec-off-for-a-zone) has the steps.
+- A CDS or CDNSKEY delete signal beside other records of its type is refused by the API with `cds_delete_conflict`, and ignored in a dynamic update. The server logs a warning for stored CDS and CDNSKEY records that it does not serve or that a parent would not accept. The spellings that `dig` prints, `0 0 0 00` and `0 3 0 AA==`, are accepted. Outside the apex, the signer now keeps CDS and CDNSKEY records, which RFC 9615 uses.
 - **Unknown record types follow RFC 3597 in full.**
   - Names in SVCB and HTTPS records, and the next name in NSEC, keep their case in DNSSEC signatures (RFC 6840 §5.1 for NSEC). Until now a zone signed online with capital letters in those names could fail validation elsewhere, and such answers from other servers could fail validation here.
   - Two SVCB or HTTPS records that differ only in the case of their target are now two records, in the API, transfers and dynamic updates. Names in older types such as DNAME compare without case.

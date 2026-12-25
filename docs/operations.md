@@ -183,6 +183,18 @@ Servers that answer on the same address, such as an anycast group, need the same
 2. When all servers have it, swap the two values on every server.
 3. At least one hour after the last restart of step 2, remove `cookie_previous_secret` everywhere.
 
+## Turning DNSSEC off for a zone
+
+A zone that stops being signed while the parent still has its DS records fails validation everywhere, so the DS records go first. If the parent or the registrar reads CDS or CDNSKEY (RFC 7344, RFC 8078), the zone can ask for it:
+
+1. Add the record `CDS 0 0 0 0` at the zone apex, in the UI, through the API, in the zone file or with a dynamic update. `CDNSKEY 0 3 0 0` does the same. The online signer then publishes both signals, signed by the KSK, in place of the records of its own keys, also with `publish_cds = false`.
+2. Wait until the parent no longer publishes DS records, then for the TTL that they had. The zone stays signed all this time. If the parent does not read these records, remove the DS records at the registrar.
+3. Take the zone out of `[authoritative.dnssec]` `zones`, or turn signing off, and restart. Delete the records added in step 1.
+
+To cancel before step 3, delete those records: the server publishes the CDS and CDNSKEY of its keys again.
+
+The signal must be the only record of its type at the apex. A zone file that also has the CDS of a key does not remove anything: the server logs a warning and keeps publishing the records of its keys. It also warns about CDS and CDNSKEY records that a parent would ignore or refuse.
+
 ## Production deployment and hardening checklist
 
 - **Kubernetes / Helm (`deploy/helm/rdns/`)**:

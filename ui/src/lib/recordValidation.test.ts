@@ -156,6 +156,8 @@ describe('record semantic validation', () => {
     const cds = { keyTag: '38696', algorithm: '8', digestType: '2', digest: 'ab'.repeat(32) };
     expect(validateRecordInput(base({ type: 'CDS', fields: cds }))).toBeNull();
     expect(validateRecordInput(base({ type: 'CDS', fields: { keyTag: '0', algorithm: '0', digestType: '0', digest: '0' } }))).toBeNull();
+    expect(validateRecordInput(base({ type: 'CDS', fields: { keyTag: '0', algorithm: '0', digestType: '0', digest: '00' } }))).toBeNull();
+    expect(validateRecordInput(base({ type: 'CDNSKEY', fields: { flags: '0', protocol: '3', algorithm: '0', publicKey: 'AA==' } }))).toBeNull();
     expect(validateRecordInput(base({ type: 'CDS', fields: { ...cds, algorithm: '0' } })))
       .toMatchObject({ field: 'rdata', message: 'invalidCdsDeleteSignal' });
     const cdnskey = { flags: '257', protocol: '3', algorithm: '8', publicKey: 'AQIDBA==' };

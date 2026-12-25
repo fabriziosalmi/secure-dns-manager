@@ -162,6 +162,8 @@ error_codes! {
     CnameConflict => "cname_conflict",
     /// 409 (record write) or 400 (import): data below a DNAME owner, a DNAME above data, or a second DNAME at one owner (RFC 6672 §2.4).
     DnameConflict => "dname_conflict",
+    /// 409 (record write) or 400 (import): a CDS or CDNSKEY delete signal beside other records of its type (RFC 8078 §4).
+    CdsDeleteConflict => "cds_delete_conflict",
     /// 409 (record write) or 400 (import): records of one RRset must share one TTL.
     RrsetTtlMismatch => "rrset_ttl_mismatch",
     /// 409: an SRV target is an alias.

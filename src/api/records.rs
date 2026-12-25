@@ -269,6 +269,7 @@ pub(super) async fn create_record(
         )
         .await?;
         enforce_dname_rules(&mut tx, zone_id, &zone_name, &input, None).await?;
+        enforce_cds_delete_rule(&mut tx, zone_id, &input, None).await?;
         enforce_rrset_ttl(
             &mut tx,
             zone_id,
@@ -428,6 +429,7 @@ pub(super) async fn update_record(
             Some(record_id),
         )
         .await?;
+        enforce_cds_delete_rule(&mut tx, current.zone_id, &merged, Some(record_id)).await?;
         enforce_rrset_ttl(
             &mut tx,
             current.zone_id,
@@ -1090,6 +1092,44 @@ async fn enforce_dname_rules(
     if data_below {
         return Err(conflict(
             "a DNAME cannot be placed above active records at its subdomains",
+        ));
+    }
+    Ok(())
+}
+
+/// RFC 8078 §4: a CDS or CDNSKEY delete signal is the only active record of
+/// its RRset.
+async fn enforce_cds_delete_rule(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    zone_id: i64,
+    input: &CreateRecord,
+    exclude_id: Option<i64>,
+) -> Result<(), ApiError> {
+    if !matches!(input.rtype.as_str(), "CDS" | "CDNSKEY") {
+        return Ok(());
+    }
+    let mut texts = sqlx::query_scalar::<_, String>(
+        "SELECT rdata FROM records WHERE zone_id=$1 AND name=$2 AND rtype=$3 AND active=TRUE AND ($4::BIGINT IS NULL OR id<>$4)",
+    )
+    .bind(zone_id)
+    .bind(&input.name)
+    .bind(&input.rtype)
+    .bind(exclude_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(ApiError::internal)?;
+    texts.push(input.rdata.clone());
+    let rtype = parse_rtype(&input.rtype).map_err(ApiError::internal)?;
+    let rrset = texts
+        .iter()
+        .map(|text| parse_rdata_str(rtype, text))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::internal)?;
+    if crate::auth::cds::mixes_delete(&rrset) {
+        return Err(ApiError::conflict_field(
+            ErrorCode::CdsDeleteConflict,
+            "rdata",
+            "a CDS or CDNSKEY delete signal must be the only active record of its type (RFC 8078 section 4)",
         ));
     }
     Ok(())

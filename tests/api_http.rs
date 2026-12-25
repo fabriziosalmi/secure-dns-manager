@@ -11073,6 +11073,96 @@ async fn a_cname_update_next_to_other_data_is_ignored_as_rfc_2136_requires() {
     );
 }
 
+/// RFC 8078 §4: a delete signal stored through the API is served in both types
+/// by the online signer, never shares its RRset, and ends when it is deleted.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_cds_delete_signal_replaces_the_records_of_the_signer_until_it_is_deleted() {
+    const CDS: u16 = 59;
+    const CDNSKEY: u16 = 60;
+    async fn wait_for_rdata(port: u16, zone: &str, rtype: u16, done: impl Fn(&[Vec<u8>]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (answers, _, _) = dns_answers(port, zone, rtype);
+            let rdata: Vec<Vec<u8>> = answers
+                .into_iter()
+                .filter(|(_, answer, _)| *answer == rtype)
+                .map(|(_, _, rdata)| rdata)
+                .collect();
+            if done(&rdata) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "TYPE{rtype}: {rdata:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let (api, port) = start_with_signed_ddns().await;
+    let zone = ddns_zone(&api, port, "cds-delete").await;
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    // SHA-256 and SHA-384 digests of the KSK.
+    wait_for_rdata(port, &zone, CDS, |rdata| rdata.len() == 2).await;
+
+    let body = |rdata: &str| json!({"name": zone, "rtype": "CDS", "rclass": "IN", "ttl": 300, "rdata": rdata, "active": true});
+    let created = api
+        .call(
+            Method::POST,
+            &records,
+            Some(body("0 0 0 0")),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    wait_for_rdata(port, &zone, CDS, |rdata| rdata == [vec![0, 0, 0, 0, 0]]).await;
+    wait_for_rdata(port, &zone, CDNSKEY, |rdata| rdata == [vec![0, 0, 3, 0, 0]]).await;
+
+    let key_digest = format!("1 15 2 {}", "ab".repeat(32));
+    let beside = api
+        .call(
+            Method::POST,
+            &records,
+            Some(body(&key_digest)),
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert_error(
+        &beside,
+        StatusCode::CONFLICT,
+        "cds_delete_conflict",
+        Some("rdata"),
+    );
+    let mut document = api.export(&zone).await;
+    let list = document["records"].as_array_mut().unwrap();
+    list.push(body(&key_digest));
+    let import = api
+        .send(
+            Method::POST,
+            "/api/v1/imports/validate?mode=replace",
+            Some(&document),
+            &[],
+        )
+        .await;
+    assert_error(
+        &import,
+        StatusCode::BAD_REQUEST,
+        "cds_delete_conflict",
+        Some("records"),
+    );
+
+    let deleted = api
+        .call(
+            Method::DELETE,
+            &format!(
+                "{records}/{}?confirm={}",
+                created.body["id"], created.body["id"]
+            ),
+            None,
+            Some(&zone_etag(&api, &zone).await),
+        )
+        .await;
+    assert!(deleted.status.is_success(), "{}", deleted.text);
+    wait_for_rdata(port, &zone, CDS, |rdata| rdata.len() == 2).await;
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL: run tests/api/run.sh"]
 async fn an_api_write_that_leaves_the_zone_unsignable_is_refused_and_the_zone_keeps_serving() {

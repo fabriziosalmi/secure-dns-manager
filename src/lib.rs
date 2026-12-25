@@ -5,6 +5,7 @@
 //! parsers without duplicating their implementations.
 
 pub mod auth {
+    pub mod cds;
     pub mod zone;
     pub mod zone_parser;
 }
