@@ -2084,6 +2084,18 @@ impl Resolver {
         };
         let result = result.map(|mut response| {
             super::attribute_upstream_edes(&mut response);
+            // RFC 2181 §§5, 5.2: a response is never sent on, or cached, with
+            // RRsets whose TTLs differ or whose records repeat.
+            for section in [
+                &mut response.answers,
+                &mut response.authority,
+                &mut response.additional,
+            ] {
+                crate::protocol::record::unify_rrsets(section);
+            }
+            response.header.an_count = response.answers.len() as u16;
+            response.header.ns_count = response.authority.len() as u16;
+            response.header.ar_count = response.additional.len() as u16;
             response
         });
 

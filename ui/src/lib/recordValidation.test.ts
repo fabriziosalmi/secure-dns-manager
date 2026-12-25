@@ -22,8 +22,16 @@ describe('record semantic validation', () => {
     expect(validateRecordInput(base({ type: 'AAAA', fields: { address } }))).toMatchObject({ field: 'rdata', message: 'invalidIpv6' });
   });
 
+  it.each(['0/25', '-a-', '*', '_sip._tcp', String.raw`first\.last`, String.raw`a\@b`, String.raw`\200`.repeat(63)])('accepts any octets in a label: %s', label => {
+    expect(validateRecordInput(base({ name: `${label}.example.test.` }))).toBeNull();
+  });
+
+  it.each(['a@b', 'a;b', 'a..b', '.a', String.raw`\256`, String.raw`\25`, String.raw`\200`.repeat(64), 'à'])('rejects the owner label %s', label => {
+    expect(validateRecordInput(base({ name: `${label}.example.test.` }))).toMatchObject({ field: 'name', message: 'invalidDnsName' });
+  });
+
   it('rejects malformed, overlong, and out-of-zone owners at the name field', () => {
-    expect(validateRecordInput(base({ name: 'bad#.example.test.' }))).toMatchObject({ field: 'name', message: 'invalidDnsName' });
+    expect(validateRecordInput(base({ name: 'bad name.example.test.' }))).toMatchObject({ field: 'name', message: 'invalidDnsName' });
     expect(validateRecordInput(base({ name: `${'a'.repeat(64)}.example.test.` }))).toMatchObject({ field: 'name', message: 'invalidDnsName' });
     expect(validateRecordInput(base({ name: 'www.notexample.test.' }))).toMatchObject({ field: 'name', message: 'nameOutsideZone' });
   });

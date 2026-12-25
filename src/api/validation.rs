@@ -479,8 +479,12 @@ mod tests {
             "www.example.com."
         );
         assert_eq!(canonical_dns_name(".", true).unwrap(), ".");
-        assert!(canonical_dns_name("bad/name.example", false).is_err());
-        assert!(canonical_dns_name("-bad.example", false).is_err());
+        assert!(canonical_dns_name("bad name.example", false).is_err());
+        assert!(canonical_dns_name("xn--bad-.example", false).is_err());
+        assert_eq!(
+            canonical_dns_name("0/25.2.0.192.in-addr.arpa", false).unwrap(),
+            "0/25.2.0.192.in-addr.arpa."
+        );
     }
 
     #[test]

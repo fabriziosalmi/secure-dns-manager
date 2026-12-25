@@ -138,6 +138,8 @@ pub fn bind(addr: SocketAddr) -> anyhow::Result<UdpSockets> {
     drop(sockets);
     let socket = std::net::UdpSocket::bind(addr)?;
     socket.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
+    super::udp_batch::receive_destination_address(&socket, addr.ip())?;
     Ok(UdpSockets {
         sockets: vec![UdpSocket::from_std(socket)?],
         shared: true,
@@ -225,10 +227,10 @@ async fn recv_worker(
     #[cfg(target_os = "linux")]
     {
         // Batched recvmmsg/sendmmsg is the default on Linux. RDNS_UDP_BATCH
-        // tunes it: "0" forces the per-datagram loop; "N" sets the batch size
+        // tunes it: "0" handles one datagram at a time; "N" sets the batch size
         // (clamped to 1..=UDP_BATCH_SIZE); unset uses the default.
         match udp_batch_setting() {
-            Some(0) => recv_loop(socket, ctx, shutdown).await,
+            Some(0) => recv_loop_batched(socket, ctx, 1, shutdown).await,
             Some(n) => recv_loop_batched(socket, ctx, n, shutdown).await,
             None => recv_loop_batched(socket, ctx, UDP_BATCH_SIZE, shutdown).await,
         }
@@ -241,7 +243,9 @@ async fn recv_worker(
 
 /// Main receive loop — cache hits handled inline, misses spawn a task.
 /// On Linux this is superseded by [`recv_loop_batched`]; kept for other
-/// platforms and as the shared-socket reference implementation.
+/// platforms. It cannot choose the source address of a reply (RFC 2181 §4.1),
+/// so there a host with several addresses must list each one in `udp`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 async fn recv_loop(
     socket: Arc<UdpSocket>,
     ctx: Arc<QueryContext>,
@@ -434,6 +438,7 @@ async fn recv_loop_batched(
         for pkt in recv_batch.iter().take(n) {
             let len = pkt.len;
             let src = pkt.src;
+            let local = pkt.local;
             let buf = &pkt.buf[..len];
 
             // A response (QR=1) is never answered.
@@ -486,6 +491,7 @@ async fn recv_loop_batched(
                         send_batch.push(SendPacket {
                             data: response,
                             dest: src,
+                            local,
                         });
                     }
                 }
@@ -531,7 +537,7 @@ async fn recv_loop_batched(
                 if !resp.is_empty() {
                     super::truncate_udp_response(&mut resp, effective_size, server_opt.as_ref());
                     if apply_rrl(&ctx, &src, &query_data, &mut resp, server_opt.as_ref()) {
-                        let _ = socket.send_to(&resp, src).await;
+                        let _ = udp_batch::send_reply(&socket, &resp, src, local).await;
                         ctx.telemetry.record_query_response(
                             Transport::Udp,
                             RcodeClass::from_wire_response(&resp),
@@ -555,9 +561,11 @@ async fn recv_loop_batched(
             {
                 Ok(0) => break, // avoid spinning if nothing progressed
                 Ok(c) => sent += c,
+                // The error is about the first packet left, for example because
+                // the address it must leave from was removed: skip only that.
                 Err(e) => {
                     tracing::debug!(error = %e, "UDP sendmmsg error");
-                    break;
+                    sent += 1;
                 }
             }
         }
@@ -897,6 +905,10 @@ fn bind_reuseport(addr: SocketAddr) -> anyhow::Result<UdpSocket> {
         .bind(&addr.into())
         .map_err(|e| anyhow::anyhow!("bind(): {}", e))?;
 
+    #[cfg(target_os = "linux")]
+    super::udp_batch::receive_destination_address(&socket, addr.ip())
+        .map_err(|e| anyhow::anyhow!("packet information: {}", e))?;
+
     let std_socket: std::net::UdpSocket = socket.into();
     Ok(UdpSocket::from_std(std_socket)?)
 }
@@ -919,7 +931,7 @@ fn num_cpus() -> usize {
         .unwrap_or(4)
 }
 
-/// Parse `RDNS_UDP_BATCH`: `Some(0)` = per-datagram loop, `Some(n)` = batch
+/// Parse `RDNS_UDP_BATCH`: `Some(0)` = one datagram at a time, `Some(n)` = batch
 /// size n, `None` = use the default batch size. Only consulted on Linux.
 #[cfg(target_os = "linux")]
 fn udp_batch_setting() -> Option<usize> {
@@ -1322,6 +1334,88 @@ mod shutdown_tests {
             assert_eq!(response.header.id, 0xA10A);
             assert!(response.header.rd);
             assert!(!response.header.ra, "acl allows: {recursion_allowed}");
+        }
+    }
+
+    /// RFC 2181 §4.1: on a host with several addresses, the reply comes from
+    /// the address the query was sent to. A connected client, like most
+    /// resolvers, drops any other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rfc2181_reply_comes_from_the_address_the_query_was_sent_to() {
+        use super::super::udp_batch::{self, SendPacket};
+        use std::os::fd::AsRawFd;
+        use tokio::io::Interest;
+
+        for (bound, targets) in [
+            ("0.0.0.0:0", vec!["127.0.0.2", "127.0.0.3", "127.0.0.2"]),
+            ("[::]:0", vec!["::1", "127.0.0.2", "127.0.0.3"]),
+        ] {
+            let Ok(server) = super::bind_reuseport(bound.parse().unwrap()) else {
+                continue; // no IPv6 on this host
+            };
+            let port = server.local_addr().unwrap().port();
+            for one_by_one in [false, true] {
+                let mut clients = Vec::new();
+                for (index, target) in targets.iter().enumerate() {
+                    let target: std::net::IpAddr = target.parse().unwrap();
+                    let any = if target.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    };
+                    let Ok(client) = UdpSocket::bind(any).await else {
+                        continue;
+                    };
+                    if client.connect((target, port)).await.is_err() {
+                        continue;
+                    }
+                    client.send(&[index as u8]).await.unwrap();
+                    clients.push((index as u8, client));
+                }
+                let mut batch = udp_batch::alloc_recv_batch(8);
+                let mut replies = Vec::new();
+                while replies.len() < clients.len() {
+                    let count = server
+                        .async_io(Interest::READABLE, || {
+                            udp_batch::recvmmsg_batch(server.as_raw_fd(), &mut batch)
+                        })
+                        .await
+                        .unwrap();
+                    replies.extend(batch[..count].iter().map(|packet| {
+                        assert!(packet.local.is_some());
+                        SendPacket {
+                            data: packet.buf[..packet.len].to_vec(),
+                            dest: packet.src,
+                            local: packet.local,
+                        }
+                    }));
+                }
+                let mut sent = 0;
+                while sent < replies.len() {
+                    if one_by_one {
+                        let reply = &replies[sent];
+                        udp_batch::send_reply(&server, &reply.data, reply.dest, reply.local)
+                            .await
+                            .unwrap();
+                        sent += 1;
+                    } else {
+                        sent += udp_batch::sendmmsg_batch(server.as_raw_fd(), &replies[sent..])
+                            .unwrap();
+                    }
+                }
+                for (index, client) in clients {
+                    let mut buf = [0u8; 8];
+                    let received = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        client.recv(&mut buf),
+                    )
+                    .await
+                    .unwrap_or_else(|_| panic!("no reply from {}", targets[index as usize]))
+                    .unwrap();
+                    assert_eq!(buf[..received], [index]);
+                }
+            }
         }
     }
 

@@ -19,6 +19,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **The server follows RFC 2181 in full.**
+  - On a host with several IP addresses and a listener on `0.0.0.0` or `[::]`, a UDP reply could leave from another address than the one that was asked, and clients dropped it. On Linux the reply now comes from the address of the question. On FreeBSD and macOS, list each address in `udp`.
+  - Records of one RRset that arrive from another server with different TTLs are now sent and cached with the lowest one, and repeated records once. A secondary zone with such an RRset was refused as a whole; it now loads.
+  - The API, the web UI and the zone file import accept any DNS label, for example the `0/25` of a classless reverse zone (RFC 2317), a leading hyphen, or an escaped dot. A space and the characters `" ; ( ) @ $` need a backslash before them.
+  - DNSSEC key files of zones with such labels have percent-encoded names. A file with the earlier name is still used.
+- An API token limited to an internationalized zone works also when the zone is written in Unicode in the configuration or in the URL.
 - **Negative answers from the cache follow RFC 2308 in full.**
   - With `dnssec = false`, the cache dropped the NSEC and NSEC3 records of negative and wildcard answers. A client that validates DNSSEC itself, and asked a question that was already in the cache, could not verify the answer. The records are now kept and sent to the clients that ask for DNSSEC data.
   - A negative answer that carries only the SOA of another zone is no longer cached. It was served from the cache without SOA.
