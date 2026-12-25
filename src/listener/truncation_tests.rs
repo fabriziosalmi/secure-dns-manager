@@ -546,6 +546,74 @@ fn t6_referral_with_in_domain_glue_exceeding_budget_sets_tc() {
     assert_eq!(dec2.authority.len(), 2, "delegation NS kept");
 }
 
+/// RFC 9471 §3 at every message size: without TC=1 a referral has all its
+/// in-domain glue, sibling glue goes first, and some glue is left.
+#[test]
+fn referral_glue_rules_hold_at_every_size() {
+    let zone = |text: &str| {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let text = format!(
+            "$TTL 300\n@ SOA ns hostmaster 1 3600 900 604800 60\n@ NS ns\nns A 192.0.2.1\n{text}"
+        );
+        let catalog = ZoneCatalog::new();
+        catalog.insert(crate::auth::zone_parser::parse_zone_str(&text, &origin).unwrap());
+        AuthEngine::new(catalog)
+    };
+    let mut mixed = String::new();
+    let mut siblings_only = String::new();
+    for n in 1..=4 {
+        // The sibling comes first in the zone file.
+        mixed += &format!(
+            "sub NS ns{n}.sibling\nns{n}.sibling A 198.51.100.{n}\nns{n}.sibling AAAA 2001:db8:1::{n}\n\
+             sub NS ns{n}.sub\nns{n}.sub A 192.0.2.{n}\nns{n}.sub AAAA 2001:db8::{n}\n"
+        );
+        siblings_only += &format!("sub NS ns{n}.sibling\nns{n}.sibling A 198.51.100.{n}\n");
+    }
+    let opt = EdnsOpt::default();
+    for (text, in_domain_total, sibling_total) in [(mixed, 8, 8), (siblings_only, 0, 4)] {
+        let AuthResult::Answer(referral) = zone(&text).query(
+            &DnsName::from_str("www.sub.example.com.").unwrap(),
+            RecordType::A,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("a zone cut gives a referral");
+        };
+        let full = referral.encode();
+        let child = DnsName::from_str("sub.example.com.").unwrap();
+        let (mut whole, mut without_tc, mut with_tc) = (0, 0, 0);
+        for (size, opt) in
+            (60..=full.len() + 12).flat_map(|size| [(size, None), (size, Some(&opt))])
+        {
+            let mut wire = full.clone();
+            if let Some(opt) = opt {
+                append_opt_and_bump_ar(&mut wire, opt);
+            }
+            truncate_udp_response(&mut wire, size, opt);
+            assert!(wire.len() <= size, "{} octets for {size}", wire.len());
+            let sent = Message::decode(&wire).unwrap();
+            let (in_domain, sibling): (Vec<_>, Vec<_>) = sent
+                .additional
+                .iter()
+                .partition(|record| record.name.is_subdomain_of(&child));
+            if sent.header.tc {
+                with_tc += 1;
+                assert!(sibling.is_empty(), "sibling glue goes first at {size}");
+                continue;
+            }
+            assert_eq!(sent.authority.len(), referral.authority.len(), "{size}");
+            assert_eq!(in_domain.len(), in_domain_total, "{size}");
+            assert!(!sent.additional.is_empty(), "no glue and no TC at {size}");
+            if sibling.len() == sibling_total {
+                whole += 1;
+            } else {
+                without_tc += 1;
+            }
+        }
+        assert!(whole > 0 && without_tc > 0 && with_tc > 0);
+    }
+}
+
 /// T7. An end-to-end UDP listener test (real socket on 127.0.0.1:0) for the T1 or T2 shape:
 /// TC=0 and the full answer. Then the same query over TCP returns the same answer section.
 #[tokio::test]

@@ -67,6 +67,13 @@ for index in range(1,9):
     for address in child_ips:
         parent.append(f"ns{index:02}.child IN A {address}")
         child.append(f"ns{index:02} IN A {address}")
+# RFC 9471 §2.3: two zones whose only name server is in the other one.
+for zone, other in (("cyclea","cycleb"),("cycleb","cyclea")):
+    parent += [f"{zone} IN NS ns.{other}.example.corp.", f"ns.{zone} IN A 198.41.0.7"]
+    Path(sys.argv[2]).with_name(f"db.{zone}").write_text("\n".join([
+        f"$ORIGIN {zone}.example.corp.", "$TTL 300",
+        f"@ IN SOA ns.{other}.example.corp. hostmaster 1 3600 900 604800 300",
+        f"@ IN NS ns.{other}.example.corp.", "ns IN A 198.41.0.7", "www IN A 192.0.2.91"])+"\n")
 Path(sys.argv[1]).write_text("\n".join(parent)+"\n")
 Path(sys.argv[2]).write_text("\n".join(child)+"\n")
 PYZONES
@@ -81,6 +88,9 @@ CONF
 write_named root . db.root
 write_named test corp. db.test
 write_named child child.example.corp. db.child
+for zone in cyclea cycleb; do
+  echo "zone \"$zone.example.corp.\" { type master; file \"/work/db.$zone\"; };" >> "$WORK_DIR/child/named.conf"
+done
 cat > "$WORK_DIR/unbound/root.hints" <<'HINTS'
 . 3600000 IN NS a.root.
 a.root. 3600000 IN A 198.41.0.4
@@ -191,6 +201,11 @@ grep -E 'HEADER|flags:|ANSWER:' <<< "$resolution"
 grep -E 'www\.child\.example\.corp\..*A[[:space:]]+192\.0\.2\.90' <<< "$resolution"
 grep -Eq 'status: NOERROR' <<< "$resolution"
 grep -Eq 'www\.child\.example\.corp\..*A[[:space:]]+192\.0\.2\.90' <<< "$resolution"
+cyclic_referral="$(docker exec "$TEST_CONTAINER" dig @198.41.0.6 www.cyclea.example.corp A +norecurse +ignore +time=2 +tries=1 +noall +comments +additional)"
+grep -Eq '^ns\.cycleb\.example\.corp\..*IN[[:space:]]+A[[:space:]]+198\.41\.0\.7' <<< "$cyclic_referral" || { echo "referral without sibling glue: $cyclic_referral" >&2; exit 1; }
+cyclic_answer="$(docker exec "$TEST_CONTAINER" dig @198.41.0.23 www.cyclea.example.corp A +time=10 +tries=1 +short)"
+[[ "$cyclic_answer" == 192.0.2.91 ]] || { echo "Unbound did not resolve the cyclic delegation: $cyclic_answer" >&2; exit 1; }
+echo "PASS Unbound 1.26.2 resolved a zone whose name server is in a sibling zone that depends on it, through sibling glue"
 rdns_log="$(docker logs "$RDNS_CONTAINER" 2>&1 | python3 -c 'import re,sys; print(re.sub(r"\x1b\[[0-9;]*m", "", sys.stdin.read()))')"
 printf '%s\n' "$rdns_log" > "$WORK_DIR/rdns-query-log.txt"
 grep -Eq 'client=198\.41\.0\.23 .*qname=www\.child\.example\.corp\.? .*transport="udp"' <<< "$rdns_log"

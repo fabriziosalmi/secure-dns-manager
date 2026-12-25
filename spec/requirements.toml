@@ -130,6 +130,7 @@ id = "AUTH-001"
 state = "verified"
 tests = [
   "auth::engine::tests::auth001_nested_zones_ent_refused_and_rfc9471_referral_matrix",
+  "auth::engine::tests::rfc9471_referral_has_all_glue_with_in_domain_glue_first",
   "auth::dname_tests::rfc6672_dname_loop_ends_with_the_chain_collected_so_far",
   "auth::dname_tests::rfc6672_dname_query_at_the_owner_and_below_it",
   "auth::dname_tests::rfc6672_dname_then_in_zone_cname_is_chased_to_the_final_rrset",
@@ -171,6 +172,7 @@ tests = [
   "listener::truncation_tests::t3_positive_answer_not_fitting_sets_tc_and_preserves_rrsets",
   "listener::truncation_tests::t4_dnssec_answer_rrsig_exceeding_budget_sets_tc",
   "listener::truncation_tests::t5_dnssec_negative_nsec_proof_exceeding_budget_sets_tc",
+  "listener::truncation_tests::referral_glue_rules_hold_at_every_size",
   "listener::truncation_tests::p1_cname_to_nxdomain_keeps_its_proof_or_sets_tc",
   "listener::truncation_tests::cname_to_nodata_do1_keeps_proof_or_sets_tc",
   "listener::truncation_tests::cname_to_nodata_do0_keeps_proof_or_sets_tc",
@@ -185,7 +187,7 @@ harness = [
   { suite = "parity", pass = "PASS authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA" },
 ]
 gaps = '''
-Verified as written: 48 in-process cargo tests (covering longest matching zone, nested active zones, ancestor-only ENTs, parent/child cuts, referrals, RFC 9471 in-domain glue and TC truncation, wildcards, ENT wildcards, CNAME chains/loops, DNAME RFC 6672, NSEC/NSEC3/Opt-Out proofs, and REFUSED AA=0/RA=0 outside served zones/classes) plus parity/API harness checks and continuous CI conformance jobs against independent BIND 9 delv, Unbound 1.26.2, and Knot Resolver (tests/conformance/dnssec-authoritative-interop.sh and tests/conformance/rfc9471-unbound-glue-interop.sh in .github/workflows/ci.yml).'''
+Verified as written: 50 in-process cargo tests (covering longest matching zone, nested active zones, ancestor-only ENTs, parent/child cuts, referrals, RFC 9471 in-domain glue and TC truncation, wildcards, ENT wildcards, CNAME chains/loops, DNAME RFC 6672, NSEC/NSEC3/Opt-Out proofs, and REFUSED AA=0/RA=0 outside served zones/classes) plus parity/API harness checks and continuous CI conformance jobs against independent BIND 9 delv, Unbound 1.26.2, and Knot Resolver (tests/conformance/dnssec-authoritative-interop.sh and tests/conformance/rfc9471-unbound-glue-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "AUTH-002"
