@@ -4566,14 +4566,10 @@ fn dname_target(
     if consumed != data.len() {
         return Err(DnameTargetError::Malformed);
     }
-    let prefix_len = name
-        .labels()
-        .len()
-        .checked_sub(record.name.labels().len())
-        .ok_or(DnameTargetError::Malformed)?;
-    let mut labels = name.labels()[..prefix_len].to_vec();
-    labels.extend(target.labels().iter().cloned());
-    match DnsName::from_labels(&labels) {
+    match name
+        .replace_suffix(&record.name, &target)
+        .ok_or(DnameTargetError::Malformed)?
+    {
         Ok(target) => Ok(Some(target)),
         Err(crate::protocol::name::NameError::NameTooLong(_)) => Err(DnameTargetError::NameTooLong),
         Err(_) => Err(DnameTargetError::Malformed),
