@@ -7,7 +7,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -22,8 +21,8 @@ use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
 use crate::protocol::tsig::{
-    TsigKey, TsigKeyRing, TsigResponseSigner, VerifiedTsig, append_tsig_error_response,
-    extract_tsig, sign_request, verify_request,
+    TsigError, TsigKey, TsigKeyRing, TsigResponseSigner, VerifiedTsig, append_tsig_error_response,
+    extract_tsig, verify_request,
 };
 use crate::security::acl::RecursionAcl;
 
@@ -42,9 +41,6 @@ const MAX_DELTAS_PER_ZONE: usize = 32;
 
 /// Maximum distinct zones tracked in [`ZoneJournal`].
 const MAX_JOURNALED_ZONES: usize = 4_096;
-
-/// Outbound RFC 1996 NOTIFY reply timeout per attempt.
-const NOTIFY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// RFC 1982 serial number arithmetic: returns `true` iff `a > b` modulo 2^32.
 #[inline]
@@ -241,7 +237,8 @@ impl ZoneTransferRule {
     }
 }
 
-type NotifyCallback = Arc<dyn Fn(&DnsName) + Send + Sync>;
+/// Called with the zone of every accepted NOTIFY and the address that sent it.
+type NotifyCallback = Arc<dyn Fn(&DnsName, IpAddr) + Send + Sync>;
 
 /// Process-wide zone transfer (AXFR/IXFR), NOTIFY, and TSIG policy.
 ///
@@ -356,6 +353,45 @@ pub fn zone_non_soa_records_sorted(zone: &Zone) -> Vec<ResourceRecord> {
     records
 }
 
+/// AXFR (RFC 5936): opening SOA, every other record, closing SOA.
+fn full_zone_records(zone: &Zone) -> Vec<ResourceRecord> {
+    let mut records = vec![zone_soa_record(zone)];
+    records.extend(zone_non_soa_records_sorted(zone));
+    records.push(zone_soa_record(zone));
+    records
+}
+
+/// IXFR (RFC 1995 §4): the difference sequences between two current SOAs.
+fn incremental_records(deltas: Vec<ZoneDelta>, soa: &ResourceRecord) -> Vec<ResourceRecord> {
+    let mut records = vec![soa.clone()];
+    for delta in deltas {
+        records.push(delta.old_soa);
+        records.extend(delta.deleted);
+        records.push(delta.new_soa);
+        records.extend(delta.added);
+    }
+    records.push(soa.clone());
+    records
+}
+
+/// Whether an incremental transfer takes more octets than the full zone.
+fn is_longer_than_zone(incremental: &[ResourceRecord], zone: &Zone) -> bool {
+    let size = |rr: &ResourceRecord| canonical_rr_wire(rr).len();
+    // Both have the opening and the closing SOA.
+    let mut remaining: usize = incremental.iter().map(size).sum();
+    remaining = remaining.saturating_sub(2 * size(&zone_soa_record(zone)));
+    for rr in zone.rrsets.values().flat_map(|rrset| &rrset.records) {
+        if rr.rtype == RecordType::SOA {
+            continue;
+        }
+        remaining = remaining.saturating_sub(size(rr));
+        if remaining == 0 {
+            return false;
+        }
+    }
+    remaining > 0
+}
+
 fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
     let header = Header::decode(wire).ok()?;
     if header.qr {
@@ -379,12 +415,21 @@ fn is_transfer_or_notify(wire: &[u8]) -> Option<(Opcode, u16)> {
     None
 }
 
+fn is_transfer_type(qtype: RecordType) -> bool {
+    matches!(u16::from(qtype), QTYPE_IXFR | QTYPE_AXFR)
+}
+
 fn build_error_frame(
     req_header: &Header,
     question: Option<&Question>,
     rcode: Rcode,
     aa: bool,
 ) -> Vec<u8> {
+    // A reply copies the CD bit of an ordinary query (RFC 4035 §3.2.2); the bit
+    // must be zero in a transfer (RFC 5936 §2.2.1) and has no use in a NOTIFY.
+    let cd = req_header.cd
+        && req_header.opcode == Opcode::Query
+        && !question.is_some_and(|q| is_transfer_type(q.qtype));
     let questions = question.cloned().into_iter().collect::<Vec<_>>();
     Message {
         header: Header {
@@ -396,7 +441,7 @@ fn build_error_frame(
             rd: req_header.rd,
             ra: false,
             ad: false,
-            cd: req_header.cd,
+            cd,
             rcode,
             qd_count: questions.len() as u16,
             an_count: 0,
@@ -458,7 +503,7 @@ fn encode_chunked_transfer_messages(
                 rd: req_header.rd,
                 ra: false,
                 ad: false,
-                cd: req_header.cd,
+                cd: false,
                 rcode: Rcode::NoError,
                 qd_count: questions.len() as u16,
                 an_count,
@@ -471,7 +516,7 @@ fn encode_chunked_transfer_messages(
             additional: Vec::new(),
             edns: opt.filter(|_| is_first).cloned(),
         };
-        let mut wire = msg.encode();
+        let mut wire = msg.try_encode_preserving_case()?;
         if let Some(s) = signer.as_mut() {
             s.sign_next(&mut wire)?;
         }
@@ -504,34 +549,87 @@ pub fn wire_has_tsig(wire: &[u8]) -> bool {
     matches!(extract_tsig(wire), Ok(Some(_)) | Err(_))
 }
 
-/// Build an RFC 8945 §5.2 NOTAUTH/FORMERR wire response for a failed TSIG
-/// check on an ordinary DNS query (e.g. a secondary's TSIG-signed SOA refresh).
+/// Whether `wire` has a TSIG with a MAC.
+pub fn is_signed(wire: &[u8]) -> bool {
+    matches!(extract_tsig(wire), Ok(Some(tsig)) if !tsig.record.mac.is_empty())
+}
+
+/// Log a request whose TSIG is not valid and build the RFC 8945 §5.2 reply:
+/// FORMERR when the TSIG cannot be read, else NOTAUTH with the TSIG error.
+/// `unsigned_wire` is the request without its TSIG, when that is known.
 pub fn build_tsig_error_reply(
     wire: &[u8],
     unsigned_wire: Option<&[u8]>,
-    tsig_err: Option<&crate::protocol::tsig::TsigError>,
+    error: &TsigError,
     keyring: &TsigKeyRing,
     client_ip: Option<IpAddr>,
 ) -> Vec<u8> {
     let Ok(raw_header) = Header::decode(wire) else {
         return Vec::new();
     };
+    tracing::warn!(
+        client_ip = client_ip.map(tracing::field::display),
+        %error,
+        "Rejected a request with an invalid TSIG"
+    );
     let opt = client_ip.and_then(|ip| crate::listener::reply_opt(wire, ip).ok().flatten());
     let q = unsigned_wire
         .and_then(|u| Message::decode(u).ok())
         .and_then(|m| m.questions.into_iter().next());
-    match tsig_err {
-        Some(err) => {
-            let resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
-            let mut resp = with_opt(resp, opt.as_ref());
-            let _ = append_tsig_error_response(&mut resp, err, keyring);
-            resp
-        }
-        None => with_opt(
-            build_error_frame(&raw_header, q.as_ref(), Rcode::FormErr, false),
-            opt.as_ref(),
-        ),
+    let rcode = match error {
+        TsigError::FormatError(_) => Rcode::FormErr,
+        _ => Rcode::NotAuth,
+    };
+    let resp = build_error_frame(&raw_header, q.as_ref(), rcode, false);
+    let mut resp = with_opt(resp, opt.as_ref());
+    if let Err(err) = append_tsig_error_response(&mut resp, error, keyring) {
+        tracing::error!(error = %err, "failed to add the TSIG error to a reply; dropping it");
+        return Vec::new();
     }
+    resp
+}
+
+/// Sign the reply to a verified request. When it does not fit `limit` octets
+/// with its TSIG, the client gets the question alone with TC=1 and NOERROR
+/// (RFC 8945 §5.3), plus the OPT that RFC 6891 §6.1.1 requires. An empty reply
+/// means that nothing may be sent.
+pub fn sign_reply(resp: Vec<u8>, verified: &VerifiedTsig, limit: usize) -> Vec<u8> {
+    let sign = |mut wire: Vec<u8>| match TsigResponseSigner::from_verified(verified)
+        .sign_next(&mut wire)
+    {
+        Ok(()) => wire,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to TSIG-sign a reply; dropping unsigned frame");
+            Vec::new()
+        }
+    };
+    let signed = sign(resp);
+    if signed.len() <= limit {
+        return signed;
+    }
+    let Ok(Some(original)) = extract_tsig(&signed) else {
+        return Vec::new();
+    };
+    let Ok(mut short) = Message::decode(&original.unsigned_message) else {
+        return Vec::new();
+    };
+    short.header.tc = true;
+    short.header.rcode = Rcode::NoError;
+    short.answers.clear();
+    short.authority.clear();
+    short.additional.clear();
+    if let Some(opt) = &mut short.edns {
+        opt.extended_rcode = 0;
+        opt.options
+            .retain(|option| option.code == crate::protocol::edns::opt_code::COOKIE);
+    }
+    let signed = sign(short.encode());
+    if signed.len() <= limit {
+        return signed;
+    }
+    // Only names close to 255 octets get here.
+    short.questions.clear();
+    sign(short.encode())
 }
 
 /// Handle a stream (TCP or DoT) AXFR, IXFR, or NOTIFY request when `policy.is_enabled()`.
@@ -576,32 +674,23 @@ pub fn handle_udp_transfer_or_notify(
 
 /// Split the TSIG off a request and verify it (RFC 8945 §5.2). Returns the
 /// request header, the message without its TSIG and the verified key, or the
-/// reply to send instead: NOTAUTH with the TSIG error, FORMERR for a
-/// malformed TSIG, or nothing (an empty reply) when the header is unreadable.
+/// reply to send instead (see [`build_tsig_error_reply`]).
 pub(super) fn verify_request_tsig(
     wire: &[u8],
     policy: &TransferPolicy,
-    opt: Option<&EdnsOpt>,
+    client_ip: IpAddr,
 ) -> Result<(Header, Vec<u8>, Option<VerifiedTsig>), Vec<u8>> {
     let raw_header = Header::decode(wire).map_err(|_| Vec::new())?;
+    let reject = |unsigned: Option<&[u8]>, error: &TsigError| {
+        build_tsig_error_reply(wire, unsigned, error, &policy.keyring, Some(client_ip))
+    };
     match extract_tsig(wire) {
         Ok(Some(extracted)) => match verify_request(&extracted, &policy.keyring) {
             Ok(verified) => Ok((raw_header, extracted.unsigned_message, Some(verified))),
-            Err(tsig_err) => {
-                let q = Message::decode(&extracted.unsigned_message)
-                    .ok()
-                    .and_then(|m| m.questions.into_iter().next());
-                let resp = build_error_frame(&raw_header, q.as_ref(), Rcode::NotAuth, false);
-                let mut resp = with_opt(resp, opt);
-                let _ = append_tsig_error_response(&mut resp, &tsig_err, &policy.keyring);
-                Err(resp)
-            }
+            Err(error) => Err(reject(Some(&extracted.unsigned_message), &error)),
         },
         Ok(None) => Ok((raw_header, wire.to_vec(), None)),
-        Err(_) => Err(with_opt(
-            build_error_frame(&raw_header, None, Rcode::FormErr, false),
-            opt,
-        )),
+        Err(error) => Err(reject(None, &error)),
     }
 }
 
@@ -619,7 +708,7 @@ fn execute_transfer_or_notify(
         Ok(opt) => (opt, false),
         Err(()) => (None, true),
     };
-    let verified = verify_request_tsig(wire, policy, opt.as_ref());
+    let verified = verify_request_tsig(wire, policy, client_ip);
     let (raw_header, unsigned_wire, verified_tsig) = match verified {
         Ok(verified) => verified,
         Err(reply) if reply.is_empty() => return Vec::new(),
@@ -627,15 +716,11 @@ fn execute_transfer_or_notify(
     };
 
     let sign_single = |resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
-        let mut resp = with_opt(resp, opt.as_ref());
-        if let Some(v) = verified {
-            let mut signer = TsigResponseSigner::from_verified(v);
-            if let Err(err) = signer.sign_next(&mut resp) {
-                tracing::error!(error = %err, "failed to TSIG-sign transfer/NOTIFY response; dropping unsigned frame");
-                return Vec::new();
-            }
+        let resp = with_opt(resp, opt.as_ref());
+        match verified {
+            Some(v) => vec![sign_reply(resp, v, usize::from(u16::MAX))],
+            None => vec![resp],
         }
-        vec![resp]
     };
 
     // 2. Decode unsigned DNS message and validate question section.
@@ -658,41 +743,59 @@ fn execute_transfer_or_notify(
             verified_tsig.as_ref(),
         );
     };
-    let Some(zone) = auth
+    let zone = auth
         .catalog()
         .find_zone(&question.name)
-        .filter(|z| z.origin == question.name && z.rclass == question.qclass)
-    else {
+        .filter(|z| z.origin == question.name && z.rclass == question.qclass);
+    // A secondary zone may be notified before its first transfer.
+    let awaited = opcode == Opcode::Notify
+        && question.qclass == RecordClass::IN
+        && auth.catalog().is_secondary(&question.name);
+    if zone.is_none() && !awaited {
         return sign_single(
             build_error_frame(&raw_header, Some(question), Rcode::NotAuth, false),
             verified_tsig.as_ref(),
         );
-    };
+    }
+    let origin = zone.as_ref().map_or(&question.name, |z| &z.origin);
 
-    let rule = policy.rule_for(&zone.origin);
+    let rule = policy.rule_for(origin);
 
     // 4. Handle RFC 1996 inbound NOTIFY.
     if opcode == Opcode::Notify {
         if !rule.authorizes_notify(client_ip, verified_key) {
+            // RFC 1996 §3.10: log it. The REFUSED ends the retransmissions.
+            tracing::warn!(
+                zone = %origin,
+                %client_ip,
+                tsig = verified_key.map(|k| k.canonical_key_id()),
+                "Ignored a NOTIFY from a host that is not an allowed primary"
+            );
             return sign_single(
                 build_error_frame(&raw_header, Some(question), Rcode::Refused, false),
                 verified_tsig.as_ref(),
             );
         }
-        if let Some(cb) = &policy.on_notify {
-            cb(&zone.origin);
+        // RFC 1996 §3.11: a change of the SOA is the only event there is.
+        if question.qtype == RecordType::SOA {
+            if let Some(cb) = &policy.on_notify {
+                cb(origin, client_ip);
+            }
+            tracing::info!(
+                zone = %origin,
+                %client_ip,
+                tsig = verified_key.map(|k| k.canonical_key_id()),
+                "Accepted authenticated RFC 1996 NOTIFY"
+            );
         }
-        tracing::info!(
-            zone = %zone.origin,
-            %client_ip,
-            tsig = verified_key.map(|k| k.canonical_key_id()),
-            "Accepted authenticated RFC 1996 NOTIFY"
-        );
         return sign_single(
             build_error_frame(&raw_header, Some(question), Rcode::NoError, true),
             verified_tsig.as_ref(),
         );
     }
+    let Some(zone) = zone else {
+        return Vec::new();
+    };
 
     // 5. Authorize AXFR / IXFR transfer.
     if !rule.authorizes_transfer(client_ip, verified_key) {
@@ -724,35 +827,17 @@ fn execute_transfer_or_notify(
         if serial_ge(client_soa.serial, zone.soa.serial) {
             // Client is already up to date: return single current SOA (RFC 1995 §2).
             vec![soa_rr]
-        } else if let Some(deltas) =
+        } else {
+            // No contiguous journal, or one longer than the zone itself
+            // (RFC 1995 §5): the full zone, as in an AXFR (RFC 1995 §4).
             auth.catalog()
                 .journal_deltas(&zone.origin, client_soa.serial, zone.soa.serial)
-        {
-            let mut seq = Vec::new();
-            seq.push(soa_rr.clone());
-            for delta in deltas {
-                seq.push(delta.old_soa);
-                seq.extend(delta.deleted);
-                seq.push(delta.new_soa);
-                seq.extend(delta.added);
-            }
-            seq.push(soa_rr);
-            seq
-        } else {
-            // Contiguous journal unavailable: full AXFR-style fallback (RFC 1995 §2).
-            let mut seq = Vec::new();
-            seq.push(soa_rr.clone());
-            seq.extend(zone_non_soa_records_sorted(&zone));
-            seq.push(soa_rr);
-            seq
+                .map(|deltas| incremental_records(deltas, &soa_rr))
+                .filter(|records| !is_longer_than_zone(records, &zone))
+                .unwrap_or_else(|| full_zone_records(&zone))
         }
     } else {
-        // AXFR (RFC 5936): opening SOA + all non-SOA records + closing SOA.
-        let mut seq = Vec::new();
-        seq.push(soa_rr.clone());
-        seq.extend(zone_non_soa_records_sorted(&zone));
-        seq.push(soa_rr);
-        seq
+        full_zone_records(&zone)
     };
 
     let frames = match encode_chunked_transfer_messages(
@@ -775,118 +860,34 @@ fn execute_transfer_or_notify(
     // RFC 1995 §4: over UDP, if IXFR response does not fit in a single UDP datagram,
     // send a single-SOA reply signaling the secondary to retry IXFR over TCP.
     if is_udp {
-        let udp_budget = msg
-            .edns
-            .as_ref()
-            .map(|e| usize::from(e.udp_payload_size.clamp(512, 1232)))
-            .unwrap_or(512);
+        let udp_budget = crate::listener::effective_udp_response_size(msg.edns.as_ref());
         if frames.len() > 1 || frames.first().is_some_and(|f| f.len() > udp_budget) {
             let single_soa = encode_chunked_transfer_messages(
                 &raw_header,
                 question,
                 vec![zone_soa_record(&zone)],
                 opt.as_ref(),
-                verified_tsig.as_ref(),
+                None,
             )
             .unwrap_or_default();
-            return single_soa;
+            return match &verified_tsig {
+                Some(v) => single_soa
+                    .into_iter()
+                    .map(|frame| sign_reply(frame, v, udp_budget))
+                    .collect(),
+                None => single_soa,
+            };
         }
     }
 
     frames
 }
 
-/// Build an outbound RFC 1996 NOTIFY wire packet for `origin`, optionally TSIG-signed.
-pub fn build_notify_packet(
-    origin: &DnsName,
-    id: u16,
-    tsig_key: Option<&TsigKey>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut wire = Message {
-        header: Header {
-            id,
-            qr: false,
-            opcode: Opcode::Notify,
-            aa: true,
-            tc: false,
-            rd: false,
-            ra: false,
-            ad: false,
-            cd: false,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: vec![Question {
-            name: origin.clone(),
-            qtype: RecordType::SOA,
-            qclass: RecordClass::IN,
-        }],
-        answers: Vec::new(),
-        authority: Vec::new(),
-        additional: Vec::new(),
-        edns: None,
-    }
-    .encode();
-    if let Some(key) = tsig_key {
-        sign_request(&mut wire, key)?;
-    }
-    Ok(wire)
-}
-
-/// Send an RFC 1996 NOTIFY datagram to `target` over UDP with up to 2 attempts.
-pub async fn send_notify_udp(
-    origin: &DnsName,
-    target: SocketAddr,
-    tsig_key: Option<&TsigKey>,
-) -> anyhow::Result<Rcode> {
-    let bind_addr: SocketAddr = if target.is_ipv4() {
-        "0.0.0.0:0".parse()?
-    } else {
-        "[::]:0".parse()?
-    };
-    let socket = tokio::net::UdpSocket::bind(bind_addr).await?;
-    socket.connect(target).await?;
-
-    let mut id_bytes = [0u8; 2];
-    getrandom::fill(&mut id_bytes).map_err(|e| anyhow::anyhow!("random ID failed: {e}"))?;
-    let id = u16::from_be_bytes(id_bytes);
-    let packet = build_notify_packet(origin, id, tsig_key)?;
-
-    let mut buf = [0u8; 512];
-    let mut last_err = anyhow::anyhow!("NOTIFY to {target} timed out");
-    for attempt in 0..2 {
-        socket.send(&packet).await?;
-        match tokio::time::timeout(NOTIFY_ATTEMPT_TIMEOUT, socket.recv(&mut buf)).await {
-            Ok(Ok(n)) => {
-                if let Ok(hdr) = Header::decode(&buf[..n])
-                    && hdr.qr
-                    && hdr.id == id
-                    && hdr.opcode == Opcode::Notify
-                {
-                    return Ok(hdr.rcode);
-                }
-                last_err = anyhow::anyhow!(
-                    "NOTIFY to {target} received malformed or mismatched reply ({n} bytes)"
-                );
-            }
-            Ok(Err(e)) => last_err = e.into(),
-            Err(_) => last_err = anyhow::anyhow!("NOTIFY to {target} timed out"),
-        }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    Err(last_err)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::{ZoneCatalog, zone_parser};
-    use crate::protocol::tsig::{TsigAlgorithm, TsigResponseVerifier};
+    use crate::protocol::tsig::{TsigAlgorithm, TsigResponseVerifier, sign_request};
     use std::net::Ipv4Addr;
 
     fn sample_zone(serial: u32, extra_records: &str) -> Zone {
@@ -1040,12 +1041,17 @@ mod tests {
     #[test]
     fn axfr_ixfr_notify_and_tsig_end_to_end_with_break_tests() {
         let catalog = ZoneCatalog::new();
-        catalog.insert(sample_zone(100, "a 300 IN A 198.51.100.10\n"));
-        catalog.insert(sample_zone(
-            101,
-            "a 300 IN A 198.51.100.10\nb 300 IN A 198.51.100.20\n",
-        ));
-        catalog.insert(sample_zone(102, "b 300 IN A 198.51.100.20\n"));
+        // A zone longer than its changes, so that IXFR is worth it.
+        let filler: String = (0..20)
+            .map(|i| format!("bulk{i} 300 IN A 198.51.100.30\n"))
+            .collect();
+        for (serial, records) in [
+            (100, "a 300 IN A 198.51.100.10\n"),
+            (101, "a 300 IN A 198.51.100.10\nb 300 IN A 198.51.100.20\n"),
+            (102, "b 300 IN A 198.51.100.20\n"),
+        ] {
+            catalog.insert(sample_zone(serial, &format!("{records}{filler}")));
+        }
         let auth = AuthEngine::new(catalog.clone());
 
         let key = TsigKey::new(
@@ -1073,7 +1079,7 @@ mod tests {
             },
             HashMap::new(),
         )
-        .with_on_notify(Arc::new(move |_| {
+        .with_on_notify(Arc::new(move |_, _| {
             notified_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
 
@@ -1253,7 +1259,7 @@ mod tests {
                 },
                 HashMap::new(),
             )
-            .with_on_notify(Arc::new(move |_| {
+            .with_on_notify(Arc::new(move |_, _| {
                 notify_hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             })),
         );
@@ -1344,10 +1350,11 @@ mod tests {
             shutdown_rx,
         ));
 
-        let notify_rcode = send_notify_udp(
+        let notify_rcode = crate::auth::notify::send_notify_udp(
             &DnsName::from_str("xfr.test.").unwrap(),
             udp_addr,
             Some(&key),
+            crate::auth::notify::NotifySchedule::INTERACTIVE,
         )
         .await
         .unwrap();
@@ -1357,6 +1364,124 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = tcp_task.await;
         let _ = udp_task.await;
+    }
+
+    /// A server that lets localhost transfer and notify without a key.
+    fn open_auth(zone: Zone) -> (AuthEngine, TransferPolicy) {
+        let localhost = || RecursionAcl::from_cidrs(&["127.0.0.0/8".into()]);
+        let rule = ZoneTransferRule {
+            allow_transfer: localhost(),
+            allow_notify: localhost(),
+            ..ZoneTransferRule::default()
+        };
+        let policy = TransferPolicy::new(true, TsigKeyRing::new(), rule, HashMap::new());
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        (AuthEngine::new(catalog), policy)
+    }
+
+    #[test]
+    fn transfer_keeps_letter_case_and_clears_cd() {
+        let (auth, policy) = open_auth(sample_zone(
+            1,
+            "Www 300 IN A 198.51.100.2\nwWw 300 IN TXT x\nm 300 IN MX 1 NS1.xfr.test.\n",
+        ));
+        let (mut request, _) = build_query("XFR.test.", QTYPE_AXFR, Opcode::Query, vec![], None);
+        request[3] |= 0x10; // CD
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let frames = handle_stream_transfer(&request, ip, Some(&auth), &policy).unwrap();
+        let reply = Message::decode(&frames[0]).unwrap();
+        assert!(!reply.header.cd);
+        assert_eq!(reply.questions[0].name.wire_labels()[0], b"XFR");
+        let first_label = |rtype| {
+            let rr = reply.answers.iter().find(|rr| rr.rtype == rtype).unwrap();
+            rr.name.wire_labels()[0].clone()
+        };
+        assert_eq!(first_label(RecordType::SOA), b"xfr");
+        assert_eq!(first_label(RecordType::TXT), b"wWw");
+        assert!(
+            reply
+                .answers
+                .iter()
+                .any(|rr| { rr.rtype == RecordType::A && rr.name.wire_labels()[0] == b"Www" })
+        );
+        assert!(reply.answers.iter().any(|rr| {
+            matches!(&rr.rdata, RData::MX { exchange, .. } if exchange.wire_labels()[0] == b"NS1")
+        }));
+        // An error reply to a transfer has no CD bit either.
+        let other = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let refused = handle_stream_transfer(&request, other, Some(&auth), &policy).unwrap();
+        let refused = Message::decode(&refused[0]).unwrap();
+        assert_eq!(refused.header.rcode, Rcode::Refused);
+        assert!(!refused.header.cd);
+    }
+
+    #[test]
+    fn ixfr_sends_the_full_zone_when_the_history_is_longer() {
+        let filler = |label: &str, count: usize| -> String {
+            (0..count)
+                .map(|i| format!("{label}{i} 300 IN A 198.51.100.30\n"))
+                .collect()
+        };
+        let (auth, policy) = open_auth(sample_zone(1, &filler("old", 30)));
+        auth.catalog().insert(sample_zone(2, &filler("new", 30)));
+        auth.catalog().insert(sample_zone(
+            3,
+            &format!("{}x 300 IN A 198.51.100.3\n", filler("new", 30)),
+        ));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let transfer = |serial| {
+            let soa = zone_soa_record(&sample_zone(serial, ""));
+            let (request, _) = build_query("xfr.test.", QTYPE_IXFR, Opcode::Query, vec![soa], None);
+            let frames = handle_stream_transfer(&request, ip, Some(&auth), &policy).unwrap();
+            Message::decode(&frames[0]).unwrap().answers
+        };
+        // 1 -> 3 replaces every record: SOA, NS, ns1, 31 records, SOA.
+        let full = transfer(1);
+        assert_eq!(full.len(), 35);
+        assert_eq!(full[1].rtype, RecordType::NS);
+        // 2 -> 3 adds one: SOA, old SOA, new SOA, x, SOA.
+        assert_eq!(transfer(2).len(), 5);
+    }
+
+    #[test]
+    fn notify_reports_its_sender_also_for_a_zone_not_transferred_yet() {
+        let (auth, policy) = open_auth(sample_zone(1, ""));
+        let awaited = DnsName::from_str("awaited.test.").unwrap();
+        auth.catalog().mark_secondary(awaited.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let policy = policy.with_on_notify(Arc::new(move |zone, source| {
+            log.lock().push((zone.clone(), source));
+        }));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let notify = |zone: &str, qtype: u16, source: IpAddr| {
+            let (wire, _) = build_query(zone, qtype, Opcode::Notify, vec![], None);
+            let reply = handle_udp_transfer_or_notify(&wire, source, Some(&auth), &policy).unwrap();
+            Message::decode(&reply).unwrap().header.rcode
+        };
+        assert_eq!(notify("awaited.test.", 6, ip), Rcode::NoError);
+        assert_eq!(*seen.lock(), [(awaited, ip)]);
+        // Another type is answered and starts nothing.
+        assert_eq!(notify("xfr.test.", 1, ip), Rcode::NoError);
+        assert_eq!(notify("other.test.", 6, ip), Rcode::NotAuth);
+        let stranger = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert_eq!(notify("awaited.test.", 6, stranger), Rcode::Refused);
+        assert_eq!(seen.lock().len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_tsig_gets_formerr() {
+        let (auth, policy) = open_auth(sample_zone(1, ""));
+        let name = DnsName::from_str("k.xfr.test.").unwrap();
+        let key = TsigKey::new(name, TsigAlgorithm::HmacSha256, vec![1; 32]).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (mut wire, _) = build_query("xfr.test.", QTYPE_AXFR, Opcode::Query, vec![], Some(&key));
+        wire.push(0);
+        let frames = handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap();
+        let reply = Message::decode(&frames[0]).unwrap();
+        assert_eq!(reply.header.rcode, Rcode::FormErr);
+        assert!(extract_tsig(&frames[0]).unwrap().is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! RFC 8945 Secret Key Transaction Authentication for DNS (TSIG).
 //!
-//! Supports HMAC-SHA256, HMAC-SHA384, and HMAC-SHA512 using `ring::hmac` with
+//! Supports HMAC-SHA1 (§6, legacy peers only: the configuration refuses it
+//! unless asked), HMAC-SHA256, HMAC-SHA384, and HMAC-SHA512 using `ring::hmac` with
 //! constant-time verification (`subtle::ConstantTimeEq`), strict clock fudge
 //! validation (`BADTIME` with 48-bit server time in Other Data per §5.2.3),
 //! single-message request/response signing (§4.3), and multi-message AXFR/IXFR
@@ -35,9 +36,15 @@ pub mod tsig_error {
     pub const BADTRUNC: u16 = 22;
 }
 
-/// Supported modern RFC 8945 HMAC algorithms.
+/// RFC 8945 §5.3.1: the most messages without a TSIG a client accepts between
+/// two signed messages.
+const MAX_UNSIGNED_INTERMEDIARY_MESSAGES: usize = 99;
+
+/// Supported RFC 8945 HMAC algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsigAlgorithm {
+    /// Mandatory to implement, not recommended to use (RFC 8945 §6).
+    HmacSha1,
     HmacSha256,
     HmacSha384,
     HmacSha512,
@@ -48,6 +55,7 @@ impl TsigAlgorithm {
     pub fn parse(name: &str) -> Option<Self> {
         let normalized = name.trim().trim_end_matches('.').to_ascii_lowercase();
         match normalized.as_str() {
+            "hmac-sha1" => Some(Self::HmacSha1),
             "hmac-sha256" => Some(Self::HmacSha256),
             "hmac-sha384" => Some(Self::HmacSha384),
             "hmac-sha512" => Some(Self::HmacSha512),
@@ -58,6 +66,7 @@ impl TsigAlgorithm {
     /// Canonical DNS algorithm name per RFC 8945 §6.
     pub const fn canonical_name(self) -> &'static str {
         match self {
+            Self::HmacSha1 => "hmac-sha1.",
             Self::HmacSha256 => "hmac-sha256.",
             Self::HmacSha384 => "hmac-sha384.",
             Self::HmacSha512 => "hmac-sha512.",
@@ -70,6 +79,7 @@ impl TsigAlgorithm {
 
     fn ring_algorithm(self) -> hmac::Algorithm {
         match self {
+            Self::HmacSha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
             Self::HmacSha256 => hmac::HMAC_SHA256,
             Self::HmacSha384 => hmac::HMAC_SHA384,
             Self::HmacSha512 => hmac::HMAC_SHA512,
@@ -79,9 +89,25 @@ impl TsigAlgorithm {
     /// Full HMAC digest length in bytes.
     pub const fn digest_len(self) -> usize {
         match self {
+            Self::HmacSha1 => 20,
             Self::HmacSha256 => 32,
             Self::HmacSha384 => 48,
             Self::HmacSha512 => 64,
+        }
+    }
+
+    /// Whether RFC 8945 §5.2.2.1 allows a MAC of `len` octets: no longer than
+    /// the digest, no shorter than 10 octets or half the digest.
+    fn allows_mac_len(self, len: usize) -> bool {
+        (self.digest_len() / 2).max(10) <= len && len <= self.digest_len()
+    }
+
+    /// Shortest MAC this server accepts (RFC 8945 §7): all the RFC allows,
+    /// except that HMAC-SHA1 is not cut below the 96 bits of §6.
+    const fn policy_min_mac_len(self) -> usize {
+        match self {
+            Self::HmacSha1 => 12,
+            _ => self.digest_len() / 2,
         }
     }
 }
@@ -125,13 +151,19 @@ impl TsigKey {
             .map_err(|e| anyhow::anyhow!("invalid TSIG key name '{name}': {e}"))?;
         let alg = TsigAlgorithm::parse(algorithm).ok_or_else(|| {
             anyhow::anyhow!(
-                "unsupported TSIG algorithm '{algorithm}' (supported: hmac-sha256, hmac-sha384, hmac-sha512)"
+                "unsupported TSIG algorithm '{algorithm}' (supported: hmac-sha1, hmac-sha256, hmac-sha384, hmac-sha512)"
             )
         })?;
         let secret = BASE64_STANDARD
             .decode(secret_b64.trim().as_bytes())
             .map_err(|e| anyhow::anyhow!("invalid base64 TSIG secret for '{name}': {e}"))?;
         Self::new(dns_name, alg, secret)
+    }
+
+    /// Whether the secret has fewer octets than the HMAC output, the length
+    /// RFC 8945 §8 recommends.
+    pub fn secret_is_short(&self) -> bool {
+        self.secret.len() < self.algorithm.digest_len()
     }
 
     pub fn canonical_key_id(&self) -> String {
@@ -214,12 +246,100 @@ pub enum TsigError {
         request_mac: Vec<u8>,
         original_id: u16,
     },
-    /// Truncated MAC below RFC 8945 §5.2.2.1 minimum -> `FORMERR` or `NOTAUTH` + `BADTRUNC (22)`.
+    /// The MAC matches and RFC 8945 §5.2.2.1 allows its length, but it is too
+    /// short for the local policy -> `NOTAUTH` + `BADTRUNC (22)` (signed).
     BadTrunc {
         key_name: DnsName,
-        algorithm_name: DnsName,
+        request_mac: Vec<u8>,
         original_id: u16,
     },
+}
+
+impl std::fmt::Display for TsigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FormatError(reason) => write!(f, "malformed TSIG: {reason}"),
+            Self::BadKey {
+                key_name,
+                algorithm_name,
+                ..
+            } => write!(
+                f,
+                "BADKEY: unknown key {key_name} or algorithm {algorithm_name}"
+            ),
+            Self::BadSig { key, .. } => write!(f, "BADSIG: wrong MAC for key {key}"),
+            Self::BadTime {
+                key_name,
+                client_time_signed,
+                ..
+            } => write!(
+                f,
+                "BADTIME: key {key_name}, time signed {client_time_signed} is outside the window"
+            ),
+            Self::BadTrunc {
+                key_name,
+                request_mac,
+                ..
+            } => write!(
+                f,
+                "BADTRUNC: key {key_name}, a MAC of {} octets is too short",
+                request_mac.len()
+            ),
+        }
+    }
+}
+
+/// Why a client does not accept a response to a signed request (RFC 8945 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TsigResponseError {
+    /// The TSIG is malformed, absent or absent for too long.
+    Format(&'static str),
+    /// The key or the algorithm is not the one of the request.
+    WrongKey,
+    /// The MAC does not match.
+    BadMac,
+    /// The MAC matches, but the time signed is outside the window.
+    ClockSkew { time_signed: u64 },
+    /// The server reports a TSIG error. `server_time` comes with BADTIME.
+    /// Anyone can forge the report when `signed` is false.
+    Server {
+        error: u16,
+        signed: bool,
+        server_time: Option<u64>,
+    },
+}
+
+impl std::fmt::Display for TsigResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Format(reason) => f.write_str(reason),
+            Self::WrongKey => f.write_str("TSIG key or algorithm differs from the request"),
+            Self::BadMac => f.write_str("TSIG MAC does not match"),
+            Self::ClockSkew { time_signed } => write!(
+                f,
+                "TSIG time signed {time_signed} is outside the window: check both clocks"
+            ),
+            Self::Server {
+                error,
+                signed,
+                server_time,
+            } => {
+                let name = match *error {
+                    tsig_error::BADSIG => "BADSIG",
+                    tsig_error::BADKEY => "BADKEY",
+                    tsig_error::BADTIME => "BADTIME",
+                    tsig_error::BADTRUNC => "BADTRUNC",
+                    _ => "TSIG error",
+                };
+                let trust = if *signed { "signed" } else { "unsigned" };
+                write!(f, "server reports {name} ({error}, {trust} reply)")?;
+                if let Some(time) = server_time {
+                    write!(f, ", server time {time}")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Verified TSIG context returned on a valid inbound request, ready to sign
@@ -458,6 +578,7 @@ fn append_tsig_rr(message: &mut Vec<u8>, record: &TsigRecord) -> anyhow::Result<
 fn compute_tsig_mac(
     key: &TsigKey,
     prior_mac: Option<&[u8]>,
+    unsigned_messages: &[u8],
     unsigned_message: &[u8],
     original_id: u16,
     time_signed: u64,
@@ -475,7 +596,9 @@ fn compute_tsig_mac(
         ctx.update(mac);
     }
 
-    // 2. Unsigned DNS message with Original ID in header bytes 0..2.
+    // 2. Messages since the last TSIG (§5.3.1), then the unsigned DNS message
+    // with Original ID in header bytes 0..2.
+    ctx.update(unsigned_messages);
     ctx.update(&original_id.to_be_bytes());
     ctx.update(&unsigned_message[2..]);
 
@@ -530,15 +653,9 @@ pub fn verify_request_at(
         });
     }
 
-    // RFC 8945 §5.2.2.1: reject truncated MACs smaller than max(10, digest_len/2) or > digest_len.
-    let full_len = key.algorithm.digest_len();
-    let min_mac_len = (full_len / 2).max(10);
-    if rec.mac.len() < min_mac_len || rec.mac.len() > full_len {
-        return Err(TsigError::BadTrunc {
-            key_name: rec.key_name.clone(),
-            algorithm_name: rec.algorithm_name.clone(),
-            original_id: rec.original_id,
-        });
+    // RFC 8945 §5.2.2.1: a MAC of a length nobody may generate is FORMERR.
+    if !key.algorithm.allows_mac_len(rec.mac.len()) {
+        return Err(TsigError::FormatError("TSIG MAC size is not allowed"));
     }
 
     // RFC 8945 §5.2.2: verify signature BEFORE checking timestamp so attackers
@@ -546,6 +663,7 @@ pub fn verify_request_at(
     let expected = compute_tsig_mac(
         key,
         None,
+        &[],
         &extracted.unsigned_message,
         rec.original_id,
         rec.time_signed,
@@ -572,6 +690,15 @@ pub fn verify_request_at(
             key_name: rec.key_name.clone(),
             client_time_signed: rec.time_signed,
             client_fudge: rec.fudge,
+            request_mac: rec.mac.clone(),
+            original_id: rec.original_id,
+        });
+    }
+
+    // RFC 8945 §5.2.4: the truncation policy comes last.
+    if rec.mac.len() < key.algorithm.policy_min_mac_len() {
+        return Err(TsigError::BadTrunc {
+            key_name: rec.key_name.clone(),
             request_mac: rec.mac.clone(),
             original_id: rec.original_id,
         });
@@ -607,6 +734,7 @@ pub fn sign_request_at(
     let mac = compute_tsig_mac(
         key,
         None,
+        &[],
         message,
         original_id,
         now_unix,
@@ -636,7 +764,8 @@ pub fn sign_request(message: &mut Vec<u8>, key: &TsigKey) -> anyhow::Result<Vec<
 
 /// Append a TSIG error RR onto a `NOTAUTH` response per RFC 8945 §5.2.
 ///
-/// - For `BADKEY` / `BADSIG` / `BADTRUNC`: unsigned TSIG RR (empty MAC).
+/// - For `BADKEY` / `BADSIG`: unsigned TSIG RR (empty MAC).
+/// - For `BADTRUNC`: signed TSIG RR (§5.3.2).
 /// - For `BADTIME`: signed TSIG RR carrying 48-bit server time in `other_data` (§5.2.3).
 pub fn append_tsig_error_response(
     response: &mut Vec<u8>,
@@ -682,13 +811,15 @@ pub fn append_tsig_error_response(
         ),
         TsigError::BadTrunc {
             key_name,
-            algorithm_name,
+            request_mac,
             original_id,
-        } => append_tsig_rr(
+        } => append_signed_tsig_error(
             response,
-            &TsigRecord {
+            keyring.get(key_name),
+            request_mac,
+            TsigRecord {
                 key_name: key_name.clone(),
-                algorithm_name: algorithm_name.clone(),
+                algorithm_name: key_name.clone(),
                 time_signed: now,
                 fudge: DEFAULT_TSIG_FUDGE_SECS,
                 mac: Vec::new(),
@@ -703,37 +834,54 @@ pub fn append_tsig_error_response(
             client_fudge,
             request_mac,
             original_id,
-        } => {
-            let Some(key) = keyring.get(key_name) else {
-                return Ok(());
-            };
-            let other_data = encode_u48_be(now).to_vec();
-            let mac = compute_tsig_mac(
-                key,
-                Some(request_mac),
-                response,
-                *original_id,
-                *client_time_signed,
-                *client_fudge,
-                tsig_error::BADTIME,
-                &other_data,
-                false,
-            );
-            append_tsig_rr(
-                response,
-                &TsigRecord {
-                    key_name: key.name.clone(),
-                    algorithm_name: key.algorithm.dns_name(),
-                    time_signed: *client_time_signed,
-                    fudge: *client_fudge,
-                    mac,
-                    original_id: *original_id,
-                    error: tsig_error::BADTIME,
-                    other_data,
-                },
-            )
-        }
+        } => append_signed_tsig_error(
+            response,
+            keyring.get(key_name),
+            request_mac,
+            TsigRecord {
+                key_name: key_name.clone(),
+                algorithm_name: key_name.clone(),
+                time_signed: *client_time_signed,
+                fudge: *client_fudge,
+                mac: Vec::new(),
+                original_id: *original_id,
+                error: tsig_error::BADTIME,
+                other_data: encode_u48_be(now).to_vec(),
+            },
+        ),
     }
+}
+
+/// Sign `record` with `key`, whose names it takes, and append it (§5.3.2).
+fn append_signed_tsig_error(
+    response: &mut Vec<u8>,
+    key: Option<&TsigKey>,
+    request_mac: &[u8],
+    mut record: TsigRecord,
+) -> anyhow::Result<()> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    record.key_name = key.name.clone();
+    record.algorithm_name = key.algorithm.dns_name();
+    record.mac = compute_tsig_mac(
+        key,
+        Some(request_mac),
+        &[],
+        response,
+        record.original_id,
+        record.time_signed,
+        record.fudge,
+        record.error,
+        &record.other_data,
+        false,
+    );
+    // A BADTRUNC reply keeps its full MAC, as a hint of an accepted size
+    // (§5.4.4); BADTIME copies the size of the request, like any other reply.
+    if record.error != tsig_error::BADTRUNC {
+        record.mac.truncate(request_mac.len());
+    }
+    append_tsig_rr(response, &record)
 }
 
 /// Stateful RFC 8945 §5.3.1 multi-message TSIG response signer for single
@@ -758,11 +906,14 @@ impl TsigResponseSigner {
     }
 
     /// Sign the next response message in sequence and advance the MAC chain.
+    /// Each MAC is as long as the one of the request: RFC 8945 leaves the size
+    /// open, but BIND 9.20.30 refuses a reply with any other size.
     pub fn sign_next_at(&mut self, response: &mut Vec<u8>, now_unix: u64) -> anyhow::Result<()> {
         let timers_only = self.message_index > 0;
-        let mac = compute_tsig_mac(
+        let mut mac = compute_tsig_mac(
             &self.key,
             Some(&self.prior_mac),
+            &[],
             response,
             self.original_id,
             now_unix,
@@ -771,6 +922,7 @@ impl TsigResponseSigner {
             &[],
             timers_only,
         );
+        mac.truncate(self.prior_mac.len());
         let rec = TsigRecord {
             key_name: self.key.name.clone(),
             algorithm_name: self.key.algorithm.dns_name(),
@@ -793,58 +945,109 @@ impl TsigResponseSigner {
 }
 
 /// Stateful RFC 8945 §5.3.1 verifier for single or multi-message TSIG responses.
-#[allow(dead_code)]
 pub struct TsigResponseVerifier {
     key: TsigKey,
     prior_mac: Vec<u8>,
     message_index: usize,
+    /// Messages without a TSIG since the last signed one, as received.
+    unsigned_messages: Vec<u8>,
+    unsigned_count: usize,
 }
 
-#[allow(dead_code)]
 impl TsigResponseVerifier {
     pub fn new(key: TsigKey, request_mac: Vec<u8>) -> Self {
         Self {
             key,
             prior_mac: request_mac,
             message_index: 0,
+            unsigned_messages: Vec::new(),
+            unsigned_count: 0,
         }
     }
 
-    pub fn verify_next_at(&mut self, wire: &[u8], now_unix: u64) -> Result<Vec<u8>, TsigError> {
-        let extracted =
-            extract_tsig(wire)?.ok_or(TsigError::FormatError("missing TSIG on signed response"))?;
+    /// Check the next message and return it without its TSIG. After the first
+    /// message, up to 99 messages in a row may have no TSIG: the next signed
+    /// message authenticates them, so use nothing before
+    /// [`Self::ends_signed`] is true.
+    pub fn verify_next_at(
+        &mut self,
+        wire: &[u8],
+        now_unix: u64,
+    ) -> Result<Vec<u8>, TsigResponseError> {
+        let extracted = extract_tsig(wire).map_err(|error| match error {
+            TsigError::FormatError(reason) => TsigResponseError::Format(reason),
+            _ => TsigResponseError::Format("malformed TSIG"),
+        })?;
+        let Some(extracted) = extracted else {
+            if self.message_index == 0 {
+                return Err(TsigResponseError::Format("missing TSIG on signed response"));
+            }
+            if self.unsigned_count == MAX_UNSIGNED_INTERMEDIARY_MESSAGES {
+                return Err(TsigResponseError::Format(
+                    "more than 99 messages in a row without a TSIG",
+                ));
+            }
+            self.unsigned_count += 1;
+            self.unsigned_messages.extend_from_slice(wire);
+            return Ok(wire.to_vec());
+        };
         let rec = &extracted.record;
-        let timers_only = self.message_index > 0;
+        let server_error = |signed| TsigResponseError::Server {
+            error: rec.error,
+            signed,
+            server_time: (rec.error == tsig_error::BADTIME && rec.other_data.len() == 6)
+                .then(|| decode_u48_be(&rec.other_data)),
+        };
+        if rec.mac.is_empty() && rec.error != tsig_error::NOERROR {
+            return Err(server_error(false));
+        }
+        if rec.key_name != self.key.name
+            || TsigAlgorithm::parse(&rec.algorithm_name.to_dotted()) != Some(self.key.algorithm)
+        {
+            return Err(TsigResponseError::WrongKey);
+        }
+        if !self.key.algorithm.allows_mac_len(rec.mac.len()) {
+            return Err(TsigResponseError::Format("TSIG MAC size is not allowed"));
+        }
         let expected = compute_tsig_mac(
             &self.key,
             Some(&self.prior_mac),
+            &self.unsigned_messages,
             &extracted.unsigned_message,
             rec.original_id,
             rec.time_signed,
             rec.fudge,
             rec.error,
             &rec.other_data,
-            timers_only,
+            self.message_index > 0,
         );
-        if rec.mac.len() != expected.len() || !bool::from(expected.ct_eq(&rec.mac)) {
-            return Err(TsigError::BadSig {
-                key: rec.key_name.clone(),
-                algorithm_name: rec.algorithm_name.clone(),
-                original_id: rec.original_id,
-            });
+        if !bool::from(expected[..rec.mac.len()].ct_eq(&rec.mac)) {
+            return Err(TsigResponseError::BadMac);
+        }
+        if rec.error != tsig_error::NOERROR {
+            return Err(server_error(true));
         }
         if now_unix.abs_diff(rec.time_signed) > u64::from(rec.fudge) {
-            return Err(TsigError::BadTime {
-                key_name: rec.key_name.clone(),
-                client_time_signed: rec.time_signed,
-                client_fudge: rec.fudge,
-                request_mac: rec.mac.clone(),
-                original_id: rec.original_id,
+            return Err(TsigResponseError::ClockSkew {
+                time_signed: rec.time_signed,
             });
+        }
+        // This server never truncates its MACs, so a shorter one than the
+        // local policy accepts is not from a peer that agreed to it.
+        if rec.mac.len() < self.key.algorithm.policy_min_mac_len() {
+            return Err(TsigResponseError::Format("TSIG MAC is too short"));
         }
         self.prior_mac = rec.mac.clone();
         self.message_index += 1;
+        self.unsigned_messages.clear();
+        self.unsigned_count = 0;
         Ok(extracted.unsigned_message)
+    }
+
+    /// Whether the last message had a valid TSIG, so that every message up to
+    /// it is authenticated (RFC 8945 §5.3.1).
+    pub fn ends_signed(&self) -> bool {
+        self.message_index > 0 && self.unsigned_count == 0
     }
 }
 
@@ -901,6 +1104,7 @@ mod tests {
     fn tsig_request_and_multimessage_chain_roundtrip_all_algorithms() {
         let now = 1_750_000_000u64;
         for alg in [
+            TsigAlgorithm::HmacSha1,
             TsigAlgorithm::HmacSha256,
             TsigAlgorithm::HmacSha384,
             TsigAlgorithm::HmacSha512,
@@ -926,6 +1130,7 @@ mod tests {
                 resp[0..2].copy_from_slice(&(0x1234 + idx).to_be_bytes());
                 signer.sign_next_at(&mut resp, now + 42).unwrap();
                 let verified_msg = verifier.verify_next_at(&resp, now + 42).unwrap();
+                assert!(verifier.ends_signed());
                 assert_eq!(verified_msg[10..12], [0, 0]);
             }
         }
@@ -987,5 +1192,236 @@ mod tests {
             verify_request_at(&ex_wide, &ring, now),
             Err(TsigError::BadTime { .. })
         ));
+    }
+
+    /// Cut or extend the MAC of a signed message to `len` octets.
+    fn with_mac_len(wire: &[u8], len: usize) -> Vec<u8> {
+        let mut tsig = extract_tsig(wire).unwrap().unwrap();
+        tsig.record.mac.resize(len, 0);
+        append_tsig_rr(&mut tsig.unsigned_message, &tsig.record).unwrap();
+        tsig.unsigned_message
+    }
+
+    #[test]
+    fn rfc8945_mac_sizes_are_accepted_refused_or_malformed() {
+        let now = current_unix_secs();
+        for (alg, accepted, too_short, malformed) in [
+            (
+                TsigAlgorithm::HmacSha1,
+                &[12, 20][..],
+                &[10, 11][..],
+                &[0, 9, 21][..],
+            ),
+            (TsigAlgorithm::HmacSha256, &[16, 32], &[], &[0, 15, 33]),
+            (TsigAlgorithm::HmacSha384, &[24, 48], &[], &[0, 23, 49]),
+            (TsigAlgorithm::HmacSha512, &[32, 64], &[], &[0, 31, 65]),
+        ] {
+            let key = test_key(alg);
+            let mut ring = TsigKeyRing::new();
+            ring.insert(key.clone());
+            let mut request = sample_query_wire(7);
+            sign_request_at(&mut request, &key, now, 300).unwrap();
+            let check = |len| {
+                let tsig = extract_tsig(&with_mac_len(&request, len)).unwrap().unwrap();
+                verify_request_at(&tsig, &ring, now)
+            };
+
+            for &len in accepted {
+                // Every reply covers the truncated MAC and has one of its size.
+                let verified = check(len).unwrap();
+                assert_eq!(verified.request_mac.len(), len);
+                let mac = || verified.request_mac.clone();
+                let mut signer = TsigResponseSigner::from_verified(&verified);
+                let mut verifier = TsigResponseVerifier::new(key.clone(), mac());
+                let mut sign = || {
+                    let mut reply = sample_query_wire(7);
+                    signer.sign_next_at(&mut reply, now).unwrap();
+                    let tsig = extract_tsig(&reply).unwrap().unwrap();
+                    assert_eq!(tsig.record.mac.len(), len, "{alg:?}");
+                    reply
+                };
+                let reply = sign();
+                verifier.verify_next_at(&reply, now).unwrap();
+                verifier.verify_next_at(&sign(), now).unwrap();
+
+                // So has the reply to a request with a wrong time.
+                let late = extract_tsig(&with_mac_len(&request, len)).unwrap().unwrap();
+                let error = verify_request_at(&late, &ring, now + 1000).unwrap_err();
+                assert!(matches!(error, TsigError::BadTime { .. }), "{error:?}");
+                let mut bad_time = sample_query_wire(7);
+                append_tsig_error_response(&mut bad_time, &error, &ring).unwrap();
+                let tsig = extract_tsig(&bad_time).unwrap().unwrap();
+                assert_eq!(tsig.record.mac.len(), len, "{alg:?}");
+                assert!(matches!(
+                    TsigResponseVerifier::new(key.clone(), mac()).verify_next_at(&bad_time, now),
+                    Err(TsigResponseError::Server { signed: true, .. })
+                ));
+
+                for &len in malformed.iter().chain(too_short) {
+                    assert!(
+                        TsigResponseVerifier::new(key.clone(), mac())
+                            .verify_next_at(&with_mac_len(&reply, len), now)
+                            .is_err()
+                    );
+                }
+            }
+            for &len in malformed {
+                let error = check(len).unwrap_err();
+                assert!(matches!(error, TsigError::FormatError(_)), "{alg:?} {len}");
+            }
+            for &len in too_short {
+                // The client can verify the BADTRUNC reply (RFC 8945 §5.3.2).
+                let error = check(len).unwrap_err();
+                let TsigError::BadTrunc { request_mac, .. } = &error else {
+                    panic!("{error:?}");
+                };
+                let mut reply = sample_query_wire(7);
+                append_tsig_error_response(&mut reply, &error, &ring).unwrap();
+                assert_eq!(
+                    TsigResponseVerifier::new(key.clone(), request_mac.clone())
+                        .verify_next_at(&reply, now),
+                    Err(TsigResponseError::Server {
+                        error: tsig_error::BADTRUNC,
+                        signed: true,
+                        server_time: None,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rfc8945_client_reports_server_errors_and_wrong_keys() {
+        let now = current_unix_secs();
+        let key = test_key(TsigAlgorithm::HmacSha256);
+        let mut ring = TsigKeyRing::new();
+        ring.insert(key.clone());
+        let mut late = sample_query_wire(7);
+        let mac = sign_request_at(&mut late, &key, now - 900, 300).unwrap();
+        let reply_to = |wire: &[u8], ring: &TsigKeyRing| {
+            let tsig = extract_tsig(wire).unwrap().unwrap();
+            let error = verify_request_at(&tsig, ring, now).unwrap_err();
+            let mut reply = sample_query_wire(7);
+            append_tsig_error_response(&mut reply, &error, ring).unwrap();
+            reply
+        };
+        let verify = |reply: &[u8]| {
+            TsigResponseVerifier::new(key.clone(), mac.clone())
+                .verify_next_at(reply, now)
+                .unwrap_err()
+        };
+
+        let error = verify(&reply_to(&late, &ring));
+        let TsigResponseError::Server {
+            error: tsig_error::BADTIME,
+            signed: true,
+            server_time: Some(time),
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert!(time.abs_diff(now) < 60);
+        assert!(error.to_string().contains(&time.to_string()));
+
+        assert_eq!(
+            verify(&reply_to(&late, &TsigKeyRing::new())),
+            TsigResponseError::Server {
+                error: tsig_error::BADKEY,
+                signed: false,
+                server_time: None,
+            }
+        );
+
+        // Signed by a key that is not the one of the request.
+        let other = TsigKey::new(
+            DnsName::from_str("other-key.test.").unwrap(),
+            TsigAlgorithm::HmacSha256,
+            vec![0x11; 32],
+        )
+        .unwrap();
+        let mut reply = sample_query_wire(7);
+        sign_request_at(&mut reply, &other, now, 300).unwrap();
+        assert_eq!(verify(&reply), TsigResponseError::WrongKey);
+    }
+
+    #[test]
+    fn rfc8945_client_accepts_99_messages_in_a_row_without_a_tsig() {
+        let now = current_unix_secs();
+        let key = test_key(TsigAlgorithm::HmacSha256);
+        // Sign the first and the last message only, as an old server may do.
+        let stream = |unsigned: usize| {
+            let request_mac = vec![9; 32];
+            let mut first = sample_query_wire(1);
+            let mut signer = TsigResponseSigner {
+                key: key.clone(),
+                prior_mac: request_mac.clone(),
+                original_id: 1,
+                fudge: 300,
+                message_index: 0,
+            };
+            signer.sign_next_at(&mut first, now).unwrap();
+            let middle: Vec<Vec<u8>> = (0..unsigned)
+                .map(|id| sample_query_wire(id as u16))
+                .collect();
+            let mut last = sample_query_wire(1);
+            let mac = compute_tsig_mac(
+                &key,
+                Some(&signer.prior_mac),
+                &middle.concat(),
+                &last,
+                1,
+                now,
+                300,
+                0,
+                &[],
+                true,
+            );
+            let record = TsigRecord {
+                mac,
+                other_data: Vec::new(),
+                ..extract_tsig(&first).unwrap().unwrap().record
+            };
+            append_tsig_rr(&mut last, &record).unwrap();
+            (request_mac, first, middle, last)
+        };
+
+        let (mac, first, middle, last) = stream(99);
+        let mut verifier = TsigResponseVerifier::new(key.clone(), mac.clone());
+        assert!(!verifier.ends_signed());
+        verifier.verify_next_at(&first, now).unwrap();
+        for message in &middle {
+            assert_eq!(&verifier.verify_next_at(message, now).unwrap(), message);
+            assert!(!verifier.ends_signed());
+        }
+        verifier.verify_next_at(&last, now).unwrap();
+        assert!(verifier.ends_signed());
+
+        // A changed unsigned message breaks the next signature.
+        let mut verifier = TsigResponseVerifier::new(key.clone(), mac);
+        verifier.verify_next_at(&first, now).unwrap();
+        for message in &middle {
+            let mut message = message.clone();
+            message[1] ^= 1;
+            verifier.verify_next_at(&message, now).unwrap();
+        }
+        assert_eq!(
+            verifier.verify_next_at(&last, now),
+            Err(TsigResponseError::BadMac)
+        );
+
+        let (mac, first, middle, _) = stream(100);
+        let mut verifier = TsigResponseVerifier::new(key.clone(), mac.clone());
+        verifier.verify_next_at(&first, now).unwrap();
+        let results: Vec<bool> = middle
+            .iter()
+            .map(|message| verifier.verify_next_at(message, now).is_ok())
+            .collect();
+        assert_eq!(results.iter().position(|ok| !ok), Some(99));
+        // The first message must be signed.
+        assert!(
+            TsigResponseVerifier::new(key, mac)
+                .verify_next_at(&middle[0], now)
+                .is_err()
+        );
     }
 }

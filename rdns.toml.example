@@ -112,11 +112,12 @@ directory = "/etc/rdns/zones"
 # also_notify = ["10.0.0.2:53"]
 # require_tsig = true
 # notify_tsig_key = "xfr-primary.example.com."
+# allow_hmac_sha1 = false         # true accepts keys with hmac-sha1, for old peers only
 #
 # [[authoritative.transfer.tsig_keys]]
 # name = "xfr-primary.example.com."
-# algorithm = "hmac-sha256"       # hmac-sha256 | hmac-sha384 | hmac-sha512
-# secret = "env:RDNS_TSIG_SECRET" # base64 (>= 16 bytes) or env:VAR_NAME
+# algorithm = "hmac-sha256"       # hmac-sha256 | hmac-sha384 | hmac-sha512 (hmac-sha1: see allow_hmac_sha1)
+# secret = "env:RDNS_TSIG_SECRET" # base64 (>= 16 bytes, better the HMAC length: 32 for sha256) or env:VAR_NAME
 #
 # [[authoritative.transfer.zones]]
 # zone = "example.com."

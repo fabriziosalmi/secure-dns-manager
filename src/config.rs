@@ -1423,7 +1423,8 @@ impl AuthoritativeDnssecConfig {
 pub struct TsigKeyConfig {
     /// DNS key name (e.g. `"xfr-primary.example.com."`).
     pub name: String,
-    /// Algorithm: `"hmac-sha256"` (default), `"hmac-sha384"`, or `"hmac-sha512"`.
+    /// Algorithm: `"hmac-sha256"` (default), `"hmac-sha384"`, `"hmac-sha512"`, or
+    /// `"hmac-sha1"` when `allow_hmac_sha1` is set.
     #[serde(default = "default_tsig_algorithm")]
     pub algorithm: String,
     /// Base64-encoded shared secret (>= 16 decoded bytes) or `"env:VAR_NAME"`.
@@ -1496,6 +1497,10 @@ pub struct TransferConfig {
     /// Optional TSIG key name used to sign outbound RFC 1996 NOTIFY messages.
     #[serde(default)]
     pub notify_tsig_key: Option<String>,
+    /// Accept keys with `algorithm = "hmac-sha1"`. RFC 8945 §6 requires servers to
+    /// implement HMAC-SHA1 and advises against its use.
+    #[serde(default)]
+    pub allow_hmac_sha1: bool,
     /// Named RFC 8945 TSIG shared keys.
     #[serde(default)]
     pub tsig_keys: Vec<TsigKeyConfig>,
@@ -1523,7 +1528,16 @@ impl TransferConfig {
             let parsed_name = crate::protocol::name::DnsName::from_str(&key.name).map_err(|e| {
                 anyhow::anyhow!("authoritative.transfer.tsig_keys name {:?}: {e}", key.name)
             })?;
-            if crate::protocol::tsig::TsigAlgorithm::parse(&key.algorithm).is_none() {
+            let algorithm = crate::protocol::tsig::TsigAlgorithm::parse(&key.algorithm);
+            if algorithm == Some(crate::protocol::tsig::TsigAlgorithm::HmacSha1)
+                && !self.allow_hmac_sha1
+            {
+                anyhow::bail!(
+                    "authoritative.transfer.tsig_keys '{}' uses hmac-sha1, which RFC 8945 §6 does not recommend: use hmac-sha256, or set authoritative.transfer.allow_hmac_sha1 = true for a peer that has nothing better",
+                    key.name
+                );
+            }
+            if algorithm.is_none() {
                 anyhow::bail!(
                     "authoritative.transfer.tsig_keys '{}' unsupported algorithm {:?} (use hmac-sha256, hmac-sha384, or hmac-sha512)",
                     key.name,
@@ -1672,6 +1686,18 @@ impl TransferConfig {
                 &entry.algorithm,
                 &secret_b64,
             )?;
+            if key.algorithm == crate::protocol::tsig::TsigAlgorithm::HmacSha1 {
+                tracing::warn!(
+                    key = %key.name,
+                    "TSIG key uses hmac-sha1, which RFC 8945 §6 does not recommend; move its peers to hmac-sha256"
+                );
+            }
+            if key.secret_is_short() {
+                tracing::warn!(
+                    key = %key.name,
+                    "TSIG secret is shorter than the HMAC output (RFC 8945 §8); replace it with a longer random one"
+                );
+            }
             keyring.insert(key);
         }
         let global_allowed_keys: Vec<String> = self
@@ -3659,6 +3685,37 @@ secret = "{synth_secret}"
         );
         let cfg_bad: super::Config = toml::from_str(&unknown_key_ref).unwrap();
         assert!(cfg_bad.validate().is_err());
+    }
+
+    #[test]
+    fn hmac_sha1_tsig_keys_need_an_explicit_setting() {
+        let secret =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x42u8; 20]);
+        let load = |allow: &str| {
+            let raw = format!(
+                r#"
+[server]
+mode = "authoritative"
+[authoritative.transfer]
+enabled = true
+{allow}
+[[authoritative.transfer.tsig_keys]]
+name = "old-peer.example.test."
+algorithm = "hmac-sha1"
+secret = "{secret}"
+"#
+            );
+            toml::from_str::<super::Config>(&raw).unwrap()
+        };
+        for refused in ["", "allow_hmac_sha1 = false"] {
+            let error = load(refused).validate().unwrap_err().to_string();
+            assert!(error.contains("allow_hmac_sha1"), "{error}");
+        }
+        let allowed = load("allow_hmac_sha1 = true");
+        allowed.validate().unwrap();
+        let policy = allowed.authoritative.transfer.build_policy().unwrap();
+        let name = crate::protocol::name::DnsName::from_str("old-peer.example.test.").unwrap();
+        assert!(policy.keyring().get(&name).is_some());
     }
 
     #[test]

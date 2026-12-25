@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **TSIG keys with HMAC-SHA1, for old peers.** They are refused unless `allow_hmac_sha1 = true` in `[authoritative.transfer]`; use HMAC-SHA256 wherever the peer supports it. The server also logs a warning for a TSIG secret shorter than its algorithm needs.
 - **Sign-in with an identity provider, with roles per zone.** With the new `[api.oidc]` section, people sign in to the web UI through an OpenID Connect provider, and their groups give them `admin` or `readonly` on the whole server or on single zones. The UI shows only what the role allows, and the server checks every request. Sessions last 8 hours by default, are stored as hashes in PostgreSQL, and are listed and ended in Settings, with `rdns-admin auth` or through MCP; sign-ins and sign-outs are audited. Two-factor authentication stays with the provider. Without the section nothing changes, and configured tokens keep working. Migration `20261224000200` adds the table.
 - `GET /api/v1/auth/session`, `rdns-admin auth whoami` and the MCP tool `dns_whoami` say who a token is and what it may do. A token limited to zones can now list its zones with `GET /api/v1/zones`.
 - **Forward zones without a restart.** The new Forward zones page, `rdns-admin forward-zones`, three MCP tools and `/api/v1/forward-zones` list, set and delete the domains that the resolver sends to chosen servers, over plain DNS, DoT, DoH or DoQ. A change is audited, flushes the cache and is in force at once; other servers on the same database follow within about 10 seconds. A stored zone overrides the `[[resolver.forward_zones]]` entry of the same name, and deleting it puts that entry back. Migration `20261224000100` adds the tables.
@@ -17,6 +18,13 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Zone transfers, NOTIFY and TSIG follow RFC 1995, RFC 1996, RFC 5936 and RFC 8945 in full.** They stay off until `[authoritative.transfer]` turns them on.
+  - A secondary that does not reply to a NOTIFY is notified again up to five times over about five minutes, and no longer delays the others. Until now it got two packets in two seconds. When the NOTIFY is signed, only a signed reply counts, so a wrong key now shows as an error that names it.
+  - A secondary zone asks the primary that sent the NOTIFY first, and can be notified before its first transfer. Copies that arrive during a transfer cause one check.
+  - An inbound transfer ignores repeated records instead of failing, and IXFR works with a primary that sends one record in each message.
+  - An outbound transfer keeps the letter case of every name, and sends the full zone when the IXFR history is longer than the zone.
+  - A signed UDP answer that is too large is cut to a signed, empty answer with the truncation bit. Until now the signature was lost, and the client dropped the answer. Response rate limiting no longer cuts or drops signed replies.
+  - Requests with an invalid TSIG are logged. A MAC of a size that the RFC forbids gets FORMERR. A reply has a MAC as long as the one of its request, which BIND 9.20.30 requires for truncated MACs.
 - **A zone signed online can ask its parent to remove the DS records (RFC 8078).** A `CDS 0 0 0 0` or `CDNSKEY 0 3 0 0` record at the apex is now published, signed, in both types. Until now the signer dropped it without a message and kept publishing the records of its keys. **Before you upgrade, delete any such record that you do not mean:** a parent that reads it removes the DS records. [How to turn DNSSEC off for a zone](docs/operations.md#turning-dnssec-off-for-a-zone) has the steps.
 - A CDS or CDNSKEY delete signal beside other records of its type is refused by the API with `cds_delete_conflict`, and ignored in a dynamic update. The server logs a warning for stored CDS and CDNSKEY records that it does not serve or that a parent would not accept. The spellings that `dig` prints, `0 0 0 00` and `0 3 0 AA==`, are accepted. Outside the apex, the signer now keeps CDS and CDNSKEY records, which RFC 9615 uses.
 - **Unknown record types follow RFC 3597 in full.**

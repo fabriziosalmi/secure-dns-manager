@@ -177,6 +177,19 @@ impl Message {
 
     /// Fallibly encode this message without truncating an invalid OPT RR.
     pub fn try_encode(&self) -> Result<Vec<u8>, MessageError> {
+        self.try_encode_with(super::name::CompressionMap::default())
+    }
+
+    /// Fallibly encode a zone transfer message: name compression keeps the
+    /// letter case of every name (RFC 5936 §3.4).
+    pub fn try_encode_preserving_case(&self) -> Result<Vec<u8>, MessageError> {
+        self.try_encode_with(super::name::CompressionMap::preserving_case())
+    }
+
+    fn try_encode_with(
+        &self,
+        mut map: super::name::CompressionMap,
+    ) -> Result<Vec<u8>, MessageError> {
         let mut header = self.header.clone();
         header.qd_count = checked_section_count("question", self.questions.len())?;
         header.an_count = checked_section_count("answer", self.answers.len())?;
@@ -194,7 +207,6 @@ impl Message {
         let mut buf = Vec::with_capacity(512);
         header.encode(&mut buf);
 
-        let mut map = super::name::CompressionMap::default();
         for q in &self.questions {
             q.encode_compressed(&mut buf, &mut map);
         }

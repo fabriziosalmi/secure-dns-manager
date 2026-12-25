@@ -12,8 +12,8 @@ use super::auth::RequestContext;
 use super::error::{ApiError, ErrorCode};
 use super::extract::ApiJson;
 use super::validation::canonical_dns_name;
+use crate::auth::notify::{NotifySchedule, send_notify_udp};
 use crate::auth::signer::{DenialMode, ExportedDsRecord, KeyRole, KeyState, SigningAlgorithm};
-use crate::auth::transfer::send_notify_udp;
 use crate::protocol::name::DnsName;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
@@ -537,7 +537,13 @@ pub(super) async fn trigger_zone_notify(
         let sem = sem.clone();
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let outcome = send_notify_udp(&origin, target, tsig_key.as_ref()).await;
+            let outcome = send_notify_udp(
+                &origin,
+                target,
+                tsig_key.as_ref(),
+                NotifySchedule::INTERACTIVE,
+            )
+            .await;
             (idx, target, outcome)
         });
     }
