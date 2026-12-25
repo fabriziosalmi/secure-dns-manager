@@ -18,6 +18,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **DNS over HTTPS follows RFC 8484 in full.** `GET /api/v1/capabilities` reports the listener as `implemented`.
+  - With `doh_forwarders`, the time that an answer spent in HTTP caches (the `Age` header) is subtracted from its TTLs. Until now such an answer could be served for longer than its zone allows. A truncated answer from an upstream makes the resolver try the next one.
+  - The `max-age` of a negative answer is never longer than the MINIMUM field of its SOA record, and the `max-age` of a positive answer no longer depends on the other sections. An answer with a DNS cookie is marked `private`.
+  - A TCP keepalive option in a query over HTTPS is ignored, whatever it holds, instead of refused with FORMERR when it has data.
 - **Zone transfers, NOTIFY and TSIG follow RFC 1995, RFC 1996, RFC 5936 and RFC 8945 in full.** They stay off until `[authoritative.transfer]` turns them on.
   - A secondary that does not reply to a NOTIFY is notified again up to five times over about five minutes, and no longer delays the others. Until now it got two packets in two seconds. When the NOTIFY is signed, only a signed reply counts, so a wrong key now shows as an error that names it.
   - A secondary zone asks the primary that sent the NOTIFY first, and can be notified before its first transfer. Copies that arrive during a transfer cause one check.

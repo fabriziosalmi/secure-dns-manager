@@ -15,6 +15,7 @@ use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::opcode::Opcode;
 use crate::protocol::rcode::Rcode;
+use crate::protocol::rdata::RData;
 use crate::protocol::record::{Question, RecordClass, RecordType};
 
 /// Maximum DNS wire message size accepted from a DoH upstream (RFC 8484 / RFC 1035).
@@ -187,7 +188,7 @@ async fn exchange_doh_query(
             .await
             .map_err(|e| anyhow::anyhow!("DoH request to {} failed: {e}", target.addr))?;
 
-        if resp.status() != reqwest::StatusCode::OK {
+        if !resp.status().is_success() {
             anyhow::bail!(
                 "DoH upstream {} returned HTTP {}",
                 target.addr,
@@ -209,6 +210,7 @@ async fn exchange_doh_query(
             );
         }
 
+        let age = response_age(resp.headers());
         if let Some(len) = resp.content_length()
             && len > MAX_DOH_RESPONSE_BYTES as u64
         {
@@ -236,14 +238,58 @@ async fn exchange_doh_query(
             anyhow::bail!("DoH upstream {} returned empty response body", target.addr);
         }
 
-        let response = Message::decode(&buf)?;
+        let mut response = Message::decode(&buf)?;
         if !super::forwarder::response_matches_query(&response, &query) {
             anyhow::bail!("DoH upstream {} response does not match query", target.addr);
         }
+        if response.header.tc {
+            anyhow::bail!("DoH upstream {} has only a truncated answer", target.addr);
+        }
+        subtract_age(&mut response, age);
         Ok(response)
     })
     .await
     .map_err(|_| anyhow::anyhow!("DoH upstream {} timed out", target.addr))?
+}
+
+/// Seconds that HTTP caches held the response (RFC 9111 §5.1). The first of
+/// several values counts, and one that is not a number is ignored.
+fn response_age(headers: &reqwest::header::HeaderMap) -> u32 {
+    let Some(value) = headers
+        .get(reqwest::header::AGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+    else {
+        return 0;
+    };
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 0;
+    }
+    // Only a number that is too large fails to parse here.
+    value.parse().unwrap_or(u32::MAX)
+}
+
+/// RFC 8484 §5.1: a DNS TTL has already lost the time in HTTP caches. The
+/// negative TTL is the smaller of the SOA TTL and MINIMUM (RFC 2308 §5), so
+/// the SOA TTL is cut to MINIMUM first.
+fn subtract_age(response: &mut Message, age: u32) {
+    if age == 0 {
+        return;
+    }
+    for record in &mut response.authority {
+        if let RData::SOA(soa) = &record.rdata {
+            record.ttl = record.ttl.min(soa.minimum);
+        }
+    }
+    for record in response
+        .answers
+        .iter_mut()
+        .chain(&mut response.authority)
+        .chain(&mut response.additional)
+    {
+        record.ttl = record.ttl.saturating_sub(age);
+    }
 }
 
 #[cfg(test)]
@@ -257,7 +303,7 @@ mod tests {
     };
     use crate::listener::tls::ReloadableTlsAcceptor;
     use crate::listener::{PerSourceStreamLimiter, StreamContext};
-    use crate::protocol::rdata::RData;
+    use crate::protocol::record::ResourceRecord;
     use crate::resolver::Resolver;
     use crate::rpz::RpzEngine;
     use crate::security::acl::RecursionAcl;
@@ -433,6 +479,148 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[test]
+    fn rfc9111_age_values() {
+        use reqwest::header::{AGE, HeaderMap, HeaderValue};
+        assert_eq!(response_age(&HeaderMap::new()), 0);
+        for (value, age) in [
+            ("250", 250),
+            (" 7 ", 7),
+            ("30, 90", 30),
+            ("99999999999999999999", u32::MAX),
+            ("", 0),
+            ("-5", 0),
+            ("+5", 0),
+            ("1.5", 0),
+            ("soon", 0),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AGE, HeaderValue::from_str(value).unwrap());
+            assert_eq!(response_age(&headers), age, "{value:?}");
+        }
+    }
+
+    /// Answer every HTTP/1.1 request on one TLS connection each: status line
+    /// and extra header lines come from `head`, the DNS message from `reply`.
+    async fn serve_http_replies(
+        pki: &crate::resolver::dot_upstream::tests::EphemeralPki,
+        replies: Vec<(&'static str, Message)>,
+    ) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let acceptor = ReloadableTlsAcceptor::from_files_with_alpn(
+            pki.server_cert.clone(),
+            pki.server_key.clone(),
+            vec![b"http/1.1".to_vec()],
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for (head, reply) in replies {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.current().accept(tcp).await.unwrap();
+                let mut request = Vec::new();
+                let body_start = loop {
+                    let mut chunk = [0u8; 1024];
+                    let len = tls.read(&mut chunk).await.unwrap();
+                    assert_ne!(len, 0, "request ended early");
+                    request.extend_from_slice(&chunk[..len]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                        && request.len() > end + 4 + 12
+                    {
+                        break end + 4;
+                    }
+                };
+                // RFC 8484 §4.1: the DNS ID of a request is 0.
+                assert_eq!(request[body_start..body_start + 2], [0, 0]);
+                let body = reply.encode();
+                let head = format!(
+                    "HTTP/1.1 {head}Content-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                tls.write_all(head.as_bytes()).await.unwrap();
+                tls.write_all(&body).await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn rfc8484_age_header_reduces_ttls_and_truncated_answers_fail() {
+        let pki = generate_test_pki("doh-upstream.test");
+        let qname = DnsName::from_str("a.age.test.").unwrap();
+        let zone = crate::auth::zone_parser::parse_zone_str(
+            "$ORIGIN age.test.\n@ 3600 IN SOA ns.age.test. admin.age.test. 1 3600 900 604800 300\n@ 3600 IN NS ns.age.test.\na 600 IN A 203.0.113.1\na 600 IN A 203.0.113.2\n",
+            &DnsName::from_str("age.test.").unwrap(),
+        )
+        .unwrap();
+        let addresses = zone.lookup(&qname, RecordType::A).unwrap().records.to_vec();
+        let soa = ResourceRecord {
+            name: zone.origin.clone(),
+            rtype: RecordType::SOA,
+            rclass: RecordClass::IN,
+            ttl: 3600,
+            rdata: RData::SOA(zone.soa.clone()),
+        };
+        let reply = |answers: &[ResourceRecord], authority: &[ResourceRecord], tc| {
+            let mut message = Message::formerr(0);
+            message.header.rcode = Rcode::NoError;
+            message.header.tc = tc;
+            message.questions = vec![Question {
+                name: qname.clone(),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }];
+            message.answers = answers.to_vec();
+            message.authority = authority.to_vec();
+            message
+        };
+        let soa = std::slice::from_ref(&soa);
+        let addr = serve_http_replies(
+            &pki,
+            vec![
+                ("200 OK\r\n", reply(&addresses, &[], false)),
+                ("200 OK\r\nAge: 250\r\n", reply(&addresses, &[], false)),
+                // A proxy may answer with another successful status code.
+                (
+                    "203 Non-Authoritative Information\r\nAge: 9999\r\n",
+                    reply(&addresses, &[], false),
+                ),
+                ("200 OK\r\nAge: 250\r\n", reply(&[], soa, false)),
+                ("200 OK\r\n", reply(&addresses[..1], &[], true)),
+            ],
+        )
+        .await;
+        let target = DohUpstreamTarget::new(
+            addr,
+            "doh-upstream.test",
+            DEFAULT_DOH_PATH,
+            Some(&pki.ca_cert),
+        )
+        .unwrap();
+        let ask = || {
+            exchange_doh_query(
+                &qname,
+                RecordType::A,
+                RecordClass::IN,
+                &target,
+                Duration::from_secs(5),
+                false,
+                false,
+            )
+        };
+        let ttls = |records: &[ResourceRecord]| records.iter().map(|r| r.ttl).collect::<Vec<_>>();
+
+        assert_eq!(ttls(&ask().await.unwrap().answers), [600, 600]);
+        assert_eq!(ttls(&ask().await.unwrap().answers), [350, 350]);
+        assert_eq!(ttls(&ask().await.unwrap().answers), [0, 0]);
+        // MINIMUM is 300, so 50 seconds are left of the negative answer.
+        assert_eq!(ttls(&ask().await.unwrap().authority), [50]);
+        let error = ask().await.unwrap_err().to_string();
+        assert!(error.contains("truncated"), "{error}");
     }
 
     #[test]

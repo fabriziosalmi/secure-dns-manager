@@ -1690,7 +1690,7 @@ try {
   assert.equal(capabilities.data.transports.udp.listener.state, 'enabled');
   assert.equal(capabilities.data.transports.dot.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.dot.upstream.state, 'disabled');
-  assert.equal(capabilities.data.transports.doh.listener.implementation, 'partially_supported');
+  assert.equal(capabilities.data.transports.doh.listener.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.listener.state, 'disabled');
   assert.equal(capabilities.data.transports.doh.upstream.implementation, 'implemented');
   assert.equal(capabilities.data.transports.doh.upstream.state, 'disabled');
