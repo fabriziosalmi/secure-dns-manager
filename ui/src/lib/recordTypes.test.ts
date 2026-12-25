@@ -26,8 +26,8 @@ describe('management record input contract', () => {
     expect(isSupportedRecordType('TYPE41')).toBe(false);
     expect(isSupportedRecordType('TYPE128')).toBe(false);
     expect(isSupportedRecordType('TYPE255')).toBe(false);
-    expect(isSupportedRecordType('TYPE61440')).toBe(false);
-    expect(isSupportedRecordType('TYPE65000')).toBe(false);
+    expect(isSupportedRecordType('TYPE61440')).toBe(true);
+    expect(isSupportedRecordType('TYPE65000')).toBe(true);
     expect(isSupportedRecordType('TYPE65535')).toBe(false);
     expect(isSupportedRecordType('HINFO')).toBe(true);
     expect(isSupportedRecordType('TYPE')).toBe(false);

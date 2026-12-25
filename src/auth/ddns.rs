@@ -1097,6 +1097,54 @@ mod tests {
         zone_rrset_records(zone, &DnsName::from_str(owner).unwrap(), rtype)
     }
 
+    /// RFC 3597 §6: names in an SVCB record compare with their case, names in
+    /// the types older than that RFC without it (RFC 2136 §1.1.2).
+    #[tokio::test]
+    async fn names_in_rdata_compare_by_the_age_of_their_type() {
+        let origin = DnsName::from_str("rules.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN rules.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 10 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nsvc IN SVCB 1 Host\nkx IN TYPE36 \\# 8 0001 0448 6f73 7400\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let svcb = |name: &str| [vec![0, 1], name_rdata(name)].concat();
+        let (lower, mixed) = (svcb("host.rules.test."), svcb("Host.rules.test."));
+        let kx = svcb("host.");
+        let svcb_type = RecordType::SVCB;
+
+        // The other spelling is another record: deleting it removes nothing.
+        let delete = [("svc.rules.test.", 64, 254, 0, &lower[..])];
+        let update = encode_raw_update(41, "rules.test.", &[], &delete);
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(rdatas(&zone, "svc.rules.test.", svcb_type).len(), 1);
+
+        // Both can exist together, and the KX is found in either spelling.
+        let update = encode_raw_update(
+            42,
+            "rules.test.",
+            &[],
+            &[
+                ("svc.rules.test.", 64, 1, 300, &lower),
+                ("kx.rules.test.", 36, 254, 0, &kx),
+            ],
+        );
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(rdatas(&zone, "svc.rules.test.", svcb_type).len(), 2);
+        assert!(rdatas(&zone, "kx.rules.test.", RecordType::Unknown(36)).is_empty());
+
+        let delete = [("svc.rules.test.", 64, 254, 0, &mixed[..])];
+        let update = encode_raw_update(43, "rules.test.", &[], &delete);
+        assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+        let zone = catalog.find_zone(&origin).unwrap();
+        assert_eq!(
+            rdatas(&zone, "svc.rules.test.", svcb_type),
+            vec![RData::decode(svcb_type, &lower, 0, lower.len()).unwrap()]
+        );
+    }
+
     #[tokio::test]
     async fn update_rrs_that_break_cname_or_dname_rules_are_ignored_and_the_rest_applies() {
         let origin = DnsName::from_str("rules.test.").unwrap();

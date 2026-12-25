@@ -17,6 +17,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Unknown record types follow RFC 3597 in full.**
+  - Names in SVCB and HTTPS records, and the next name in NSEC, keep their case in DNSSEC signatures (RFC 6840 §5.1 for NSEC). Until now a zone signed online with capital letters in those names could fail validation elsewhere, and such answers from other servers could fail validation here.
+  - Two SVCB or HTTPS records that differ only in the case of their target are now two records, in the API, transfers and dynamic updates. Names in older types such as DNAME compare without case.
+  - Types 61440 to 65279, which RFC 6895 reserves for future use, are accepted as opaque data. Until now one such record made the transfer of the whole zone fail.
+  - A compressed target in a received SRV record is accepted, and an imported BIND zone file keeps the case of names in every type.
+  - In `\# length hex` data each word must have an even number of digits. A character that is not ASCII there is refused; until now it could make the request fail with an internal error.
 - **Extended DNS errors follow RFC 8914 in full.** When a response is too large for the client, the error explanations are dropped before any record, and the truncation bit is set. An explanation received from an upstream server now says that it comes from there, and its text is shortened and cleaned of control characters.
 - **DNS cookies follow RFC 7873 and RFC 9018 in full on the server.** A secret that the server made itself is replaced within a day instead of never. A query without a question gets a server cookie instead of an error, replies to dynamic updates, NOTIFY and zone transfers include the cookie, server cookies with Reserved bytes set are accepted, only the first of several COOKIE options counts, and with cookies off the option is ignored even when malformed.
 - **TCP keepalive follows RFC 7828 in full.** A keepalive option with data in a UDP query is ignored instead of refused with FORMERR. When no TCP or DoT connection is free, or the server is stopping, clients that use EDNS are told a timeout of 0, which asks them to close. The resolver now follows the timeout that an upstream announces: it closes the idle TCP connection before the timeout, and after a timeout of 0 it opens a new connection for new queries.

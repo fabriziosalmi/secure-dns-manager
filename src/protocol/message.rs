@@ -942,11 +942,10 @@ mod tests {
                 [vec![0, 5], ptr.to_vec(), label(b"x"), ptr.to_vec()].concat(),
                 [vec![0, 5], ex.clone(), label(b"x"), ex.clone()].concat(),
             ),
-            // NXT (retired by RFC 3755) stays opaque, octets unchanged.
             (
                 30,
                 [ptr.to_vec(), vec![0x40, 0x01]].concat(),
-                [ptr.to_vec(), vec![0x40, 0x01]].concat(),
+                [ex.clone(), vec![0x40, 0x01]].concat(),
             ),
             (
                 35,

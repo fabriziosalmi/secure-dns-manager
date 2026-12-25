@@ -968,7 +968,6 @@ mod tests {
             "TYPE253",
             "TYPE254",
             "TYPE255",
-            "TYPE65000",
             "TYPE65535",
         ] {
             let input = CreateRecord {
@@ -989,7 +988,7 @@ mod tests {
                 "{rtype}: {error}"
             );
         }
-        for rtype in ["TYPE127", "TYPE256", "TYPE61439", "TYPE65280", "TYPE65534"] {
+        for rtype in ["TYPE127", "TYPE256", "TYPE61440", "TYPE65280", "TYPE65534"] {
             let input = CreateRecord {
                 name: "opaque.example.com".into(),
                 rtype: rtype.into(),
