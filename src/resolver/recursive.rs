@@ -3531,13 +3531,18 @@ impl Resolver {
 
         // RFC 2308 §3/§5: the negative TTL is min(SOA.MINIMUM, SOA TTL).
         // Without an SOA there is no bounded negative lifetime, so do not
-        // cache NXDOMAIN/NODATA. Include any CNAME answer TTL in the overall
+        // cache NXDOMAIN/NODATA. An SOA of another zone does not count: §6
+        // wants the SOA in every answer from the cache, and that one is not
+        // about the name. Include any CNAME answer TTL in the overall
         // response lifetime when the final target is negative.
         let negative_ttl = response
             .authority
             .iter()
             .filter_map(|rr| {
-                if let crate::protocol::rdata::RData::SOA(soa) = &rr.rdata {
+                if let crate::protocol::rdata::RData::SOA(soa) = &rr.rdata
+                    && rr.rclass == key.rclass
+                    && is_in_bailiwick_authority(&rr.name, terminal_name)
+                {
                     Some(rr.ttl.min(soa.minimum))
                 } else {
                     None
@@ -3658,20 +3663,33 @@ impl Resolver {
         // of QNAME; validation has already tied them to the answering zone.
         let validated = self.inner.dnssec_validator.is_enabled()
             && validation_status.is_servable_after_validation();
-        let proof_rrsets: HashSet<(DnsName, RecordType)> = if validated {
-            response
-                .authority
-                .iter()
-                .filter(|rr| matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3))
-                .map(|rr| (rr.name.clone(), rr.rtype))
-                .collect()
-        } else {
-            HashSet::new()
+        // RFC 2308 §§5, 6: without validation the proof stays as well, for the
+        // DO=1 clients that validate it. A signature must place it in a zone
+        // that contains a name of the answer.
+        let relayed = dnssec_ok && !self.inner.dnssec_validator.is_enabled();
+        let signed_in_answering_zone = |proof: &ResourceRecord| {
+            response.authority.iter().any(|rr| {
+                rr.name == proof.name
+                    && rrsig_type_covered(rr) == Some(u16::from(proof.rtype))
+                    && rrsig_signer(rr).is_some_and(|zone| {
+                        proof.name.is_subdomain_of(&zone)
+                            && chain_names.iter().any(|name| name.is_subdomain_of(&zone))
+                    })
+            })
         };
+        let proof_rrsets: HashSet<(DnsName, RecordType)> = response
+            .authority
+            .iter()
+            .filter(|rr| matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3))
+            .filter(|rr| validated || (relayed && signed_in_answering_zone(rr)))
+            .map(|rr| (rr.name.clone(), rr.rtype))
+            .collect();
         let is_proof = |rr: &ResourceRecord| {
             !proof_rrsets.is_empty()
                 && match rr.rtype {
-                    RecordType::NSEC | RecordType::NSEC3 => true,
+                    RecordType::NSEC | RecordType::NSEC3 => {
+                        proof_rrsets.contains(&(rr.name.clone(), rr.rtype))
+                    }
                     RecordType::RRSIG => rrsig_type_covered(rr).is_some_and(|covered| {
                         proof_rrsets.contains(&(rr.name.clone(), RecordType::from(covered)))
                     }),
@@ -3687,16 +3705,13 @@ impl Resolver {
         // RFC 4035 section 5.3.3 for the proof RRsets of a negative entry:
         // the entry is not kept longer than the proof (whose TTL the miss
         // path capped by its signatures).
-        let ttl = if negative {
-            authority
-                .iter()
-                .filter(|rr| is_proof(rr))
-                .map(|rr| rr.ttl)
-                .min()
-                .map_or(ttl, |proof_ttl| ttl.min(proof_ttl))
-        } else {
-            ttl
-        };
+        let proof_ttl = authority
+            .iter()
+            .filter(|rr| negative && is_proof(rr))
+            .map(|rr| rr.ttl)
+            .min()
+            .unwrap_or(u32::MAX);
+        let ttl = ttl.min(proof_ttl);
         let signatures_expire_at = if validated {
             unix_time().and_then(|now| {
                 crate::cache::entry::earliest_signature_expiration(
@@ -3770,9 +3785,10 @@ impl Resolver {
             if !self.same_upstream_path(&key.name, &target) {
                 return;
             }
-            let Some(target_ttl) = negative_ttl_value.filter(|ttl| *ttl > 0) else {
+            let target_ttl = negative_ttl_value.unwrap_or_default().min(proof_ttl);
+            if target_ttl == 0 {
                 return;
-            };
+            }
             let mut target_entry =
                 CacheEntry::new(vec![], authority, vec![], target_ttl, true, negative_rcode);
             target_entry.validation_status = self
@@ -3879,7 +3895,7 @@ impl Resolver {
             // removes it for clients that did not ask for DNSSEC records.
             authority: if crate::protocol::minimal_keep_authority(entry.negative) {
                 entry.authority_with_adjusted_ttl()
-            } else if entry.validation_status.is_some() {
+            } else if entry.validation_status.is_some() || entry.dnssec_ok {
                 entry.denial_proof_with_adjusted_ttl()
             } else {
                 Vec::new()
@@ -4025,6 +4041,19 @@ fn rrsig_type_covered(record: &ResourceRecord) -> Option<u16> {
     match &record.rdata {
         RData::Raw { data, .. } if record.rtype == RecordType::RRSIG => {
             RrsigData::from_rdata(data).map(|sig| sig.type_covered)
+        }
+        _ => None,
+    }
+}
+
+/// The zone that made the RRSIG `record`.
+fn rrsig_signer(record: &ResourceRecord) -> Option<DnsName> {
+    match &record.rdata {
+        RData::Raw { data, .. } if record.rtype == RecordType::RRSIG => {
+            let signer = RrsigData::from_rdata(data)?.signer_name;
+            DnsName::decode_uncompressed(&signer, 0)
+                .ok()
+                .map(|(name, _)| name)
         }
         _ => None,
     }

@@ -19,6 +19,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Negative answers from the cache follow RFC 2308 in full.**
+  - With `dnssec = false`, the cache dropped the NSEC and NSEC3 records of negative and wildcard answers. A client that validates DNSSEC itself, and asked a question that was already in the cache, could not verify the answer. The records are now kept and sent to the clients that ask for DNSSEC data.
+  - A negative answer that carries only the SOA of another zone is no longer cached. It was served from the cache without SOA.
+  - `negative_ttl` has no effect above `max_ttl`.
 - **Referrals keep the most useful glue (RFC 9471).** The addresses of name servers inside the delegated zone come first, so they are the last to go when a referral does not fit in a UDP message. A referral that would lose all its addresses now sets TC, so that the client asks again over TCP; until now a client could get stuck when the name servers were in a sibling zone.
 - **A forwarder in `[resolver] forwarders` is no longer dropped without notice.** An IPv6 address without a port, such as `2001:db8::53`, was ignored, and so was a mistyped address; with no other forwarder, the server resolved from the root servers instead. The IPv6 address now gets port 53. **Before you upgrade, check the list:** the server does not start with an address that is not valid, and the error names it.
 - **The resolver defends itself against forged answers as RFC 5452 asks.**

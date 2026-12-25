@@ -35,12 +35,14 @@ chmod 0755 "$WORK_DIR"
 RDNS_ED25519_NSEC="rdns-sign-ed25519-nsec-$$"
 RDNS_ECDSA_NSEC3="rdns-sign-ecdsa-nsec3-$$"
 RDNS_ED25519_OPTOUT="rdns-sign-ed25519-optout-$$"
+RDNS_FORWARDER="rdns-sign-forwarder-$$"
 UNBOUND_GOOD="unbound-sign-good-$$"
 UNBOUND_BAD="unbound-sign-bad-$$"
 CONTAINERS=(
   "$RDNS_ED25519_NSEC"
   "$RDNS_ECDSA_NSEC3"
   "$RDNS_ED25519_OPTOUT"
+  "$RDNS_FORWARDER"
   "$UNBOUND_GOOD"
   "$UNBOUND_BAD"
 )
@@ -337,6 +339,15 @@ run_delv_suite() {
     out="$(bind_run delv @"$ip" -p 1053 -a "/delv/${ta_file}" +root="$zone" $transport "ent.${zone}" A 2>&1)"
     echo "$out" | grep -q "; negative response, fully validated" || { echo "delv ENT NODATA failed ($label $tname): $out" >&2; exit 1; }
 
+    # RFC 2308 section 3: the SOA of a negative answer, and its RRSIG, have
+    # the lower of the SOA TTL (300) and MINIMUM (120).
+    for query in "does-not-exist.${zone} A" "www.${zone} TXT"; do
+      # shellcheck disable=SC2086
+      out="$(bind_run dig @"$ip" -p 1053 +dnssec +norecurse +noall +authority $transport $query)"
+      soa_ttls="$(awk '$4 == "SOA" || ($4 == "RRSIG" && $5 == "SOA") { print $4 "=" $2 }' <<< "$out" | sort | tr '\n' ' ')"
+      [[ "$soa_ttls" == "RRSIG=120 SOA=120 " ]] || { echo "negative SOA TTLs ($label $tname $query): $soa_ttls $out" >&2; exit 1; }
+    done
+
     echo "PASS delv_suite profile=$label transport=$tname"
   done
 
@@ -488,5 +499,39 @@ for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
   echo "$ds_out" | grep -q "status: NOERROR" || { echo "Unbound DS absence failed for deleg.$zone: $ds_out" >&2; exit 1; }
   echo "PASS unbound_delegation_ds_absence zone=$zone"
 done
+
+# RFC 2308 section 6, RFC 4035 section 3.1.3: behind a resolver that does not
+# validate, a validating client gets the denial proof from the cache as well.
+mkdir -p "$WORK_DIR/forwarder/zones"
+chmod 0755 "$WORK_DIR/forwarder"
+cat > "$WORK_DIR/forwarder/rdns.toml" <<CONFIG
+[server]
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+[listeners]
+udp = ["0.0.0.0:1053"]
+tcp = ["0.0.0.0:1053"]
+[resolver]
+forwarders = ["${IP_ED25519_NSEC}:1053"]
+dnssec = false
+[security]
+sandbox = false
+allow_recursion = ["0.0.0.0/0"]
+CONFIG
+start_rdns "$RDNS_FORWARDER" "$WORK_DIR/forwarder"
+IP_FORWARDER="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_FORWARDER")"
+wait_for_dnskey "$IP_FORWARDER" "ed25519-nsec.test."
+for query in "cached-absent A" "www TXT" "cached.wild TXT"; do
+  read -r owner qtype <<< "$query"
+  for source in upstream cache; do
+    out="$(bind_run dig @"$IP_FORWARDER" -p 1053 +dnssec +noall +authority "$owner.ed25519-nsec.test." "$qtype")"
+    grep -q "RRSIG[[:space:]]*NSEC" <<< "$out" || { echo "no NSEC proof from $source for $query: $out" >&2; exit 1; }
+    out="$(bind_run delv @"$IP_FORWARDER" -p 1053 +nocdflag -a "/delv/ed25519-nsec.ta" +root="ed25519-nsec.test." "$owner.ed25519-nsec.test." "$qtype" 2>&1)"
+    grep -q "fully validated" <<< "$out" || { echo "delv behind a forwarder ($source, $query): $out" >&2; exit 1; }
+  done
+done
+echo "PASS denial_proof_from_the_cache_of_a_non_validating_forwarder"
 
 echo "PASS online-dnssec-signing-interop (Ed25519+NSEC, ECDSA-P256+NSEC3, Ed25519+NSEC3-OptOut verified by BIND 9.20.30 delv + Unbound 1.26.2)"

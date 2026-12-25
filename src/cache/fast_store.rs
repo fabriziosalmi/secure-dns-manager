@@ -290,7 +290,9 @@ impl FastCacheStore {
     ///
     /// The cache never extends a received TTL (RFC 1035 §4.1.3, REC-003): a
     /// positive TTL is capped at `max_ttl` and a negative one at
-    /// `negative_ttl`, but neither is raised. An entry whose TTL is zero is
+    /// the lower of `negative_ttl` and `max_ttl` (RFC 2308 §5: the limit for
+    /// negative answers "should not be greater than that applied to positive
+    /// answers"), but neither is raised. An entry whose TTL is zero is
     /// not retained.
     pub fn insert(&self, key: CacheKey, entry: CacheEntry) {
         self.insert_preserving_ttl(key, entry);
@@ -303,7 +305,10 @@ impl FastCacheStore {
             return;
         }
         entry.original_ttl = if entry.negative {
-            entry.original_ttl.min(self.negative_ttl())
+            entry
+                .original_ttl
+                .min(self.negative_ttl())
+                .min(self.max_ttl())
         } else {
             entry.original_ttl.min(self.max_ttl())
         };
@@ -633,6 +638,28 @@ impl FastCacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_ttl_limit_is_not_above_the_positive_one() {
+        for (max_ttl, negative_ttl, expected) in [(100, 300, 100), (300, 100, 100)] {
+            let cache = FastCacheStore::new(16, 0, max_ttl, negative_ttl);
+            let key = CacheKey::nxdomain(
+                crate::protocol::name::DnsName::from_str("absent.test.").unwrap(),
+                RecordClass::IN,
+            );
+            let entry = CacheEntry::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                900,
+                true,
+                crate::protocol::rcode::Rcode::NxDomain,
+            );
+            cache.insert(key.clone(), entry);
+            let stored = cache.lookup_internal(&key).unwrap();
+            assert_eq!(stored.original_ttl, expected);
+        }
+    }
     use crate::protocol::name::DnsName;
     use crate::protocol::rdata::RData;
     use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
