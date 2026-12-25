@@ -556,16 +556,10 @@ fn restore_minimized_dname_response(
         return MinimizedDnameResult::NoMatch;
     }
 
-    let Some(prefix_len) = original_name
-        .labels()
-        .len()
-        .checked_sub(dname.name.labels().len())
-    else {
+    let Some(rewritten) = original_name.replace_suffix(&dname.name, &target) else {
         return MinimizedDnameResult::NoMatch;
     };
-    let mut rewritten_labels = original_name.labels()[..prefix_len].to_vec();
-    rewritten_labels.extend(target.labels().iter().cloned());
-    let rewritten_name = match DnsName::from_labels(&rewritten_labels) {
+    let rewritten_name = match rewritten {
         Ok(name) => name,
         Err(crate::protocol::name::NameError::NameTooLong(_)) => {
             let mut response = response.clone();

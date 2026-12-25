@@ -434,6 +434,24 @@ impl DnsName {
         &self.wire_labels
     }
 
+    /// This name with the `parent` suffix replaced by `target` (the DNAME
+    /// substitution of RFC 6672 §2.2). Both parts keep their letter case
+    /// (RFC 4343 §4.1). `None` if the name is not below `parent`.
+    #[allow(dead_code)]
+    pub(crate) fn replace_suffix(
+        &self,
+        parent: &DnsName,
+        target: &DnsName,
+    ) -> Option<Result<Self, NameError>> {
+        if self == parent || !self.is_subdomain_of(parent) {
+            return None;
+        }
+        let prefix_len = self.wire_labels.len() - parent.wire_labels.len();
+        let mut labels = self.wire_labels[..prefix_len].to_vec();
+        labels.extend_from_slice(&target.wire_labels);
+        Some(Self::from_wire_labels(labels))
+    }
+
     /// Check if this name is a subdomain of (or equal to) the given parent name.
     /// e.g., "www.example.com" is a subdomain of "example.com".
     pub fn is_subdomain_of(&self, parent: &DnsName) -> bool {
@@ -535,6 +553,42 @@ mod tests {
         let name = DnsName::from_str("www.example.com").unwrap();
         assert_eq!(name.labels(), &["www", "example", "com"]);
         assert_eq!(name.to_dotted(), "www.example.com.");
+    }
+
+    /// RFC 4343 §3: only the ASCII letters match in the other case.
+    #[test]
+    fn rfc4343_every_octet_matches_only_itself_and_its_ascii_case_variant() {
+        let name = |octet: u8| DnsName::from_wire_labels(vec![vec![octet]]).unwrap();
+        for left in 0..=255u8 {
+            for right in 0..=255u8 {
+                let expected = left.eq_ignore_ascii_case(&right);
+                assert_eq!(name(left) == name(right), expected, "{left} {right}");
+                assert_eq!(name(left).is_subdomain_of(&name(right)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn replace_suffix_keeps_the_letter_case_of_both_parts() {
+        let name = |text: &str| DnsName::from_str(text).unwrap();
+        let replaced = name("WwW.A\\.b.Old.test")
+            .replace_suffix(&name("oLD.TEST"), &name("New.Example"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.to_presentation(), "WwW.A\\046b.New.Example.");
+        for unrelated in ["old.test", "xold.test", "test"] {
+            assert!(
+                name(unrelated)
+                    .replace_suffix(&name("old.test"), &name("new.example"))
+                    .is_none()
+            );
+        }
+        let long = vec!["a".repeat(63); 3].join(".");
+        assert!(matches!(
+            name(&format!("{long}.old.test"))
+                .replace_suffix(&name("old.test"), &name(&"b".repeat(63))),
+            Some(Err(NameError::NameTooLong(_)))
+        ));
     }
 
     #[test]

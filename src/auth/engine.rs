@@ -675,7 +675,8 @@ impl AuthEngine {
                 .map(|(target, _)| target),
             _ => None,
         });
-        let Some(target) = target else {
+        let substituted = target.and_then(|target| name.replace_suffix(&dname_rrset.name, &target));
+        let Some(substituted) = substituted else {
             // Stored DNAME RDATA is validated on every write path; a target
             // that does not decode is a server fault, not an answer.
             let mut failure = self.build_answer(name, rtype, rclass, Vec::new(), zone);
@@ -687,13 +688,7 @@ impl AuthEngine {
             failure.header.ar_count = 0;
             return failure;
         };
-        let prefix_len = name.labels().len() - dname_rrset.name.labels().len();
-        let substituted_labels: Vec<String> = name.labels()[..prefix_len]
-            .iter()
-            .chain(target.labels())
-            .cloned()
-            .collect();
-        let Ok(substituted) = DnsName::from_labels(&substituted_labels) else {
+        let Ok(substituted) = substituted else {
             let mut overflow = self.build_answer(name, rtype, rclass, dname, zone);
             overflow.header.rcode = Rcode::YxDomain;
             return overflow;

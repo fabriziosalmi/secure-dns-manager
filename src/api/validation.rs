@@ -1189,6 +1189,32 @@ mod tests {
         }
     }
 
+    /// RFC 4343 §4: the owner is the key of the database, in lowercase; the
+    /// names in the RDATA keep the case that the client sent.
+    #[test]
+    fn api_keeps_the_letter_case_of_rdata_names_and_lowercases_the_owner() {
+        for (rtype, rdata) in [
+            ("NS", "Ns1.Target.Example."),
+            ("CNAME", "WwW.Target.Example."),
+            ("MX", "10 MaiL.Target.Example."),
+            ("SRV", "1 2 3 SrV.Target.Example."),
+            ("RP", "BoX.Example. TxT.Example."),
+            ("HTTPS", "1 SvC.Target.Example."),
+        ] {
+            let input = CreateRecord {
+                name: "WwW.Example.COM.".into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+                active: true,
+            };
+            let stored = validate_record(input, "example.com.").unwrap();
+            assert_eq!(stored.name, "www.example.com.");
+            assert_eq!(stored.rdata, rdata, "{rtype}");
+        }
+    }
+
     #[test]
     fn canonical_rdata_wire_bytes_normalize_dns_names() {
         assert_eq!(
