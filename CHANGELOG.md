@@ -19,6 +19,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **A forwarder in `[resolver] forwarders` is no longer dropped without notice.** An IPv6 address without a port, such as `2001:db8::53`, was ignored, and so was a mistyped address; with no other forwarder, the server resolved from the root servers instead. The IPv6 address now gets port 53. **Before you upgrade, check the list:** the server does not start with an address that is not valid, and the error names it.
 - **The resolver defends itself against forged answers as RFC 5452 asks.**
   - **Before you upgrade, check two things.** Queries now leave from any UDP port from 1024 up, not only from the range of the operating system (32768 to 60999 on Linux). If a firewall allows only that range as source, open the rest. If another service on the host needs a fixed UDP port, list it in `outgoing_avoid_ports`. Ports in `net.ipv4.ip_local_reserved_ports` stay excluded.
   - Equal queries that arrive together are sent to a server once, and again after a second without an answer. Until now each was sent, which gave a forged answer more chances to match one.

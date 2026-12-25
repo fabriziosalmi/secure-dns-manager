@@ -928,6 +928,15 @@ pub struct ResolverConfig {
     pub query_timeout_ms: u64,
 }
 
+/// Parse the address of a plain DNS forwarder: `ip:port`, `[ipv6]:port`, or an
+/// IP address alone, which gets port 53.
+pub fn plain_forwarder_addr(text: &str) -> Option<SocketAddr> {
+    let text = text.trim();
+    text.parse()
+        .ok()
+        .or_else(|| Some(SocketAddr::new(text.parse().ok()?, 53)))
+}
+
 /// RFC 7858 DNS-over-TLS upstream forwarder target.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1068,11 +1077,27 @@ impl DoqForwarderConfig {
 }
 
 impl ResolverConfig {
+    /// The global plain DNS forwarders. An invalid entry is an error: without
+    /// it, queries would go to other servers than the configured ones.
+    pub fn forwarder_addrs(&self) -> anyhow::Result<Vec<SocketAddr>> {
+        self.forwarders
+            .iter()
+            .map(|text| {
+                plain_forwarder_addr(text).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "resolver.forwarders address {text:?} is not a valid IP or IP:port"
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         crate::resolver::outgoing::Sources::new(
             &self.outgoing_addresses,
             &self.outgoing_avoid_ports,
         )?;
+        self.forwarder_addrs()?;
         for target in &self.dot_forwarders {
             target.validate()?;
         }
@@ -1218,10 +1243,7 @@ impl ForwardZoneConfig {
             }
             ForwardZoneTransport::Plain(servers) => {
                 for server in servers {
-                    let trimmed = server.trim();
-                    if trimmed.parse::<SocketAddr>().is_err()
-                        && trimmed.parse::<std::net::IpAddr>().is_err()
-                    {
+                    if plain_forwarder_addr(server).is_none() {
                         anyhow::bail!(
                             "resolver.forward_zones[{}].forwarders address {:?} is not a valid IP or IP:port",
                             self.name,
@@ -3440,6 +3462,55 @@ key = "/etc/rdns/b.key"
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn global_forwarders_are_all_used_or_refused() {
+        let config = |forwarders: &[&str]| super::ResolverConfig {
+            forwarders: forwarders.iter().map(|text| text.to_string()).collect(),
+            ..Default::default()
+        };
+        let good = config(&[
+            "192.0.2.53",
+            "192.0.2.53:5353",
+            "2001:db8::53",
+            "[2001:db8::53]:5353",
+            " 198.51.100.53 ",
+        ]);
+        good.validate().unwrap();
+        let addresses: Vec<String> = good
+            .forwarder_addrs()
+            .unwrap()
+            .iter()
+            .map(|address| address.to_string())
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                "192.0.2.53:53",
+                "192.0.2.53:5353",
+                "[2001:db8::53]:53",
+                "[2001:db8::53]:5353",
+                "198.51.100.53:53",
+            ]
+        );
+
+        for bad in [
+            "",
+            "192.0.2",
+            "192.0.2.53:",
+            "192.0.2.53:70000",
+            "2001:db8::g",
+            "[2001:db8::53]",
+            "dns.example",
+        ] {
+            let error = config(&["192.0.2.53", bad]).validate().unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains("resolver.forwarders") && error.contains(&format!("{bad:?}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -86,13 +86,8 @@ impl ForwardZone {
             ForwardZoneTransport::Plain(forwarders) => {
                 let mut servers = Vec::with_capacity(forwarders.len());
                 for s in forwarders {
-                    let trimmed = s.trim();
-                    let addr = if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-                        addr
-                    } else {
-                        let ip: std::net::IpAddr = trimmed.parse()?;
-                        SocketAddr::new(ip, 53)
-                    };
+                    let addr = crate::config::plain_forwarder_addr(s)
+                        .ok_or_else(|| anyhow::anyhow!("invalid forwarder address {s:?}"))?;
                     servers.push(addr);
                 }
                 ForwardZoneTarget::Plain(servers)

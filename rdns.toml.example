@@ -59,7 +59,7 @@ stale_answer_ttl = 30       # TTL sent to clients on stale answers
 # Empty = full recursive resolution from root hints
 # Set to upstream servers for forwarder mode
 forwarders = []
-# forwarders = ["1.1.1.1", "8.8.8.8"]
+# forwarders = ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "[2001:db8::53]:5353"]
 # RFC 7858 DNS-over-TLS upstream forwarders with strict PKIX hostname validation.
 # When configured, global forwarding runs exclusively over TLS (no plaintext fallback).
 # [[resolver.dot_forwarders]]
