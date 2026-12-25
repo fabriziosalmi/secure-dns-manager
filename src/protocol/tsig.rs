@@ -876,6 +876,11 @@ fn append_signed_tsig_error(
         &record.other_data,
         false,
     );
+    // A BADTRUNC reply keeps its full MAC, as a hint of an accepted size
+    // (§5.4.4); BADTIME copies the size of the request, like any other reply.
+    if record.error != tsig_error::BADTRUNC {
+        record.mac.truncate(request_mac.len());
+    }
     append_tsig_rr(response, &record)
 }
 
@@ -901,9 +906,11 @@ impl TsigResponseSigner {
     }
 
     /// Sign the next response message in sequence and advance the MAC chain.
+    /// Each MAC is as long as the one of the request: RFC 8945 leaves the size
+    /// open, but BIND 9.20.30 refuses a reply with any other size.
     pub fn sign_next_at(&mut self, response: &mut Vec<u8>, now_unix: u64) -> anyhow::Result<()> {
         let timers_only = self.message_index > 0;
-        let mac = compute_tsig_mac(
+        let mut mac = compute_tsig_mac(
             &self.key,
             Some(&self.prior_mac),
             &[],
@@ -915,6 +922,7 @@ impl TsigResponseSigner {
             &[],
             timers_only,
         );
+        mac.truncate(self.prior_mac.len());
         let rec = TsigRecord {
             key_name: self.key.name.clone(),
             algorithm_name: self.key.algorithm.dns_name(),
@@ -1219,19 +1227,36 @@ mod tests {
             };
 
             for &len in accepted {
-                // The reply covers the truncated MAC and has a full one.
+                // Every reply covers the truncated MAC and has one of its size.
                 let verified = check(len).unwrap();
                 assert_eq!(verified.request_mac.len(), len);
-                let mut reply = sample_query_wire(7);
-                TsigResponseSigner::from_verified(&verified)
-                    .sign_next_at(&mut reply, now)
-                    .unwrap();
                 let mac = || verified.request_mac.clone();
-                for reply_len in [alg.digest_len(), len] {
-                    TsigResponseVerifier::new(key.clone(), mac())
-                        .verify_next_at(&with_mac_len(&reply, reply_len), now)
-                        .unwrap();
-                }
+                let mut signer = TsigResponseSigner::from_verified(&verified);
+                let mut verifier = TsigResponseVerifier::new(key.clone(), mac());
+                let mut sign = || {
+                    let mut reply = sample_query_wire(7);
+                    signer.sign_next_at(&mut reply, now).unwrap();
+                    let tsig = extract_tsig(&reply).unwrap().unwrap();
+                    assert_eq!(tsig.record.mac.len(), len, "{alg:?}");
+                    reply
+                };
+                let reply = sign();
+                verifier.verify_next_at(&reply, now).unwrap();
+                verifier.verify_next_at(&sign(), now).unwrap();
+
+                // So has the reply to a request with a wrong time.
+                let late = extract_tsig(&with_mac_len(&request, len)).unwrap().unwrap();
+                let error = verify_request_at(&late, &ring, now + 1000).unwrap_err();
+                assert!(matches!(error, TsigError::BadTime { .. }), "{error:?}");
+                let mut bad_time = sample_query_wire(7);
+                append_tsig_error_response(&mut bad_time, &error, &ring).unwrap();
+                let tsig = extract_tsig(&bad_time).unwrap().unwrap();
+                assert_eq!(tsig.record.mac.len(), len, "{alg:?}");
+                assert!(matches!(
+                    TsigResponseVerifier::new(key.clone(), mac()).verify_next_at(&bad_time, now),
+                    Err(TsigResponseError::Server { signed: true, .. })
+                ));
+
                 for &len in malformed.iter().chain(too_short) {
                     assert!(
                         TsigResponseVerifier::new(key.clone(), mac())
