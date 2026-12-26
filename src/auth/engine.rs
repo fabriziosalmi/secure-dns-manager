@@ -1124,7 +1124,7 @@ ns2 IN  A   192.0.2.2
     fn rfc1183_rt_additional_processing_includes_only_in_zone_a_x25_and_isdn() {
         let origin = DnsName::from_str("example.com.").unwrap();
         let zone = parse_zone_str(
-            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\nservice IN RT 2 relay.example.com.\nservice IN RT 10 relay.example.com.\nrelay IN A 192.0.2.80\nrelay IN AAAA 2001:db8::80\nrelay IN X25 311061700956\nrelay IN ISDN 150862028003217 004\n",
+            "$TTL 300\n@ IN SOA ns.example.com. hostmaster.example.com. 1 3600 900 604800 300\n@ IN NS ns.example.com.\nns IN A 192.0.2.53\nservice IN RT 2 relay.example.com.\nservice IN RT 10 relay.example.com.\nrelay IN A 192.0.2.80\nrelay IN AAAA 2001:db8::80\nrelay IN X25 \"311061700956\"\nrelay IN ISDN 150862028003217 004\n",
             &origin,
         )
         .unwrap();

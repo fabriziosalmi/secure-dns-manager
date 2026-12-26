@@ -151,6 +151,12 @@ pub(super) fn validate_record(
     }
     let parsed_rdata = parse_rdata_str(rtype, &input.rdata)
         .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    // The digits may come in quotes, as BIND writes them; store one form.
+    if rtype == RecordType::X25
+        && let Some(presentation) = format_rdata(&parsed_rdata)
+    {
+        input.rdata = presentation;
+    }
     validate_rfc9461_dns_svcb(&record_name, rtype, &parsed_rdata)
         .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
     Ok(input)
@@ -543,7 +549,13 @@ mod tests {
             assert!(validate_record(afsdb, "example.com.").is_err(), "{invalid}");
         }
 
-        for (address, valid) in [("311061700956", true), ("123", false), ("12a4", false)] {
+        for (address, valid) in [
+            ("311061700956", true),
+            ("\"311061700956\"", true),
+            ("123", false),
+            ("12a4", false),
+            ("\"3110\" \"6170\"", false),
+        ] {
             let x25 = CreateRecord {
                 name: "x25.example.com".into(),
                 rtype: "X25".into(),
@@ -552,9 +564,10 @@ mod tests {
                 rdata: address.into(),
                 active: true,
             };
+            let stored = validate_record(x25, "example.com.").map(|record| record.rdata);
             assert_eq!(
-                validate_record(x25, "example.com.").is_ok(),
-                valid,
+                stored.ok().as_deref(),
+                valid.then_some("311061700956"),
                 "{address}"
             );
         }

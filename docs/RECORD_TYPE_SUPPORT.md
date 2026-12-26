@@ -24,7 +24,7 @@ description: "The 43 record types managed through the UI, API, CLI and MCP, with
 | PTR | 12 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete |
 | MX | 15 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete |
 | AFSDB | 18 | Yes | Yes | Authenticated UI/REST/CLI/MCP create, read, update, deactivate, delete; exact authoritative wire; in-zone A additional processing |
-| X25 | 19 | Yes | Yes | Authenticated UI/REST/CLI/MCP create, read, update, deactivate, delete; RFC 1183 decimal-address validation; exact authoritative wire |
+| X25 | 19 | Yes | Yes | Authenticated UI/REST/CLI/MCP create, read, update, deactivate, delete; RFC 1183 decimal-address validation, quoted or not; exact authoritative wire |
 | ISDN | 20 | Yes | Yes | Authenticated UI/REST/CLI/MCP CRUD; RFC 1183 IA5 address and optional hexadecimal subaddress; exact authoritative wire; RT additional processing |
 | RT | 21 | Yes | Yes | Authenticated UI/REST/CLI/MCP CRUD; RFC 1183 preference/intermediate-host wire; legacy compressed decode; in-zone A/X25/ISDN additional processing |
 | TXT | 16 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete |

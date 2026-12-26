@@ -203,6 +203,8 @@ mod tests {
             "$ORIGIN sub.example.test.\r\n",
             "www CNAME @\r\n",
             "@ MX 10 mail\r\n",
+            "relay X25 \"311061700956\"\r\n",
+            "relay ISDN 150862028003217 004\r\n",
         );
         let document = convert("Example.Test", text).unwrap();
         assert_eq!(document.zone.name, "example.test.");
@@ -229,6 +231,13 @@ mod tests {
                 row("odd.example.test.", "TYPE65400", 3600, "\\# 2 abcd"),
                 row("www.sub.example.test.", "CNAME", 3600, "sub.example.test."),
                 row("sub.example.test.", "MX", 3600, "10 mail.sub.example.test."),
+                row("relay.sub.example.test.", "X25", 3600, "311061700956"),
+                row(
+                    "relay.sub.example.test.",
+                    "ISDN",
+                    3600,
+                    "\"150862028003217\" \"004\""
+                ),
             ]
         );
     }
