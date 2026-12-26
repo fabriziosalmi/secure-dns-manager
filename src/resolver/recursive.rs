@@ -1530,6 +1530,7 @@ impl Resolver {
         client_dnssec_ok: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + '_>> {
         Box::pin(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
+            let for_client = !super::iterator::has_shared_outbound_query_budget();
             let resolve = async {
                 let mut response = self
                     .resolve_with_shared_budget(
@@ -1561,6 +1562,10 @@ impl Resolver {
                 // have RA=0; this resolver must advertise recursion to the
                 // clients it serves regardless of that upstream bit.
                 response.header.ra = true;
+                // Without DO the client cannot see NXNAME in the denial.
+                if for_client && !client_dnssec_ok && response.header.ad {
+                    set_compact_denial_rcode(&mut response, true);
+                }
                 // RFC 6147 §5.5 case 1: a validating DNS64 resolver must not
                 // set AD in any response when the client sends DO=0 and CD=0.
                 // DNS64 can synthesize a locally validated AAAA from a signed
@@ -1575,7 +1580,7 @@ impl Resolver {
                 }
                 response
             };
-            if super::iterator::has_shared_outbound_query_budget() {
+            if !for_client {
                 resolve.await
             } else {
                 let budget = Arc::new(AtomicUsize::new(0));
@@ -4612,6 +4617,43 @@ fn dname_target(
         Ok(target) => Ok(Some(target)),
         Err(crate::protocol::name::NameError::NameTooLong(_)) => Err(DnameTargetError::NameTooLong),
         Err(_) => Err(DnameTargetError::Malformed),
+    }
+}
+
+/// RFC 9824 section 5: a compact answer says NOERROR for a name that does not
+/// exist, and NXNAME in its NSEC. Give such a response the RCODE NXDOMAIN when
+/// `restore` is set, else NOERROR. The caller has validated the response or
+/// leaves that to the client.
+pub(crate) fn set_compact_denial_rcode(response: &mut Message, restore: bool) {
+    if !matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain) {
+        return;
+    }
+    let Some(question) = response.questions.first() else {
+        return;
+    };
+    // The denied name is at the end of the CNAME chain.
+    let mut denied = &question.name;
+    for _ in 0..response.answers.len() {
+        let next = response
+            .answers
+            .iter()
+            .find_map(|record| match &record.rdata {
+                RData::CNAME(target) if record.name == *denied => Some(target),
+                _ => None,
+            });
+        let Some(next) = next else { break };
+        denied = next;
+    }
+    if response
+        .authority
+        .iter()
+        .any(|record| crate::dnssec::denial::nsec_says_nxname(record, denied))
+    {
+        response.header.rcode = if restore {
+            Rcode::NxDomain
+        } else {
+            Rcode::NoError
+        };
     }
 }
 

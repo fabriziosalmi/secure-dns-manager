@@ -26,6 +26,7 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{Question, RecordClass, RecordType};
 use crate::resolver::Resolver;
+use crate::resolver::recursive::set_compact_denial_rcode;
 use crate::rpz::RpzEngine;
 use crate::telemetry::{CookieRequest, MetricsRegistry, QueryPath};
 use std::net::SocketAddr;
@@ -1305,6 +1306,17 @@ pub(crate) fn build_formerr_fast(
     response.encode()
 }
 
+/// The options of the FORMERR for a QTYPE that is never data, with EDE 30
+/// (RFC 9824 section 3.5).
+pub(super) fn invalid_qtype_options(response_options: &[EdnsOption]) -> Vec<EdnsOption> {
+    edns::runtime()
+        .extended_dns_errors
+        .then(|| EdnsOption::extended_dns_error(EdeCode::InvalidQueryType, ""))
+        .into_iter()
+        .chain(response_options.iter().cloned())
+        .collect()
+}
+
 /// The error reply to a request whose OPT stops it: FORMERR for a malformed
 /// OPT, BADVERS for another version (RFC 6891 §§6.1.1, 6.1.3, 7).
 pub(crate) struct BadEdns {
@@ -2222,7 +2234,7 @@ async fn handle_query_with_meta_inner(
                 client_edns_ref.is_some(),
                 client_edns_ref.is_some_and(|opt| opt.dnssec_ok),
                 recursion_allowed && resolver.is_some(),
-                &response_options,
+                &invalid_qtype_options(&response_options),
             );
         }
 
@@ -2319,12 +2331,23 @@ async fn handle_query_with_meta_inner(
                 response.header.id = id;
                 response.header.rd = rd;
                 response.header.cd = checking_disabled;
+                // RFC 9824 §5.1: a client with DO gets NXDOMAIN with a compact
+                // denial only when it sent the CO flag, which is echoed.
+                let compact_ok = client_dnssec_ok
+                    && client_edns_ref.is_some_and(|edns| edns.z & edns::COMPACT_ANSWERS_OK != 0);
+                if client_dnssec_ok {
+                    let restore = compact_ok && (response.header.ad || checking_disabled);
+                    set_compact_denial_rcode(&mut response, restore);
+                }
                 set_client_response_edns_with_options(
                     &mut response,
                     client_edns_ref,
                     &response_options,
                     None,
                 );
+                if compact_ok && let Some(opt) = response.edns.as_mut() {
+                    opt.z |= edns::COMPACT_ANSWERS_OK;
+                }
                 return encode_response_safe(&mut response);
             } else {
                 record_path(QueryPath::RefusedAcl);
@@ -5172,7 +5195,9 @@ mod edns_listener_tests {
         assert!(decoded.header.cd);
         assert_eq!(decoded.questions[0].qtype, RecordType::Unknown(128));
         assert!(decoded.answers.is_empty());
-        assert!(decoded.edns.unwrap().dnssec_ok);
+        let opt = decoded.edns.unwrap();
+        assert!(opt.dnssec_ok);
+        assert_eq!(opt.ede_codes(), [30], "RFC 9824 section 3.5");
 
         assert!(
             tokio::time::timeout(

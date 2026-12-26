@@ -162,6 +162,8 @@ pub enum EdeCode {
     NetworkError = 23,
     InvalidData = 24,
     UnsupportedNsec3Iterations = 27,
+    /// RFC 9824 section 3.5: a type that is never data was asked for.
+    InvalidQueryType = 30,
 }
 
 impl EdeCode {
@@ -423,6 +425,9 @@ impl Default for EdnsOpt {
         }
     }
 }
+
+/// The Compact Answers OK flag (RFC 9824 section 5.1): the bit after DO.
+pub const COMPACT_ANSWERS_OK: u16 = 0x4000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EdnsError {

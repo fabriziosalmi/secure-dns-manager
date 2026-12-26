@@ -8,7 +8,7 @@ This page lists what the server does and where each feature stops. `GET /api/v1/
 
 ## Recursive resolver
 
-Iterative resolution from root hints (with authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming and automatic fallback), CNAME chain following, and configurable recursion depth. Iterative upstream queries use bounded cold-cache QNAME minimization (RFC 9156); forwarding mode passes the original question to configured forwarders. Active resolution mode (`iterative` vs `forwarder`) is reported by `GET /api/v1/capabilities`.
+Iterative resolution from root hints (with authenticated, TTL-bounded, bogon-filtered RFC 8109 startup root priming and automatic fallback), CNAME chain following, and configurable recursion depth. Iterative upstream queries use bounded cold-cache QNAME minimization (RFC 9156); forwarding mode passes the original question to configured forwarders. With DNSSEC validation on, a missing name in a zone that uses compact denial (RFC 9824) is reported as NXDOMAIN to clients that do not ask for DNSSEC data. Active resolution mode (`iterative` vs `forwarder`) is reported by `GET /api/v1/capabilities`.
 
 ```toml
 [resolver]
