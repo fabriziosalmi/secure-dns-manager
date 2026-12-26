@@ -115,6 +115,15 @@ impl RecordType {
             _ => true,
         }
     }
+
+    /// Whether a question for this type is a format error: OPT, and the codes
+    /// 128 to 250, which RFC 6895 section 3.1 keeps for QTYPEs and meta-TYPEs.
+    /// NXNAME and TSIG are not questions, TKEY (RFC 2930) is not supported, and
+    /// the answer to an unknown one would not be data to store or to pass on.
+    /// 251 to 255 are the QTYPEs in use: IXFR, AXFR, MAILB, MAILA and ANY.
+    pub const fn is_invalid_question(self) -> bool {
+        matches!(self, Self::OPT | Self::Unknown(128..=250))
+    }
 }
 
 impl std::fmt::Display for RecordType {

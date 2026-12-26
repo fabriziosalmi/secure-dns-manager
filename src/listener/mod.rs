@@ -1776,8 +1776,9 @@ fn build_notimp_fast(
     buf
 }
 
-/// Return NOTIMP for non-QUERY opcodes and zone-transfer QTYPEs. Neither
-/// operation is implemented, so they must not enter ordinary query paths.
+/// Return NOTIMP for non-QUERY opcodes, zone-transfer QTYPEs, and the obsolete
+/// QTYPEs MAILB and MAILA. None of them is implemented here, so they must not
+/// enter ordinary query paths.
 fn unsupported_operation_fast_response(
     buf: &[u8],
     client_edns: Option<&EdnsOpt>,
@@ -1786,8 +1787,8 @@ fn unsupported_operation_fast_response(
 ) -> Option<Vec<u8>> {
     let (name, qtype, qclass, _, _) = parse_query_fast(buf)?;
     let query_header = Header::decode(buf).ok()?;
-    let transfer_type = matches!(u16::from(qtype), 251 | 252);
-    if query_header.opcode == crate::protocol::opcode::Opcode::Query && !transfer_type {
+    let unsupported_type = matches!(u16::from(qtype), 251..=254);
+    if query_header.opcode == crate::protocol::opcode::Opcode::Query && !unsupported_type {
         return None;
     }
     Some(build_notimp_fast(
@@ -2218,10 +2219,9 @@ async fn handle_query_with_meta_inner(
 
     // Fast path: parse just the question from wire format
     if let Some((name, qtype, qclass, id, rd)) = parse_query_fast(buf) {
-        // RFC 9824: NXNAME (QTYPE 128) is a meta-type, not a query to
-        // resolve. Fail before RPZ, authoritative lookup, cache, or recursion.
-        // So is OPT, which is never data (RFC 6891 §6.1.1).
-        if matches!(qtype, RecordType::Unknown(128) | RecordType::OPT) {
+        // Meta-types, NXNAME among them (RFC 9824 §3.5), are never data. Fail
+        // before RPZ, authoritative lookup, cache, or recursion.
+        if qtype.is_invalid_question() {
             record_path(QueryPath::Malformed);
             let Ok(query_header) = Header::decode(buf) else {
                 return Message::formerr(id).encode();
@@ -3188,6 +3188,8 @@ mod ra_header_tests {
             (Opcode::Unknown(6), RecordType::A),
             (Opcode::Query, RecordType::Unknown(251)),
             (Opcode::Query, RecordType::Unknown(252)),
+            (Opcode::Query, RecordType::Unknown(253)),
+            (Opcode::Query, RecordType::Unknown(254)),
         ];
 
         for (opcode, qtype) in cases {
@@ -5208,6 +5210,47 @@ mod edns_listener_tests {
             .is_err(),
             "RFC 9824 requires a recursive resolver not to forward QTYPE 128 upstream"
         );
+    }
+
+    /// RFC 6895 section 3.1: the meta-types are refused before the cache and
+    /// the upstream servers; the data types around them are resolved.
+    #[tokio::test]
+    async fn rfc6895_meta_type_questions_are_not_resolved() {
+        use crate::dnssec::validator::DnssecValidator;
+        use tokio::net::UdpSocket;
+
+        let cache = CacheStore::new(1000, 60, 86400, 60);
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = Some(Resolver::new(
+            cache.clone(),
+            vec![upstream.local_addr().unwrap()],
+            5,
+            DnssecValidator::new(false),
+            false,
+            0,
+        ));
+        let rpz = RpzEngine::new();
+        let qtype_offset = HEADER_SIZE + DnsName::from_str("example.com").unwrap().wire_len();
+        let mut packet = [0u8; 512];
+        for code in [
+            41, 127, 128, 129, 200, 248, 249, 250, 253, 254, 256, 61_440, 65_280,
+        ] {
+            let mut wire = build_query_with_opt(0x6895, "example.com", &EdnsOpt::default());
+            wire[qtype_offset..qtype_offset + 2].copy_from_slice(&u16::to_be_bytes(code));
+            let forwarded = tokio::select! {
+                response = handle_query(&wire, &cache, &resolver, &None, &rpz, true) => {
+                    let response = Message::decode(&response).unwrap();
+                    let expected = if code >= 253 { Rcode::NotImp } else { Rcode::FormErr };
+                    assert_eq!(response.header.rcode, expected, "type {code}");
+                    false
+                }
+                received = upstream.recv_from(&mut packet) => {
+                    received.unwrap();
+                    true
+                }
+            };
+            assert_eq!(forwarded, matches!(code, 127 | 256..), "type {code}");
+        }
     }
 
     #[test]
