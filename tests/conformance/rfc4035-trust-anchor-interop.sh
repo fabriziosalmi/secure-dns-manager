@@ -8,6 +8,7 @@ set -Eeuo pipefail
 # The rDNS with DNSKEY records has a forward zone for one of the two zones.
 # All three must give the same status, AD bit and records. An rDNS with the
 # anchor of another key, and one with only its packaged anchors, must fail.
+# RFC 6840 section 5.8: all three set AD only for a client that sent DO or AD.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UNBOUND_IMAGE="madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb"
@@ -212,6 +213,26 @@ CASES
 echo "PASS $count answers with configured DS and DNSKEY trust anchors equal to BIND and Unbound"
 for name in bind unbound ds dnskey; do expect "$name" www.lab.internal A NOERROR ad; done
 echo "PASS an anchor without the SEP flag is used"
+
+# RFC 6840 section 5.8: AD is for a client that set DO or AD.
+while read -r expected flags; do
+  for name in bind unbound ds dnskey; do
+    for owner in www.test gone.test; do
+      # shellcheck disable=SC2086
+      reply="$(query "$name" $flags "$owner" A)"
+      grep -q 'status: N[OX]' <<< "$reply" || fail "$name, $owner with $flags: $reply"
+      ad=no-ad; if grep -Eq '^;; flags:.* ad[ ;]' <<< "$reply"; then ad=ad; fi
+      [[ "$ad" == "$expected" ]] || fail "$name, $owner with $flags: expected $expected: $reply"
+    done
+  done
+done <<'CASES'
+no-ad +noadflag +nodnssec
+no-ad +noadflag +nodnssec +noedns
+ad +adflag +nodnssec
+ad +adflag +nodnssec +noedns
+ad +noadflag +dnssec
+CASES
+echo "PASS AD is set only for a client that sends DO or AD"
 
 for entry in "corp.internal. DS 1 5 2 $(printf '00%.0s' {1..32})" "corp.internal. A 192.0.2.1" "corp.internal. DNSKEY 257 3 15 AAAA"; do
   sed "s|^dnssec_trust_anchors = .*|dnssec_trust_anchors = [\"$entry\"]|" "$WORK_DIR/ds.toml" > "$WORK_DIR/refused.toml"
