@@ -183,7 +183,9 @@ threading.Event().wait()
 PY
 
 if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then docker build -t "$RDNS_IMAGE" "$ROOT_DIR" >/dev/null; fi
-docker network create "$RUN_ID" >/dev/null
+# Without the internet: rDNS asks the root servers directly to refresh its
+# trust anchors, and the real root key would replace the private one.
+docker network create --internal "$RUN_ID" >/dev/null
 gateway="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$RUN_ID")"
 address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RUN_ID-$1"; }
 docker run --platform linux/amd64 -d --name "$RUN_ID-auth" --network "$RUN_ID" -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/auth.conf >/dev/null
@@ -230,7 +232,7 @@ for name in direct udp second always bind; do
     if query "$name" +time=1 www.test A | grep -q '192\.0\.2\.2'; then ready=1; break; fi
     sleep 0.25
   done
-  (( ready == 1 )) || fail "$name did not become ready"
+  (( ready == 1 )) || fail "$name did not become ready: $(query "$name" www.test A)"
 done
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
 echo "bind_version=$(docker exec "$RUN_ID-bind" named -V 2>&1 | head -1)"
