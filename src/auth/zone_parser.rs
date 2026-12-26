@@ -3946,13 +3946,13 @@ mod tests {
     fn tlsa_and_smimea_in_generic_form_follow_the_same_rules() {
         let origin = DnsName::from_str("example.com").unwrap();
         let sha256 = "cd".repeat(32);
-        let certificate = "00".repeat(3000);
+        let long_data = "00".repeat(3000);
         for (mnemonic, code) in [("TLSA", 52), ("SMIMEA", 53)] {
             for (rdata, valid) in [
                 (format!("{mnemonic} \\# 35 030101{sha256}"), true),
                 (format!("TYPE{code} \\# 67 010102{sha256}{sha256}"), true),
-                (format!("{mnemonic} 3 0 0 {certificate}"), true),
-                (format!("TYPE{code} \\# 3003 030000{certificate}"), true),
+                (format!("{mnemonic} 3 0 0 {long_data}"), true),
+                (format!("TYPE{code} \\# 3003 030000{long_data}"), true),
                 // Numbers that this server does not know.
                 (format!("{mnemonic} \\# 4 ffffffab"), true),
                 (format!("{mnemonic} \\# 5 030101abcd"), false),
