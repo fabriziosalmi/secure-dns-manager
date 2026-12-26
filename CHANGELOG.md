@@ -19,6 +19,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Zone transfers, NOTIFY and UPDATE check EDNS over TCP, TLS and QUIC (RFC 6891).** With transfers enabled, such a request was run even when it had an EDNS version that the server does not know, and a malformed OPT was ignored in an UPDATE. The server now answers BADVERS or FORMERR, with an OPT, and does not run it.
+- **A query for the type OPT gets FORMERR**, because OPT is never data. It was answered as an existing name without that type, or sent upstream by the resolver.
 - **The resolver always asks for DNSSEC records (RFC 3225).** With `dnssec = false` it set the DO bit on its own queries only when the client did, so a client with DO made it ask again for data it already had. It now sets DO on every query; clients without DO still get no DNSSEC records. Upstream answers can be larger than before in this mode.
 - **A forwarder that does not know EDNS works.** A plain DNS forwarder that answers FORMERR, NOTIMP or BADVERS is asked again without EDNS, as authoritative servers already were.
 - **ANY through the resolver keeps the DNSSEC records** in the answer for a client without DO, as RFC 3225 asks and BIND does.

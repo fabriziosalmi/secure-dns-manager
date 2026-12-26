@@ -465,6 +465,23 @@ pub(super) fn with_opt(mut reply: Vec<u8>, opt: Option<&EdnsOpt>) -> Vec<u8> {
     reply
 }
 
+/// The reply to a verified request that its OPT stops: header, question and
+/// OPT (RFC 6891 §7).
+pub(super) fn bad_edns_reply(
+    header: &Header,
+    bad: &crate::listener::BadEdns,
+    verified: Option<&VerifiedTsig>,
+) -> Vec<u8> {
+    let reply = with_opt(
+        build_error_frame(header, bad.question.as_ref(), bad.rcode, false),
+        Some(&bad.opt),
+    );
+    match verified {
+        Some(verified) => sign_reply(reply, verified, usize::from(u16::MAX)),
+        None => reply,
+    }
+}
+
 /// RFC 5936 §2.2.5: the OPT goes in the first message.
 fn encode_chunked_transfer_messages(
     req_header: &Header,
@@ -572,7 +589,14 @@ pub fn build_tsig_error_reply(
         %error,
         "Rejected a request with an invalid TSIG"
     );
-    let opt = client_ip.and_then(|ip| crate::listener::reply_opt(wire, ip).ok().flatten());
+    let opt = client_ip.and_then(|ip| match crate::listener::reply_opt(wire, ip) {
+        Ok(opt) => opt,
+        // The TSIG error comes first.
+        Err(bad) => Some(EdnsOpt {
+            extended_rcode: 0,
+            ..bad.opt
+        }),
+    });
     let q = unsigned_wire
         .and_then(|u| Message::decode(u).ok())
         .and_then(|m| m.questions.into_iter().next());
@@ -704,15 +728,19 @@ fn execute_transfer_or_notify(
     is_udp: bool,
 ) -> Vec<Vec<u8>> {
     // 1. Extract and cryptographically verify TSIG if present (RFC 8945 §5.2).
-    let (opt, bad_option) = match crate::listener::reply_opt(wire, client_ip) {
-        Ok(opt) => (opt, false),
-        Err(()) => (None, true),
-    };
+    let opt = crate::listener::reply_opt(wire, client_ip);
     let verified = verify_request_tsig(wire, policy, client_ip);
     let (raw_header, unsigned_wire, verified_tsig) = match verified {
         Ok(verified) => verified,
         Err(reply) if reply.is_empty() => return Vec::new(),
         Err(reply) => return vec![reply],
+    };
+
+    let opt = match opt {
+        Ok(opt) => opt,
+        Err(bad) => {
+            return vec![bad_edns_reply(&raw_header, &bad, verified_tsig.as_ref())];
+        }
     };
 
     let sign_single = |resp: Vec<u8>, verified: Option<&VerifiedTsig>| -> Vec<Vec<u8>> {
@@ -725,7 +753,7 @@ fn execute_transfer_or_notify(
 
     // 2. Decode unsigned DNS message and validate question section.
     let msg = match Message::decode(&unsigned_wire) {
-        Ok(m) if m.questions.len() == 1 && !bad_option => m,
+        Ok(m) if m.questions.len() == 1 => m,
         _ => {
             return sign_single(
                 build_error_frame(&raw_header, None, Rcode::FormErr, false),
@@ -1015,9 +1043,13 @@ mod tests {
                         verifier.verify_next_at(frame, now).unwrap();
                     }
                     let reply = Message::decode(frame).unwrap();
-                    let cookie = reply.edns.as_ref().map(|opt| opt.options[0].data.clone());
+                    let cookie = reply
+                        .edns
+                        .as_ref()
+                        .and_then(|opt| Some(opt.options.first()?.data.clone()));
                     if cookie_len == 7 {
                         assert_eq!((reply.header.rcode, frames.len()), (Rcode::FormErr, 1));
+                        assert!(reply.edns.is_some());
                         continue;
                     }
                     assert_eq!(reply.header.rcode, rcode);
@@ -1033,6 +1065,45 @@ mod tests {
                 }
             }
         }
+        // RFC 6891 §§6.1.1, 6.1.3, 7: a request with two OPTs or another EDNS
+        // version is not run. The answer is FORMERR or BADVERS, with an OPT.
+        let serial = |catalog: &ZoneCatalog| {
+            let zone = catalog.find_zone(&DnsName::from_str("xfr.test.").unwrap());
+            zone.unwrap().soa.serial
+        };
+        let before = serial(&catalog);
+        for request in [&notify, &axfr, &update] {
+            let version_1 = EdnsOpt {
+                version: 1,
+                dnssec_ok: true,
+                ..EdnsOpt::default()
+            };
+            let other_version = with_opt(request.clone(), Some(&version_1));
+            let plain = EdnsOpt::default();
+            let two = with_opt(with_opt(request.clone(), Some(&plain)), Some(&plain));
+            for (mut wire, rcode) in [(other_version, 16), (two, 1)] {
+                for signed in [false, true] {
+                    let mac = signed.then(|| sign_request(&mut wire, &key).unwrap());
+                    let frames = match handle_update(&wire, ip, &auth).await {
+                        Some(reply) => vec![reply],
+                        None => handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap(),
+                    };
+                    assert_eq!(frames.len(), 1);
+                    if let Some(mac) = mac {
+                        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                        TsigResponseVerifier::new(key.clone(), mac)
+                            .verify_next_at(&frames[0], now)
+                            .unwrap();
+                    }
+                    let reply = Message::decode(&frames[0]).unwrap();
+                    assert_eq!(reply.rcode_value(), rcode);
+                    assert_eq!((reply.questions.len(), reply.answers.len()), (1, 0));
+                    let opt = reply.edns.unwrap();
+                    assert_eq!((opt.version, opt.dnssec_ok), (0, rcode == 16));
+                }
+            }
+        }
+        assert_eq!(serial(&catalog), before, "no update was stored");
         // Without an OPT in the request there is none in the reply.
         let reply = handle_stream_transfer(&notify, ip, Some(&auth), &policy).unwrap();
         assert!(Message::decode(&reply[0]).unwrap().edns.is_none());

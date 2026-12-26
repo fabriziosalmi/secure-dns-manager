@@ -1305,22 +1305,50 @@ pub(crate) fn build_formerr_fast(
     response.encode()
 }
 
+/// The error reply to a request whose OPT stops it: FORMERR for a malformed
+/// OPT, BADVERS for another version (RFC 6891 §§6.1.1, 6.1.3, 7).
+pub(crate) struct BadEdns {
+    pub(crate) rcode: Rcode,
+    pub(crate) opt: EdnsOpt,
+    pub(crate) question: Option<Question>,
+}
+
 /// The OPT for the reply to a zone transfer, NOTIFY or UPDATE request, with
-/// its COOKIE option (RFC 7873 §§5.2.3-5.2.5), or an error when the reply must
-/// be FORMERR. BADCOOKIE is for UDP and decided before such a request is run.
-pub(crate) fn reply_opt(wire: &[u8], client_ip: std::net::IpAddr) -> Result<Option<EdnsOpt>, ()> {
-    let Ok(Some(client)) = parse_edns_from_query(wire) else {
-        return Ok(None);
+/// its COOKIE option (RFC 7873 §§5.2.3-5.2.5), or what to answer instead of
+/// running the request. BADCOOKIE is for UDP and decided before that.
+pub(crate) fn reply_opt(
+    wire: &[u8],
+    client_ip: std::net::IpAddr,
+) -> Result<Option<EdnsOpt>, Box<BadEdns>> {
+    let mut opt = server_edns_opt();
+    let bad = |rcode, opt| {
+        Err(Box::new(BadEdns {
+            rcode,
+            opt,
+            question: parse_questions_for_error(wire).and_then(|all| all.into_iter().next()),
+        }))
     };
+    let client = match parse_edns_from_query(wire) {
+        Ok(Some(client)) => client,
+        Err(error) if error.has_opt() => {
+            opt.dnssec_ok = error.dnssec_ok();
+            return bad(Rcode::FormErr, opt);
+        }
+        // The caller finds what else is wrong with the message.
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    opt.dnssec_ok = client.dnssec_ok;
+    if client.is_unsupported_version() {
+        opt.extended_rcode = BADVERS_EXTENDED_RCODE_HI;
+        return bad(Rcode::NoError, opt);
+    }
     let meta = ClientRequestMeta {
         client_ip: Some(client_ip),
         is_udp: true,
         tcp_keepalive_100ms: None,
     };
-    let mut opt = server_edns_opt();
-    opt.dnssec_ok = client.dnssec_ok;
     match evaluate_client_edns(Some(&client), meta).0 {
-        ClientEdnsAction::FormErr => return Err(()),
+        ClientEdnsAction::FormErr => return bad(Rcode::FormErr, opt),
         ClientEdnsAction::BadCookie { response_options }
         | ClientEdnsAction::Continue { response_options } => opt.options = response_options,
     }
@@ -2180,7 +2208,8 @@ async fn handle_query_with_meta_inner(
     if let Some((name, qtype, qclass, id, rd)) = parse_query_fast(buf) {
         // RFC 9824: NXNAME (QTYPE 128) is a meta-type, not a query to
         // resolve. Fail before RPZ, authoritative lookup, cache, or recursion.
-        if qtype == RecordType::Unknown(128) {
+        // So is OPT, which is never data (RFC 6891 §6.1.1).
+        if matches!(qtype, RecordType::Unknown(128) | RecordType::OPT) {
             record_path(QueryPath::Malformed);
             let Ok(query_header) = Header::decode(buf) else {
                 return Message::formerr(id).encode();
