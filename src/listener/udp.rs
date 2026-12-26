@@ -724,8 +724,12 @@ fn try_handle_sync_inner(
     }
 
     // RFC 9824: NXNAME is a meta-type and explicit queries must not be
-    // answered from cache or sent to the recursive resolver.
-    if qtype == crate::protocol::record::RecordType::Unknown(128) {
+    // answered from cache or sent to the recursive resolver. So is OPT.
+    if matches!(
+        qtype,
+        crate::protocol::record::RecordType::Unknown(128)
+            | crate::protocol::record::RecordType::OPT
+    ) {
         ctx.telemetry.record_query_path(QueryPath::Malformed);
         let query_header = crate::protocol::header::Header::decode(buf).ok()?;
         return Some(super::build_formerr_fast(

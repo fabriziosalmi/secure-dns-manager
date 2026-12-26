@@ -607,24 +607,22 @@ pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) ->
     if !policy.is_enabled() || !is_update(wire) {
         return None;
     }
-    let (opt, bad_option) = match crate::listener::reply_opt(wire, client_ip) {
-        Ok(opt) => (opt, false),
-        Err(()) => (None, true),
-    };
+    let opt = crate::listener::reply_opt(wire, client_ip);
     let (raw_header, unsigned_wire, verified_tsig) =
         match super::transfer::verify_request_tsig(wire, policy, client_ip) {
             Ok(verified) => verified,
             Err(reply) => return Some(reply),
         };
-    if bad_option {
-        return Some(build_update_response(
-            &raw_header,
-            None,
-            Rcode::FormErr,
-            verified_tsig.as_ref(),
-            None,
-        ));
-    }
+    let opt = match opt {
+        Ok(opt) => opt,
+        Err(bad) => {
+            return Some(super::transfer::bad_edns_reply(
+                &raw_header,
+                &bad,
+                verified_tsig.as_ref(),
+            ));
+        }
+    };
     let prepared = match prepare_update(
         &raw_header,
         &unsigned_wire,
