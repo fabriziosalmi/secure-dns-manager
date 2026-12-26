@@ -1469,13 +1469,16 @@ fn resolve_wks_port(value: &str, protocol: u8) -> Result<u16, String> {
 
 /// SHA-1 (RFC 4255 §3.1.2) and SHA-256 (RFC 6594 §3.1.1).
 const SSHFP_DIGESTS: [(u8, usize); 2] = [(1, 20), (2, 32)];
+/// SHA-256 and SHA-512 (RFC 6698 §2.1.3, and RFC 8162 §2 for SMIMEA).
+const TLSA_DIGESTS: [(u8, usize); 2] = [(1, 32), (2, 64)];
 
 /// Checks for records that enter a zone from a zone file, the API or an UPDATE,
 /// but not for rows already in PostgreSQL, which must keep loading.
 ///
-/// SSHFP in the generic form of RFC 3597 skips `parse_sshfp_rdata`. BIND
-/// refuses a fingerprint of the wrong length also on the wire, so its
-/// secondaries and resolvers would not take the record.
+/// The generic form of RFC 3597 skips `parse_sshfp_rdata` and
+/// `parse_tlsa_rdata`, but the type keeps its rules (§5). BIND refuses SSHFP
+/// with a fingerprint of the wrong length, and TLSA and SMIMEA without
+/// association data, also on the wire: its secondaries would not take the zone.
 pub(crate) fn validate_new_rdata(rtype: RecordType, rdata: &RData) -> Result<(), String> {
     match (rtype, rdata) {
         (RecordType::Unknown(44), RData::Raw { data, .. }) => {
@@ -1483,6 +1486,15 @@ pub(crate) fn validate_new_rdata(rtype: RecordType, rdata: &RData) -> Result<(),
                 return Err("SSHFP requires algorithm, fingerprint type, and fingerprint".into());
             };
             validate_digest_length(*fingerprint_type, fingerprint, "SSHFP", &SSHFP_DIGESTS)
+        }
+        (RecordType::Unknown(52 | 53), RData::Raw { data, .. }) => {
+            let [_, _, matching_type, association @ ..] = data.as_slice() else {
+                return Err(
+                    "TLSA/SMIMEA requires usage, selector, matching type, and association data"
+                        .into(),
+                );
+            };
+            validate_digest_length(*matching_type, association, "TLSA/SMIMEA", &TLSA_DIGESTS)
         }
         _ => Ok(()),
     }
@@ -1519,12 +1531,7 @@ fn parse_tlsa_rdata(rtype: RecordType, tokens: &[&str]) -> Result<RData, String>
     let matching_type = parse_u8(tokens[2], "TLSA matching type")?;
     // RFC 6698 section 2.2: whitespace is allowed in the hexadecimal text.
     let association = decode_hex(&tokens[3..].concat())?;
-    validate_digest_length(
-        matching_type,
-        &association,
-        "TLSA/SMIMEA",
-        &[(1, 32), (2, 64)],
-    )?;
+    validate_digest_length(matching_type, &association, "TLSA/SMIMEA", &TLSA_DIGESTS)?;
     let mut data = vec![usage, selector, matching_type];
     data.extend_from_slice(&association);
     Ok(RData::Raw {
@@ -3933,6 +3940,42 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn tlsa_and_smimea_in_generic_form_follow_the_same_rules() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let sha256 = "cd".repeat(32);
+        let long_data = "00".repeat(3000);
+        for (mnemonic, code) in [("TLSA", 52), ("SMIMEA", 53)] {
+            for (rdata, valid) in [
+                (format!("{mnemonic} \\# 35 030101{sha256}"), true),
+                (format!("TYPE{code} \\# 67 010102{sha256}{sha256}"), true),
+                (format!("{mnemonic} 3 0 0 {long_data}"), true),
+                (format!("TYPE{code} \\# 3003 030000{long_data}"), true),
+                // Numbers that this server does not know.
+                (format!("{mnemonic} \\# 4 ffffffab"), true),
+                (format!("{mnemonic} \\# 5 030101abcd"), false),
+                (format!("{mnemonic} \\# 35 030102{sha256}"), false),
+                (format!("{mnemonic} \\# 3 030100"), false),
+                (format!("TYPE{code} \\# 2 0301"), false),
+                (format!("TYPE{code} \\# 0"), false),
+            ] {
+                let zone = format!(
+                    "$TTL 300\n@ SOA ns admin 1 2 3 4 5\n@ NS ns.other.\n_443._tcp {rdata}\n"
+                );
+                assert_eq!(parse_zone_str(&zone, &origin).is_ok(), valid, "{rdata}");
+            }
+            // Rows stored by earlier versions still load.
+            assert!(
+                parse_rdata(
+                    RecordType::Unknown(code),
+                    &["\\#", "3", "030100"],
+                    &DnsName::root()
+                )
+                .is_ok()
+            );
+        }
     }
 
     #[test]

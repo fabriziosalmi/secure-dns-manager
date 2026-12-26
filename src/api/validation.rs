@@ -1032,7 +1032,7 @@ mod tests {
             ("SVCB", "1 . docpath"),
             ("NSEC3PARAM", "1 0 12 a1b2"),
             ("NSEC3", "1 0 0 - 00000000000000000000000000000000 A NS"),
-            ("TLSA", "\\# 3 010203"),
+            ("TLSA", "\\# 4 01020304"),
             ("DNAME", "\\# 5 03666f6f00"),
             // order 1, preference 0, three empty strings, replacement ".".
             // (Four octets, order and preference alone, are no NAPTR: RFC
@@ -1654,6 +1654,8 @@ mod tests {
             ("CAA", "1 issue \"ca.example\""),
             ("TLSA", "3 1 1"),
             ("TLSA", "3 1 1 deadbeef"),
+            ("TLSA", "\\# 3 030100"),
+            ("SMIMEA", "\\# 7 030101deadbeef"),
             ("SSHFP", "1 2"),
             ("SSHFP", "1 2 deadbeef"),
             ("SSHFP", "\\# 6 0102deadbeef"),
