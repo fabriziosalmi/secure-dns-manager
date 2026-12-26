@@ -123,11 +123,11 @@ function decodeIsdnWire(rdata: string): Record<string, string> | null {
 
 function decodeCsyncWire(rdata: string): Record<string, string> | null {
   const wire = decodeGenericRdata(rdata);
-  if (!wire || wire.length < 9) return null;
+  if (!wire || wire.length < 6) return null;
   const view = new DataView(wire.buffer, wire.byteOffset, wire.byteLength);
   const types = decodeTypeBitmap(wire, 6);
   const flags = view.getUint16(4);
-  return types?.length && flags <= 3 ? { serial: String(view.getUint32(0)), flags: String(flags), typesPresent: types.join(' ') } : null;
+  return types && flags <= 3 ? { serial: String(view.getUint32(0)), flags: String(flags), typesPresent: types.join(' ') } : null;
 }
 
 function decodeNsec3ParamWire(rdata: string): Record<string, string> | null {
@@ -233,7 +233,7 @@ const TEXT_DECODERS: Partial<Record<RecordType, FieldDecoder>> = {
   },
   CSYNC: rdata => {
     const values = rdata.trim().split(/\s+/);
-    return values.length >= 3 ? { serial: values[0], flags: values[1], typesPresent: values.slice(2).join(' ') } : null;
+    return values.length >= 2 ? { serial: values[0], flags: values[1], typesPresent: values.slice(2).join(' ') } : null;
   },
   NSEC3PARAM: rdata => {
     const values = rdata.trim().split(/\s+/);

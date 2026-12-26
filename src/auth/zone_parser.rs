@@ -1287,8 +1287,8 @@ fn parse_loc_rdata(tokens: &[&str]) -> Result<RData, String> {
 
 /// Parse RFC 7477 CSYNC presentation data into its serial, flags, and type bitmap.
 fn parse_csync_rdata(tokens: &[&str]) -> Result<RData, String> {
-    if tokens.len() < 3 {
-        return Err("CSYNC requires SOA serial, flags, and at least one record type".into());
+    if tokens.len() < 2 {
+        return Err("CSYNC requires SOA serial and flags".into());
     }
     let serial = tokens[0]
         .parse::<u32>()
@@ -1299,7 +1299,8 @@ fn parse_csync_rdata(tokens: &[&str]) -> Result<RData, String> {
     if flags & !0x0003 != 0 {
         return Err("CSYNC has reserved flag bits set".into());
     }
-    let bitmap = encode_type_bitmaps(&tokens[2..], false)?;
+    // No type is a valid bitmap: it asks the parent for nothing. BIND takes it.
+    let bitmap = encode_type_bitmaps(&tokens[2..], true)?;
     let mut data = Vec::with_capacity(6 + bitmap.len());
     data.extend_from_slice(&serial.to_be_bytes());
     data.extend_from_slice(&flags.to_be_bytes());
@@ -1862,16 +1863,14 @@ fn validate_generic_rdata(rtype: RecordType, data: &[u8]) -> Result<(), String> 
             Ok(())
         }
         RecordType::Unknown(62) => {
-            if data.len() < 9 {
-                return Err(
-                    "CSYNC RDATA requires a 6-octet header and a non-empty type bitmap".into(),
-                );
+            if data.len() < 6 {
+                return Err("CSYNC RDATA requires a 6-octet header".into());
             }
             let flags = u16::from_be_bytes([data[4], data[5]]);
             if flags & !0x0003 != 0 {
                 return Err("CSYNC has reserved flag bits set".into());
             }
-            validate_type_bitmaps(&data[6..], false)
+            validate_type_bitmaps(&data[6..], true)
         }
         RecordType::Unknown(17) => {
             let mailbox_len = uncompressed_name_len(data, 0)?;
@@ -2846,7 +2845,8 @@ mod tests {
             vec!["1", "65536", "NS"],
             vec!["1", "4", "NS"],
             vec!["1", "0", "OPT"],
-            vec!["1", "0"],
+            vec!["1", "0", "NOTATYPE"],
+            vec!["1"],
         ] {
             assert!(
                 parse_rdata(RecordType::Unknown(62), &invalid, &DnsName::root()).is_err(),
@@ -2854,6 +2854,14 @@ mod tests {
             );
         }
         assert!(validate_generic_rdata(RecordType::Unknown(62), &[0; 8]).is_err());
+        assert!(validate_generic_rdata(RecordType::Unknown(62), &[0; 5]).is_err());
+        // A bitmap without types, in both forms.
+        for tokens in [vec!["66", "3"], vec!["\\#", "6", "000000420003"]] {
+            let parsed = parse_rdata(RecordType::Unknown(62), &tokens, &DnsName::root()).unwrap();
+            assert!(
+                matches!(parsed, RData::Raw { type_code: 62, ref data } if data == &[0, 0, 0, 0x42, 0, 3])
+            );
+        }
         let mut reserved_flag = data.clone();
         reserved_flag[5] = 4;
         assert!(validate_generic_rdata(RecordType::Unknown(62), &reserved_flag).is_err());
