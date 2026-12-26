@@ -10780,6 +10780,220 @@ mod fail_closed {
         }
     }
 
+    fn ds_text(zone: &Zone, digest_type: u8) -> String {
+        let mut input = Vec::new();
+        zone.name.encode_canonical(&mut input);
+        input.extend_from_slice(&zone.key.to_rdata());
+        let algorithm = if digest_type == 4 {
+            &ring::digest::SHA384
+        } else {
+            &ring::digest::SHA256
+        };
+        let digest: String = ring::digest::digest(algorithm, &input)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!(
+            "{} IN DS {} {} {digest_type} {digest}",
+            zone.name.to_dotted(),
+            zone.key.key_tag(),
+            u8::from(zone.key.algorithm)
+        )
+    }
+
+    fn dnskey_text(zone: &Zone) -> String {
+        use base64::Engine;
+        format!(
+            "{} DNSKEY {} 3 {} {}",
+            zone.name.to_dotted(),
+            zone.key.flags,
+            u8::from(zone.key.algorithm),
+            base64::engine::general_purpose::STANDARD.encode(&zone.key.public_key)
+        )
+    }
+
+    impl Hierarchy {
+        /// A resolver that has these entries in its configuration, and the
+        /// packaged root anchors.
+        fn configured(&self, forwarder: SocketAddr, entries: &[String]) -> Resolver {
+            Resolver::new(
+                CacheStore::new(100, 0, 3600, 300),
+                vec![forwarder],
+                16,
+                DnssecValidator::new(true),
+                false,
+                30,
+            )
+            .with_trust_anchors(ConfiguredTrustAnchors::parse(entries).unwrap())
+        }
+
+        /// Add corp., a signed private zone that the root denies.
+        fn with_private_zone(self) -> (Self, Zone) {
+            let corp = zone("corp", 103);
+            self.answer(
+                "corp",
+                RecordType::DNSKEY,
+                self.signed(&[test_dnskey_record(&corp.name, &corp.key)], &corp),
+            );
+            let www = [a("www.corp", "192.0.2.10", 60)];
+            self.answer("www.corp", RecordType::A, self.signed(&www, &corp));
+            self.answer(
+                "unsigned.corp",
+                RecordType::A,
+                vec![a("unsigned.corp", "192.0.2.11", 60)],
+            );
+            let mut absent = self.signed(&[soa("corp")], &corp);
+            absent.extend(self.signed(
+                &[test_nsec_record("corp", "www.corp", &[2, 6, 46, 47, 48])],
+                &corp,
+            ));
+            self.nxdomain("gone.corp", RecordType::A, absent);
+            // What the root says: . -> example. covers corp. and all below.
+            let mut denied = self.signed(&[soa(".")], &self.root);
+            denied.extend(self.signed(
+                &[test_nsec_record(".", "example", &[2, 6, 46, 47, 48])],
+                &self.root,
+            ));
+            self.nxdomain("corp", RecordType::DS, denied.clone());
+            self.nxdomain("denied.corp", RecordType::A, denied);
+            // A record below corp. with a genuine signature of the root.
+            let parent = [a("parent.corp", "192.0.2.12", 60)];
+            self.answer(
+                "parent.corp",
+                RecordType::A,
+                self.signed(&parent, &self.root),
+            );
+            (self, corp)
+        }
+    }
+
+    async fn outcome(resolver: &Resolver, qname: &str, qtype: RecordType) -> (Rcode, bool) {
+        let response = resolver
+            .resolve(&name(qname), qtype, RecordClass::IN, false)
+            .await;
+        (response.header.rcode, response.header.ad)
+    }
+
+    /// RFC 4035 §4.4: one or more keys or DS records can be configured. For
+    /// the root they replace the packaged ones.
+    #[tokio::test]
+    async fn rfc4035_configured_root_trust_anchors_replace_the_packaged_ones() {
+        let hierarchy = Hierarchy::new();
+        let (forwarder, task) = hierarchy.serve().await;
+        let other = ds_text(&zone(".", 120), 2);
+        let root = &hierarchy.root;
+        for (entries, expected) in [
+            (vec![ds_text(root, 2)], (Rcode::NoError, true)),
+            (vec![ds_text(root, 4)], (Rcode::NoError, true)),
+            (vec![dnskey_text(root)], (Rcode::NoError, true)),
+            (
+                vec![other.clone(), ds_text(root, 2)],
+                (Rcode::NoError, true),
+            ),
+            (vec![other], (Rcode::ServFail, false)),
+            (vec![], (Rcode::ServFail, false)),
+            // An anchor of a zone alone leaves the packaged root anchors.
+            (vec![ds_text(&hierarchy.example, 2)], (Rcode::NoError, true)),
+        ] {
+            let resolver = hierarchy.configured(forwarder, &entries);
+            assert_eq!(
+                outcome(&resolver, "www.example", RecordType::A).await,
+                expected,
+                "{entries:?}"
+            );
+        }
+        task.abort();
+    }
+
+    /// A zone with its own trust anchor is trusted without the root, and
+    /// nothing above it can vouch for its names or deny them.
+    #[tokio::test]
+    async fn rfc4035_private_zone_with_a_trust_anchor_validates_on_its_own() {
+        let (hierarchy, corp) = Hierarchy::new().with_private_zone();
+        let (forwarder, task) = hierarchy.serve().await;
+        let root = ds_text(&hierarchy.root, 2);
+        let resolver = hierarchy.configured(forwarder, &[root.clone(), ds_text(&corp, 2)]);
+        for (qname, qtype, expected) in [
+            ("www.corp", RecordType::A, (Rcode::NoError, true)),
+            ("gone.corp", RecordType::A, (Rcode::NxDomain, true)),
+            ("unsigned.corp", RecordType::A, (Rcode::ServFail, false)),
+            ("denied.corp", RecordType::A, (Rcode::ServFail, false)),
+            ("parent.corp", RecordType::A, (Rcode::ServFail, false)),
+            // The parent side of the cut stays with the parent.
+            ("corp", RecordType::DS, (Rcode::NxDomain, true)),
+            // Other names still validate from the root.
+            ("www.example", RecordType::A, (Rcode::NoError, true)),
+            ("x.unsigned", RecordType::A, (Rcode::NoError, false)),
+        ] {
+            assert_eq!(outcome(&resolver, qname, qtype).await, expected, "{qname}");
+        }
+        // Without the anchor the root decides.
+        let resolver = hierarchy.configured(forwarder, std::slice::from_ref(&root));
+        for (qname, expected) in [
+            ("www.corp", (Rcode::ServFail, false)),
+            ("denied.corp", (Rcode::NxDomain, true)),
+        ] {
+            assert_eq!(
+                outcome(&resolver, qname, RecordType::A).await,
+                expected,
+                "{qname}"
+            );
+        }
+        // The closest anchor decides, also when the chain from the root is good.
+        let resolver = hierarchy.configured(forwarder, &[root, ds_text(&zone("example", 121), 2)]);
+        assert_eq!(
+            outcome(&resolver, "www.example", RecordType::A).await,
+            (Rcode::ServFail, false)
+        );
+        task.abort();
+    }
+
+    /// RFC 8020: the NXDOMAIN of a name above a trust anchor does not cut the
+    /// zone of the anchor.
+    #[tokio::test]
+    async fn rfc4035_cached_denial_above_a_trust_anchor_does_not_cut_its_zone() {
+        let hierarchy = Hierarchy::new();
+        let inner = zone("corp.internal", 104);
+        hierarchy.answer(
+            "corp.internal",
+            RecordType::DNSKEY,
+            hierarchy.signed(&[test_dnskey_record(&inner.name, &inner.key)], &inner),
+        );
+        let www = [a("www.corp.internal", "192.0.2.13", 60)];
+        hierarchy.answer(
+            "www.corp.internal",
+            RecordType::A,
+            hierarchy.signed(&www, &inner),
+        );
+        // . has *. and internal. covered: example. -> unsigned. and . -> example.
+        let mut denied = hierarchy.signed(&[soa(".")], &hierarchy.root);
+        for (owner, next, types) in [
+            (".", "example", &[2u16, 6, 46, 47, 48][..]),
+            ("example", "unsigned", &[2, 43, 46, 47][..]),
+        ] {
+            denied
+                .extend(hierarchy.signed(&[test_nsec_record(owner, next, types)], &hierarchy.root));
+        }
+        hierarchy.nxdomain("internal", RecordType::A, denied);
+        let (forwarder, task) = hierarchy.serve().await;
+        let resolver = hierarchy.configured(
+            forwarder,
+            &[ds_text(&hierarchy.root, 2), ds_text(&inner, 2)],
+        );
+        for (qname, expected) in [
+            ("internal", (Rcode::NxDomain, true)),
+            ("www.corp.internal", (Rcode::NoError, true)),
+        ] {
+            assert_eq!(
+                outcome(&resolver, qname, RecordType::A).await,
+                expected,
+                "{qname}"
+            );
+        }
+        task.abort();
+    }
+
     /// RFC 9824: a name that does not exist gets NODATA with NXNAME in the
     /// NSEC. The RCODE a client sees depends on its DO and CO flags.
     #[tokio::test]

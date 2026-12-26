@@ -881,6 +881,12 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub dnssec_trust_anchor_state_file: Option<PathBuf>,
 
+    /// DNSSEC trust anchors as DS or DNSKEY records in text form (RFC 4035
+    /// §4.4). Entries for the root replace the packaged root anchors; entries
+    /// for another zone make it trusted on its own.
+    #[serde(default)]
+    pub dnssec_trust_anchors: Vec<String>,
+
     /// Minimize iterative upstream QNAMEs per RFC 9156. This does not change
     /// the question sent to configured forwarding resolvers.
     #[serde(default = "default_true")]
@@ -1102,6 +1108,10 @@ impl ResolverConfig {
             &self.outgoing_addresses,
             &self.outgoing_avoid_ports,
         )?;
+        if !self.dnssec_trust_anchors.is_empty() && !self.dnssec {
+            anyhow::bail!("[resolver].dnssec_trust_anchors requires [resolver].dnssec = true");
+        }
+        crate::dnssec::trust_anchor::ConfiguredTrustAnchors::parse(&self.dnssec_trust_anchors)?;
         self.forwarder_addrs()?;
         for target in &self.dot_forwarders {
             target.validate()?;
@@ -2142,6 +2152,7 @@ impl Default for ResolverConfig {
             doq_forwarders: Vec::new(),
             dnssec: true,
             dnssec_trust_anchor_state_file: None,
+            dnssec_trust_anchors: Vec::new(),
             qname_minimization: true,
             max_recursion_depth: 30,
             outgoing_addresses: Vec::new(),
@@ -3226,6 +3237,23 @@ zones = ["example.com."]
     fn resolver_config_can_explicitly_disable_dnssec() {
         let config: ResolverConfig = toml::from_str("dnssec = false").unwrap();
         assert!(!config.dnssec);
+    }
+
+    #[test]
+    fn resolver_config_checks_the_configured_trust_anchors() {
+        let anchor = format!("corp.example. DS 1 13 2 {}", "00".repeat(32));
+        let setting = format!("dnssec_trust_anchors = [\"{anchor}\"]");
+        let config: ResolverConfig = toml::from_str(&setting).unwrap();
+        assert_eq!(config.dnssec_trust_anchors, [anchor]);
+        config.validate().unwrap();
+        for refused in [
+            format!("{setting}\ndnssec = false"),
+            setting.replace("DS 1 13", "DS 1 5"),
+        ] {
+            let config: ResolverConfig = toml::from_str(&refused).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("dnssec_trust_anchors"), "{error}");
+        }
     }
 
     #[test]

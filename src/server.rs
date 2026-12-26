@@ -342,6 +342,19 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             sources.avoid_reserved_ports();
             sources.check_addresses();
             resolver.set_sources(sources)?;
+            let anchors = crate::dnssec::trust_anchor::ConfiguredTrustAnchors::parse(
+                &cfg.resolver.dnssec_trust_anchors,
+            )?;
+            if !anchors.root.is_empty() {
+                tracing::info!(
+                    count = anchors.root.len(),
+                    "Configured root trust anchors replace the packaged ones"
+                );
+            }
+            for (zone, anchors) in &anchors.zones {
+                tracing::info!(zone = %zone, count = anchors.len(), "Trust anchors configured");
+            }
+            resolver = resolver.with_trust_anchors(anchors);
             if cfg.resolver.query_timeout_ms != 0 {
                 resolver.set_query_timeout(Duration::from_millis(cfg.resolver.query_timeout_ms))?;
             }

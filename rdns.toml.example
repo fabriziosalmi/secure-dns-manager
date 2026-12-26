@@ -77,6 +77,9 @@ forwarders = []
 # dnssec = false
 # DNSSEC validation is enabled by default; set false only to opt out.
 # dnssec = false
+# Trust anchors (RFC 4035), one DS or DNSKEY record per entry, for a signed
+# private zone. Entries for "." replace the packaged root anchors.
+# dnssec_trust_anchors = ["corp.example. IN DS 12345 13 2 <digest>"]
 # RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.
 qname_minimization = true
 max_recursion_depth = 30

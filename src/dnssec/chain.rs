@@ -152,7 +152,7 @@ pub struct SignedRrset<'a> {
     pub signatures: &'a [ResourceRecord],
 }
 
-/// Authenticate the root DNSKEY RRset using a packaged root trust anchor.
+/// Authenticate the root DNSKEY RRset using a root trust anchor.
 /// On success, every DNSKEY in the signed RRset is authenticated.
 #[cfg(test)]
 pub fn authenticate_root_dnskey_rrset(
@@ -178,22 +178,35 @@ pub fn authenticate_root_dnskey_rrset_with_validators(
     anchors: &[TrustAnchor],
     now_unix: u32,
 ) -> Result<AuthenticatedRootDnskeyRrset, ChainValidationError> {
-    let root = DnsName::root();
-    let rrset = collect_rrset(records, &root, RecordType::DNSKEY)?;
+    authenticate_anchored_dnskey_rrset(&DnsName::root(), records, anchors, now_unix)
+}
+
+/// Authenticate the DNSKEY RRset of `zone` with the trust anchors of `zone`.
+pub fn authenticate_anchored_dnskey_rrset(
+    zone: &DnsName,
+    records: &[ResourceRecord],
+    anchors: &[TrustAnchor],
+    now_unix: u32,
+) -> Result<AuthenticatedRootDnskeyRrset, ChainValidationError> {
+    let rrset = collect_rrset(records, zone, RecordType::DNSKEY)?;
     let keys = parse_dnskeys(&rrset)?;
     let anchored_keys: Vec<_> = keys
         .iter()
-        .filter(|key| anchors.iter().any(|anchor| anchor.matches_key(key)))
+        .filter(|key| {
+            anchors
+                .iter()
+                .any(|anchor| anchor.matches_key_of(zone, key))
+        })
         .cloned()
         .collect();
     if anchored_keys.is_empty() {
         return Err(ChainValidationError::TrustAnchorMismatch);
     }
-    let signatures = collect_signatures(records, &root, RecordType::DNSKEY)?;
+    let signatures = collect_signatures(records, zone, RecordType::DNSKEY)?;
     let mut validating_keys = Vec::new();
     for key in &anchored_keys {
         if verify_signed_rrset(
-            &root,
+            zone,
             &rrset,
             &signatures,
             std::slice::from_ref(key),
@@ -205,7 +218,7 @@ pub fn authenticate_root_dnskey_rrset_with_validators(
         }
     }
     if validating_keys.is_empty() {
-        verify_signed_rrset(&root, &rrset, &signatures, &anchored_keys, now_unix)?;
+        verify_signed_rrset(zone, &rrset, &signatures, &anchored_keys, now_unix)?;
         return Err(ChainValidationError::SignatureInvalid);
     }
     Ok(AuthenticatedRootDnskeyRrset {

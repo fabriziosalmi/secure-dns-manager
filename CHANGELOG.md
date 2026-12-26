@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **DNSSEC trust anchors can be configured (RFC 4035).** `dnssec_trust_anchors` in `[resolver]` takes DS and DNSKEY records, so that a signed private zone validates without the public DNS, or a private root replaces the packaged root keys.
 - **`[cache] stale_response_timeout_ms`** sets how long a client waits for fresh data before it gets expired data (100 to 10000, 1800 by default).
 - **`[authoritative] any_hinfo_ttl`** sets the TTL of the HINFO record that answers ANY (0 to 86400 seconds, 3789 by default).
 - **Choose where the resolver's queries leave from.** `outgoing_addresses` in `[resolver]` lists the local addresses to use, and `outgoing_avoid_ports` the UDP ports to leave to other services.
