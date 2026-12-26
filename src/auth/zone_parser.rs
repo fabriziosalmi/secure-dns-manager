@@ -3193,7 +3193,25 @@ mod tests {
             )
             .is_err()
         );
-        // RFC 8659 §4.3: iodef requires mailto:, http://, or https:// URI.
+        for (parameters, valid) in [
+            ("account-id=230123", true),
+            ("a--b=c", true),
+            ("account=", true),
+            ("a=; b=c", true),
+            ("-a=b", false),
+            ("a-=b", false),
+            ("a_b=c", false),
+            ("=b", false),
+            ("a=b c", false),
+        ] {
+            let value = format!("\"ca.example; {parameters}\"");
+            assert_eq!(
+                parse_rdata(RecordType::CAA, &["0", "issue", &value], &origin).is_ok(),
+                valid,
+                "{parameters}"
+            );
+        }
+        // RFC 8659 §4.4: iodef requires mailto:, http://, or https:// URI.
         assert!(
             parse_rdata(
                 RecordType::CAA,
