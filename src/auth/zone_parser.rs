@@ -862,10 +862,10 @@ pub(crate) fn parse_rdata(
             })
         }
         RecordType::X25 => {
-            if tokens.len() != 1 {
-                return Err("X25 requires exactly one PSDN address".into());
-            }
-            let address = tokens[0].as_bytes().to_vec();
+            // A character-string, quoted or not: BIND writes it in quotes.
+            let fields = parse_txt_rdata(&tokens.join(" "))?;
+            let [address] = <[Vec<u8>; 1]>::try_from(fields)
+                .map_err(|_| "X25 requires exactly one PSDN address".to_string())?;
             crate::protocol::rdata::validate_x25_address(&address).map_err(str::to_string)?;
             Ok(RData::X25(address))
         }
@@ -875,7 +875,7 @@ pub(crate) fn parse_rdata(
             }
             let fields = parse_txt_rdata(&tokens.join(" "))?;
             if fields.len() != tokens.len() {
-                return Err("ISDN fields must be quoted character strings".into());
+                return Err("ISDN requires an address and an optional subaddress".into());
             }
             let address = fields[0].clone();
             crate::protocol::rdata::validate_isdn_address(&address).map_err(str::to_string)?;
@@ -2097,7 +2097,7 @@ fn parse_dnssec_time(value: &str) -> Result<u32, String> {
     u32::try_from(timestamp).map_err(|_| "DNSSEC time is outside the 32-bit epoch range".into())
 }
 
-/// Parse RFC 1035 master-file character-strings (TXT, HINFO, ISDN) with the
+/// Parse RFC 1035 master-file character-strings (TXT, HINFO, X25, ISDN) with the
 /// grammar shared with the management API and the PostgreSQL loader.
 fn parse_txt_rdata(text: &str) -> Result<Vec<Vec<u8>>, String> {
     crate::protocol::character_string::parse_zone_file_strings(text)
