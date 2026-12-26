@@ -29,7 +29,7 @@ description: "The 43 record types managed through the UI, API, CLI and MCP, with
 | RT | 21 | Yes | Yes | Authenticated UI/REST/CLI/MCP CRUD; RFC 1183 preference/intermediate-host wire; legacy compressed decode; in-zone A/X25/ISDN additional processing |
 | TXT | 16 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete |
 | SRV | 33 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete |
-| CAA | 257 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete; enforces RFC 8659 §4.1 flags/tag and §4.2/§4.3 `issue`/`issuewild`/`iodef` property-value validation |
+| CAA | 257 | Yes | Yes | UI create, REST/CLI/MCP read, authoritative wire, UI delete; enforces RFC 8659 §4.1 flags/tag and §4.2 to §4.4 `issue`/`issuewild`/`iodef` property-value validation |
 | DS | 43 | Yes | Yes | UI create, REST/CLI/MCP read, process restart, authoritative wire, UI delete |
 | DNSKEY | 48 | Yes | Yes | UI create, REST/CLI/MCP read, process restart, authoritative wire, UI delete |
 | RRSIG | 46 | Yes | Yes | UI create, REST/CLI/MCP read, process restart, authoritative wire, UI delete |

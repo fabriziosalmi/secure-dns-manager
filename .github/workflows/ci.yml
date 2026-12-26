@@ -347,6 +347,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc1876-bind-interop.sh
+      - name: RFC 8659 CAA vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc8659-bind-interop.sh
       - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
