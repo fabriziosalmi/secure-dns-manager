@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub fn root_hints() -> Vec<SocketAddr> {
     const ROOT_V4: &[Ipv4Addr] = &[
         Ipv4Addr::new(198, 41, 0, 4),     // a.root-servers.net
-        Ipv4Addr::new(199, 9, 14, 201),   // b.root-servers.net
+        Ipv4Addr::new(170, 247, 170, 2),  // b.root-servers.net
         Ipv4Addr::new(192, 33, 4, 12),    // c.root-servers.net
         Ipv4Addr::new(199, 7, 91, 13),    // d.root-servers.net
         Ipv4Addr::new(192, 203, 230, 10), // e.root-servers.net

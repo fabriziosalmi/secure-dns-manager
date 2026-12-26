@@ -21,6 +21,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Current address of `b.root-servers.net`.** The built-in list of root servers had its former address, 199.9.14.201; it now has 170.247.170.2.
 - **Names that do not exist get NXDOMAIN again behind compact DNSSEC answers (RFC 9824).** Some DNS providers answer NOERROR for a missing name and mark it NXNAME in the signed proof. Clients that do not ask for DNSSEC data cannot see that mark: they now get NXDOMAIN when validation is on. Clients that ask for DNSSEC data get it when they set the Compact Answers OK flag (`dig +dnssec +coflag`). A question for the type NXNAME itself is still refused with FORMERR, now with the extended error 30.
 - **Parent zones no longer see the type of a client's question (RFC 9156).** For `example.com MX`, the servers of `com` got the MX question. They now get type A, and only the servers of `example.com` see MX. When the name is not a zone of its own, this costs one more question, except for type A, DS, names that start with `_`, and names whose address is cached. In the same area:
   - names with many labels, such as IPv6 reverse names, failed with SERVFAIL when `max_recursion_depth` was low: the setting counted each minimised question; it now counts zones;
