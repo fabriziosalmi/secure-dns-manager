@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **`[authoritative] any_hinfo_ttl`** sets the TTL of the HINFO record that answers ANY (0 to 86400 seconds, 3789 by default).
 - **Choose where the resolver's queries leave from.** `outgoing_addresses` in `[resolver]` lists the local addresses to use, and `outgoing_avoid_ports` the UDP ports to leave to other services.
 - **TSIG keys with HMAC-SHA1, for old peers.** They are refused unless `allow_hmac_sha1 = true` in `[authoritative.transfer]`; use HMAC-SHA256 wherever the peer supports it. The server also logs a warning for a TSIG secret shorter than its algorithm needs.
 - **Sign-in with an identity provider, with roles per zone.** With the new `[api.oidc]` section, people sign in to the web UI through an OpenID Connect provider, and their groups give them `admin` or `readonly` on the whole server or on single zones. The UI shows only what the role allows, and the server checks every request. Sessions last 8 hours by default, are stored as hashes in PostgreSQL, and are listed and ended in Settings, with `rdns-admin auth` or through MCP; sign-ins and sign-outs are audited. Two-factor authentication stays with the provider. Without the section nothing changes, and configured tokens keep working. Migration `20261224000200` adds the table.
@@ -19,6 +20,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Answers to ANY follow the content of the zone (RFC 8482).** Before:
+  - with DO set, every name in a zone that has a DNSKEY but no signatures yet was answered as if it had no records;
+  - a name that only has names below it (an empty non-terminal) got a HINFO record;
+  - the synthesized HINFO hid the HINFO record of the zone;
+  - a wildcard with several types gave any one of them, not the smallest, and in a signed zone it could give the NSEC record.
 - **Zone transfers, NOTIFY and UPDATE check EDNS over TCP, TLS and QUIC (RFC 6891).** With transfers enabled, such a request was run even when it had an EDNS version that the server does not know, and a malformed OPT was ignored in an UPDATE. The server now answers BADVERS or FORMERR, with an OPT, and does not run it.
 - **A query for the type OPT gets FORMERR**, because OPT is never data. It was answered as an existing name without that type, or sent upstream by the resolver.
 - **The resolver always asks for DNSSEC records (RFC 3225).** With `dnssec = false` it set the DO bit on its own queries only when the client did, so a client with DO made it ask again for data it already had. It now sets DO on every query; clients without DO still get no DNSSEC records. Upstream answers can be larger than before in this mode.

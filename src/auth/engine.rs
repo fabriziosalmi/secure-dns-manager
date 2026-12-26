@@ -12,6 +12,9 @@ use crate::protocol::rdata::RData;
 use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
 use std::sync::Arc;
 
+/// Default TTL in seconds of the HINFO record that answers QTYPE=ANY.
+pub const DEFAULT_ANY_HINFO_TTL: u32 = 3789;
+
 /// The authoritative DNS engine. Answers queries from loaded zones.
 #[derive(Clone)]
 pub struct AuthEngine {
@@ -20,6 +23,7 @@ pub struct AuthEngine {
     secondary_zones: Arc<Vec<SecondaryZoneSpec>>,
     secondary_notify_tx: Option<tokio::sync::mpsc::Sender<SecondaryWakeup>>,
     update_store: Option<Arc<dyn super::ddns::UpdateStore>>,
+    any_hinfo_ttl: u32,
 }
 
 /// Result of an authoritative query.
@@ -71,7 +75,14 @@ impl AuthEngine {
             secondary_zones: Arc::new(Vec::new()),
             secondary_notify_tx: None,
             update_store: None,
+            any_hinfo_ttl: DEFAULT_ANY_HINFO_TTL,
         }
+    }
+
+    /// Set the TTL of the HINFO record that answers QTYPE=ANY.
+    pub fn with_any_hinfo_ttl(mut self, ttl: u32) -> Self {
+        self.any_hinfo_ttl = ttl;
+        self
     }
 
     /// Store RFC 2136 updates here before they are acknowledged (RFC 2136 §3.5).
@@ -350,64 +361,10 @@ impl AuthEngine {
             None => {}
         }
 
-        // RFC 8482: respond to ANY queries with a minimal synthesized HINFO
-        // ("RFC8482"/""). Avoids amplification and resists DNS-walk reconnaissance.
-        if rtype == RecordType::ANY {
-            // RFC 8482 §4.2 permits synthesized HINFO only when there is no
-            // CNAME at this owner. Preserve the standard CNAME answer instead.
-            if let Some(cname_rrset) = zone.lookup(name, RecordType::CNAME) {
-                return Some(Step::exact(self.build_answer(
-                    name,
-                    rtype,
-                    rclass,
-                    cname_rrset.records.clone(),
-                    zone,
-                )));
-            }
-            // RFC 8482 §4.2 limits the synthesized response to existing names.
-            // For a nonexistent name, continue through normal NXDOMAIN/wildcard
-            // processing instead of manufacturing a positive HINFO answer.
-            if zone.name_exists(name) {
-                // A signed zone cannot synthesize an unsigned HINFO RRset for a
-                // DO=1 query. Return the smallest signed RRset available here;
-                // the normal DNSSEC response pass adds its covering RRSIG.
-                if dnssec_ok && zone.lookup(&zone.origin, RecordType::DNSKEY).is_some() {
-                    if let Some(rrset) = smallest_rrset_with_signature(name, zone) {
-                        return Some(Step::exact(self.build_answer(
-                            name,
-                            rtype,
-                            rclass,
-                            rrset.records.clone(),
-                            zone,
-                        )));
-                    }
-                    return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
-                }
-                return Some(Step::exact(self.build_rfc8482(name, rclass, zone)));
-            }
-            // RFC 8482's ANY policy applies after ordinary wildcard expansion
-            // too. A wildcard is an existing source RRset for this response;
-            // return one small RRset under the synthesized QNAME. A wildcard
-            // that is an empty non-terminal falls through to NODATA below.
-            if let Some((wildcard_rrset, wildcard_owner)) =
-                zone.find_wildcard(name, RecordType::ANY)
-            {
-                let rrset = if dnssec_ok && zone.lookup(&zone.origin, RecordType::DNSKEY).is_some()
-                {
-                    let Some(signed_rrset) = smallest_rrset_with_signature(&wildcard_owner, zone)
-                    else {
-                        return Some(Step::exact(self.build_nodata(name, rtype, rclass, zone)));
-                    };
-                    signed_rrset
-                } else {
-                    wildcard_rrset
-                };
-                let answer = self.build_answer(name, rtype, rclass, synthesize(rrset, name), zone);
-                return Some(Step {
-                    message: answer,
-                    wildcard: Some(wildcard_owner),
-                });
-            }
+        if rtype == RecordType::ANY
+            && let Some(step) = self.answer_any(zone, name, rclass, dnssec_ok)
+        {
+            return Some(step);
         }
 
         // Look up exact match
@@ -463,6 +420,54 @@ impl AuthEngine {
 
         // NXDOMAIN — name does not exist
         Some(Step::exact(self.build_nxdomain(name, rtype, rclass, zone)))
+    }
+
+    /// RFC 8482: answer QTYPE=ANY with one RRset, or with a synthesized HINFO
+    /// (§4.2) that tells the client so. `None` when neither QNAME nor the
+    /// wildcard that covers it has records, for the ordinary NODATA or
+    /// NXDOMAIN answer.
+    fn answer_any(
+        &self,
+        zone: &Zone,
+        name: &DnsName,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+    ) -> Option<Step> {
+        let wildcard = if zone.name_exists(name) {
+            None
+        } else {
+            Some(zone.wildcard_source(name)?)
+        };
+        let owner = wildcard.as_ref().unwrap_or(name);
+        if owner != &zone.origin && zone.lookup_any(owner).is_empty() {
+            return None;
+        }
+        // A CNAME is the answer to every type (§4.2). The answer to DO=1 must
+        // be signed if the zone is; the DNSSEC pass adds the RRSIG. A zone can
+        // have a DNSKEY before it has signatures, and then answers as unsigned.
+        let rrset = zone
+            .lookup(owner, RecordType::CNAME)
+            .or_else(|| {
+                dnssec_ok
+                    .then(|| smallest_rrset(owner, zone, true))
+                    .flatten()
+            })
+            .or_else(|| match wildcard {
+                Some(_) => smallest_rrset(owner, zone, false),
+                // §6: a synthesized HINFO must not hide a real one in caches.
+                None => zone.lookup(owner, RecordType::HINFO),
+            });
+        let Some(rrset) = rrset else {
+            return Some(Step::exact(self.build_any_hinfo(name, rclass)));
+        };
+        let records = match wildcard {
+            Some(_) => synthesize(rrset, name),
+            None => rrset.records.clone(),
+        };
+        Some(Step {
+            message: self.build_answer(name, RecordType::ANY, rclass, records, zone),
+            wildcard,
+        })
     }
 
     fn build_answer(
@@ -620,12 +625,12 @@ impl AuthEngine {
         }
     }
 
-    fn build_rfc8482(&self, name: &DnsName, rclass: RecordClass, zone: &Zone) -> Message {
+    fn build_any_hinfo(&self, name: &DnsName, rclass: RecordClass) -> Message {
         let hinfo = ResourceRecord {
             name: name.clone(),
             rtype: RecordType::HINFO,
             rclass,
-            ttl: 3789, // Matches the TTL Cloudflare returns for its RFC 8482 replies.
+            ttl: self.any_hinfo_ttl,
             rdata: RData::HINFO {
                 cpu: b"RFC8482".to_vec(),
                 os: Vec::new(),
@@ -645,7 +650,7 @@ impl AuthEngine {
                 rcode: Rcode::NoError,
                 qd_count: 1,
                 an_count: 1,
-                ns_count: 1,
+                ns_count: 0,
                 ar_count: 0,
             },
             questions: vec![Question {
@@ -654,7 +659,7 @@ impl AuthEngine {
                 qclass: rclass,
             }],
             answers: vec![hinfo],
-            authority: vec![zone.soa_record()],
+            authority: vec![],
             additional: vec![],
             edns: None,
         }
@@ -920,22 +925,28 @@ fn cap_denial_ttls(zone: &Zone, records: &mut [ResourceRecord]) {
     }
 }
 
-fn smallest_rrset_with_signature<'a>(
+/// The smallest RRset at `owner`, for `signed` among those with an RRSIG.
+/// DNSSEC records come last: an NSEC record says nothing to who asks for ANY.
+fn smallest_rrset<'a>(
     owner: &DnsName,
     zone: &'a Zone,
+    signed: bool,
 ) -> Option<&'a crate::auth::zone::RRSet> {
-    let signatures = zone.lookup(owner, RecordType::RRSIG)?;
+    let signatures = zone
+        .lookup(owner, RecordType::RRSIG)
+        .map_or(&[][..], |rrset| &rrset.records[..]);
     zone.lookup_any(owner)
         .into_iter()
         .filter(|rrset| !matches!(rrset.rtype, RecordType::RRSIG | RecordType::OPT))
         .filter(|rrset| {
-            signatures.records.iter().any(|signature| {
-                let RData::Raw { data, .. } = &signature.rdata else {
-                    return false;
-                };
-                RrsigData::from_rdata(data)
-                    .is_some_and(|parsed| parsed.type_covered == u16::from(rrset.rtype))
-            })
+            !signed
+                || signatures.iter().any(|signature| {
+                    let RData::Raw { data, .. } = &signature.rdata else {
+                        return false;
+                    };
+                    RrsigData::from_rdata(data)
+                        .is_some_and(|parsed| parsed.type_covered == u16::from(rrset.rtype))
+                })
         })
         .min_by_key(|rrset| {
             let size = rrset
@@ -949,7 +960,11 @@ fn smallest_rrset_with_signature<'a>(
                     owner_wire.len() + 10 + rdata_wire.len()
                 })
                 .sum::<usize>();
-            (size, u16::from(rrset.rtype))
+            let dnssec = matches!(
+                rrset.rtype,
+                RecordType::NSEC | RecordType::NSEC3 | RecordType::DNSKEY
+            );
+            (dnssec, size, u16::from(rrset.rtype))
         })
 }
 
@@ -2015,8 +2030,8 @@ ns NSEC example.com. A RRSIG NSEC
                     RData::HINFO { cpu, .. } => assert_eq!(cpu, b"RFC8482"),
                     other => panic!("expected HINFO, got {:?}", other),
                 }
-                assert_eq!(msg.authority.len(), 1);
-                assert_eq!(msg.authority[0].rtype, RecordType::SOA);
+                assert_eq!(msg.answers[0].ttl, DEFAULT_ANY_HINFO_TTL);
+                assert!(msg.authority.is_empty());
             }
             AuthResult::NotAuthoritative => panic!("Expected RFC 8482 ANY answer"),
         }
@@ -2037,6 +2052,67 @@ ns NSEC example.com. A RRSIG NSEC
         assert_eq!(response.header.rcode, Rcode::NxDomain);
         assert!(response.answers.is_empty());
         assert_eq!(response.authority[0].rtype, RecordType::SOA);
+    }
+
+    /// The answer types of an ANY query, without RRSIG, and the first TTL.
+    fn any_types(engine: &AuthEngine, name: &str, dnssec_ok: bool) -> (Vec<RecordType>, u32) {
+        let name = DnsName::from_str(name).unwrap();
+        let AuthResult::Answer(response) =
+            engine.query(&name, RecordType::ANY, RecordClass::IN, dnssec_ok)
+        else {
+            panic!("expected an authoritative answer")
+        };
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        let ttl = response.answers.first().map_or(0, |record| record.ttl);
+        let types = response.answers.iter().map(|record| record.rtype);
+        (types.filter(|t| *t != RecordType::RRSIG).collect(), ttl)
+    }
+
+    #[test]
+    fn any_query_follows_the_zone_content() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        // A DNSKEY without signatures: a zone before it is signed.
+        let zone = parse_zone_str(
+            "$TTL 300\n@ SOA ns hostmaster 1 3600 900 604800 300\n@ NS ns\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\na.ent A 192.0.2.1\nhost A 192.0.2.2\nhost HINFO CPU OS\n*.wild TXT \"a text longer than the address\"\n*.wild A 192.0.2.3\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog).with_any_hinfo_ttl(60);
+        for dnssec_ok in [false, true] {
+            let types = |name| any_types(&engine, name, dnssec_ok);
+            assert_eq!(types("example.com"), (vec![RecordType::HINFO], 60));
+            assert_eq!(types("ns.example.com"), (vec![RecordType::HINFO], 60));
+            // RFC 8482 §6: the record of the zone, not a synthesized one.
+            assert_eq!(types("host.example.com"), (vec![RecordType::HINFO], 300));
+            assert_eq!(types("ent.example.com"), (vec![], 0));
+            assert_eq!(types("x.wild.example.com"), (vec![RecordType::A], 300));
+        }
+    }
+
+    #[test]
+    fn dnssec_any_wildcard_response_prefers_data_to_nsec() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let signature =
+            |t| format!("*.wild RRSIG {t} 15 3 300 20280201000000 20280101000000 1 @ AQID\n");
+        let zone = parse_zone_str(
+            &format!(
+                "$TTL 300\n@ SOA ns hostmaster 1 3600 900 604800 300\n@ NS ns\n@ DNSKEY 257 3 15 AQID\nns A 192.0.2.53\n*.wild TXT \"{}\"\n*.wild NSEC @ TXT RRSIG NSEC\n{}{}",
+                "x".repeat(200),
+                signature("TXT"),
+                signature("NSEC"),
+            ),
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        for dnssec_ok in [false, true] {
+            let types = any_types(&engine, "x.wild.example.com", dnssec_ok).0;
+            assert_eq!(types, [RecordType::TXT]);
+        }
     }
 
     #[test]
