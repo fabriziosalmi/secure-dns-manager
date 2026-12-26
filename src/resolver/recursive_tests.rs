@@ -10462,6 +10462,141 @@ mod fail_closed {
         }
     }
 
+    /// RFC 9824: a name that does not exist gets NODATA with NXNAME in the
+    /// NSEC. The RCODE a client sees depends on its DO and CO flags.
+    #[tokio::test]
+    async fn rfc9824_compact_denial_restores_nxdomain() {
+        use crate::protocol::edns::{COMPACT_ANSWERS_OK, EdnsOpt};
+        use crate::protocol::record::Question;
+        let hierarchy = Hierarchy::new();
+        let compact = |owner: &str, types: &[u16]| {
+            let next = format!("\\000.{owner}");
+            let mut authority = hierarchy.signed(&[soa("example")], &hierarchy.example);
+            authority.extend(
+                hierarchy.signed(&[test_nsec_record(owner, &next, types)], &hierarchy.example),
+            );
+            authority
+        };
+        let nxname = compact("gone.example", &[46, 47, 128]);
+        hierarchy.nodata("gone.example", RecordType::A, nxname.clone());
+        // A server that restored the RCODE without being asked.
+        hierarchy.nxdomain(
+            "early.example",
+            RecordType::A,
+            compact("early.example", &[46, 47, 128]),
+        );
+        // An empty non-terminal, and a bitmap that contradicts itself.
+        hierarchy.nodata(
+            "empty.example",
+            RecordType::A,
+            compact("empty.example", &[46, 47]),
+        );
+        hierarchy.nodata(
+            "mixed.example",
+            RecordType::A,
+            compact("mixed.example", &[16, 46, 47, 128]),
+        );
+        let alias = ResourceRecord {
+            name: name("alias.example"),
+            rtype: RecordType::CNAME,
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::CNAME(name("gone.example")),
+        };
+        hierarchy.set(
+            "alias.example",
+            RecordType::A,
+            Fixture {
+                answers: hierarchy.signed(&[alias], &hierarchy.example),
+                authority: nxname.clone(),
+                ..Fixture::default()
+            },
+        );
+        // Not signed by the zone: the client must not get NXDOMAIN from it.
+        hierarchy.nodata(
+            "forged.example",
+            RecordType::A,
+            vec![
+                soa("example"),
+                test_nsec_record("forged.example", "\\000.forged.example", &[46, 47, 128]),
+            ],
+        );
+
+        let (forwarder, task) = hierarchy.serve().await;
+        let cache = CacheStore::new(100, 0, 3600, 300);
+        let resolver = Some(hierarchy.resolver(forwarder, cache.clone()));
+        let rpz = crate::rpz::RpzEngine::new();
+        let ask = async |owner: &str, dnssec_ok: bool, z: u16, cd: bool| {
+            let mut query = Message::servfail(&Message::formerr(7));
+            query.header.qr = false;
+            query.header.rcode = Rcode::NoError;
+            query.header.rd = true;
+            query.header.cd = cd;
+            query.questions = vec![Question {
+                name: name(owner),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }];
+            query.edns = Some(EdnsOpt {
+                dnssec_ok,
+                z,
+                ..EdnsOpt::default()
+            });
+            let wire = crate::listener::handle_query(
+                &query.encode(),
+                &cache,
+                &resolver,
+                &None,
+                &rpz,
+                true,
+            )
+            .await;
+            let response = Message::decode(&wire).unwrap();
+            let z = response.edns.as_ref().unwrap().z;
+            (response.header.rcode, response.header.ad, z, response)
+        };
+        let co = COMPACT_ANSWERS_OK;
+        // The second round is answered from the cache.
+        for round in 0..2 {
+            for (owner, plain, signalled) in [
+                ("gone.example", Rcode::NxDomain, Rcode::NxDomain),
+                ("early.example", Rcode::NxDomain, Rcode::NxDomain),
+                ("alias.example", Rcode::NxDomain, Rcode::NxDomain),
+                ("empty.example", Rcode::NoError, Rcode::NoError),
+                ("mixed.example", Rcode::NoError, Rcode::NoError),
+            ] {
+                let label = format!("{owner}, round {round}");
+                let (rcode, _, z, response) = ask(owner, false, 0, false).await;
+                assert_eq!((rcode, z), (plain, 0), "{label}: no DO");
+                assert!(
+                    response
+                        .authority
+                        .iter()
+                        .all(|rr| rr.rtype == RecordType::SOA),
+                    "{label}: no DNSSEC records without DO"
+                );
+                let (rcode, ad, z, response) = ask(owner, true, 0, false).await;
+                assert_eq!((rcode, ad, z), (Rcode::NoError, true, 0), "{label}: DO");
+                assert!(
+                    response
+                        .authority
+                        .iter()
+                        .any(|rr| rr.rtype == RecordType::NSEC)
+                );
+                let (rcode, ad, z, _) = ask(owner, true, co, false).await;
+                assert_eq!((rcode, ad, z), (signalled, true, co), "{label}: DO and CO");
+                // CO means nothing without DO.
+                assert_eq!(ask(owner, false, co, false).await.2, 0, "{label}: CO alone");
+            }
+            let (rcode, ..) = ask("forged.example", false, 0, false).await;
+            assert_eq!(rcode, Rcode::ServFail);
+        }
+        // CD without DO: nothing was validated, nothing is restored.
+        let (rcode, ad, ..) = ask("forged.example", false, 0, true).await;
+        assert_eq!((rcode, ad), (Rcode::NoError, false));
+        task.abort();
+    }
+
     fn forged_www(hierarchy: &Hierarchy, extra_answers: Vec<ResourceRecord>) {
         let mut answers = vec![a("www.example", "192.0.2.66", 60)];
         answers.extend(extra_answers);

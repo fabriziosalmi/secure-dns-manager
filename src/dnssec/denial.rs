@@ -14,6 +14,8 @@ use sha1::{Digest as Sha1Digest, Sha1};
 
 const NSEC3_HASH_SHA1: u8 = 1;
 const DNAME_TYPE: u16 = 39;
+/// RFC 9824 section 2: in an NSEC bitmap, the owner name does not exist.
+const NXNAME_TYPE: u16 = 128;
 /// Conservative ceiling from the RFC 5155 1024-bit-key guidance table.
 /// RFC 9276 recommends operators continue lowering resolver limits; 150 is
 /// retained here for interoperability, while bounding attacker-controlled CPU.
@@ -37,6 +39,20 @@ struct Nsec {
     types: Vec<u16>,
 }
 
+impl Nsec {
+    fn says_nxname(&self) -> bool {
+        self.types.contains(&NXNAME_TYPE)
+            && self.types.iter().all(|code| {
+                [
+                    NXNAME_TYPE,
+                    u16::from(RecordType::RRSIG),
+                    u16::from(RecordType::NSEC),
+                ]
+                .contains(code)
+            })
+    }
+}
+
 #[derive(Debug)]
 struct Nsec3 {
     zone: DnsName,
@@ -57,6 +73,14 @@ pub fn nsec_is_parent_delegation(record: &ResourceRecord) -> bool {
             nsec.types.contains(&u16::from(RecordType::NS))
                 && !nsec.types.contains(&u16::from(RecordType::SOA))
         })
+}
+
+/// Whether `record` is the NSEC of a compact answer for a name that does not
+/// exist (RFC 9824 section 3.1): its bitmap has RRSIG, NSEC and NXNAME only.
+pub fn nsec_says_nxname(record: &ResourceRecord, qname: &DnsName) -> bool {
+    record.rtype == RecordType::NSEC
+        && record.name == *qname
+        && parse_nsec(record).is_some_and(|nsec| nsec.says_nxname())
 }
 
 /// Dispatch a denial proof to the authenticated denial mechanism in the
@@ -421,8 +445,14 @@ pub fn prove_nsec_denial(
     // RFC 4035 sections 3.1.3.2 and 5.4: an NSEC must cover QNAME itself;
     // the closest encloser is derived from that NSEC, and the wildcard at
     // the closest encloser must be covered as well.
-    if nsecs.iter().any(|nsec| nsec.owner == *qname) {
-        return DenialProof::Invalid;
+    if let Some(nsec) = nsecs.iter().find(|nsec| nsec.owner == *qname) {
+        // Except in a compact answer whose sender restored the RCODE
+        // (RFC 9824 section 5.1).
+        return if nsec.says_nxname() {
+            DenialProof::Proven
+        } else {
+            DenialProof::Invalid
+        };
     }
     let Some(covering) = nsecs.iter().find(|nsec| nsec_covers(nsec, qname)) else {
         return DenialProof::Invalid;

@@ -740,7 +740,7 @@ fn try_handle_sync_inner(
             client_edns.is_some(),
             client_edns.is_some_and(|opt| opt.dnssec_ok),
             recursion_allowed && ctx.resolver.is_some(),
-            &response_options,
+            &super::invalid_qtype_options(&response_options),
         ));
     }
 

@@ -331,6 +331,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc9156-bind-interop.sh
+      - name: RFC 9824 compact denial from Knot DNS vs BIND 9.20.30 and Unbound interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc9824-knot-interop.sh
       - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
