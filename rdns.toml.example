@@ -99,6 +99,8 @@ max_recursion_depth = 30
 # "zone-files" | "database" | "none"
 source = "none"
 directory = "/etc/rdns/zones"
+# TTL of the HINFO record that answers a query for ANY (RFC 8482), 0..=86400
+any_hinfo_ttl = 3789
 
 # Uncomment for PostgreSQL backend (ISP/enterprise scale)
 # [authoritative.database]

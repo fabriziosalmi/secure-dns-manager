@@ -1266,6 +1266,11 @@ pub struct AuthoritativeConfig {
     #[serde(default = "default_zone_dir")]
     pub directory: PathBuf,
 
+    /// TTL in seconds of the HINFO record that answers QTYPE=ANY (RFC 8482
+    /// §4.2).
+    #[serde(default = "default_any_hinfo_ttl")]
+    pub any_hinfo_ttl: u32,
+
     #[serde(default)]
     pub database: Option<DatabaseConfig>,
 
@@ -1287,6 +1292,12 @@ pub struct AuthoritativeConfig {
     #[serde(default)]
     pub secondary_zones: Vec<SecondaryZoneConfig>,
 }
+
+fn default_any_hinfo_ttl() -> u32 {
+    crate::auth::engine::DEFAULT_ANY_HINFO_TTL
+}
+
+const MAX_ANY_HINFO_TTL: u32 = 86_400;
 
 fn default_secondary_min_refresh_secs() -> u32 {
     5
@@ -2139,6 +2150,7 @@ impl Default for AuthoritativeConfig {
         Self {
             source: AuthSource::None,
             directory: default_zone_dir(),
+            any_hinfo_ttl: default_any_hinfo_ttl(),
             database: None,
             transfer: TransferConfig::default(),
             dnssec: AuthoritativeDnssecConfig::default(),
@@ -2387,6 +2399,12 @@ impl CacheConfig {
 
 impl AuthoritativeConfig {
     fn validate(&self) -> anyhow::Result<()> {
+        if self.any_hinfo_ttl > MAX_ANY_HINFO_TTL {
+            anyhow::bail!(
+                "authoritative.any_hinfo_ttl must be at most {MAX_ANY_HINFO_TTL} seconds (got {})",
+                self.any_hinfo_ttl
+            );
+        }
         if let Some(db) = &self.database {
             db.validate()?;
         }
@@ -2709,6 +2727,15 @@ mod resolver_config_tests {
         CacheConfig, DEFAULT_UDP_MAX_INFLIGHT, LimitsConfig, MAX_UDP_MAX_INFLIGHT, ResolverConfig,
         SecurityConfig,
     };
+
+    #[test]
+    fn any_hinfo_ttl_has_a_default_and_a_maximum() {
+        let parse = |text| toml::from_str::<super::AuthoritativeConfig>(text).unwrap();
+        assert_eq!(parse("").any_hinfo_ttl, 3789);
+        assert!(parse("any_hinfo_ttl = 86400").validate().is_ok());
+        let error = parse("any_hinfo_ttl = 86401").validate().unwrap_err();
+        assert!(error.to_string().contains("authoritative.any_hinfo_ttl"));
+    }
 
     #[test]
     fn recursion_acl_defaults_to_loopback_only_even_when_security_is_omitted() {

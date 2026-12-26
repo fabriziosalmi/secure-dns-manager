@@ -588,23 +588,6 @@ impl Zone {
         self.name_exists(&wildcard_name).then_some(wildcard_name)
     }
 
-    /// Find wildcard match for a name (e.g., *.example.com matches foo.example.com).
-    /// Takes the requested record type to return the matching RRSet when available.
-    /// A wildcard that is an empty non-terminal has no RRset to return; see
-    /// `wildcard_source`.
-    pub fn find_wildcard(&self, name: &DnsName, rtype: RecordType) -> Option<(&RRSet, DnsName)> {
-        let wildcard_name = self.wildcard_source(name)?;
-        let wildcard_rrsets = self.lookup_any(&wildcard_name);
-        if wildcard_rrsets.is_empty() {
-            return None;
-        }
-        if let Some(rrset) = self.lookup(&wildcard_name, rtype) {
-            return Some((rrset, wildcard_name));
-        }
-        // The wildcard owner exists but lacks this type, so callers produce NODATA.
-        Some((wildcard_rrsets[0], wildcard_name))
-    }
-
     /// The NSEC and NSEC3 records that a denial proof for `qname` can use:
     /// for QNAME, each of its in-zone ancestors and the wildcard below each
     /// of them, the record at that name or at its predecessor in chain order
