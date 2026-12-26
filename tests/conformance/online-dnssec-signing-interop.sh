@@ -8,6 +8,7 @@ set -Eeuo pipefail
 #   1. Ed25519 (Algorithm 15) + NSEC
 #   2. ECDSA P-256/SHA-256 (Algorithm 13) + NSEC3 (0 iterations)
 #   3. Ed25519 (Algorithm 15) + NSEC3 Opt-Out
+#   4. RSA/SHA-256 (Algorithm 8) + NSEC3 (0 iterations)
 #
 # Pinned BIND 9.20.30 (delv over UDP and TCP) and Unbound 1.26.2 (validating
 # resolver checking AD=1) independently validate positive answers, wildcards,
@@ -35,6 +36,7 @@ chmod 0755 "$WORK_DIR"
 RDNS_ED25519_NSEC="rdns-sign-ed25519-nsec-$$"
 RDNS_ECDSA_NSEC3="rdns-sign-ecdsa-nsec3-$$"
 RDNS_ED25519_OPTOUT="rdns-sign-ed25519-optout-$$"
+RDNS_RSA_NSEC3="rdns-sign-rsa-nsec3-$$"
 RDNS_FORWARDER="rdns-sign-forwarder-$$"
 UNBOUND_GOOD="unbound-sign-good-$$"
 UNBOUND_BAD="unbound-sign-bad-$$"
@@ -42,6 +44,7 @@ CONTAINERS=(
   "$RDNS_ED25519_NSEC"
   "$RDNS_ECDSA_NSEC3"
   "$RDNS_ED25519_OPTOUT"
+  "$RDNS_RSA_NSEC3"
   "$RDNS_FORWARDER"
   "$UNBOUND_GOOD"
   "$UNBOUND_BAD"
@@ -148,14 +151,17 @@ format = "json"
 CONFIG
 }
 
-mkdir -p "$WORK_DIR/ed25519-nsec/zones" "$WORK_DIR/ecdsa-nsec3/zones" "$WORK_DIR/ed25519-optout/zones" "$WORK_DIR/unbound-good" "$WORK_DIR/unbound-bad" "$WORK_DIR/delv"
-chmod 0755 "$WORK_DIR/ed25519-nsec" "$WORK_DIR/ecdsa-nsec3" "$WORK_DIR/ed25519-optout" "$WORK_DIR/unbound-good" "$WORK_DIR/unbound-bad" "$WORK_DIR/delv"
+mkdir -p "$WORK_DIR/ed25519-nsec/zones" "$WORK_DIR/ecdsa-nsec3/zones" "$WORK_DIR/ed25519-optout/zones" "$WORK_DIR/rsa-nsec3/zones" "$WORK_DIR/unbound-good" "$WORK_DIR/unbound-bad" "$WORK_DIR/delv"
+chmod 0755 "$WORK_DIR/ed25519-nsec" "$WORK_DIR/ecdsa-nsec3" "$WORK_DIR/ed25519-optout" "$WORK_DIR/rsa-nsec3" "$WORK_DIR/unbound-good" "$WORK_DIR/unbound-bad" "$WORK_DIR/delv"
 
 write_unsigned_zone "$WORK_DIR/ed25519-nsec/zones/ed25519-nsec.test.zone" "ed25519-nsec.test."
 write_rdns_config "$WORK_DIR/ed25519-nsec/rdns.toml" "ed25519" "nsec" "false"
 
 write_unsigned_zone "$WORK_DIR/ecdsa-nsec3/zones/ecdsa-nsec3.test.zone" "ecdsa-nsec3.test."
 write_rdns_config "$WORK_DIR/ecdsa-nsec3/rdns.toml" "ecdsa-p256-sha256" "nsec3" "false"
+
+write_unsigned_zone "$WORK_DIR/rsa-nsec3/zones/rsa-nsec3.test.zone" "rsa-nsec3.test."
+write_rdns_config "$WORK_DIR/rsa-nsec3/rdns.toml" "rsa-sha256" "nsec3" "false"
 
 write_unsigned_zone "$WORK_DIR/ed25519-optout/zones/ed25519-optout.test.zone" "ed25519-optout.test."
 # This zone asks its parent to remove the DS records (RFC 8078 section 4).
@@ -174,10 +180,12 @@ start_rdns() {
 start_rdns "$RDNS_ED25519_NSEC" "$WORK_DIR/ed25519-nsec"
 start_rdns "$RDNS_ECDSA_NSEC3" "$WORK_DIR/ecdsa-nsec3"
 start_rdns "$RDNS_ED25519_OPTOUT" "$WORK_DIR/ed25519-optout"
+start_rdns "$RDNS_RSA_NSEC3" "$WORK_DIR/rsa-nsec3"
 
 IP_ED25519_NSEC="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_ED25519_NSEC")"
 IP_ECDSA_NSEC3="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_ECDSA_NSEC3")"
 IP_ED25519_OPTOUT="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_ED25519_OPTOUT")"
+IP_RSA_NSEC3="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RDNS_RSA_NSEC3")"
 
 bind_run() {
   docker run --rm --network "$NETWORK" --entrypoint "$1" \
@@ -203,9 +211,10 @@ wait_for_dnskey() {
 wait_for_dnskey "$IP_ED25519_NSEC" "ed25519-nsec.test."
 wait_for_dnskey "$IP_ECDSA_NSEC3" "ecdsa-nsec3.test."
 wait_for_dnskey "$IP_ED25519_OPTOUT" "ed25519-optout.test."
+wait_for_dnskey "$IP_RSA_NSEC3" "rsa-nsec3.test."
 
 # Verify 0600 permissions on persisted key bundles inside each rDNS container.
-for c in "$RDNS_ED25519_NSEC" "$RDNS_ECDSA_NSEC3" "$RDNS_ED25519_OPTOUT"; do
+for c in "$RDNS_ED25519_NSEC" "$RDNS_ECDSA_NSEC3" "$RDNS_ED25519_OPTOUT" "$RDNS_RSA_NSEC3"; do
   modes="$(docker exec "$c" sh -c 'stat -c "%a %n" /var/run/rdns/keys/*.json')"
   echo "$modes" | grep -q '^600 ' || { echo "Key bundle mode is not 0600 in $c: $modes" >&2; exit 1; }
   echo "PASS key_permissions_0600 container=$c"
@@ -241,12 +250,13 @@ trust-anchors {
 };
 TA
 
-  # Tampered key: flip the first base64 character to a different valid char.
+  # Tampered key: change a byte near the end, which in an RSA key is part of
+  # the modulus.
   local tampered_pubkey
   tampered_pubkey="$(python3 - "$pubkey" <<'PY'
 import base64, sys
 raw = bytearray(base64.b64decode(sys.argv[1]))
-raw[0] ^= 0xFF
+raw[-2] ^= 0xFF
 print(base64.b64encode(bytes(raw)).decode())
 PY
 )"
@@ -274,6 +284,10 @@ extract_anchors "$IP_ECDSA_NSEC3" "ecdsa-nsec3.test." "13" \
 extract_anchors "$IP_ED25519_OPTOUT" "ed25519-optout.test." "15" \
   "$WORK_DIR/delv/ed25519-optout.ta" "$WORK_DIR/unbound-good/anchors.key" \
   "$WORK_DIR/delv/ed25519-optout.bad.ta" "$WORK_DIR/unbound-bad/anchors.key"
+
+extract_anchors "$IP_RSA_NSEC3" "rsa-nsec3.test." "8" \
+  "$WORK_DIR/delv/rsa-nsec3.ta" "$WORK_DIR/unbound-good/anchors.key" \
+  "$WORK_DIR/delv/rsa-nsec3.bad.ta" "$WORK_DIR/unbound-bad/anchors.key"
 
 # 1. Independent BIND 9.20.30 delv validation across UDP and TCP.
 run_delv_suite() {
@@ -370,6 +384,7 @@ run_delv_suite() {
 run_delv_suite "$IP_ED25519_NSEC" "ed25519-nsec.test." "ed25519-nsec.ta" "ed25519-nsec.bad.ta" "ed25519-nsec"
 run_delv_suite "$IP_ECDSA_NSEC3" "ecdsa-nsec3.test." "ecdsa-nsec3.ta" "ecdsa-nsec3.bad.ta" "ecdsa-nsec3"
 run_delv_suite "$IP_ED25519_OPTOUT" "ed25519-optout.test." "ed25519-optout.ta" "ed25519-optout.bad.ta" "ed25519-optout"
+run_delv_suite "$IP_RSA_NSEC3" "rsa-nsec3.test." "rsa-nsec3.ta" "rsa-nsec3.bad.ta" "rsa-nsec3"
 
 # 2. Independent Unbound 1.26.2 validating resolver check (AD=1 for good anchors, SERVFAIL for bad anchors).
 write_unbound_conf() {
@@ -393,6 +408,7 @@ server:
     domain-insecure: "deleg.ed25519-nsec.test."
     domain-insecure: "deleg.ecdsa-nsec3.test."
     domain-insecure: "deleg.ed25519-optout.test."
+    domain-insecure: "deleg.rsa-nsec3.test."
     local-zone: "test." nodefault
     do-not-query-localhost: no
 
@@ -407,6 +423,10 @@ stub-zone:
 stub-zone:
     name: "ed25519-optout.test."
     stub-addr: ${IP_ED25519_OPTOUT}@1053
+
+stub-zone:
+    name: "rsa-nsec3.test."
+    stub-addr: ${IP_RSA_NSEC3}@1053
 CONF
 }
 
@@ -466,7 +486,7 @@ check_unbound_insecure() {
   fi
 }
 
-for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
+for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test." "rsa-nsec3.test."; do
   check_unbound_ad "$zone" "www.${zone}" A NOERROR
   check_unbound_ad "$zone" "www.${zone}" AAAA NOERROR
   check_unbound_ad "$zone" "alias.${zone}" CNAME NOERROR
@@ -494,7 +514,7 @@ done
 
 # NSEC3 Opt-Out DS absence check on unsigned delegation (RFC 5155 §7.2.7):
 # Must return NOERROR with AD=0 (or AD=1 for provable DS absence in non-optout) and never SERVFAIL.
-for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test."; do
+for zone in "ed25519-nsec.test." "ecdsa-nsec3.test." "ed25519-optout.test." "rsa-nsec3.test."; do
   ds_out="$(bind_run dig @"$IP_UNBOUND_GOOD" -p 5353 +dnssec +time=3 +tries=1 "deleg.${zone}" DS)"
   echo "$ds_out" | grep -q "status: NOERROR" || { echo "Unbound DS absence failed for deleg.$zone: $ds_out" >&2; exit 1; }
   echo "PASS unbound_delegation_ds_absence zone=$zone"
@@ -534,4 +554,4 @@ for query in "cached-absent A" "www TXT" "cached.wild TXT"; do
 done
 echo "PASS denial_proof_from_the_cache_of_a_non_validating_forwarder"
 
-echo "PASS online-dnssec-signing-interop (Ed25519+NSEC, ECDSA-P256+NSEC3, Ed25519+NSEC3-OptOut verified by BIND 9.20.30 delv + Unbound 1.26.2)"
+echo "PASS online-dnssec-signing-interop (Ed25519+NSEC, ECDSA-P256+NSEC3, Ed25519+NSEC3-OptOut, RSASHA256+NSEC3 verified by BIND 9.20.30 delv + Unbound 1.26.2)"

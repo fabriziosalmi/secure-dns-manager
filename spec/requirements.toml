@@ -299,7 +299,9 @@ tests = [
   "api::capabilities::tests::auth008_capabilities_separate_dnssec_storage_from_signing_and_rollover",
   "auth::engine::tests::serves_dnssec_records_loaded_from_signed_zone_text",
   "auth::dnssec_proof_tests::dnssec_answer_carries_one_rrsig_per_rrset",
-  "auth::signer::tests::online_signer_validates_ed25519_nsec_and_ecdsa_p256_nsec3_with_production_validator",
+  "auth::signer::tests::online_signer_output_validates_with_every_algorithm_and_denial_mode",
+  "auth::signer::tests::rfc4035_every_rrset_is_signed_with_each_algorithm_of_the_zone",
+  "auth::signer::tests::rfc5702_rsasha256_keys_have_2048_bits_and_survive_a_reload",
   "auth::signer::tests::rfc6781_zsk_prepublish_and_ksk_double_signature_rollovers_preserve_validation",
   "auth::signer::tests::catalog_auto_signs_on_insert_and_refreshes_expiring_signatures",
 ]

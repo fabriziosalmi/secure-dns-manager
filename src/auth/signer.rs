@@ -3,7 +3,7 @@
 //! RFC 5155, RFC 6781, RFC 9077, RFC 9276).
 //!
 //! Supports Ed25519 (Algorithm 15) and ECDSA P-256/SHA-256 (Algorithm 13) via
-//! `ring`, persistent owner-only (`0600`) atomic key storage, automatic KSK/ZSK
+//! `ring`, RSA/SHA-256 (Algorithm 8, 2048 bits) via `aws-lc-rs`, persistent owner-only (`0600`) atomic key storage, automatic KSK/ZSK
 //! generation, pre-publish ZSK rollover, double-signature KSK rollover, DS
 //! export (SHA-256 / SHA-384), and automatic NSEC / NSEC3 / NSEC3 Opt-Out chain
 //! generation with delegation-cut awareness.
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::encoding::AsDer as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
@@ -47,12 +48,13 @@ pub const DEFAULT_DNSKEY_TTL: u32 = 3_600;
 /// Hard ceiling on NSEC3 additional iterations (RFC 9276 / KeyTrap defense).
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
 
-/// Supported modern RFC 8624 signing algorithms.
+/// The algorithms that a validator must support (RFC 8624, RFC 9904).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SigningAlgorithm {
     Ed25519,
     EcdsaP256Sha256,
+    RsaSha256,
 }
 
 impl SigningAlgorithm {
@@ -60,6 +62,7 @@ impl SigningAlgorithm {
         match value.trim().to_ascii_lowercase().as_str() {
             "ed25519" | "15" => Some(Self::Ed25519),
             "ecdsa-p256-sha256" | "ecdsap256sha256" | "p256" | "13" => Some(Self::EcdsaP256Sha256),
+            "rsa-sha256" | "rsasha256" | "8" => Some(Self::RsaSha256),
             _ => None,
         }
     }
@@ -68,6 +71,7 @@ impl SigningAlgorithm {
         match self {
             Self::Ed25519 => Algorithm::Ed25519,
             Self::EcdsaP256Sha256 => Algorithm::EcdsaP256Sha256,
+            Self::RsaSha256 => Algorithm::RsaSha256,
         }
     }
 }
@@ -163,6 +167,20 @@ impl StoredDnssecKey {
                 }
                 (doc.as_ref().to_vec(), pub_raw[1..].to_vec())
             }
+            SigningAlgorithm::RsaSha256 => {
+                let failed = |_| anyhow::anyhow!("RSA key generation failed");
+                let doc = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
+                    .and_then(|pair| pair.as_der())
+                    .map_err(failed)?;
+                let pair = ring::signature::RsaKeyPair::from_pkcs8(doc.as_ref())
+                    .map_err(|_| anyhow::anyhow!("RSA PKCS#8 parse failed"))?;
+                let public = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(pair.public());
+                // RFC 3110 §2: exponent length, exponent, modulus.
+                let mut public_key = vec![u8::try_from(public.e.len())?];
+                public_key.extend_from_slice(&public.e);
+                public_key.extend_from_slice(&public.n);
+                (doc.as_ref().to_vec(), public_key)
+            }
         };
 
         let dnskey = DnskeyData {
@@ -196,28 +214,87 @@ impl StoredDnssecKey {
         })
     }
 
+    /// Decode the private key, once for all the signatures of a zone.
+    fn load(&self) -> anyhow::Result<SigningKey<'_>> {
+        let pkcs8 = Zeroizing::new(
+            BASE64_STANDARD
+                .decode(self.pkcs8_b64.as_bytes())
+                .map_err(|e| anyhow::anyhow!("invalid stored PKCS#8 key material: {e}"))?,
+        );
+        let rng = SystemRandom::new();
+        let pair = match self.algorithm {
+            SigningAlgorithm::Ed25519 => PrivateKey::Ed25519(
+                Ed25519KeyPair::from_pkcs8(&pkcs8)
+                    .map_err(|_| anyhow::anyhow!("failed to load Ed25519 signing key"))?,
+            ),
+            SigningAlgorithm::EcdsaP256Sha256 => PrivateKey::EcdsaP256(
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
+                    .map_err(|_| anyhow::anyhow!("failed to load ECDSA P-256 signing key"))?,
+            ),
+            SigningAlgorithm::RsaSha256 => PrivateKey::Rsa(
+                aws_lc_rs::rsa::KeyPair::from_pkcs8(&pkcs8)
+                    .map_err(|_| anyhow::anyhow!("failed to load RSA signing key"))?,
+            ),
+        };
+        Ok(SigningKey { stored: self, pair })
+    }
+}
+
+enum PrivateKey {
+    Ed25519(Ed25519KeyPair),
+    EcdsaP256(EcdsaKeyPair),
+    Rsa(aws_lc_rs::rsa::KeyPair),
+}
+
+/// A stored key that is ready to sign.
+struct SigningKey<'a> {
+    stored: &'a StoredDnssecKey,
+    pair: PrivateKey,
+}
+
+impl SigningKey<'_> {
     /// Sign canonical RFC 4034 §6.2 RRset bytes with this private key.
     fn sign_bytes(&self, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let pkcs8 = BASE64_STANDARD
-            .decode(self.pkcs8_b64.as_bytes())
-            .map_err(|e| anyhow::anyhow!("invalid stored PKCS#8 key material: {e}"))?;
-        match self.algorithm {
-            SigningAlgorithm::Ed25519 => {
-                let pair = Ed25519KeyPair::from_pkcs8(&pkcs8)
-                    .map_err(|_| anyhow::anyhow!("failed to load Ed25519 signing key"))?;
-                Ok(pair.sign(payload).as_ref().to_vec())
-            }
-            SigningAlgorithm::EcdsaP256Sha256 => {
-                let rng = SystemRandom::new();
-                let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
-                    .map_err(|_| anyhow::anyhow!("failed to load ECDSA P-256 signing key"))?;
+        match &self.pair {
+            PrivateKey::Ed25519(pair) => Ok(pair.sign(payload).as_ref().to_vec()),
+            PrivateKey::EcdsaP256(pair) => {
                 let sig = pair
-                    .sign(&rng, payload)
+                    .sign(&SystemRandom::new(), payload)
                     .map_err(|_| anyhow::anyhow!("ECDSA P-256 signature failed"))?;
                 Ok(sig.as_ref().to_vec())
             }
+            PrivateKey::Rsa(pair) => {
+                let mut signature = vec![0; pair.public_modulus_len()];
+                pair.sign(
+                    &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    &aws_lc_rs::rand::SystemRandom::new(),
+                    payload,
+                    &mut signature,
+                )
+                .map_err(|_| anyhow::anyhow!("RSA signature failed"))?;
+                Ok(signature)
+            }
         }
     }
+}
+
+/// The keys that sign an RRset: those of its role, and for an algorithm that
+/// only keys of the other role have, one of these. RFC 4035 §2.2 wants a
+/// signature for each algorithm in the DNSKEY RRset.
+fn covering_every_algorithm<'a, 'b>(
+    role: &'b [SigningKey<'a>],
+    other: &'b [SigningKey<'a>],
+) -> Vec<&'b SigningKey<'a>> {
+    let mut signers: Vec<_> = role.iter().collect();
+    for key in other {
+        if signers
+            .iter()
+            .all(|signer| signer.stored.algorithm != key.stored.algorithm)
+        {
+            signers.push(key);
+        }
+    }
+    signers
 }
 
 /// On-disk key bundle for one authoritative zone origin.
@@ -226,6 +303,28 @@ pub struct ZoneKeyBundle {
     pub schema_version: u32,
     pub zone: String,
     pub keys: Vec<StoredDnssecKey>,
+}
+
+impl ZoneKeyBundle {
+    /// The algorithm for a new key of `role`: the one that the zone already
+    /// uses. A key with another algorithm would need signatures with both
+    /// over the whole zone (RFC 4035 §2.2, RFC 6781 §4.1.4).
+    fn rollover_algorithm(&self, role: KeyRole, configured: SigningAlgorithm) -> SigningAlgorithm {
+        let current = self
+            .keys
+            .iter()
+            .find(|key| key.role == role && key.state == KeyState::Active)
+            .map_or(configured, |key| key.algorithm);
+        if current != configured {
+            tracing::warn!(
+                zone = %self.zone,
+                ?current,
+                ?configured,
+                "The new DNSSEC key keeps the algorithm of the zone, not the configured one"
+            );
+        }
+        current
+    }
 }
 
 /// Exported Delegation Signer (DS) record ready for publication in a parent zone.
@@ -391,7 +490,10 @@ impl OnlineDnssecSigner {
         let canonical = origin.to_dotted().to_ascii_lowercase();
         let mut cache = self.bundles.lock();
         let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let mut next_zsk = StoredDnssecKey::generate(KeyRole::Zsk, self.policy.algorithm)?;
+        let mut next_zsk = StoredDnssecKey::generate(
+            KeyRole::Zsk,
+            bundle.rollover_algorithm(KeyRole::Zsk, self.policy.algorithm),
+        )?;
         next_zsk.state = KeyState::Published;
         let tag = next_zsk.key_tag;
         bundle.keys.push(next_zsk);
@@ -448,7 +550,10 @@ impl OnlineDnssecSigner {
         let canonical = origin.to_dotted().to_ascii_lowercase();
         let mut cache = self.bundles.lock();
         let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let next_ksk = StoredDnssecKey::generate(KeyRole::Ksk, self.policy.algorithm)?;
+        let next_ksk = StoredDnssecKey::generate(
+            KeyRole::Ksk,
+            bundle.rollover_algorithm(KeyRole::Ksk, self.policy.algorithm),
+        )?;
         let tag = next_ksk.key_tag;
         bundle.keys.push(next_ksk);
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
@@ -519,16 +624,16 @@ impl OnlineDnssecSigner {
     /// Sign `zone` at explicit Unix timestamp `now_unix` (deterministic for tests).
     pub fn sign_zone_at(&self, zone: &Zone, now_unix: u32) -> anyhow::Result<Zone> {
         let bundle = self.ensure_zone_keys(&zone.origin)?;
-        let active_ksks: Vec<&StoredDnssecKey> = bundle
-            .keys
-            .iter()
-            .filter(|k| k.role == KeyRole::Ksk && k.state == KeyState::Active)
-            .collect();
-        let active_zsks: Vec<&StoredDnssecKey> = bundle
-            .keys
-            .iter()
-            .filter(|k| k.role == KeyRole::Zsk && k.state == KeyState::Active)
-            .collect();
+        let active = |role| {
+            bundle
+                .keys
+                .iter()
+                .filter(move |key| key.role == role && key.state == KeyState::Active)
+                .map(StoredDnssecKey::load)
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let active_ksks = active(KeyRole::Ksk)?;
+        let active_zsks = active(KeyRole::Zsk)?;
         if active_ksks.is_empty() || active_zsks.is_empty() {
             anyhow::bail!(
                 "zone '{}' must have at least one active KSK and one active ZSK",
@@ -616,7 +721,7 @@ impl OnlineDnssecSigner {
             }
         } else if self.policy.publish_cds {
             for key in &active_ksks {
-                let dk = key.dnskey_data()?;
+                let dk = key.stored.dnskey_data()?;
                 let dk_wire = dk.to_rdata();
                 cds_cdnskey_records.push(ResourceRecord {
                     name: origin.clone(),
@@ -636,8 +741,8 @@ impl OnlineDnssecSigner {
                     (4u8, Sha384::digest(&ds_input).to_vec()),
                 ] {
                     let mut cds_wire = Vec::with_capacity(4 + digest.len());
-                    cds_wire.extend_from_slice(&key.key_tag.to_be_bytes());
-                    cds_wire.push(u8::from(key.algorithm.dnssec_algorithm()));
+                    cds_wire.extend_from_slice(&key.stored.key_tag.to_be_bytes());
+                    cds_wire.push(u8::from(key.stored.algorithm.dnssec_algorithm()));
                     cds_wire.push(dt_byte);
                     cds_wire.extend_from_slice(&digest);
                     cds_cdnskey_records.push(ResourceRecord {
@@ -838,16 +943,18 @@ impl OnlineDnssecSigner {
 
         // 7. Produce RRSIGs: Active KSKs sign DNSKEY, CDS, and CDNSKEY RRsets (RFC 7344 §4.1);
         //    Active ZSKs sign all other RRsets.
+        let ksk_signers = covering_every_algorithm(&active_ksks, &active_zsks);
+        let zsk_signers = covering_every_algorithm(&active_zsks, &active_ksks);
         let mut rrsigs: Vec<ResourceRecord> = Vec::with_capacity(rrsets_by_key.len());
         for rrset in rrsets_by_key.values() {
             let is_ksk_signed_rrset = rrset[0].name == origin
                 && (rrset[0].rtype == RecordType::DNSKEY
                     || rrset[0].rtype == CDS_TYPE
                     || rrset[0].rtype == CDNSKEY_TYPE);
-            let signers: &[&StoredDnssecKey] = if is_ksk_signed_rrset {
-                &active_ksks
+            let signers = if is_ksk_signed_rrset {
+                &ksk_signers
             } else {
-                &active_zsks
+                &zsk_signers
             };
             for key in signers {
                 rrsigs.push(sign_rrset(&origin, rrset, key, inception, expiration)?);
@@ -943,7 +1050,7 @@ fn encode_type_bitmap(types: &BTreeSet<u16>) -> Vec<u8> {
 fn sign_rrset(
     signer_origin: &DnsName,
     rrset: &[ResourceRecord],
-    key: &StoredDnssecKey,
+    key: &SigningKey<'_>,
     inception: u32,
     expiration: u32,
 ) -> anyhow::Result<ResourceRecord> {
@@ -956,12 +1063,12 @@ fn sign_rrset(
 
     let mut rrsig = RrsigData {
         type_covered: u16::from(first.rtype),
-        algorithm: key.algorithm.dnssec_algorithm(),
+        algorithm: key.stored.algorithm.dnssec_algorithm(),
         labels,
         original_ttl: first.ttl,
         sig_expiration: expiration,
         sig_inception: inception,
-        key_tag: key.key_tag,
+        key_tag: key.stored.key_tag,
         signer_name: signer_wire,
         signature: Vec::new(),
     };
@@ -1413,12 +1520,13 @@ mod tests {
     }
 
     #[test]
-    fn online_signer_validates_ed25519_nsec_and_ecdsa_p256_nsec3_with_production_validator() {
+    fn online_signer_output_validates_with_every_algorithm_and_denial_mode() {
         let now = 1_800_000_000u32;
         let origin = DnsName::from_str("signed.test.").unwrap();
 
         for (alg, denial) in [
             (SigningAlgorithm::Ed25519, DenialMode::Nsec),
+            (SigningAlgorithm::RsaSha256, DenialMode::Nsec),
             (
                 SigningAlgorithm::EcdsaP256Sha256,
                 DenialMode::Nsec3 {
@@ -1582,6 +1690,106 @@ mod tests {
                 }),
                 "delegation NS MUST NOT be signed"
             );
+        }
+    }
+
+    fn policy(key_directory: PathBuf, algorithm: SigningAlgorithm) -> SigningPolicy {
+        SigningPolicy {
+            key_directory,
+            algorithm,
+            denial: DenialMode::Nsec,
+            signature_validity_secs: DEFAULT_SIGNATURE_VALIDITY_SECS,
+            inception_offset_secs: DEFAULT_INCEPTION_OFFSET_SECS,
+            resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
+            dnskey_ttl: DEFAULT_DNSKEY_TTL,
+            publish_cds: true,
+            zones: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn rfc5702_rsasha256_keys_have_2048_bits_and_survive_a_reload() {
+        for name in ["rsa-sha256", "RSASHA256", "8"] {
+            assert_eq!(
+                SigningAlgorithm::parse(name),
+                Some(SigningAlgorithm::RsaSha256)
+            );
+        }
+        let key_dir = TempKeyDir::new();
+        let policy = policy(key_dir.0.clone(), SigningAlgorithm::RsaSha256);
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let first = OnlineDnssecSigner::new(policy.clone()).unwrap();
+        let tags = |signer: &OnlineDnssecSigner| -> Vec<u16> {
+            let bundle = signer.ensure_zone_keys(&origin).unwrap();
+            for key in &bundle.keys {
+                let dnskey = key.dnskey_data().unwrap();
+                assert_eq!(dnskey.algorithm, Algorithm::RsaSha256);
+                // RFC 3110 §2: exponent 65537, then the modulus without zeros.
+                assert_eq!(dnskey.public_key[..4], [3, 1, 0, 1]);
+                assert_eq!(dnskey.public_key.len(), 4 + 256);
+                assert!(dnskey.public_key[4] >= 0x80);
+            }
+            bundle.keys.iter().map(|key| key.key_tag).collect()
+        };
+        let before = tags(&first);
+        assert_eq!(before, tags(&OnlineDnssecSigner::new(policy).unwrap()));
+    }
+
+    /// RFC 4035 §2.2: every RRset has a signature of each algorithm that is
+    /// in the DNSKEY RRset.
+    #[test]
+    fn rfc4035_every_rrset_is_signed_with_each_algorithm_of_the_zone() {
+        let origin = DnsName::from_str("signed.test.").unwrap();
+        let key_dir = TempKeyDir::new();
+        let ed25519 = policy(key_dir.0.clone(), SigningAlgorithm::Ed25519);
+        let rsa = policy(key_dir.0.clone(), SigningAlgorithm::RsaSha256);
+        OnlineDnssecSigner::new(ed25519)
+            .unwrap()
+            .ensure_zone_keys(&origin)
+            .unwrap();
+
+        // Another algorithm in the configuration does not mix the two.
+        let signer = OnlineDnssecSigner::new(rsa).unwrap();
+        signer.prepublish_zsk(&origin).unwrap();
+        let next = signer.start_ksk_rollover(&origin).unwrap();
+        let bundle = signer.ensure_zone_keys(&origin).unwrap();
+        assert_eq!(bundle.keys.len(), 4);
+        assert!(
+            bundle
+                .keys
+                .iter()
+                .all(|key| key.algorithm == SigningAlgorithm::Ed25519)
+        );
+        signer.finish_ksk_rollover(&origin, next).unwrap();
+
+        // A zone that an earlier release left with two algorithms.
+        let mut mixed = signer.ensure_zone_keys(&origin).unwrap();
+        mixed.keys.retain(|key| key.role == KeyRole::Zsk);
+        mixed
+            .keys
+            .push(StoredDnssecKey::generate(KeyRole::Ksk, SigningAlgorithm::RsaSha256).unwrap());
+        signer
+            .bundles
+            .lock()
+            .insert("signed.test.".to_string(), mixed);
+        let signed = signer
+            .sign_zone_at(&unsigned_sample_zone(), 1_800_000_000)
+            .unwrap();
+        let mut algorithms: HashMap<(DnsName, u16), HashSet<u8>> = HashMap::new();
+        for record in signed.rrsets.values().flat_map(|rrset| &rrset.records) {
+            if let RData::Raw { data, .. } = &record.rdata
+                && record.rtype == RecordType::RRSIG
+            {
+                let sig = RrsigData::from_rdata(data).unwrap();
+                algorithms
+                    .entry((record.name.clone(), sig.type_covered))
+                    .or_default()
+                    .insert(u8::from(sig.algorithm));
+            }
+        }
+        assert!(algorithms.contains_key(&(origin, u16::from(RecordType::DNSKEY))));
+        for (rrset, found) in algorithms {
+            assert_eq!(found, HashSet::from([8, 15]), "{rrset:?}");
         }
     }
 
