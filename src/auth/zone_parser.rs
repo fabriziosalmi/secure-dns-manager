@@ -1246,7 +1246,12 @@ fn parse_loc_rdata(tokens: &[&str]) -> Result<RData, String> {
     let altitude = tokens
         .get(next)
         .ok_or_else(|| "LOC requires altitude".to_string())?;
-    let altitude_cm = parse_loc_measure(altitude, "altitude")?;
+    // The routines of RFC 1876 read a plus sign before the altitude only.
+    let unsigned = altitude
+        .strip_prefix('+')
+        .filter(|value| !value.starts_with('-'))
+        .unwrap_or(altitude);
+    let altitude_cm = parse_loc_measure(unsigned, "altitude")?;
     if !(-10_000_000..=4_284_967_295).contains(&altitude_cm) {
         return Err("LOC altitude must be between -100000 and 42849672.95 meters".into());
     }
@@ -1374,7 +1379,8 @@ fn parse_loc_angle(
 
 fn parse_loc_fixed(value: &str, fractional_digits: usize, label: &str) -> Result<u64, String> {
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if whole.is_empty()
+    // `.5` is 0.5, as in the conversion routines of RFC 1876 and in BIND.
+    if (whole.is_empty() && fraction.is_empty())
         || !whole.bytes().all(|byte| byte.is_ascii_digit())
         || fraction.len() > fractional_digits
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())
@@ -1384,9 +1390,13 @@ fn parse_loc_fixed(value: &str, fractional_digits: usize, label: &str) -> Result
         ));
     }
     let scale = 10u64.pow(fractional_digits as u32);
-    let integer = whole
-        .parse::<u64>()
-        .map_err(|_| format!("LOC {label} is outside its supported range"))?;
+    let integer = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse::<u64>()
+            .map_err(|_| format!("LOC {label} is outside its supported range"))?
+    };
     let fractional = if fraction.is_empty() {
         0
     } else {
@@ -2762,6 +2772,25 @@ mod tests {
             assert!(
                 parse_rdata(RecordType::Unknown(29), &invalid, &DnsName::root()).is_err(),
                 "{invalid:?}"
+            );
+        }
+        for (short, full) in [
+            ("0 0 .5 N 0 0 .25 E .5 .5", "0 0 0.5 N 0 0 0.25 E 0.5 0.5"),
+            ("0 N 0 E -.5m .01m", "0 N 0 E -0.5m 0.01m"),
+            ("0 N 0 E +5.25m", "0 N 0 E 5.25m"),
+        ] {
+            let parse = |text: &str| {
+                let tokens: Vec<_> = text.split(' ').collect();
+                parse_rdata(RecordType::Unknown(29), &tokens, &DnsName::root())
+            };
+            assert_eq!(parse(short).unwrap(), parse(full).unwrap(), "{short}");
+        }
+        for invalid in ["+-5", "-+5", "++5", ".", "-", "+", "m", "0 +1", "0 ."] {
+            let mut tokens = vec!["0", "N", "0", "E"];
+            tokens.extend(invalid.split(' '));
+            assert!(
+                parse_rdata(RecordType::Unknown(29), &tokens, &DnsName::root()).is_err(),
+                "{invalid}"
             );
         }
         assert!(validate_generic_rdata(RecordType::Unknown(29), &[0; 15]).is_err());
