@@ -2080,6 +2080,53 @@ impl Resolver {
         None
     }
 
+    /// Send one client question upstream: to the forward zone that holds the
+    /// name, else to the global forwarders, else to the authoritative servers.
+    async fn query_upstream(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        checking_disabled: bool,
+        validation_required: bool,
+        dnssec_passthrough: bool,
+    ) -> anyhow::Result<Message> {
+        // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
+        // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
+        let forward_cd =
+            checking_disabled || (validation_required && !self.is_validation_exempt(name, name));
+        let mut response = if let Some(forward_zone) = self.match_forward_zone(name) {
+            tracing::debug!(name = %name, "Using forward zone");
+            self.forward_to_zone_target(name, rtype, rclass, &forward_zone.target, forward_cd)
+                .await
+        } else if !self.has_global_forwarders() {
+            self.resolve_recursive(
+                name,
+                rtype,
+                self.inner.dnssec_validator.is_enabled() && !checking_disabled,
+                dnssec_passthrough,
+            )
+            .await
+        } else {
+            self.resolve_forwarded(name, rtype, rclass, forward_cd)
+                .await
+        }?;
+        super::attribute_upstream_edes(&mut response);
+        // RFC 2181 §§5, 5.2: a response is never sent on, or cached, with
+        // RRsets whose TTLs differ or whose records repeat.
+        for section in [
+            &mut response.answers,
+            &mut response.authority,
+            &mut response.additional,
+        ] {
+            crate::protocol::record::unify_rrsets(section);
+        }
+        response.header.an_count = response.answers.len() as u16;
+        response.header.ns_count = response.authority.len() as u16;
+        response.header.ar_count = response.additional.len() as u16;
+        Ok(response)
+    }
+
     async fn resolve_upstream_and_cache(
         &self,
         name: &DnsName,
@@ -2108,50 +2155,55 @@ impl Resolver {
         } else {
             0
         };
-        // Resolve: check per-domain forward zones first, then global forwarders, then recursive.
         // Iterative root hints are defined for class IN only (RFC 1035 / RFC 6895):
         // refuse non-IN recursive queries instead of sending IN queries to root servers.
-        // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
-        // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
-        let forward_cd =
-            checking_disabled || (validation_required && !self.is_validation_exempt(name, name));
-        let result = if let Some(forward_zone) = self.match_forward_zone(name) {
-            tracing::debug!(name = %name, "Using forward zone");
-            self.forward_to_zone_target(name, rtype, rclass, &forward_zone.target, forward_cd)
-                .await
-        } else if !self.has_global_forwarders() {
-            if rclass != RecordClass::IN {
-                let mut refused = self.build_servfail(name, rtype, rclass);
-                refused.header.rcode = Rcode::Refused;
-                return refused;
-            }
-            self.resolve_recursive(
+        if rclass != RecordClass::IN
+            && self.match_forward_zone(name).is_none()
+            && !self.has_global_forwarders()
+        {
+            let mut refused = self.build_servfail(name, rtype, rclass);
+            refused.header.rcode = Rcode::Refused;
+            return refused;
+        }
+        let ask = || {
+            self.query_upstream(
                 name,
                 rtype,
-                request_dnssec && !checking_disabled,
+                rclass,
+                checking_disabled,
+                validation_required,
                 dnssec_passthrough,
             )
-            .await
-        } else {
-            self.resolve_forwarded(name, rtype, rclass, forward_cd)
-                .await
         };
-        let result = result.map(|mut response| {
-            super::attribute_upstream_edes(&mut response);
-            // RFC 2181 §§5, 5.2: a response is never sent on, or cached, with
-            // RRsets whose TTLs differ or whose records repeat.
-            for section in [
-                &mut response.answers,
-                &mut response.authority,
-                &mut response.additional,
-            ] {
-                crate::protocol::record::unify_rrsets(section);
+        let ask_and_validate = async || {
+            let result = ask().await;
+            let status = match &result {
+                Ok(response) if matches!(response.rcode_value(), 0 | 3) => {
+                    Some(self.validate_response(name, rtype, response).await)
+                }
+                _ => None,
+            };
+            (result, status)
+        };
+        let (result, validated) = if validation_required {
+            let first_attempt = super::resend::FirstAttempt::default();
+            let mut outcome = Box::pin(first_attempt.observe(ask_and_validate())).await;
+            // RFC 4035 §5.4: a denial proof may be incomplete because of the
+            // server or the path, so ask again, once.
+            if outcome.1 == Some(ValidationStatus::Bogus) {
+                tracing::debug!(name = %name, rtype = %rtype, "Response did not validate; asking again");
+                let second = Box::pin(first_attempt.resend(ask_and_validate())).await;
+                if second
+                    .1
+                    .is_some_and(ValidationStatus::is_servable_after_validation)
+                {
+                    outcome = second;
+                }
             }
-            response.header.an_count = response.answers.len() as u16;
-            response.header.ns_count = response.authority.len() as u16;
-            response.header.ar_count = response.additional.len() as u16;
-            response
-        });
+            outcome
+        } else {
+            (ask().await, None)
+        };
 
         match result {
             Ok(mut response) if !matches!(response.rcode_value(), 0 | 3) => {
@@ -2277,7 +2329,7 @@ impl Resolver {
                     && rtype == RecordType::AAAA
                     && rclass == RecordClass::IN;
                 let dns64_aaaa_status = if dns64_in_scope && request_dnssec && !checking_disabled {
-                    let status = self.validate_response(name, rtype, &response).await;
+                    let status = validated.unwrap_or(ValidationStatus::Indeterminate);
                     if !matches!(
                         status,
                         ValidationStatus::Secure | ValidationStatus::Insecure
@@ -2355,8 +2407,11 @@ impl Resolver {
                     ValidationStatus::Indeterminate
                 } else if synthesized_dns64 {
                     dns64_validation_status.unwrap_or(ValidationStatus::Indeterminate)
-                } else if validation_required {
+                } else if dns64_in_scope && validation_required {
+                    // DNS64 may have removed excluded addresses.
                     self.validate_response(name, rtype, &response).await
+                } else if let Some(status) = validated {
+                    status
                 } else {
                     self.inner.dnssec_validator.validate(&response)
                 };

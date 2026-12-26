@@ -7388,7 +7388,8 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
     assert_eq!(broken_cname_proof.header.rcode, Rcode::ServFail);
     assert!(!broken_cname_proof.header.ad);
     assert!(broken_cname_proof.answers.is_empty());
-    assert_eq!(query_count.load(Ordering::Relaxed), 12);
+    // The proof is asked for again, once (RFC 4035 §5.4).
+    assert_eq!(query_count.load(Ordering::Relaxed), 14);
 
     let cross_zone_nxdomain = resolver
         .resolve(
@@ -7408,7 +7409,7 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
             .all(|record| record.rtype == RecordType::CNAME)
     );
     assert!(cross_zone_nxdomain.authority.is_empty());
-    assert_eq!(query_count.load(Ordering::Relaxed), 15);
+    assert_eq!(query_count.load(Ordering::Relaxed), 17);
 
     let cname_nodata = resolver
         .resolve(
@@ -7423,7 +7424,7 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
     assert_eq!(cname_nodata.answers.len(), 1);
     assert_eq!(cname_nodata.answers[0].rtype, RecordType::CNAME);
     assert!(cname_nodata.authority.is_empty());
-    assert_eq!(query_count.load(Ordering::Relaxed), 17);
+    assert_eq!(query_count.load(Ordering::Relaxed), 19);
 
     let insecure = resolver
         .resolve(
@@ -7436,7 +7437,7 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
     assert_eq!(insecure.header.rcode, Rcode::NoError);
     assert!(!insecure.header.ad);
     assert_eq!(insecure.answers.len(), 1);
-    assert_eq!(query_count.load(Ordering::Relaxed), 19);
+    assert_eq!(query_count.load(Ordering::Relaxed), 21);
 
     let optout = resolver
         .resolve(
@@ -7449,7 +7450,7 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
     assert_eq!(optout.header.rcode, Rcode::NoError);
     assert!(!optout.header.ad);
     assert_eq!(optout.answers.len(), 1);
-    assert_eq!(query_count.load(Ordering::Relaxed), 21);
+    assert_eq!(query_count.load(Ordering::Relaxed), 23);
 
     let cached = resolver
         .resolve(
@@ -7460,7 +7461,7 @@ async fn recursive_dnssec_chain_uses_do_caches_keys_and_honors_cd() {
         )
         .await;
     assert!(cached.header.ad);
-    assert_eq!(query_count.load(Ordering::Relaxed), 21);
+    assert_eq!(query_count.load(Ordering::Relaxed), 23);
 
     let bogus = resolver
         .resolve(
@@ -9338,8 +9339,8 @@ async fn rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery() {
     assert!(forged.answers.is_empty());
     assert_eq!(
         server_task.await.unwrap(),
-        4,
-        "Bogus DNAME must not trigger A fallback"
+        5,
+        "a Bogus DNAME is asked for again once and must not trigger the A fallback"
     );
 }
 
@@ -10238,6 +10239,43 @@ mod fail_closed {
         changed
     }
 
+    fn fixture_reply(fixtures: &Fixtures, query: &Message) -> Message {
+        let question = query.questions.first().unwrap().clone();
+        let fixture = fixtures
+            .lock()
+            .unwrap()
+            .get(&(question.name.clone(), question.qtype))
+            .cloned()
+            .unwrap_or_default();
+        Message {
+            header: Header {
+                id: query.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: query.header.rd,
+                ra: true,
+                ad: false,
+                cd: query.header.cd,
+                rcode: fixture.rcode.unwrap_or(Rcode::NoError),
+                qd_count: 1,
+                an_count: fixture.answers.len() as u16,
+                ns_count: fixture.authority.len() as u16,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: question.name,
+                qtype: question.qtype,
+                qclass: question.qclass,
+            }],
+            answers: fixture.answers,
+            authority: fixture.authority,
+            additional: vec![],
+            edns: None,
+        }
+    }
+
     /// Root (Ed25519 anchor) signs `example.` (secure) and proves
     /// `unsigned.` is an insecure delegation.
     struct Hierarchy {
@@ -10384,40 +10422,7 @@ mod fail_closed {
                 loop {
                     let (length, peer) = udp.recv_from(&mut packet).await.unwrap();
                     let query = Message::decode(&packet[..length]).unwrap();
-                    let question = query.questions.first().unwrap().clone();
-                    let fixture = fixtures
-                        .lock()
-                        .unwrap()
-                        .get(&(question.name.clone(), question.qtype))
-                        .cloned()
-                        .unwrap_or_default();
-                    let response = Message {
-                        header: Header {
-                            id: query.header.id,
-                            qr: true,
-                            opcode: Opcode::Query,
-                            aa: false,
-                            tc: false,
-                            rd: query.header.rd,
-                            ra: true,
-                            ad: false,
-                            cd: query.header.cd,
-                            rcode: fixture.rcode.unwrap_or(Rcode::NoError),
-                            qd_count: 1,
-                            an_count: fixture.answers.len() as u16,
-                            ns_count: fixture.authority.len() as u16,
-                            ar_count: 0,
-                        },
-                        questions: vec![Question {
-                            name: question.name,
-                            qtype: question.qtype,
-                            qclass: question.qclass,
-                        }],
-                        answers: fixture.answers,
-                        authority: fixture.authority,
-                        additional: vec![],
-                        edns: None,
-                    };
+                    let response = fixture_reply(&fixtures, &query);
                     udp.send_to(&response.encode(), peer).await.unwrap();
                 }
             });
@@ -10459,6 +10464,319 @@ mod fail_closed {
             let unchecked = self.resolve(qname, qtype, true).await;
             assert_ne!(unchecked.header.rcode, Rcode::ServFail, "{label}: CD=1");
             assert!(!unchecked.header.ad, "{label}: CD=1");
+        }
+    }
+
+    type QuestionLog = Arc<std::sync::Mutex<Vec<(DnsName, RecordType, &'static str)>>>;
+
+    /// Serve one set of fixtures over UDP and another over TCP.
+    async fn serve_transports(
+        udp_fixtures: &Fixtures,
+        tcp_fixtures: Option<&Fixtures>,
+        authoritative: bool,
+    ) -> (SocketAddr, QuestionLog) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (tcp, udp) = loop {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                break (tcp, udp);
+            }
+        };
+        let address = udp.local_addr().unwrap();
+        let log: QuestionLog = Arc::default();
+        let reply = |fixtures: Fixtures, transport: &'static str| {
+            let log = log.clone();
+            move |packet: &[u8]| {
+                let query = Message::decode(packet).unwrap();
+                let question = &query.questions[0];
+                log.lock()
+                    .unwrap()
+                    .push((question.name.clone(), question.qtype, transport));
+                let mut response = fixture_reply(&fixtures, &query);
+                // A referral has NS records and is not authoritative.
+                response.header.aa = authoritative
+                    && !response
+                        .authority
+                        .iter()
+                        .any(|record| record.rtype == RecordType::NS);
+                if !response.header.aa && authoritative {
+                    response.additional = vec![
+                        a("ns1.example", "192.0.2.1", 60),
+                        a("ns2.example", "192.0.2.2", 60),
+                    ];
+                    response.header.ar_count = 2;
+                }
+                response.encode()
+            }
+        };
+        let udp_reply = reply(udp_fixtures.clone(), "udp");
+        tokio::spawn(async move {
+            let mut packet = [0u8; 4096];
+            loop {
+                let (length, peer) = udp.recv_from(&mut packet).await.unwrap();
+                udp.send_to(&udp_reply(&packet[..length]), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        if let Some(fixtures) = tcp_fixtures {
+            let tcp_reply = reply(fixtures.clone(), "tcp");
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = tcp.accept().await.unwrap();
+                    let tcp_reply = tcp_reply.clone();
+                    tokio::spawn(async move {
+                        while let Ok(length) = stream.read_u16().await {
+                            let mut packet = vec![0u8; usize::from(length)];
+                            stream.read_exact(&mut packet).await.unwrap();
+                            let response = tcp_reply(&packet);
+                            stream.write_u16(response.len() as u16).await.unwrap();
+                            stream.write_all(&response).await.unwrap();
+                        }
+                    });
+                }
+            });
+        }
+        (address, log)
+    }
+
+    impl Hierarchy {
+        /// The same fixtures, without some authority or RRSIG records of one
+        /// answer.
+        fn without(
+            &self,
+            owner: &str,
+            qtype: RecordType,
+            drop: impl Fn(&ResourceRecord) -> bool,
+        ) -> Fixtures {
+            let mut fixtures = self.fixtures.lock().unwrap().clone();
+            let fixture = fixtures.get_mut(&(name(owner), qtype)).unwrap();
+            let before = fixture.authority.len() + fixture.answers.len();
+            fixture.authority.retain(|record| !drop(record));
+            fixture.answers.retain(|record| !drop(record));
+            assert_ne!(before, fixture.authority.len() + fixture.answers.len());
+            Arc::new(std::sync::Mutex::new(fixtures))
+        }
+
+        /// Add denials and a wildcard answer that need NSEC records.
+        fn with_denials(self) -> Self {
+            let sign = |rrset: &[ResourceRecord]| self.signed(rrset, &self.example);
+            // example. -> www.example. covers gone.example and *.example.
+            let mut denial = sign(&[soa("example")]);
+            denial.extend(sign(&[test_nsec_record(
+                "example",
+                "www.example",
+                &[2, 6, 46, 47, 48],
+            )]));
+            self.nxdomain("gone.example", RecordType::A, denial);
+            let mut nodata = sign(&[soa("example")]);
+            nodata.extend(sign(&[test_nsec_record(
+                "www.example",
+                "example",
+                &[1, 46, 47],
+            )]));
+            self.nodata("www.example", RecordType::MX, nodata.clone());
+            // zz.example is an expansion of *.example of another zone view:
+            // www.example. -> example. covers the name.
+            let mut expanded = vec![a("zz.example", "192.0.2.70", 60)];
+            let wildcard = vec![a("*.example", "192.0.2.70", 60)];
+            expanded.push({
+                let mut signature = test_sign_rrset_with_labels(
+                    &wildcard,
+                    &self.example.name,
+                    &self.example.key,
+                    &self.example.pair,
+                    self.now,
+                    1,
+                );
+                signature.name = name("zz.example");
+                signature
+            });
+            self.set(
+                "zz.example",
+                RecordType::A,
+                Fixture {
+                    answers: expanded,
+                    authority: nodata[2..].to_vec(),
+                    ..Fixture::default()
+                },
+            );
+            self
+        }
+    }
+
+    fn is_nsec(record: &ResourceRecord) -> bool {
+        record.rtype == RecordType::NSEC
+    }
+
+    /// RFC 4035 §5.4: a response without the complete denial proof is asked
+    /// for again: over TCP, and from another server where there is one.
+    #[tokio::test]
+    async fn rfc4035_incomplete_denial_proof_is_asked_for_again() {
+        let hierarchy = Hierarchy::new().with_denials();
+        for (qname, qtype, broken_owner, broken_type, rcode, ad) in [
+            // NXDOMAIN, NODATA and a wildcard answer.
+            (
+                "gone.example",
+                RecordType::A,
+                "gone.example",
+                RecordType::A,
+                Rcode::NxDomain,
+                true,
+            ),
+            (
+                "www.example",
+                RecordType::MX,
+                "www.example",
+                RecordType::MX,
+                Rcode::NoError,
+                true,
+            ),
+            (
+                "zz.example",
+                RecordType::A,
+                "zz.example",
+                RecordType::A,
+                Rcode::NoError,
+                true,
+            ),
+            // The proof that a delegation has no DS, in the chain of trust.
+            (
+                "x.unsigned",
+                RecordType::A,
+                "unsigned",
+                RecordType::DS,
+                Rcode::NoError,
+                false,
+            ),
+        ] {
+            let broken = hierarchy.without(broken_owner, broken_type, is_nsec);
+            let question = (name(broken_owner), broken_type);
+            let asked = |log: &QuestionLog| -> Vec<&'static str> {
+                log.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(owner, rtype, _)| (owner, *rtype) == (&question.0, question.1))
+                    .map(|(_, _, transport)| *transport)
+                    .collect()
+            };
+            let ask = async |forwarders: Vec<SocketAddr>| {
+                let mut resolver =
+                    hierarchy.resolver(forwarders[0], CacheStore::new(100, 0, 3600, 300));
+                Arc::get_mut(&mut resolver.inner).unwrap().forwarders = forwarders;
+                resolver
+                    .resolve(&name(qname), qtype, RecordClass::IN, false)
+                    .await
+            };
+
+            // One server that loses records over UDP only.
+            let (server, log) = serve_transports(&broken, Some(&hierarchy.fixtures), false).await;
+            let response = ask(vec![server]).await;
+            assert_eq!(response.header.rcode, rcode, "{qname} over TCP");
+            assert_eq!(response.header.ad, ad, "{qname} over TCP");
+            assert_eq!(asked(&log), ["udp", "tcp"], "{qname}");
+
+            // One server that always loses them, and one that does not.
+            let (bad, bad_log) = serve_transports(&broken, Some(&broken), false).await;
+            let (good, good_log) = serve_transports(&hierarchy.fixtures, None, false).await;
+            let response = ask(vec![bad, good]).await;
+            assert_eq!(response.header.rcode, rcode, "{qname} from a second server");
+            assert_eq!(response.header.ad, ad, "{qname} from a second server");
+            assert_eq!(asked(&bad_log), ["udp"], "{qname}");
+            assert_eq!(asked(&good_log), ["udp"], "{qname}: no TCP, so UDP");
+
+            // The work is bounded: the question is sent twice at most.
+            let (server, log) = serve_transports(&broken, Some(&broken), false).await;
+            let response = ask(vec![server]).await;
+            assert_eq!(response.header.rcode, Rcode::ServFail, "{qname}");
+            assert!(response.answers.is_empty(), "{qname}");
+            assert_eq!(asked(&log), ["udp", "tcp"], "{qname}");
+        }
+    }
+
+    /// An answer that validates, and one for a client that set CD, are asked
+    /// for once.
+    #[tokio::test]
+    async fn rfc4035_only_a_response_that_does_not_validate_is_asked_for_again() {
+        let hierarchy = Hierarchy::new().with_denials();
+        let broken = hierarchy.without("gone.example", RecordType::A, is_nsec);
+        for (fixtures, checking_disabled) in [(&hierarchy.fixtures, false), (&broken, true)] {
+            let (server, log) = serve_transports(fixtures, Some(fixtures), false).await;
+            let response = hierarchy
+                .resolver(server, CacheStore::new(100, 0, 3600, 300))
+                .resolve(
+                    &name("gone.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    checking_disabled,
+                )
+                .await;
+            assert_eq!(response.header.rcode, Rcode::NxDomain);
+            let asked = log.lock().unwrap().clone();
+            let count = asked
+                .iter()
+                .filter(|(owner, _, _)| *owner == name("gone.example"))
+                .count();
+            assert_eq!(count, 1, "{asked:?}");
+            assert!(asked.iter().all(|(_, _, transport)| *transport == "udp"));
+        }
+    }
+
+    /// The same rule when the resolver asks the authoritative servers itself.
+    #[tokio::test]
+    async fn rfc4035_iterative_resolver_asks_another_server_of_the_zone() {
+        let hierarchy = Hierarchy::new().with_denials();
+        let broken = hierarchy.without("gone.example", RecordType::A, is_nsec);
+        let ns = |target: &str| ResourceRecord {
+            name: name("example"),
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::NS(name(target)),
+        };
+        let root_fixtures = hierarchy.fixtures.lock().unwrap().clone();
+        let root_fixtures: Fixtures = Arc::new(std::sync::Mutex::new(
+            root_fixtures
+                .into_iter()
+                .map(|((owner, qtype), mut fixture)| {
+                    let at_root =
+                        owner.is_root() || (owner == name("example") && qtype == RecordType::DS);
+                    if !at_root {
+                        fixture = Fixture {
+                            authority: vec![ns("ns1.example"), ns("ns2.example")],
+                            ..Fixture::default()
+                        };
+                    }
+                    ((owner, qtype), fixture)
+                })
+                .collect(),
+        ));
+        let (root, _) = serve_transports(&root_fixtures, None, true).await;
+        let (bad, _) = serve_transports(&broken, Some(&broken), true).await;
+        let (good, _) = serve_transports(&hierarchy.fixtures, None, true).await;
+        let address = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let root_hint = address("198.41.0.4:53");
+        for (second, rcode) in [(good, Rcode::NxDomain), (bad, Rcode::ServFail)] {
+            let routes = HashMap::from([
+                (root_hint, root),
+                (address("192.0.2.1:53"), bad),
+                (address("192.0.2.2:53"), second),
+            ]);
+            // The first server is chosen at random.
+            for _ in 0..8 {
+                let mut resolver =
+                    hierarchy.resolver(root_hint, CacheStore::new(100, 0, 3600, 300));
+                let inner = Arc::get_mut(&mut resolver.inner).unwrap();
+                inner.forwarders.clear();
+                inner.root_hints = vec![root_hint];
+                let response = super::super::super::iterator::with_test_network(
+                    routes.clone(),
+                    resolver.resolve(&name("gone.example"), RecordType::A, RecordClass::IN, false),
+                )
+                .await;
+                assert_eq!(response.header.rcode, rcode);
+                assert_eq!(response.header.ad, rcode == Rcode::NxDomain);
+            }
         }
     }
 
