@@ -310,6 +310,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     &cfg.resolver.forward_zones,
                 )?
             };
+            resolver.set_stale_response_timeout(Duration::from_millis(
+                cfg.cache.stale_response_timeout_ms,
+            ))?;
             if has_dot_forwarders {
                 info!(
                     count = dot_forwarders.len(),

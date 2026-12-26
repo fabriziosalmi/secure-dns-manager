@@ -779,6 +779,11 @@ pub struct CacheConfig {
     /// matching RFC 8767) make clients re-query soon.
     #[serde(default = "default_stale_answer_ttl")]
     pub stale_answer_ttl: u32,
+
+    /// How long a client waits for fresh data before it gets expired data, in
+    /// milliseconds: the client response timer of RFC 8767 §5.
+    #[serde(default = "default_stale_response_timeout_ms")]
+    pub stale_response_timeout_ms: u64,
 }
 
 /// Process-wide resource caps shared by every configured listener.
@@ -2057,6 +2062,10 @@ fn default_negative_ttl() -> u32 {
 fn default_stale_max_ttl() -> u32 {
     86400 // 1 day, RFC 8767 suggests 1-3
 }
+fn default_stale_response_timeout_ms() -> u64 {
+    crate::resolver::recursive::DEFAULT_STALE_RESPONSE_TIMEOUT.as_millis() as u64
+}
+const STALE_RESPONSE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 100..=10_000;
 fn default_stale_answer_ttl() -> u32 {
     30 // RFC 8767 §5
 }
@@ -2119,6 +2128,7 @@ impl Default for CacheConfig {
             serve_stale: true,
             stale_max_ttl: default_stale_max_ttl(),
             stale_answer_ttl: default_stale_answer_ttl(),
+            stale_response_timeout_ms: default_stale_response_timeout_ms(),
         }
     }
 }
@@ -2393,6 +2403,14 @@ impl CacheConfig {
                 "cache.stale_answer_ttl must be greater than zero when serve_stale is enabled"
             );
         }
+        if !STALE_RESPONSE_TIMEOUT_MS.contains(&self.stale_response_timeout_ms) {
+            anyhow::bail!(
+                "cache.stale_response_timeout_ms must be between {} and {} (got {})",
+                STALE_RESPONSE_TIMEOUT_MS.start(),
+                STALE_RESPONSE_TIMEOUT_MS.end(),
+                self.stale_response_timeout_ms
+            );
+        }
         Ok(())
     }
 }
@@ -2590,6 +2608,7 @@ impl Config {
                 "serve_stale": self.cache.serve_stale,
                 "stale_max_ttl": self.cache.stale_max_ttl,
                 "stale_answer_ttl": self.cache.stale_answer_ttl,
+                "stale_response_timeout_ms": self.cache.stale_response_timeout_ms,
             },
             "limits": {
                 "udp_max_inflight": self.limits.udp_max_inflight,

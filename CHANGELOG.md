@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **`[cache] stale_response_timeout_ms`** sets how long a client waits for fresh data before it gets expired data (100 to 10000, 1800 by default).
 - **`[authoritative] any_hinfo_ttl`** sets the TTL of the HINFO record that answers ANY (0 to 86400 seconds, 3789 by default).
 - **Choose where the resolver's queries leave from.** `outgoing_addresses` in `[resolver]` lists the local addresses to use, and `outgoing_avoid_ports` the UDP ports to leave to other services.
 - **TSIG keys with HMAC-SHA1, for old peers.** They are refused unless `allow_hmac_sha1 = true` in `[authoritative.transfer]`; use HMAC-SHA256 wherever the peer supports it. The server also logs a warning for a TSIG secret shorter than its algorithm needs.
@@ -20,6 +21,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Expired data only when a refresh fails (RFC 8767).** With serve-stale on, a client that asked while another client's refresh was running got expired data at once, even from a healthy server. It now waits for the same refresh, up to 1.8 seconds. In the same area:
+  - when new data failed DNSSEC validation, the first client got SERVFAIL and the next ones the expired valid data; now all get the expired data;
+  - after a name became an alias, its older address could come back during an outage;
+  - a zone that moved to other servers stayed unreachable until its cached delegation expired; the resolver now asks the parent zone again.
+- **A received TTL with the top bit set counts as 7 days** (RFC 8767 §4), not as zero.
 - **Answers to ANY follow the content of the zone (RFC 8482).** Before:
   - with DO set, every name in a zone that has a DNSKEY but no signatures yet was answered as if it had no records;
   - a name that only has names below it (an empty non-terminal) got a HINFO record;

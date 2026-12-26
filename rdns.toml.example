@@ -54,6 +54,7 @@ negative_ttl = 300
 serve_stale = true
 stale_max_ttl = 86400       # keep expired entries usable for this long
 stale_answer_ttl = 30       # TTL sent to clients on stale answers
+stale_response_timeout_ms = 1800  # wait this long for fresh data first, 100..=10000
 
 [resolver]
 # Empty = full recursive resolution from root hints
