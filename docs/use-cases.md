@@ -44,6 +44,27 @@ dnssec = false
 
 The most specific zone wins. `dnssec` defaults to `true`, and an unsigned private zone then fails with `SERVFAIL` unless the public DNS proves it unsigned, which it cannot do for a name that does not exist there (`corp.local`) or for a zone whose own name is the forwarded one. With `dnssec = false` the zone's data is served without validation and without the AD bit, like a negative trust anchor (RFC 7646): anyone who can alter traffic between `rdns` and those servers can forge it. Data for other names is still validated, including names outside the zone that its servers return.
 
+If the zone is signed, keep validation on and give `rdns` the key of the zone as a trust anchor instead:
+
+```toml
+[resolver]
+dnssec_trust_anchors = [
+  "corp.example. IN DS 12345 13 2 <digest>",
+]
+
+[[resolver.forward_zones]]
+name = "corp.example"
+forwarders = ["10.0.0.10"]
+```
+
+Each entry is one DS or DNSKEY record, as `dig`, `dnssec-dsfromkey` or the `.key` files of BIND write it. Get it from the server that signs the zone, not over the network that you want to protect.
+
+- For each name, the closest trust anchor at or above it decides alone. A signature or a denial from a parent zone or from the root does not count for the names of `corp.example`.
+- Entries for the root (`.`) replace the packaged root anchors, for a private root. If you also set `dnssec_trust_anchor_state_file`, start with a new file: keys learned from another root stay trusted.
+- Before the zone changes its key-signing key, add the new key next to the old one and restart `rdns`. With an outdated anchor every name of the zone fails with `SERVFAIL`. RFC 5011 refresh works only for the root.
+- `rdns` does not start with an entry that it cannot use: an algorithm with SHA-1 or an unknown one, a digest type other than 2 (SHA-256) or 4 (SHA-384), or a malformed record.
+- `dnssec = false` on a forward zone wins over a trust anchor for the same zone.
+
 With `source = "database"` and the management API enabled, you can manage these zones without a restart, from the **Forward zones** page of the web UI or with `rdns-admin`:
 
 ```sh

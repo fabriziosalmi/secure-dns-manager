@@ -1,4 +1,7 @@
 use super::algorithms::{Algorithm, DigestType, DnskeyData, DsData};
+use crate::protocol::name::DnsName;
+use base64::Engine;
+use sha2::{Digest, Sha256};
 
 /// Packaged root trust anchors published by IANA.
 ///
@@ -24,18 +27,142 @@ pub fn root_trust_anchors() -> Vec<TrustAnchor> {
     ]
 }
 
-/// A trust anchor — a known-good DNSKEY or DS digest for the root zone.
+/// The trust anchors of `[resolver] dnssec_trust_anchors` (RFC 4035 §4.4).
+#[derive(Debug, Clone, Default)]
+pub struct ConfiguredTrustAnchors {
+    /// Used instead of the packaged root anchors, unless empty.
+    pub root: Vec<TrustAnchor>,
+    /// Every other zone with its anchors.
+    pub zones: Vec<(DnsName, Vec<TrustAnchor>)>,
+}
+
+impl ConfiguredTrustAnchors {
+    /// Parse DS and DNSKEY records in text form, one per entry, as `dig`,
+    /// `dnssec-keygen` and `dnssec-signzone` write them. An entry that could
+    /// never validate anything is an error.
+    pub fn parse<T: AsRef<str>>(entries: &[T]) -> anyhow::Result<Self> {
+        let mut parsed = Self::default();
+        for entry in entries {
+            let entry = entry.as_ref();
+            let (zone, anchor) = parse_anchor(entry).map_err(|error| {
+                anyhow::anyhow!("resolver.dnssec_trust_anchors entry {entry:?}: {error}")
+            })?;
+            if zone.is_root() {
+                parsed.root.push(anchor);
+            } else if let Some((_, anchors)) =
+                parsed.zones.iter_mut().find(|(name, _)| *name == zone)
+            {
+                anchors.push(anchor);
+            } else {
+                parsed.zones.push((zone, vec![anchor]));
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+fn parse_anchor(entry: &str) -> anyhow::Result<(DnsName, TrustAnchor)> {
+    let mut fields = entry
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let owner = fields.next().unwrap_or_default();
+    let zone = DnsName::from_str(owner)
+        .map_err(|error| anyhow::anyhow!("invalid zone name {owner:?}: {error}"))?;
+    let rtype = fields
+        .by_ref()
+        .find(|field| !field.eq_ignore_ascii_case("IN") && field.parse::<u32>().is_err())
+        .unwrap_or_default();
+    let mut number = |name: &str| -> anyhow::Result<u16> {
+        fields
+            .next()
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("invalid {name}"))
+    };
+    let algorithm = |value: u16| -> anyhow::Result<Algorithm> {
+        let algorithm = Algorithm::from(u8::try_from(value)?);
+        if !algorithm.has_crypto_verifier() || algorithm.is_deprecated_for_dnssec_signing() {
+            anyhow::bail!("DNSSEC algorithm {value} is not supported");
+        }
+        Ok(algorithm)
+    };
+    let ds = if rtype.eq_ignore_ascii_case("DS") {
+        let key_tag = number("key tag")?;
+        let algorithm = algorithm(number("algorithm")?)?;
+        let digest_type = number("digest type")?;
+        let digest_length = match digest_type {
+            2 => 32,
+            4 => 48,
+            _ => anyhow::bail!("digest type {digest_type} is not supported; use 2 or 4"),
+        };
+        let digest_hex: String = fields.collect();
+        if decode_hex(&digest_hex).is_none_or(|digest| digest.len() != digest_length) {
+            anyhow::bail!("the digest is not {digest_length} bytes in hexadecimal");
+        }
+        TrustAnchor {
+            key_tag,
+            algorithm,
+            digest_hex,
+        }
+    } else if rtype.eq_ignore_ascii_case("DNSKEY") {
+        let flags = number("flags")?;
+        let protocol = number("protocol")?;
+        let algorithm = algorithm(number("algorithm")?)?;
+        let public_key = base64::engine::general_purpose::STANDARD
+            .decode(fields.collect::<String>())
+            .map_err(|error| anyhow::anyhow!("invalid public key: {error}"))?;
+        let key = DnskeyData {
+            flags,
+            protocol: u8::try_from(protocol)?,
+            algorithm,
+            public_key,
+        };
+        let anchor = TrustAnchor::for_key(&zone, &key);
+        if !anchor.matches_key_of(&zone, &key) {
+            anyhow::bail!("not an active zone key of a valid length");
+        }
+        anchor
+    } else {
+        anyhow::bail!("expected a DS or DNSKEY record");
+    };
+    Ok((zone, ds))
+}
+
+/// A trust anchor — a known-good DNSKEY or DS digest of a zone.
 #[derive(Debug, Clone)]
 pub struct TrustAnchor {
     pub key_tag: u16,
     pub algorithm: Algorithm,
-    /// DS digest type 2 (SHA-256), over canonical owner name + DNSKEY RDATA.
+    /// DS digest over canonical owner name + DNSKEY RDATA. Its length says
+    /// the digest type: SHA-256 (2) or SHA-384 (4).
     pub digest_hex: String,
 }
 
 impl TrustAnchor {
-    /// Verify that a DNSKEY matches this trust anchor.
+    /// The SHA-256 anchor for a DNSKEY of `zone`.
+    fn for_key(zone: &DnsName, key: &DnskeyData) -> Self {
+        let mut input = Vec::new();
+        zone.encode_canonical(&mut input);
+        input.extend_from_slice(&key.to_rdata());
+        Self {
+            key_tag: key.key_tag(),
+            algorithm: key.algorithm,
+            digest_hex: Sha256::digest(&input)
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect(),
+        }
+    }
+
+    /// Verify that a root DNSKEY matches this trust anchor.
     pub fn matches_key(&self, key: &DnskeyData) -> bool {
+        self.matches_key_of(&DnsName::root(), key)
+    }
+
+    /// Verify that a DNSKEY of `zone` matches this trust anchor. The SEP flag
+    /// is not looked at (RFC 4034 §2.1.1).
+    pub fn matches_key_of(&self, zone: &DnsName, key: &DnskeyData) -> bool {
         if key.key_tag() != self.key_tag {
             return false;
         }
@@ -46,10 +173,6 @@ impl TrustAnchor {
             || !key.is_zone_key()
             || key.is_revoked()
         {
-            return false;
-        }
-        // Verify the key is a KSK
-        if !key.is_ksk() {
             return false;
         }
         // Verify the public key has reasonable length for the algorithm
@@ -91,10 +214,14 @@ impl TrustAnchor {
         DsData {
             key_tag: self.key_tag,
             algorithm: self.algorithm,
-            digest_type: DigestType::Sha256,
+            digest_type: if expected.len() == 48 {
+                DigestType::Sha384
+            } else {
+                DigestType::Sha256
+            },
             digest: expected,
         }
-        .matches_key(&crate::protocol::name::DnsName::root(), key)
+        .matches_key(zone, key)
         .unwrap_or(false)
     }
 }
@@ -172,6 +299,109 @@ impl ValidationStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc4035_configured_trust_anchors_accept_the_text_form_of_ds_and_dnskey() {
+        let packaged = root_trust_anchors();
+        let ds = format!(
+            ". 172800 IN DS 20326 8 2 {} {} ; KSK-2017",
+            &packaged[0].digest_hex[..56],
+            packaged[0].digest_hex[56..].to_lowercase()
+        );
+        let public_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let key = |flags| DnskeyData {
+            flags,
+            protocol: 3,
+            algorithm: Algorithm::Ed25519,
+            public_key: vec![7; 32],
+        };
+        let configured = ConfiguredTrustAnchors::parse(&[
+            ds,
+            // The SEP flag is not needed (RFC 4034 §2.1.1).
+            format!("Corp.Example. IN DNSKEY 256 3 15 {public_key}"),
+            format!(
+                "corp.example dnskey 257 3 15 {} {}",
+                &public_key[..8],
+                &public_key[8..]
+            ),
+            format!("other.example. 300 DS 1 13 4 {}", "ab".repeat(48)),
+        ])
+        .unwrap();
+        assert_eq!(configured.root.len(), 1);
+        assert_eq!(configured.root[0].key_tag, 20326);
+        assert!(
+            configured.root[0]
+                .digest_hex
+                .eq_ignore_ascii_case(&packaged[0].digest_hex)
+        );
+        assert_eq!(configured.zones.len(), 2);
+        let (corp, anchors) = &configured.zones[0];
+        assert_eq!(corp.to_dotted(), "corp.example.");
+        assert!(anchors[0].matches_key_of(corp, &key(256)));
+        assert!(!anchors[0].matches_key_of(corp, &key(257)));
+        assert!(anchors[1].matches_key_of(corp, &key(257)));
+        // An anchor is for one zone.
+        assert!(!anchors[1].matches_key(&key(257)));
+        assert_eq!(configured.zones[1].1.len(), 1);
+    }
+
+    #[test]
+    fn rfc4035_configured_trust_anchor_that_cannot_validate_is_an_error() {
+        let digest = "00".repeat(32);
+        for (entry, reason) in [
+            (String::new(), "expected a DS or DNSKEY record"),
+            (
+                "corp.example.".to_string(),
+                "expected a DS or DNSKEY record",
+            ),
+            (
+                "corp.example. A 192.0.2.1".to_string(),
+                "expected a DS or DNSKEY record",
+            ),
+            (format!("a..b. DS 1 13 2 {digest}"), "invalid zone name"),
+            (format!("corp. DS x 13 2 {digest}"), "invalid key tag"),
+            (
+                format!("corp. DS 1 5 2 {digest}"),
+                "algorithm 5 is not supported",
+            ),
+            (
+                format!("corp. DS 1 99 2 {digest}"),
+                "algorithm 99 is not supported",
+            ),
+            (
+                format!("corp. DS 1 13 1 {}", "00".repeat(20)),
+                "digest type 1 is not supported",
+            ),
+            (
+                format!("corp. DS 1 13 4 {digest}"),
+                "the digest is not 48 bytes",
+            ),
+            (
+                "corp. DS 1 13 2 zz".to_string(),
+                "the digest is not 32 bytes",
+            ),
+            (
+                "corp. DNSKEY 257 3 15 ???".to_string(),
+                "invalid public key",
+            ),
+            (
+                "corp. DNSKEY 257 3 15 AAAA".to_string(),
+                "not an active zone key",
+            ),
+            (
+                format!(
+                    "corp. DNSKEY 385 3 15 {}",
+                    base64::engine::general_purpose::STANDARD.encode([7u8; 32])
+                ),
+                "not an active zone key",
+            ),
+        ] {
+            let error = ConfiguredTrustAnchors::parse(&[&entry])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{entry:?}: {error}");
+        }
+    }
 
     #[test]
     fn test_root_trust_anchors() {
