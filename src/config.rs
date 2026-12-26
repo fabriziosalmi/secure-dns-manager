@@ -1360,7 +1360,8 @@ pub struct AuthoritativeDnssecConfig {
     #[serde(default = "default_dnssec_denial")]
     pub denial: String,
 
-    /// NSEC3 additional hash iterations (`0..=150`, default `0` per RFC 9276).
+    /// NSEC3 additional hash iterations (`0..=150`, default `0`). RFC 9276 §3.1
+    /// requires 0; a higher value is accepted with a warning.
     #[serde(default)]
     pub nsec3_iterations: u16,
 

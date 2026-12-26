@@ -2149,24 +2149,45 @@ impl Resolver {
     ) -> anyhow::Result<Message> {
         // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
         // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
-        let forward_cd =
-            checking_disabled || (validation_required && !self.is_validation_exempt(name, name));
-        let mut response = if let Some(forward_zone) = self.match_forward_zone(name) {
-            tracing::debug!(name = %name, "Using forward zone");
-            self.forward_to_zone_target(name, rtype, rclass, &forward_zone.target, forward_cd)
+        let ask = async |name: &DnsName| {
+            let forward_cd = checking_disabled
+                || (validation_required && !self.is_validation_exempt(name, name));
+            if let Some(forward_zone) = self.match_forward_zone(name) {
+                tracing::debug!(name = %name, "Using forward zone");
+                self.forward_to_zone_target(name, rtype, rclass, &forward_zone.target, forward_cd)
+                    .await
+            } else if !self.has_global_forwarders() {
+                self.resolve_recursive(
+                    name,
+                    rtype,
+                    self.inner.dnssec_validator.is_enabled() && !checking_disabled,
+                    dnssec_passthrough,
+                )
                 .await
-        } else if !self.has_global_forwarders() {
-            self.resolve_recursive(
-                name,
-                rtype,
-                self.inner.dnssec_validator.is_enabled() && !checking_disabled,
-                dnssec_passthrough,
-            )
-            .await
-        } else {
-            self.resolve_forwarded(name, rtype, rclass, forward_cd)
-                .await
-        }?;
+            } else {
+                self.resolve_forwarded(name, rtype, rclass, forward_cd)
+                    .await
+            }
+        };
+        let mut response = ask(name).await?;
+        // An authoritative server used as a forwarder follows an alias only
+        // inside its own zones. Ask for the rest of the chain here, each name
+        // on its own path. If that fails, the answer stays as it was.
+        for _ in 0..MAX_FORWARDED_ALIASES {
+            let Some(target) = alias_left_open(&response, name, rtype) else {
+                break;
+            };
+            tracing::debug!(original = %name, target = %target, "Following an alias that the forwarder left open");
+            match ask(&target).await {
+                Ok(next)
+                    if matches!(next.header.rcode, Rcode::NoError | Rcode::NxDomain)
+                        && !(next.answers.is_empty() && next.authority.is_empty()) =>
+                {
+                    append_alias_answer(&mut response, next);
+                }
+                _ => break,
+            }
+        }
         super::attribute_upstream_edes(&mut response);
         // RFC 2181 §§5, 5.2: a response is never sent on, or cached, with
         // RRsets whose TTLs differ or whose records repeat.
@@ -2712,8 +2733,8 @@ impl Resolver {
 
         // RFC 4035 section 3.2.3 and section 5: classify every RRset; one
         // insecure RRset never vouches for another.
-        let mut wildcard_proofs = Vec::new();
-        let mut denial_signers: Vec<(DnsName, RecordType, DnsName)> = Vec::new();
+        let mut expansions = Vec::new();
+        let mut denials: Vec<(DnsName, Vec<ResourceRecord>)> = Vec::new();
         for rrset in &rrsets {
             let outcome = self
                 .classify_rrset(qname, response, &all_records, rrset, now)
@@ -2731,35 +2752,53 @@ impl Resolver {
             let Some((signer, labels)) = outcome.verified_by else {
                 continue;
             };
-            if matches!(rrset[0].rtype, RecordType::NSEC | RecordType::NSEC3) {
-                denial_signers.push((rrset[0].name.clone(), rrset[0].rtype, signer.clone()));
+            let expanded = crate::dnssec::denial::is_wildcard_expansion(&rrset[0].name, labels);
+            if matches!(rrset[0].rtype, RecordType::NSEC | RecordType::NSEC3) && !expanded {
+                denials.push((signer.clone(), rrset.clone()));
             }
             let is_answer = response
                 .answers
                 .iter()
                 .any(|answer| answer.name == rrset[0].name && answer.rtype == rrset[0].rtype);
-            if is_answer && usize::from(labels) < rrset[0].name.labels().len() {
-                wildcard_proofs.push((rrset[0].name.clone(), signer, labels));
+            if is_answer && expanded {
+                expansions.push((rrset[0].name.clone(), signer, labels));
             }
         }
-        for (owner, signer, labels) in wildcard_proofs {
-            // RFC 4035 section 5.3.4: the proof that no closer name exists
-            // must come from the zone that signed the wildcard expansion.
-            let denial_records: Vec<_> = response
-                .authority
+        status = status.worst(Self::classify_wildcard_expansions(&expansions, &denials));
+        // A chain of aliases that ends without data is NODATA for its last
+        // target. If the aliases are Secure, a missing proof is as wrong as
+        // it is without aliases (RFC 4035 section 5.4).
+        if status == ValidationStatus::Secure
+            && qtype != RecordType::ANY
+            && let Some(terminal) = negative_cname_target(response, qname, qtype)
+        {
+            return if self.is_validation_exempt(qname, &terminal) {
+                ValidationStatus::Insecure
+            } else {
+                self.classify_unsigned_rrset(&terminal).await
+            };
+        }
+        status
+    }
+
+    /// RFC 4035 section 5.3.4: an RRset expanded from a wildcard needs the
+    /// proof that no closer name exists, from the zone that signed it.
+    /// `denials` holds the authenticated NSEC and NSEC3 RRsets by signer.
+    fn classify_wildcard_expansions(
+        expansions: &[(DnsName, DnsName, u8)],
+        denials: &[(DnsName, Vec<ResourceRecord>)],
+    ) -> ValidationStatus {
+        let mut status = ValidationStatus::Secure;
+        for (owner, signer, labels) in expansions {
+            let denial_records: Vec<_> = denials
                 .iter()
-                .filter(|rr| matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3))
-                .filter(|rr| {
-                    denial_signers.iter().any(|(name, rtype, denial_signer)| {
-                        name == &rr.name && *rtype == rr.rtype && denial_signer == &signer
-                    })
-                })
-                .cloned()
+                .filter(|(denial_signer, _)| denial_signer == signer)
+                .flat_map(|(_, rrset)| rrset.iter().cloned())
                 .collect();
             match crate::dnssec::denial::prove_wildcard_expansion(
-                &owner,
-                &signer,
-                labels,
+                owner,
+                signer,
+                *labels,
                 &denial_records,
             ) {
                 crate::dnssec::denial::DenialProof::Proven => {}
@@ -3019,7 +3058,8 @@ impl Resolver {
     /// Validate a negative answer (NXDOMAIN or NODATA, possibly after a CNAME
     /// chain). Every RRset is classified; the denial must come from
     /// authenticated NSEC or NSEC3 records of the zone that encloses QNAME,
-    /// unless QNAME is provably insecure. `qname` is the name denied, at the
+    /// unless QNAME is provably insecure. Aliases expanded from a wildcard
+    /// need their own proof, which can come from another zone. `qname` is the name denied, at the
     /// end of the chain; `asked` is the name the query was sent for.
     async fn validate_denial(
         &self,
@@ -3043,16 +3083,9 @@ impl Resolver {
             return ValidationStatus::Bogus;
         };
         let all_records = message_records(response);
-        let denial_records: Vec<_> = response
-            .authority
-            .iter()
-            .filter(|rr| matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3))
-            .cloned()
-            .collect();
-
         let mut status = ValidationStatus::Secure;
-        let mut denial_signer: Option<DnsName> = None;
-        let mut denial_authenticated = true;
+        let mut expansions = Vec::new();
+        let mut denials: Vec<(DnsName, Vec<ResourceRecord>)> = Vec::new();
         for rrset in group_rrsets(response) {
             let outcome = self
                 .classify_rrset(asked, response, &all_records, &rrset, now)
@@ -3067,46 +3100,48 @@ impl Resolver {
                 );
                 return status;
             }
-            if !matches!(rrset[0].rtype, RecordType::NSEC | RecordType::NSEC3)
-                || (rrset[0].rtype == RecordType::NSEC3
-                    && rrset
-                        .iter()
-                        .all(crate::dnssec::denial::nsec3_record_must_be_ignored))
-            {
-                continue;
-            }
-            let Some((signer, _)) = outcome.verified_by else {
-                denial_authenticated = false;
+            let Some((signer, labels)) = outcome.verified_by else {
                 continue;
             };
-            // The denial must come from the zone that encloses QNAME, and
-            // one response's denial records from a single zone.
-            if !is_subdomain_or_equal(qname, &signer) {
-                return ValidationStatus::Bogus;
-            }
-            // A zone above the trust anchor of QNAME can deny only its DS.
-            if self.is_above_trust_anchor(&signer, qname)
-                && !(qtype == RecordType::DS
-                    && self
-                        .zone_trust_anchor(qname)
-                        .is_some_and(|(zone, _)| zone == qname))
-            {
-                return ValidationStatus::Bogus;
+            let expanded = crate::dnssec::denial::is_wildcard_expansion(&rrset[0].name, labels);
+            if !matches!(rrset[0].rtype, RecordType::NSEC | RecordType::NSEC3) {
+                if expanded {
+                    expansions.push((rrset[0].name.clone(), signer, labels));
+                }
+                continue;
             }
             if rrset[0].rtype == RecordType::NSEC3
                 && crate::dnssec::denial::nsec3_owner_zone(&rrset[0]).as_ref() != Some(&signer)
             {
                 return ValidationStatus::Bogus;
             }
-            if denial_signer
-                .as_ref()
-                .is_some_and(|previous| previous != &signer)
-            {
-                return ValidationStatus::Bogus;
+            // The NSEC record of a wildcard, replayed at a name that the
+            // wildcard would match, says nothing about that name.
+            if !expanded {
+                denials.push((signer, rrset));
             }
-            denial_signer = Some(signer);
         }
-        if denial_records.is_empty() || !denial_authenticated {
+        status = status.worst(Self::classify_wildcard_expansions(&expansions, &denials));
+        if !status.is_servable_after_validation() {
+            return status;
+        }
+        // The denial must come from the zone that encloses QNAME. Another
+        // zone can only have contributed the proof of an expanded alias.
+        let denial_signer = denials
+            .iter()
+            .map(|(signer, _)| signer)
+            .filter(|signer| is_subdomain_or_equal(qname, signer))
+            .max_by_key(|signer| signer.labels().len())
+            .cloned();
+        if denials.iter().any(|(signer, _)| {
+            Some(signer) != denial_signer.as_ref()
+                && !expansions
+                    .iter()
+                    .any(|(_, expansion_signer, _)| expansion_signer == signer)
+        }) {
+            return ValidationStatus::Bogus;
+        }
+        let Some(denial_signer) = denial_signer else {
             // RFC 4035 section 5.4: without an authenticated denial a
             // negative answer is acceptable only when QNAME itself is
             // provably insecure; in a signed zone it is Bogus.
@@ -3114,7 +3149,21 @@ impl Resolver {
                 return status.worst(ValidationStatus::Insecure);
             }
             return status.worst(self.classify_unsigned_rrset(qname).await);
+        };
+        // A zone above the trust anchor of QNAME can deny only its DS.
+        if self.is_above_trust_anchor(&denial_signer, qname)
+            && !(qtype == RecordType::DS
+                && self
+                    .zone_trust_anchor(qname)
+                    .is_some_and(|(zone, _)| zone == qname))
+        {
+            return ValidationStatus::Bogus;
         }
+        let denial_records: Vec<_> = denials
+            .into_iter()
+            .filter(|(signer, _)| *signer == denial_signer)
+            .flat_map(|(_, rrset)| rrset)
+            .collect();
         match crate::dnssec::denial::prove_denial(qname, qtype, nxdomain, &denial_records) {
             crate::dnssec::denial::DenialProof::Proven
             | crate::dnssec::denial::DenialProof::ProvenDsAbsence
@@ -3200,7 +3249,13 @@ impl Resolver {
             for signature in signatures.iter().take(chain::MAX_RRSIGS_PER_RRSET) {
                 let signer =
                     chain::rrsig_signer(signature).ok_or(ChainValidationError::MalformedRrset)?;
-                if &signer != parent {
+                // Nor can the NSEC record of a wildcard, replayed at a name
+                // that it would match, prove anything about that name.
+                let expanded = matches!(&signature.rdata, RData::Raw { data, .. }
+                if RrsigData::from_rdata(data).is_some_and(|parsed| {
+                    crate::dnssec::denial::is_wildcard_expansion(&rrset[0].name, parsed.labels)
+                }));
+                if &signer != parent || expanded {
                     return Err(ChainValidationError::SignatureInvalid);
                 }
                 if rrset[0].rtype == RecordType::NSEC3
@@ -3601,17 +3656,7 @@ impl Resolver {
                 .iter()
                 .any(|rr| rr.name == cname_target && rr.rtype == RecordType::CNAME);
 
-            merged.header.rcode = cname_response.header.rcode;
-            for answer in cname_response.answers {
-                if !merged.answers.contains(&answer) {
-                    merged.answers.push(answer);
-                }
-            }
-            for authority in cname_response.authority {
-                if !merged.authority.contains(&authority) {
-                    merged.authority.push(authority);
-                }
-            }
+            append_alias_answer(&mut merged, cname_response);
             if merged.header.rcode != Rcode::NoError || (!target_has_answer && !target_has_cname) {
                 break;
             }
@@ -4412,6 +4457,40 @@ fn add_validation_ede_inner(response: &mut Message, status: ValidationStatus, is
 
 /// EXTRA-TEXT of the EDE sent when validation stops at a work limit.
 const VALIDATION_LIMIT_EDE_TEXT: &str = "DNSSEC validation work limit exceeded";
+
+/// How many aliases one answer of a forwarder may leave to the resolver.
+const MAX_FORWARDED_ALIASES: usize = 8;
+
+/// The last target of a chain of aliases that the response neither answers
+/// nor denies. An SOA, NSEC or NSEC3 record in the authority section says
+/// that there is no data (RFC 2308 section 2.2).
+fn alias_left_open(response: &Message, qname: &DnsName, qtype: RecordType) -> Option<DnsName> {
+    let denied = response.authority.iter().any(|record| {
+        matches!(
+            record.rtype,
+            RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
+        )
+    });
+    if response.header.rcode != Rcode::NoError || denied {
+        return None;
+    }
+    super::iterator::follow_cnames(response, qname, qtype)
+}
+
+/// Add the answer for the target of an alias to the answer with the alias.
+fn append_alias_answer(response: &mut Message, next: Message) {
+    response.header.rcode = next.header.rcode;
+    for (section, records) in [
+        (&mut response.answers, next.answers),
+        (&mut response.authority, next.authority),
+    ] {
+        for record in records {
+            if !section.contains(&record) {
+                section.push(record);
+            }
+        }
+    }
+}
 
 fn negative_cname_target(message: &Message, qname: &DnsName, qtype: RecordType) -> Option<DnsName> {
     if qtype == RecordType::CNAME {

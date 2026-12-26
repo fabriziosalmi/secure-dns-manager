@@ -367,8 +367,11 @@ impl AuthEngine {
             return Some(step);
         }
 
-        // Look up exact match
-        if let Some(rrset) = zone.lookup(name, rtype) {
+        // Look up exact match. NSEC3 records and their signatures have an
+        // owner that does not exist as a name (RFC 5155 §7.2.8).
+        if zone.name_exists(name)
+            && let Some(rrset) = zone.lookup(name, rtype)
+        {
             return Some(Step::exact(self.build_answer(
                 name,
                 rtype,
@@ -866,6 +869,16 @@ fn add_dnssec_records(
         && matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain);
     if negative {
         let denial_records = zone.denial_candidates(name);
+        if response.header.rcode == Rcode::NxDomain
+            && crate::dnssec::denial::nsec3_matches(name, &denial_records)
+        {
+            // RFC 5155 §7.2.9: a hash collision, or an NSEC3 record that
+            // stayed when its name was removed.
+            response.header.rcode = Rcode::ServFail;
+            response.header.aa = false;
+            response.authority.clear();
+            return;
+        }
         if let Some(proofs) = crate::dnssec::denial::select_denial_proofs(
             name,
             rtype,

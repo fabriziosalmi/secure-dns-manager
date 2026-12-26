@@ -32,6 +32,9 @@ pub(crate) const MAX_RECORDS_PER_RRSET: usize = 1_000;
 /// uncompressed target name.
 pub const DNAME: RecordType = RecordType::DNAME;
 
+/// NSEC3PARAM (RFC 5155 §4) has no dedicated variant either.
+const NSEC3PARAM: RecordType = RecordType::Unknown(51);
+
 /// RFC 5155 §5 SHA-1, the only NSEC3 hash algorithm.
 const NSEC3_HASH_SHA1: u8 = 1;
 /// The selector refuses NSEC3 chains above this iteration count (the same
@@ -66,25 +69,15 @@ pub struct Zone {
     /// NSEC owners in RFC 4034 §6.1 canonical order: the NSEC that covers a
     /// name is the one at its predecessor.
     nsec_owners: BTreeMap<Vec<Vec<u8>>, DnsName>,
-    /// Owners of usable NSEC3 records, ordered by their hash label (base32hex
-    /// preserves the order of the hash octets).
-    nsec3_owners: BTreeMap<Vec<u8>, DnsName>,
-    nsec3_params: Nsec3Params,
+    /// The NSEC3 chains by salt and iterations: during a change of these
+    /// parameters a zone has more than one (RFC 5155 §7.3).
+    nsec3_chains: BTreeMap<(Vec<u8>, u16), Nsec3Chain>,
     record_count: usize,
 }
 
-/// The NSEC3 hash parameters of the usable NSEC3 records seen so far.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Nsec3Params {
-    #[default]
-    None,
-    One {
-        salt: Vec<u8>,
-        iterations: u16,
-    },
-    /// Records disagree; the denial selector judges such a chain as a whole.
-    Mixed,
-}
+/// Owners of the NSEC3 records of one chain, ordered by their hash label
+/// (base32hex preserves the order of the hash octets).
+type Nsec3Chain = BTreeMap<Vec<u8>, DnsName>;
 
 /// What interrupts the descent from the zone apex to a name (RFC 1034
 /// §4.3.2 step 3b, RFC 6672 §3.2 step C), whichever is met first.
@@ -219,6 +212,16 @@ fn usable_nsec3_params(rdata: &RData) -> Option<(Vec<u8>, u16)> {
     Some((salt, iterations))
 }
 
+/// The owner at `key` or before it in chain order; the last one covers what
+/// comes before the first.
+fn predecessor<K: Ord>(chain: &BTreeMap<K, DnsName>, key: K) -> Option<&DnsName> {
+    chain
+        .range(..=key)
+        .next_back()
+        .or_else(|| chain.last_key_value())
+        .map(|(_, owner)| owner)
+}
+
 /// The type an RRSIG RDATA covers, read from its first two octets.
 fn rrsig_type_covered(rdata: &RData) -> Option<RecordType> {
     let RData::Raw { data, .. } = rdata else {
@@ -244,8 +247,7 @@ impl Zone {
             rrsets: HashMap::new(),
             names,
             nsec_owners: BTreeMap::new(),
-            nsec3_owners: BTreeMap::new(),
-            nsec3_params: Nsec3Params::None,
+            nsec3_chains: BTreeMap::new(),
             record_count: 0,
         }
     }
@@ -270,33 +272,38 @@ impl Zone {
         }
 
         let key = (rr.name.clone(), rr.rtype, rr.rclass);
-        let new_rrset = match self.rrsets.get(&key) {
-            Some(rrset) => {
-                // One owner can have RRSIG records covering RRsets with distinct
-                // original TTLs. Preserve each RRSIG's wire TTL instead of
-                // imposing an ordinary single-TTL RRset invariant on signatures.
-                if rrset.ttl != rr.ttl && rr.rtype != RecordType::RRSIG {
-                    return Err(ZoneRecordError::TtlMismatch);
-                }
-                if rrset
-                    .records
-                    .iter()
-                    .any(|existing| rdata_equal(&existing.rdata, &rr.rdata))
-                {
-                    return Err(ZoneRecordError::DuplicateRdata);
-                }
-                if rrset.records.len() >= MAX_RECORDS_PER_RRSET {
-                    tracing::warn!(name = %rr.name, rtype = %rr.rtype, "RRSet record limit reached ({})", MAX_RECORDS_PER_RRSET);
-                    return Err(ZoneRecordError::RrsetLimit);
-                }
-                false
+        if let Some(rrset) = self.rrsets.get(&key) {
+            // One owner can have RRSIG records covering RRsets with distinct
+            // original TTLs. Preserve each RRSIG's wire TTL instead of
+            // imposing an ordinary single-TTL RRset invariant on signatures.
+            if rrset.ttl != rr.ttl && rr.rtype != RecordType::RRSIG {
+                return Err(ZoneRecordError::TtlMismatch);
             }
-            None => true,
-        };
+            if rrset
+                .records
+                .iter()
+                .any(|existing| rdata_equal(&existing.rdata, &rr.rdata))
+            {
+                return Err(ZoneRecordError::DuplicateRdata);
+            }
+            if rrset.records.len() >= MAX_RECORDS_PER_RRSET {
+                tracing::warn!(name = %rr.name, rtype = %rr.rtype, "RRSet record limit reached ({})", MAX_RECORDS_PER_RRSET);
+                return Err(ZoneRecordError::RrsetLimit);
+            }
+        }
 
         let owner = rr.name.clone();
         let rtype = rr.rtype;
-        let nsec3_params = (rtype == RecordType::NSEC3).then(|| usable_nsec3_params(&rr.rdata));
+        let nsec3_params = (rtype == RecordType::NSEC3)
+            .then(|| usable_nsec3_params(&rr.rdata))
+            .flatten();
+        // RFC 5155 §7.2.8: the owner of an NSEC3 record is not a name of the
+        // zone, unless something else is stored there.
+        let names_owner = match rtype {
+            RecordType::NSEC3 => false,
+            RecordType::RRSIG => rrsig_type_covered(&rr.rdata) != Some(RecordType::NSEC3),
+            _ => true,
+        };
         self.rrsets
             .entry(key)
             .or_insert_with(|| RRSet {
@@ -307,18 +314,21 @@ impl Zone {
             })
             .records
             .push(rr);
-        self.insert_owner_and_ancestors(&owner);
-        if new_rrset {
-            self.names
+        if names_owner {
+            self.insert_owner_and_ancestors(&owner);
+            let types = self
+                .names
                 .get_mut(&owner)
-                .expect("the owner was indexed above")
-                .push(rtype);
-            if rtype == RecordType::NSEC {
-                self.nsec_owners
-                    .insert(canonical_key(&owner), owner.clone());
+                .expect("the owner was indexed above");
+            if !types.contains(&rtype) {
+                types.push(rtype);
             }
         }
-        if let Some(Some((salt, iterations))) = nsec3_params {
+        if rtype == RecordType::NSEC {
+            self.nsec_owners
+                .insert(canonical_key(&owner), owner.clone());
+        }
+        if let Some((salt, iterations)) = nsec3_params {
             self.index_nsec3_owner(&owner, salt, iterations);
         }
         self.record_count += 1;
@@ -332,19 +342,10 @@ impl Zone {
         if labels.len() != self.origin.labels().len() + 1 {
             return;
         }
-        self.nsec3_owners
+        self.nsec3_chains
+            .entry((salt, iterations))
+            .or_default()
             .insert(labels[0].to_ascii_lowercase().into_bytes(), owner.clone());
-        self.nsec3_params = match std::mem::take(&mut self.nsec3_params) {
-            Nsec3Params::None => Nsec3Params::One { salt, iterations },
-            Nsec3Params::One {
-                salt: seen_salt,
-                iterations: seen_iterations,
-            } if seen_salt == salt && seen_iterations == iterations => Nsec3Params::One {
-                salt: seen_salt,
-                iterations: seen_iterations,
-            },
-            _ => Nsec3Params::Mixed,
-        };
     }
 
     fn insert_owner_and_ancestors(&mut self, owner: &DnsName) {
@@ -386,7 +387,8 @@ impl Zone {
             .unwrap_or_default()
     }
 
-    /// Check if a name exists in the zone, including empty non-terminals.
+    /// Check if a name exists in the zone, including empty non-terminals. The
+    /// owner of an NSEC3 record does not (RFC 5155 §7.2.8).
     pub fn name_exists(&self, name: &DnsName) -> bool {
         self.names.contains_key(name)
     }
@@ -588,20 +590,49 @@ impl Zone {
         self.name_exists(&wildcard_name).then_some(wildcard_name)
     }
 
-    /// The NSEC and NSEC3 records that a denial proof for `qname` can use:
+    /// The NSEC3 chain to answer from, if it is not the NSEC chain. An
+    /// NSEC3PARAM record at the apex says which chain is complete (RFC 5155
+    /// §7.3); without one a zone that also has NSEC records is on its way to
+    /// or from NSEC3, and NSEC is served (§10.4, §10.5). A zone with neither
+    /// is served from the longest NSEC3 chain. Chains above the iteration
+    /// ceiling are not served.
+    fn serving_nsec3_chain(&self) -> Option<(&(Vec<u8>, u16), &Nsec3Chain)> {
+        if self.nsec3_chains.is_empty() {
+            return None;
+        }
+        let usable = |iterations: u16| iterations <= MAX_INDEXED_NSEC3_ITERATIONS;
+        let announced = self
+            .lookup(&self.origin, NSEC3PARAM)
+            .into_iter()
+            .flat_map(|rrset| &rrset.records)
+            .filter(|record| {
+                // §4.1.2: an NSEC3PARAM with a flag set is ignored.
+                matches!(&record.rdata, RData::Raw { data, .. } if data.get(1) == Some(&0))
+            })
+            .filter_map(|record| usable_nsec3_params(&record.rdata))
+            .filter(|(_, iterations)| usable(*iterations))
+            .find_map(|params| self.nsec3_chains.get_key_value(&params));
+        if announced.is_some() || !self.nsec_owners.is_empty() {
+            return announced;
+        }
+        self.nsec3_chains
+            .iter()
+            .filter(|((_, iterations), _)| usable(*iterations))
+            .max_by_key(|(_, chain)| chain.len())
+    }
+
+    /// The NSEC or NSEC3 records that a denial proof for `qname` can use:
     /// for QNAME, each of its in-zone ancestors and the wildcard below each
     /// of them, the record at that name or at its predecessor in chain order
     /// (the one that covers it, wrapping to the last). Every proof RFC 4035
     /// §3.1.3 and RFC 5155 §7.2 build names only those names, so the
     /// selector picks the same records from these as from the whole chain,
-    /// in O(labels × log n) instead of a copy of every NSEC record. A chain
-    /// whose NSEC3 records disagree on hash parameters (or exceed the
-    /// selector's iteration ceiling) is passed whole for the selector to
-    /// judge.
+    /// in O(labels × log n) instead of a copy of every NSEC record. The
+    /// records come from one chain, the one of `serving_nsec3_chain` or else
+    /// the NSEC chain.
     pub fn denial_candidates(&self, qname: &DnsName) -> Vec<ResourceRecord> {
-        if (self.nsec_owners.is_empty() && self.nsec3_owners.is_empty())
-            || !self.contains_name(qname)
-        {
+        let nsec3_chain = self.serving_nsec3_chain();
+        if (self.nsec_owners.is_empty() && nsec3_chain.is_none()) || !self.contains_name(qname) {
             return Vec::new();
         }
         let labels = qname.labels();
@@ -619,52 +650,27 @@ impl Zone {
             probes.push(ancestor);
         }
 
-        let mut owners = Vec::new();
+        let mut owners: Vec<&DnsName> = Vec::with_capacity(probes.len());
         for probe in &probes {
-            if let Some((_, owner)) = self
-                .nsec_owners
-                .range(..=canonical_key(probe))
-                .next_back()
-                .or_else(|| self.nsec_owners.last_key_value())
-            {
-                owners.push((owner, RecordType::NSEC));
-            }
-        }
-        match &self.nsec3_params {
-            Nsec3Params::One { salt, iterations }
-                if *iterations <= MAX_INDEXED_NSEC3_ITERATIONS =>
-            {
-                for probe in &probes {
-                    let label = nsec3_hash_label(probe, salt, *iterations);
-                    if let Some((_, owner)) = self
-                        .nsec3_owners
-                        .range(..=label)
-                        .next_back()
-                        .or_else(|| self.nsec3_owners.last_key_value())
-                    {
-                        owners.push((owner, RecordType::NSEC3));
-                    }
+            let owner = match nsec3_chain {
+                Some(((salt, iterations), chain)) => {
+                    predecessor(chain, nsec3_hash_label(probe, salt, *iterations))
                 }
-            }
-            // No usable NSEC3 record: nothing to select from.
-            Nsec3Params::None => {}
-            // Only a chain the selector refuses anyway takes this scan.
-            Nsec3Params::One { .. } | Nsec3Params::Mixed => owners.extend(
-                self.rrsets
-                    .values()
-                    .filter(|rrset| rrset.rtype == RecordType::NSEC3)
-                    .map(|rrset| (&rrset.name, RecordType::NSEC3)),
-            ),
-        }
-        let mut selected: Vec<(&DnsName, RecordType)> = Vec::with_capacity(owners.len());
-        for (owner, rtype) in owners {
-            if !selected.contains(&(owner, rtype)) {
-                selected.push((owner, rtype));
+                None => predecessor(&self.nsec_owners, canonical_key(probe)),
+            };
+            if let Some(owner) = owner
+                && !owners.contains(&owner)
+            {
+                owners.push(owner);
             }
         }
-        selected
+        let rtype = match nsec3_chain {
+            Some(_) => RecordType::NSEC3,
+            None => RecordType::NSEC,
+        };
+        owners
             .into_iter()
-            .filter_map(|(owner, rtype)| self.lookup(owner, rtype))
+            .filter_map(|owner| self.lookup(owner, rtype))
             .flat_map(|rrset| rrset.records.iter().cloned())
             .collect()
     }

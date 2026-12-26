@@ -43,7 +43,7 @@ const facts = [
 const limits = [
   'Transfers, NOTIFY and RFC 2136 updates answer NOTIMP until [authoritative.transfer] is enabled.',
   'Signing supports Ed25519 (algorithm 15), ECDSA P-256 (algorithm 13) and RSA/SHA-256 (algorithm 8); there is no HSM or PKCS#11 support.',
-  'The DNSSEC validator is not a complete validating resolver.',
+  'Automatic rollover of DNSSEC trust anchors (RFC 5011) covers the root zone only.',
   'Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.',
   'Two roles, admin and readonly. Import accepts the JSON export format and BIND zone files without $INCLUDE or $GENERATE.',
   'No seccomp filter on Linux, and no sandbox on macOS.'
