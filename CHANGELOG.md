@@ -21,6 +21,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **Parent zones no longer see the type of a client's question (RFC 9156).** For `example.com MX`, the servers of `com` got the MX question. They now get type A, and only the servers of `example.com` see MX. When the name is not a zone of its own, this costs one more question, except for type A, DS, names that start with `_`, and names whose address is cached. In the same area:
+  - names with many labels, such as IPv6 reverse names, failed with SERVFAIL when `max_recursion_depth` was low: the setting counted each minimised question; it now counts zones;
+  - ANY and NSEC questions for a zone went to its parent first.
 - **Expired data only when a refresh fails (RFC 8767).** With serve-stale on, a client that asked while another client's refresh was running got expired data at once, even from a healthy server. It now waits for the same refresh, up to 1.8 seconds. In the same area:
   - when new data failed DNSSEC validation, the first client got SERVFAIL and the next ones the expired valid data; now all get the expired data;
   - after a name became an alias, its older address could come back during an outage;
