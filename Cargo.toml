@@ -64,6 +64,8 @@ subtle = "2.6"
 zeroize = "1.9"
 sha2 = "0.10"
 ring = "0.17.14"
+# Already in the build through rustls; named here because ring cannot generate RSA keys.
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
 sha1 = "0.11"
 num-bigint-dig = { version = "0.9.1", default-features = false, features = ["u64_digit"] }
 ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing"] }

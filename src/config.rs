@@ -1351,7 +1351,8 @@ pub struct AuthoritativeDnssecConfig {
     #[serde(default = "default_dnssec_key_dir")]
     pub key_directory: PathBuf,
 
-    /// Signing algorithm: `"ed25519"` (default, alg 15) or `"ecdsa-p256-sha256"` (alg 13).
+    /// Signing algorithm: `"ed25519"` (default, alg 15) `"ecdsa-p256-sha256"` (alg 13)
+    /// or `"rsa-sha256"` (alg 8). For zones that have no keys yet.
     #[serde(default = "default_dnssec_signing_algorithm")]
     pub algorithm: String,
 
@@ -1462,7 +1463,7 @@ impl AuthoritativeDnssecConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if crate::auth::signer::SigningAlgorithm::parse(&self.algorithm).is_none() {
             anyhow::bail!(
-                "authoritative.dnssec.algorithm {:?} is unsupported (use 'ed25519' or 'ecdsa-p256-sha256')",
+                "authoritative.dnssec.algorithm {:?} is unsupported (use 'ed25519', 'ecdsa-p256-sha256' or 'rsa-sha256')",
                 self.algorithm
             );
         }

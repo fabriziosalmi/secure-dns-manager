@@ -134,6 +134,7 @@ fn algorithm_label(alg: SigningAlgorithm) -> &'static str {
     match alg {
         SigningAlgorithm::Ed25519 => "ed25519",
         SigningAlgorithm::EcdsaP256Sha256 => "ecdsa-p256-sha256",
+        SigningAlgorithm::RsaSha256 => "rsa-sha256",
     }
 }
 

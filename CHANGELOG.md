@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Zones can be signed with RSA/SHA-256 (RFC 5702, RFC 9904).** `algorithm = "rsa-sha256"` in `[authoritative.dnssec]` makes 2048-bit keys. The default stays Ed25519.
 - **DNSSEC trust anchors can be configured (RFC 4035).** `dnssec_trust_anchors` in `[resolver]` takes DS and DNSKEY records, so that a signed private zone validates without the public DNS, or a private root replaces the packaged root keys.
 - **`[cache] stale_response_timeout_ms`** sets how long a client waits for fresh data before it gets expired data (100 to 10000, 1800 by default).
 - **`[authoritative] any_hinfo_ttl`** sets the TTL of the HINFO record that answers ANY (0 to 86400 seconds, 3789 by default).
@@ -27,6 +28,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - **TLSA and SMIMEA records in generic form are checked (RFC 6698, RFC 8162).** A record without association data, or with a SHA-256 or SHA-512 value of the wrong length, was refused in the normal form but accepted as `\# length hex`. Zone files, the API and dynamic updates now refuse both forms; records already in the database still load.
 - **CSYNC records without record types are accepted (RFC 7477).** `CSYNC 66 3` is valid and BIND loads it, but a zone file that held one did not load and the API refused it.
 - **A DNSSEC answer that does not validate is asked for again (RFC 4035).** When a server or the network lost part of a denial proof, the resolver answered SERVFAIL at once. It now asks once more, over TCP and from another server where there is one, and answers SERVFAIL only if that fails too.
+- **A signed zone no longer mixes two algorithms (RFC 4035 §2.2).** After a change of `algorithm`, a key rollover added a key with the new algorithm, and the zone was signed with only one of the two. A new key now keeps the algorithm of the zone, and a zone that already has two is signed with both.
 - **The AD bit is set only for clients that ask for it (RFC 6840).** A validated answer now has AD only when the query had DO or AD. Before, every client got it, which some old stub resolvers and middleboxes do not expect. A client that reads AD must set one of the two bits; `dig` does so by default.
 - **CAA parameters with a hyphen or without a value are accepted (RFC 8659).** A record such as `0 issue "ca.example; account-id=123"` or `0 issue "ca.example; account="` was refused, and a zone file with one of them did not load.
 - **LOC records accept the short number forms (RFC 1876).** Numbers without a leading zero, such as `.5`, and an altitude with a plus sign, such as `+5m`, were refused, and a zone file with one of them did not load. BIND accepts both.

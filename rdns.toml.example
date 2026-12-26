@@ -153,7 +153,8 @@ any_hinfo_ttl = 3789
 # [authoritative.dnssec]
 # enabled = true
 # key_directory = "/var/lib/rdns/keys"
-# algorithm = "ed25519"           # ed25519 (alg 15) | ecdsa-p256-sha256 (alg 13)
+# algorithm = "ed25519"           # ed25519 (alg 15) | ecdsa-p256-sha256 (alg 13) | rsa-sha256 (alg 8);
+#                                 # for zones without keys: a zone keeps the algorithm it has
 # denial = "nsec3"                # nsec3 | nsec
 # nsec3_iterations = 0            # 0..=150 (RFC 9276 recommends 0)
 # nsec3_opt_out = false
