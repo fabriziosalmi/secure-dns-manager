@@ -122,6 +122,9 @@ describe('management record input contract', () => {
     const rdata = '\\# 12 000000420003000460000008';
     expect(decodeRecordFields('CSYNC', rdata)).toEqual({ serial: '66', flags: '3', typesPresent: 'A NS AAAA' });
     expect(encodeRecordFields('CSYNC', decodeRecordFields('CSYNC', rdata))).toBe('66 3 A NS AAAA');
+    for (const withoutTypes of ['66 3', '\\# 6 000000420003']) {
+      expect(decodeRecordFields('CSYNC', withoutTypes)).toEqual({ serial: '66', flags: '3', typesPresent: '' });
+    }
   });
 
   it('hydrates RFC 3597 WKS wire RDATA into editable numeric protocol and ports', () => {
