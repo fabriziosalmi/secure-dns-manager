@@ -418,12 +418,12 @@ fn parse_zone_content(
 
         build.last_name = name.clone();
 
-        let rdata = parse_rdata(rtype, &rdata_tokens, &build.current_origin).map_err(|e| {
-            ParseError::Syntax {
+        let rdata = parse_rdata(rtype, &rdata_tokens, &build.current_origin)
+            .and_then(|rdata| validate_new_rdata(rtype, &rdata).map(|()| rdata))
+            .map_err(|e| ParseError::Syntax {
                 line: line_num,
                 message: format!("invalid rdata for {}: {}", rtype, e),
-            }
-        })?;
+            })?;
 
         let ttl = match (ttl, build.default_ttl, build.omitted_ttl) {
             (Some(ttl), _, _) => {
@@ -1467,6 +1467,27 @@ fn resolve_wks_port(value: &str, protocol: u8) -> Result<u16, String> {
     }
 }
 
+/// SHA-1 (RFC 4255 §3.1.2) and SHA-256 (RFC 6594 §3.1.1).
+const SSHFP_DIGESTS: [(u8, usize); 2] = [(1, 20), (2, 32)];
+
+/// Checks for records that enter a zone from a zone file, the API or an UPDATE,
+/// but not for rows already in PostgreSQL, which must keep loading.
+///
+/// SSHFP in the generic form of RFC 3597 skips `parse_sshfp_rdata`. BIND
+/// refuses a fingerprint of the wrong length also on the wire, so its
+/// secondaries and resolvers would not take the record.
+pub(crate) fn validate_new_rdata(rtype: RecordType, rdata: &RData) -> Result<(), String> {
+    match (rtype, rdata) {
+        (RecordType::Unknown(44), RData::Raw { data, .. }) => {
+            let [_, fingerprint_type, fingerprint @ ..] = data.as_slice() else {
+                return Err("SSHFP requires algorithm, fingerprint type, and fingerprint".into());
+            };
+            validate_digest_length(*fingerprint_type, fingerprint, "SSHFP", &SSHFP_DIGESTS)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_sshfp_rdata(tokens: &[&str]) -> Result<RData, String> {
     if tokens.len() < 3 {
         return Err(
@@ -1477,7 +1498,7 @@ fn parse_sshfp_rdata(tokens: &[&str]) -> Result<RData, String> {
     let fingerprint_type = parse_u8(tokens[1], "SSHFP fingerprint type")?;
     // The hexadecimal text may contain whitespace, and BIND writes it so.
     let fingerprint = decode_hex(&tokens[2..].concat())?;
-    validate_digest_length(fingerprint_type, &fingerprint, "SSHFP", &[(1, 20), (2, 32)])?;
+    validate_digest_length(fingerprint_type, &fingerprint, "SSHFP", &SSHFP_DIGESTS)?;
     let mut data = vec![algorithm, fingerprint_type];
     data.extend_from_slice(&fingerprint);
     Ok(RData::Raw {
@@ -3879,6 +3900,38 @@ mod tests {
                 &DnsName::root()
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn sshfp_in_generic_form_follows_the_same_length_rules() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let sha1 = "ab".repeat(20);
+        let sha256 = "ab".repeat(32);
+        for (rdata, valid) in [
+            (format!("SSHFP \\# 22 0201{sha1}"), true),
+            (format!("TYPE44 \\# 34 0402{sha256}"), true),
+            // A digest type that this server does not know.
+            ("SSHFP \\# 4 0403abcd".into(), true),
+            ("SSHFP 4 3 abcd".into(), true),
+            ("SSHFP \\# 4 0201abcd".into(), false),
+            (format!("SSHFP \\# 34 0401{sha256}"), false),
+            ("SSHFP \\# 2 0403".into(), false),
+            ("SSHFP \\# 1 04".into(), false),
+            ("SSHFP \\# 0".into(), false),
+        ] {
+            let zone =
+                format!("$TTL 300\n@ SOA ns admin 1 2 3 4 5\n@ NS ns.other.\nhost {rdata}\n");
+            assert_eq!(parse_zone_str(&zone, &origin).is_ok(), valid, "{rdata}");
+        }
+        // Rows stored by earlier versions still load.
+        assert!(
+            parse_rdata(
+                RecordType::Unknown(44),
+                &["\\#", "4", "0201abcd"],
+                &DnsName::root()
+            )
+            .is_ok()
         );
     }
 

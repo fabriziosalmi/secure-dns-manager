@@ -151,6 +151,8 @@ pub(super) fn validate_record(
     }
     let parsed_rdata = parse_rdata_str(rtype, &input.rdata)
         .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
+    crate::auth::zone_parser::validate_new_rdata(rtype, &parsed_rdata)
+        .map_err(|error| invalid_rdata(format!("invalid RDATA: {error}"), error))?;
     // The digits may come in quotes, as BIND writes them; store one form.
     if rtype == RecordType::X25
         && let Some(presentation) = format_rdata(&parsed_rdata)
@@ -1654,6 +1656,7 @@ mod tests {
             ("TLSA", "3 1 1 deadbeef"),
             ("SSHFP", "1 2"),
             ("SSHFP", "1 2 deadbeef"),
+            ("SSHFP", "\\# 6 0102deadbeef"),
             ("LOC", "42 21 54 N"),
             ("CSYNC", "1 999 A"),
             ("DNSKEY", "257 3"),
