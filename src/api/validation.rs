@@ -1041,6 +1041,7 @@ mod tests {
             ("RP", ". ."),
             ("LOC", "42 21 54 N 71 6 18 W -24m 30m 10000m 10m"),
             ("LOC", "42 N 71 W 0m"),
+            ("LOC", "42 21 .5 N 71 W +10m .5m"),
             ("CSYNC", "66 3 A NS AAAA"),
             ("NAPTR", "100 10 \"s\" \"SIP+D2U\" \"\" sip.example.com."),
             ("CERT", "PKIX 38696 8 AQIDBA=="),
