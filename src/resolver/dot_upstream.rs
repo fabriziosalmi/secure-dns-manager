@@ -158,6 +158,12 @@ pub(crate) fn load_root_cert_store(ca_file: Option<&Path>) -> anyhow::Result<Roo
 /// Forward a DNS query to configured RFC 7858 DoT upstreams with hedged
 /// failover inside a single timeout budget.
 #[allow(clippy::too_many_arguments)]
+impl super::UpstreamTarget for DotUpstreamTarget {
+    fn address(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
 pub(crate) async fn forward_dot(
     question_name: &DnsName,
     question_type: RecordType,
@@ -167,22 +173,28 @@ pub(crate) async fn forward_dot(
     dnssec_ok: bool,
     checking_disabled: bool,
 ) -> anyhow::Result<Message> {
-    super::hedged_upstream_query("DoT", upstreams, timeout, move |target, remaining| {
-        let name = question_name.clone();
-        async move {
-            let result = exchange_dot_query(
-                &name,
-                question_type,
-                question_class,
-                &target,
-                remaining,
-                dnssec_ok,
-                checking_disabled,
-            )
-            .await;
-            (target.addr, result)
-        }
-    })
+    super::hedged_upstream_query(
+        "DoT",
+        (question_name, question_type),
+        upstreams,
+        timeout,
+        move |target, remaining| {
+            let name = question_name.clone();
+            async move {
+                let result = exchange_dot_query(
+                    &name,
+                    question_type,
+                    question_class,
+                    &target,
+                    remaining,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await;
+                (target.addr, result)
+            }
+        },
+    )
     .await
 }
 

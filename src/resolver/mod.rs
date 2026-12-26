@@ -9,16 +9,30 @@ mod iterative_tests;
 pub mod iterator;
 pub mod outgoing;
 pub mod recursive;
+mod resend;
 pub(crate) mod tcp_pool;
 
 pub use recursive::Resolver;
 
 use crate::protocol::edns::{self, EdnsOpt};
 use crate::protocol::message::Message;
+use crate::protocol::name::DnsName;
+use crate::protocol::record::RecordType;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
+
+/// An upstream target of [`hedged_upstream_query`].
+pub(crate) trait UpstreamTarget {
+    fn address(&self) -> SocketAddr;
+}
+
+impl UpstreamTarget for SocketAddr {
+    fn address(&self) -> SocketAddr {
+        *self
+    }
+}
 
 /// Longest wait for one upstream server before the next candidate is tried
 /// (RFC 1034 §5.3.3 step 4). It is short enough that one dead server and a
@@ -36,18 +50,21 @@ pub(crate) const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1000
 /// `JoinSet` on early success aborts any remaining in-flight tasks.
 pub(crate) async fn hedged_upstream_query<T, F, Fut>(
     label: &str,
+    question: (&DnsName, RecordType),
     upstreams: &[T],
     timeout: Duration,
     exchange: F,
 ) -> anyhow::Result<Message>
 where
-    T: Clone + Send + 'static,
+    T: UpstreamTarget + Clone + Send + 'static,
     F: Fn(T, Duration) -> Fut,
     Fut: Future<Output = (SocketAddr, anyhow::Result<Message>)> + Send + 'static,
 {
     if upstreams.is_empty() {
         anyhow::bail!("No {label} forwarders configured");
     }
+    let mut upstreams = upstreams.to_vec();
+    resend::order_servers(&mut upstreams, question.0, question.1, T::address);
     let deadline = tokio::time::Instant::now() + timeout;
     let attempt = timeout.min(UPSTREAM_ATTEMPT_TIMEOUT);
     let mut exchanges = JoinSet::new();
@@ -63,7 +80,7 @@ where
             next += 1;
             next_start = now + attempt;
             let remaining = deadline.saturating_duration_since(now);
-            exchanges.spawn(exchange(target, remaining));
+            exchanges.spawn(resend::inherit(exchange(target, remaining)));
         }
         if exchanges.is_empty() {
             break;
@@ -72,7 +89,8 @@ where
             joined = exchanges.join_next() => {
                 let Some(joined) = joined else { break };
                 match joined {
-                    Ok((_, Ok(response))) if matches!(response.rcode_value(), 0 | 3) => {
+                    Ok((server, Ok(response))) if matches!(response.rcode_value(), 0 | 3) => {
+                        resend::record_answer(server, question.0, question.1);
                         return Ok(response);
                     }
                     Ok((server, Ok(response))) => {
@@ -210,6 +228,7 @@ mod tests {
     async fn hedged_upstream_query_fails_on_empty_list() {
         let err = hedged_upstream_query::<SocketAddr, _, _>(
             "Test",
+            (&DnsName::root(), RecordType::NS),
             &[],
             Duration::from_millis(200),
             |addr, _| async move { (addr, Err(anyhow::anyhow!("unreachable"))) },
@@ -225,6 +244,7 @@ mod tests {
         let good: SocketAddr = "127.0.0.1:10002".parse().unwrap();
         let resp = hedged_upstream_query(
             "Test",
+            (&DnsName::root(), RecordType::NS),
             &[bad, good],
             Duration::from_secs(2),
             move |addr, _| async move {
@@ -248,6 +268,7 @@ mod tests {
         let second: SocketAddr = "127.0.0.1:10002".parse().unwrap();
         let resp = hedged_upstream_query(
             "Test",
+            (&DnsName::root(), RecordType::NS),
             &[first, second],
             Duration::from_secs(2),
             move |addr, _| async move {

@@ -75,6 +75,26 @@ async fn exchange_server_query(
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
     let deadline = tokio::time::Instant::now() + timeout;
+    if super::resend::prefers_tcp() {
+        // Half of the time stays for a server without TCP.
+        let id = query.header.id;
+        match tcp_pool.query(server, query.clone(), timeout / 2).await {
+            Ok(response) if response.header.id == id && !response.header.tc => {
+                return Ok(response);
+            }
+            result => {
+                tracing::debug!(%server, error = ?result.err(), "Second query over TCP failed; using UDP");
+            }
+        }
+        if !SHARED_OUTBOUND_QUERY_BUDGET
+            .try_with(|budget| reserve_outbound_query_attempt(budget))
+            .unwrap_or(true)
+        {
+            anyhow::bail!(
+                "Maximum outbound DNS query attempts ({MAX_OUTBOUND_QUERY_ATTEMPTS}) exceeded"
+            );
+        }
+    }
     let exchange = async |query| exchange_with_server(query, server, deadline, tcp_pool).await;
     tcp_pool
         .outstanding()
@@ -1247,6 +1267,7 @@ async fn query_zone(
         cache.rank_servers(&mut candidates);
         shuffle(&mut glueless);
     }
+    super::resend::order_servers(&mut candidates, query_name, query_type, |server| *server);
     // `pop` takes from the end; keep the ranked or given order.
     glueless.reverse();
     let attempt_cap = config.timeout.min(super::UPSTREAM_ATTEMPT_TIMEOUT);
@@ -1340,6 +1361,7 @@ async fn query_zone(
                 if let Some(cache) = config.delegation_cache.as_ref() {
                     cache.record_server_success(server, started.elapsed());
                 }
+                super::resend::record_answer(server, query_name, query_type);
                 return Ok(outcome);
             }
         }

@@ -110,6 +110,12 @@ fn build_target(
 /// Forward a DNS query to configured RFC 8484 DoH upstreams with hedged
 /// failover inside a single timeout budget.
 #[allow(clippy::too_many_arguments)]
+impl super::UpstreamTarget for DohUpstreamTarget {
+    fn address(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
 pub(crate) async fn forward_doh(
     question_name: &DnsName,
     question_type: RecordType,
@@ -119,22 +125,28 @@ pub(crate) async fn forward_doh(
     dnssec_ok: bool,
     checking_disabled: bool,
 ) -> anyhow::Result<Message> {
-    super::hedged_upstream_query("DoH", upstreams, timeout, move |target, remaining| {
-        let name = question_name.clone();
-        async move {
-            let result = exchange_doh_query(
-                &name,
-                question_type,
-                question_class,
-                &target,
-                remaining,
-                dnssec_ok,
-                checking_disabled,
-            )
-            .await;
-            (target.addr, result)
-        }
-    })
+    super::hedged_upstream_query(
+        "DoH",
+        (question_name, question_type),
+        upstreams,
+        timeout,
+        move |target, remaining| {
+            let name = question_name.clone();
+            async move {
+                let result = exchange_doh_query(
+                    &name,
+                    question_type,
+                    question_class,
+                    &target,
+                    remaining,
+                    dnssec_ok,
+                    checking_disabled,
+                )
+                .await;
+                (target.addr, result)
+            }
+        },
+    )
     .await
 }
 

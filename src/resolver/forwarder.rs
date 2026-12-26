@@ -72,6 +72,7 @@ pub(crate) async fn forward_with_tcp_pool(
 ) -> anyhow::Result<Message> {
     super::hedged_upstream_query(
         "Forwarder",
+        (question_name, question_type),
         forwarders,
         timeout,
         move |server, remaining| {
@@ -144,6 +145,15 @@ async fn exchange_forwarder_query(
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
     let deadline = tokio::time::Instant::now() + timeout;
+    if super::resend::prefers_tcp() {
+        // Half of the time stays for a server without TCP.
+        match retry_over_tcp(query.clone(), None, server, timeout / 2, tcp_pool).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                tracing::debug!(%server, %error, "Second query over TCP failed; using UDP");
+            }
+        }
+    }
     let exchange = async |query| {
         let sent = super::cookies::exchange_udp(query, server, deadline, tcp_pool, || true).await?;
         if let Some(response) = sent.response {
