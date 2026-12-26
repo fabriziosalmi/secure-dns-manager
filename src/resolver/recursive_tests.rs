@@ -10994,6 +10994,59 @@ mod fail_closed {
         task.abort();
     }
 
+    /// RFC 6840 §5.8: AD is for a client that set DO or AD in its query.
+    #[tokio::test]
+    async fn rfc6840_ad_is_set_only_for_a_client_that_asks_for_it() {
+        let hierarchy = Hierarchy::new();
+        let (forwarder, task) = hierarchy.serve().await;
+        let cache = CacheStore::new(100, 0, 3600, 300);
+        let resolver = Some(hierarchy.resolver(forwarder, cache.clone()));
+        let rpz = crate::rpz::RpzEngine::new();
+        // The second round is answered from the cache.
+        for round in 0..2 {
+            for (owner, secure) in [("www.example", true), ("x.unsigned", false)] {
+                for (ad, dnssec_ok, asked) in [
+                    (false, None, false),
+                    (false, Some(false), false),
+                    (true, None, true),
+                    (true, Some(false), true),
+                    (false, Some(true), true),
+                    (true, Some(true), true),
+                ] {
+                    let mut query = Message::formerr(7);
+                    query.header.qr = false;
+                    query.header.rcode = Rcode::NoError;
+                    query.header.rd = true;
+                    query.header.ad = ad;
+                    query.questions = vec![Question {
+                        name: name(owner),
+                        qtype: RecordType::A,
+                        qclass: RecordClass::IN,
+                    }];
+                    query.edns = dnssec_ok.map(|dnssec_ok| crate::protocol::edns::EdnsOpt {
+                        dnssec_ok,
+                        ..Default::default()
+                    });
+                    let wire = crate::listener::handle_query(
+                        &query.encode(),
+                        &cache,
+                        &resolver,
+                        &None,
+                        &rpz,
+                        true,
+                    )
+                    .await;
+                    let response = Message::decode(&wire).unwrap();
+                    let label = format!("{round} {owner} AD {ad} DO {dnssec_ok:?}");
+                    assert_eq!(response.header.rcode, Rcode::NoError, "{label}");
+                    assert!(!response.answers.is_empty(), "{label}");
+                    assert_eq!(response.header.ad, secure && asked, "{label}");
+                }
+            }
+        }
+        task.abort();
+    }
+
     /// RFC 9824: a name that does not exist gets NODATA with NXNAME in the
     /// NSEC. The RCODE a client sees depends on its DO and CO flags.
     #[tokio::test]

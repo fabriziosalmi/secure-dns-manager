@@ -2339,6 +2339,9 @@ async fn handle_query_with_meta_inner(
                     let restore = compact_ok && (response.header.ad || checking_disabled);
                     set_compact_denial_rcode(&mut response, restore);
                 }
+                // RFC 6840 §5.8: AD only for a client that set DO or AD.
+                let client_ad = buf.get(3).is_some_and(|flags| flags & 0x20 != 0);
+                response.header.ad &= client_dnssec_ok || client_ad;
                 set_client_response_edns_with_options(
                     &mut response,
                     client_edns_ref,

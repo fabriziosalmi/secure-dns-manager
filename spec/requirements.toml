@@ -442,6 +442,8 @@ tests = [
   "resolver::recursive::tests::fail_closed::rfc4035_iterative_resolver_asks_another_server_of_the_zone",
   "resolver::recursive::tests::fail_closed::rfc4035_only_a_response_that_does_not_validate_is_asked_for_again",
   "resolver::recursive::tests::fail_closed::rfc4035_private_zone_with_a_trust_anchor_validates_on_its_own",
+  "api::diagnostics::tests::diagnostic_query_asks_for_the_ad_bit",
+  "resolver::recursive::tests::fail_closed::rfc6840_ad_is_set_only_for_a_client_that_asks_for_it",
   "resolver::recursive::tests::fail_closed::rfc4035_validated_ttl_is_capped_by_original_ttl_and_signature_expiration",
   "resolver::recursive::tests::fail_closed::rrsig_whose_signer_is_its_owner_cannot_carry_a_forged_answer",
   "resolver::recursive::tests::fail_closed::serve_stale_never_returns_unvalidated_data_to_a_validating_client",

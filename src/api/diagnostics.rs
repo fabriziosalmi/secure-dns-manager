@@ -95,6 +95,40 @@ fn format_record(rr: &ResourceRecord) -> DiagnosticsRecordDto {
     }
 }
 
+fn diagnostic_query(name: DnsName, qtype: RecordType, dnssec_ok: bool) -> Message {
+    Message {
+        header: Header {
+            id: 0x4449,
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd: true,
+            ra: false,
+            // Asks for AD in the reply also without DO (RFC 6840 §5.7).
+            ad: true,
+            cd: false,
+            rcode: Rcode::NoError,
+            qd_count: 1,
+            an_count: 0,
+            ns_count: 0,
+            ar_count: 1,
+        },
+        questions: vec![Question {
+            name,
+            qtype,
+            qclass: RecordClass::IN,
+        }],
+        answers: Vec::new(),
+        authority: Vec::new(),
+        additional: Vec::new(),
+        edns: Some(EdnsOpt {
+            dnssec_ok,
+            ..EdnsOpt::default()
+        }),
+    }
+}
+
 /// Execute a bounded DNS diagnostic query against the local server engine.
 pub(super) async fn run_query(
     State(state): State<ApiState>,
@@ -123,37 +157,7 @@ pub(super) async fn run_query(
     }
 
     let dnssec_ok = payload.dnssec_ok.unwrap_or(false);
-    let query = Message {
-        header: Header {
-            id: 0x4449,
-            qr: false,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: true,
-            ra: false,
-            ad: false,
-            cd: false,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 1,
-        },
-        questions: vec![Question {
-            name: dns_name,
-            qtype: rtype,
-            qclass: RecordClass::IN,
-        }],
-        answers: Vec::new(),
-        authority: Vec::new(),
-        additional: Vec::new(),
-        edns: Some(EdnsOpt {
-            dnssec_ok,
-            ..EdnsOpt::default()
-        }),
-    };
-    let wire = query.encode();
+    let wire = diagnostic_query(dns_name, rtype, dnssec_ok).encode();
 
     let started = Instant::now();
     let recursion_allowed = state.resolver.is_some();
@@ -210,6 +214,15 @@ mod tests {
     use axum::http::StatusCode;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    #[test]
+    fn diagnostic_query_asks_for_the_ad_bit() {
+        for dnssec_ok in [false, true] {
+            let query = diagnostic_query(DnsName::root(), RecordType::NS, dnssec_ok);
+            assert!(query.header.ad);
+            assert_eq!(query.edns.unwrap().dnssec_ok, dnssec_ok);
+        }
+    }
 
     #[tokio::test]
     async fn diagnostics_query_answers_authoritative_zone_and_rejects_arbitrary_fields() {
