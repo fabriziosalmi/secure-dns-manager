@@ -311,6 +311,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc2782-rfc3596-bind-interop.sh
+      - name: RFC 3225 DO bit in authoritative, transfer, resolver and error responses vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc3225-bind-interop.sh
       - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

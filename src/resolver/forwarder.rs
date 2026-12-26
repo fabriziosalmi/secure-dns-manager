@@ -219,14 +219,27 @@ pub(crate) async fn query_forwarder(
     checking_disabled: bool,
     tcp_pool: &TcpUpstreamPool,
 ) -> anyhow::Result<Message> {
-    let query = build_forwarder_query(
-        question_name,
-        question_type,
-        question_class,
-        checking_disabled,
-        Some(dnssec_ok),
-    );
-    exchange_forwarder_query(query, server, timeout, tcp_pool).await
+    let deadline = tokio::time::Instant::now() + timeout;
+    let build = |edns| {
+        build_forwarder_query(
+            question_name,
+            question_type,
+            question_class,
+            checking_disabled,
+            edns,
+        )
+    };
+    let response =
+        exchange_forwarder_query(build(Some(dnssec_ok)), server, timeout, tcp_pool).await?;
+    // RFC 3225 §3: a server that does not know EDNS is asked again without it.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if super::iterator::should_fallback_without_edns(&response)
+        && !remaining.is_zero()
+        && let Ok(plain) = exchange_forwarder_query(build(None), server, remaining, tcp_pool).await
+    {
+        return Ok(plain);
+    }
+    Ok(response)
 }
 
 /// Single-shot forward with its own TCP pool.
@@ -312,6 +325,59 @@ mod tests {
             if let Ok(udp) = tokio::net::UdpSocket::bind(server).await {
                 return (tcp, udp, server);
             }
+        }
+    }
+
+    /// RFC 3225 §3: a server that rejects EDNS is asked again without it, and
+    /// its first answer stands when that fails as well.
+    #[tokio::test]
+    async fn rfc3225_forwarder_that_rejects_edns_is_asked_without_it() {
+        use crate::protocol::rcode::Rcode;
+        for (rcode, answers_plain) in [
+            (Rcode::FormErr, true),
+            (Rcode::NotImp, true),
+            (Rcode::FormErr, false),
+            (Rcode::ServFail, false),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server = socket.local_addr().unwrap();
+            let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let upstream = tokio::spawn(async move {
+                let mut packet = [0u8; 4096];
+                loop {
+                    let (len, peer) = socket.recv_from(&mut packet).await.unwrap();
+                    let mut reply = Message::decode(&packet[..len]).unwrap();
+                    let opt = reply.edns.take();
+                    log.lock().push(opt.as_ref().map(|opt| opt.dnssec_ok));
+                    reply.header.qr = true;
+                    if opt.is_some() || !answers_plain {
+                        reply.header.rcode = rcode;
+                    }
+                    socket.send_to(&reply.encode(), peer).await.unwrap();
+                }
+            });
+            let response = forward_single(
+                &DnsName::from_str("www.example.").unwrap(),
+                RecordType::A,
+                server,
+                Duration::from_secs(2),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+            upstream.abort();
+            let seen = seen.lock();
+            assert_eq!(seen[0], Some(true), "{rcode:?}: {seen:?}");
+            if rcode == Rcode::ServFail {
+                // Not a sign of missing EDNS (RFC 6891 §7).
+                assert!(seen.iter().all(Option::is_some), "{seen:?}");
+            } else {
+                assert_eq!(seen.last(), Some(&None), "{rcode:?}: {seen:?}");
+            }
+            let expected = if answers_plain { Rcode::NoError } else { rcode };
+            assert_eq!(response.header.rcode, expected);
         }
     }
 

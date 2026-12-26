@@ -441,7 +441,7 @@ tests = [
   "resolver::recursive::tests::validated_cache::rd_clear_hits_on_validated_answers_send_no_upstream_query",
   "resolver::recursive::tests::validated_cache::rfc8020_validated_nxdomain_cuts_its_subtree",
   "resolver::recursive::tests::validated_cache::rfc8020_cut_never_uses_an_nxdomain_without_a_usable_validation_state",
-  "resolver::recursive::tests::validated_cache::non_validating_cache_entry_fetched_without_do_is_refetched_for_do_clients",
+  "resolver::recursive::tests::validated_cache::rfc3225_non_validating_resolver_always_asks_with_do",
   "resolver::recursive::tests::validated_cache::cached_entry_with_an_expired_signature_is_fetched_again_in_both_modes",
   "listener::udp::shutdown_tests::rec_a17_udp_cache_fast_path_honors_do_and_copies_cd",
   "resolver::recursive::tests::fail_closed::signed_zone_delegated_across_an_empty_non_terminal_is_secure",

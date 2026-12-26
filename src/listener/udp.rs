@@ -828,13 +828,7 @@ fn try_handle_sync_inner(
         .is_some_and(Resolver::dnssec_validation_enabled);
     if !dnssec_validation {
         let key = CacheKey::new(name.clone(), qtype, qclass);
-        // An entry fetched without DO has no RRSIGs for a DO=1 client: the
-        // resolver path fetches the data again with DO.
-        let client_dnssec_ok = client_edns.is_some_and(|opt| opt.dnssec_ok);
-        if let Some(entry) = ctx
-            .cache
-            .lookup_where(&key, |entry| !client_dnssec_ok || entry.dnssec_ok)
-        {
+        if let Some(entry) = ctx.cache.lookup(&key) {
             ctx.telemetry.record_query_path(QueryPath::CacheHit);
             return Some(super::build_cached_response_fast_with_options(
                 &entry,
@@ -1798,8 +1792,7 @@ mod shutdown_tests {
 
     /// REC-A-17: the UDP cache fast path of a non-validating resolver copies
     /// CD (RFC 4035 section 3.1.6), gives a DO=0 client no DNSSEC records it
-    /// did not ask for (section 3.2.1), and does not answer a DO=1 client
-    /// from an entry fetched without DO (no RRSIGs to give).
+    /// did not ask for (section 3.2.1).
     #[test]
     fn rec_a17_udp_cache_fast_path_honors_do_and_copies_cd() {
         use crate::protocol::record::ResourceRecord;
@@ -1824,7 +1817,6 @@ mod shutdown_tests {
             rrl: ResponseRateLimiter::new(0),
         };
         let signed = DnsName::from_str("signed.example.test").unwrap();
-        let unsigned = DnsName::from_str("plain.example.test").unwrap();
         let a = |owner: &DnsName| ResourceRecord {
             name: owner.clone(),
             rtype: RecordType::A,
@@ -1844,8 +1836,7 @@ mod shutdown_tests {
                 ],
             },
         };
-        // Fetched with DO: the answer carries its RRSIG.
-        let mut entry = CacheEntry::new(
+        let entry = CacheEntry::new(
             vec![a(&signed), rrsig],
             vec![],
             vec![],
@@ -1853,22 +1844,9 @@ mod shutdown_tests {
             false,
             Rcode::NoError,
         );
-        entry.dnssec_ok = true;
         cache.insert(
             CacheKey::new(signed.clone(), RecordType::A, RecordClass::IN),
             entry,
-        );
-        // Fetched without DO.
-        cache.insert(
-            CacheKey::new(unsigned.clone(), RecordType::A, RecordClass::IN),
-            CacheEntry::new(
-                vec![a(&unsigned)],
-                vec![],
-                vec![],
-                300,
-                false,
-                Rcode::NoError,
-            ),
         );
 
         let query = |qname: &DnsName, dnssec_ok: bool, cd: bool| {
@@ -1925,7 +1903,7 @@ mod shutdown_tests {
             assert_eq!(plain.answers.len(), 1);
             assert!(!has_rrsig(&plain), "a DO=0 client gets no RRSIG");
 
-            let dnssec = query(&signed, true, cd).expect("a DO=1 hit on a DO entry");
+            let dnssec = query(&signed, true, cd).expect("a DO=1 hit stays on the fast path");
             assert_eq!(dnssec.header.cd, cd, "CD is copied from the query");
             assert!(has_rrsig(&dnssec), "a DO=1 client gets the RRSIG");
 
@@ -1933,15 +1911,6 @@ mod shutdown_tests {
             let again = query(&signed, false, cd).unwrap();
             assert!(!has_rrsig(&again));
         }
-
-        assert!(
-            query(&unsigned, false, false).is_some(),
-            "a DO=0 client is served an entry fetched without DO"
-        );
-        assert!(
-            query(&unsigned, true, false).is_none(),
-            "a DO=1 client is not served an entry fetched without DO"
-        );
     }
 
     #[test]

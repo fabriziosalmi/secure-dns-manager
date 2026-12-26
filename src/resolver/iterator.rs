@@ -179,7 +179,7 @@ pub async fn iterate_with_dnssec_and_qname_minimization(
         IterationConfig {
             max_depth,
             timeout,
-            dnssec_ok,
+            validating: dnssec_ok,
             qname_minimization,
             delegation_cache: None,
             answer_cache: None,
@@ -197,7 +197,9 @@ pub(crate) struct IterationConfig {
     /// lookups it starts. One server attempt is capped at
     /// `UPSTREAM_ATTEMPT_TIMEOUT` inside this budget.
     pub(crate) timeout: Duration,
-    pub(crate) dnssec_ok: bool,
+    /// Only answers validated Secure or Insecure may come from, or enter, the
+    /// answer cache. Every query sets DO either way (RFC 3225 §3).
+    pub(crate) validating: bool,
     pub(crate) qname_minimization: bool,
     pub(crate) delegation_cache: Option<DelegationCache>,
     pub(crate) answer_cache: Option<CacheStore>,
@@ -488,12 +490,12 @@ fn cached_iteration_response(name: &DnsName, qtype: RecordType, entry: &CacheEnt
     }
 }
 
-/// Whether a cached entry may answer an iteration: any entry without DO;
-/// with DO, only one validated Secure or Insecure whose signatures have not
+/// Whether a cached entry may answer an iteration: any entry when this
+/// resolver does not validate; else only one validated Secure or Insecure whose signatures have not
 /// expired since (RFC 4035 section 5.3.3), so a refetch of an expired entry
 /// really reaches the upstream.
-fn cached_entry_usable(entry: &CacheEntry, dnssec_ok: bool) -> bool {
-    if !dnssec_ok {
+fn cached_entry_usable(entry: &CacheEntry, validating: bool) -> bool {
+    if !validating {
         return true;
     }
     let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
@@ -609,7 +611,6 @@ fn cache_intermediate_response(
     qtype: RecordType,
     response: &Message,
     validation_status: Option<ValidationStatus>,
-    dnssec_ok: bool,
 ) {
     if !response.header.aa || !matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain) {
         return;
@@ -682,15 +683,13 @@ fn cache_intermediate_response(
         return;
     }
 
-    // A negative entry keeps its SOA and denial proof; a positive entry that
-    // was validated or fetched with DO keeps the NSEC or NSEC3 proof of a wildcard expansion, so a DO=1
+    // A negative entry keeps its SOA and denial proof; a positive
+    // entry keeps the NSEC or NSEC3 proof of a wildcard expansion, so a DO=1
     // client gets it on a cache hit (RFC 4035 section 3.1.3.3).
     let kept_types: &[RecordType] = if negative {
         &[RecordType::SOA, RecordType::NSEC, RecordType::NSEC3]
-    } else if validation_status.is_some() || dnssec_ok {
-        &[RecordType::NSEC, RecordType::NSEC3]
     } else {
-        &[]
+        &[RecordType::NSEC, RecordType::NSEC3]
     };
     let authority = if !kept_types.is_empty() {
         let proof_rrsets: std::collections::HashSet<_> = response
@@ -754,7 +753,6 @@ fn cache_intermediate_response(
         negative_rcode,
     );
     entry.validation_status = validation_status;
-    entry.dnssec_ok = dnssec_ok;
     entry.signatures_expire_at = signatures_expire_at.map(|(expiration, _)| expiration);
     entry.trust_anchor_fingerprint = active_trust_anchor_fingerprint();
     let key = if negative_rcode == Rcode::NxDomain {
@@ -851,7 +849,7 @@ fn iterate_in_context<'a>(
     context: &'a IterationContext,
 ) -> Pin<Box<dyn Future<Output = anyhow::Result<Message>> + Send + 'a>> {
     Box::pin(async move {
-        let dnssec_ok = config.dnssec_ok;
+        let validating = config.validating;
         let delegation_cache = config.delegation_cache.as_ref();
         let answer_cache = config.answer_cache.as_ref();
         let mut zone_servers = ZoneServers {
@@ -890,7 +888,7 @@ fn iterate_in_context<'a>(
             }) && entry.negative
                 && entry.negative_rcode == Rcode::NxDomain
                 && entry.answers.is_empty()
-                && cached_entry_usable(&entry, dnssec_ok)
+                && cached_entry_usable(&entry, validating)
                 && cached_negative_has_enclosing_soa(&query_name, &entry)
             {
                 let mut response = cached_iteration_response(question_name, question_type, &entry);
@@ -906,7 +904,7 @@ fn iterate_in_context<'a>(
                     question_type,
                     RecordClass::IN,
                 ))
-            }) && cached_entry_usable(&entry, dnssec_ok)
+            }) && cached_entry_usable(&entry, validating)
             {
                 if entry.negative && entry.negative_rcode == Rcode::NxDomain {
                     if cached_negative_has_enclosing_soa(&query_name, &entry) {
@@ -1047,9 +1045,9 @@ fn iterate_in_context<'a>(
                     })
                 {
                     if let Some(cache) = answer_cache {
-                        // With DO set, only an NXDOMAIN validated Secure or
-                        // Insecure for a validating client is cached.
-                        let validation_status = if !dnssec_ok {
+                        // A validating resolver caches only an NXDOMAIN that
+                        // is Secure or Insecure.
+                        let validation_status = if !validating {
                             None
                         } else if let Some(validate) =
                             config.intermediate_response_validator.as_ref()
@@ -1058,7 +1056,7 @@ fn iterate_in_context<'a>(
                         } else {
                             None
                         };
-                        if !dnssec_ok
+                        if !validating
                             || matches!(
                                 validation_status,
                                 Some(ValidationStatus::Secure | ValidationStatus::Insecure)
@@ -1070,7 +1068,6 @@ fn iterate_in_context<'a>(
                                 query_type,
                                 &resp,
                                 validation_status,
-                                dnssec_ok,
                             );
                         }
                     }
@@ -1093,7 +1090,7 @@ fn iterate_in_context<'a>(
             if resp.header.aa
                 && let Some(cache) = answer_cache
             {
-                let validation_status = if !dnssec_ok {
+                let validation_status = if !validating {
                     None
                 } else if !matches!(
                     question_type,
@@ -1114,7 +1111,7 @@ fn iterate_in_context<'a>(
                 if matches!(
                     validation_status,
                     Some(ValidationStatus::Secure | ValidationStatus::Insecure)
-                ) || (!dnssec_ok && validation_status.is_none())
+                ) || (!validating && validation_status.is_none())
                 {
                     cache_intermediate_response(
                         cache,
@@ -1122,7 +1119,6 @@ fn iterate_in_context<'a>(
                         query_type,
                         &resp,
                         validation_status,
-                        dnssec_ok,
                     );
                 }
             }
@@ -1218,7 +1214,7 @@ async fn query_zone(
             query_type,
             server,
             remaining.min(attempt_cap),
-            config.dnssec_ok,
+            true,
             tcp_pool,
         )
         .await
@@ -1294,10 +1290,10 @@ async fn resolve_ns_addresses(
         return None;
     }
     // The addresses only carry queries; the data received from them is
-    // validated on its own. The lookup therefore neither requests DNSSEC
-    // records nor writes the client-visible answer cache.
+    // validated on its own. The lookup therefore does not validate, and does
+    // not write the client-visible answer cache.
     let lookup_config = IterationConfig {
-        dnssec_ok: false,
+        validating: false,
         answer_cache: None,
         intermediate_response_validator: None,
         ..config.clone()
@@ -2378,7 +2374,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: Some(cache),
                 answer_cache: None,
@@ -2440,7 +2436,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: Some(cache),
                 answer_cache: None,
@@ -2501,7 +2497,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: true,
+                validating: true,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: Some(cache.clone()),
@@ -2567,14 +2563,7 @@ mod tests {
                 },
                 true,
             );
-            cache_intermediate_response(
-                &cache,
-                &name,
-                RecordType::A,
-                &response,
-                Some(status),
-                true,
-            );
+            cache_intermediate_response(&cache, &name, RecordType::A, &response, Some(status));
             assert!(
                 cache
                     .lookup_internal(&CacheKey::new(name.clone(), RecordType::A, RecordClass::IN,))
@@ -2640,7 +2629,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: Some(cache),
@@ -2703,7 +2692,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: Some(cache),
@@ -2773,7 +2762,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,
@@ -2837,7 +2826,7 @@ mod tests {
                 IterationConfig {
                     max_depth: 2,
                     timeout: Duration::from_secs(1),
-                    dnssec_ok: false,
+                    validating: false,
                     qname_minimization: false,
                     delegation_cache: None,
                     answer_cache: None,
@@ -2855,7 +2844,7 @@ mod tests {
                 IterationConfig {
                     max_depth: 2,
                     timeout: Duration::from_secs(1),
-                    dnssec_ok: false,
+                    validating: false,
                     qname_minimization: false,
                     delegation_cache: None,
                     answer_cache: None,
@@ -2991,7 +2980,7 @@ mod tests {
             IterationConfig {
                 max_depth: 5,
                 timeout: Duration::from_secs(1),
-                dnssec_ok: true,
+                validating: true,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: Some(cache),
@@ -3660,7 +3649,7 @@ mod tests {
                         IterationConfig {
                             max_depth: 2,
                             timeout: Duration::from_secs(1),
-                            dnssec_ok: false,
+                            validating: false,
                             qname_minimization: false,
                             delegation_cache: None,
                             answer_cache: None,
@@ -4020,7 +4009,7 @@ mod tests {
                             IterationConfig {
                                 max_depth: 2,
                                 timeout: query_timeout,
-                                dnssec_ok: false,
+                                validating: false,
                                 qname_minimization: false,
                                 delegation_cache: None,
                                 answer_cache: None,
@@ -4086,7 +4075,7 @@ mod tests {
             IterationConfig {
                 max_depth: 10,
                 timeout: Duration::from_secs(3),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,
@@ -4121,7 +4110,7 @@ mod tests {
             IterationConfig {
                 max_depth: 10,
                 timeout: Duration::from_secs(3),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,
@@ -4160,7 +4149,7 @@ mod tests {
             IterationConfig {
                 max_depth: 10,
                 timeout: Duration::from_secs(3),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,
@@ -4197,7 +4186,7 @@ mod tests {
             IterationConfig {
                 max_depth: 10,
                 timeout: Duration::from_secs(3),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,
@@ -4224,7 +4213,7 @@ mod tests {
             IterationConfig {
                 max_depth: 10,
                 timeout: Duration::from_secs(3),
-                dnssec_ok: false,
+                validating: false,
                 qname_minimization: true,
                 delegation_cache: None,
                 answer_cache: None,

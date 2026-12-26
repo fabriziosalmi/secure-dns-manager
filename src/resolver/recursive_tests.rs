@@ -157,6 +157,11 @@ fn rfc4035_no_do_strips_authentication_but_keeps_explicit_dnssec_qtype() {
             data: vec![0],
         },
     });
+    // RFC 3225 §3: ANY asks for the signature, not for the denial proof.
+    let mut any = response.clone();
+    strip_authenticating_dnssec_rrs(&mut any, RecordType::ANY);
+    assert_eq!((any.answers.len(), any.authority.len()), (2, 0));
+
     strip_authenticating_dnssec_rrs(&mut response, RecordType::A);
     assert_eq!(response.answers.len(), 1);
     assert_eq!(response.authority.len(), 0);
@@ -1458,7 +1463,12 @@ async fn rfc8767_classic_and_extended_errors_preserve_and_serve_stale_answers() 
     let server_rcodes = failed_rcodes.clone();
     let server = tokio::spawn(async move {
         let mut packet = [0u8; 2048];
-        for (name, (rcode, extended_rcode)) in server_names.iter().zip(server_rcodes) {
+        // FORMERR, NOTIMP and BADVERS bring the same question without EDNS.
+        let questions = server_names.iter().zip(server_rcodes).flat_map(|question| {
+            let value = u16::from(question.1.1) << 4 | u16::from(u8::from(question.1.0));
+            std::iter::repeat_n(question, if matches!(value, 1 | 4 | 16) { 2 } else { 1 })
+        });
+        for (name, (rcode, extended_rcode)) in questions {
             let (length, peer) = upstream.recv_from(&mut packet).await.unwrap();
             let query = Message::decode(&packet[..length]).unwrap();
             assert_eq!(query.questions[0].name, *name);
@@ -5028,7 +5038,7 @@ async fn qname_minimization_validates_live_com_denial_with_packaged_root_anchor(
         .root_hints = vec![server];
 
     let mut response = resolver
-        .resolve_recursive(&query_name, RecordType::A, true, true, true)
+        .resolve_recursive(&query_name, RecordType::A, true, true)
         .await
         .expect("iterative query must complete before DNSSEC assertions");
     let now = unix_time().expect("test clock must be after the Unix epoch");
@@ -5147,7 +5157,7 @@ async fn qname_minimization_validates_secure_nsec3_negative_with_packaged_root_a
         .root_hints = vec![root_server];
 
     let mut response = resolver
-        .resolve_recursive(&query_name, RecordType::MX, true, true, true)
+        .resolve_recursive(&query_name, RecordType::MX, true, true)
         .await
         .expect("iterative Secure NODATA query must complete");
     let now = unix_time().expect("test clock must be after the Unix epoch");
@@ -9833,7 +9843,6 @@ fn build_cached_response_drops_authority_and_additional_on_positive() {
         negative_rcode: Rcode::NoError,
         validation_status: None,
         dns64_synthesized: false,
-        dnssec_ok: false,
         signatures_expire_at: None,
         trust_anchor_fingerprint: 0,
         original_ttl: 300,
@@ -9891,7 +9900,6 @@ fn build_cached_response_keeps_authority_on_negative() {
         negative_rcode: Rcode::NxDomain,
         validation_status: None,
         dns64_synthesized: false,
-        dnssec_ok: false,
         signatures_expire_at: None,
         trust_anchor_fingerprint: 0,
         original_ttl: 300,
@@ -9994,14 +10002,7 @@ async fn rfc2308_soa_of_another_zone_does_not_make_a_negative_answer_cacheable()
             let name = format!("absent{index}.example.test").replace("absent0", "absent");
             let zone = zone.replace("absent", name.split('.').next().unwrap());
             let (key, response) = response_to_cache(&name, rcode, vec![], vec![soa(&zone, 300)]);
-            resolver.cache_upstream_response(
-                &key,
-                &response,
-                ValidationStatus::Insecure,
-                false,
-                false,
-                0,
-            );
+            resolver.cache_upstream_response(&key, &response, ValidationStatus::Insecure, false, 0);
             assert_eq!(
                 resolver.inner.cache.stats().entries,
                 index + usize::from(cached),
@@ -10060,14 +10061,7 @@ async fn unvalidated_answers_keep_their_denial_proof_in_the_cache() {
     ];
     for (name, rcode, answers, kept) in cases {
         let (key, response) = response_to_cache(name, rcode, answers, proof.clone());
-        resolver.cache_upstream_response(
-            &key,
-            &response,
-            ValidationStatus::Insecure,
-            false,
-            true,
-            0,
-        );
+        resolver.cache_upstream_response(&key, &response, ValidationStatus::Insecure, false, 0);
         let hit = resolver
             .resolve_with_dnssec_ok(&key.name, RecordType::A, RecordClass::IN, false, true)
             .await;
@@ -12848,47 +12842,45 @@ mod validated_cache {
         task.abort();
     }
 
-    /// REC-A-17 on the resolver path of a non-validating resolver: an
-    /// entry fetched without DO (no RRSIGs) is not served to a DO=1
-    /// client, who gets the data fetched again with DO; that entry then
+    /// RFC 3225 §3: a resolver sets DO on its queries whether or not the
+    /// client did, also when it does not validate. One cache entry then
     /// serves both kinds of client, without RRSIGs for DO=0.
     #[tokio::test]
-    async fn non_validating_cache_entry_fetched_without_do_is_refetched_for_do_clients() {
-        let fixture = Fixture::new();
-        let (server, task) = fixture.serve(true).await;
-        let resolver = fixture.resolver(server, false, false, false);
-        let resolve = |dnssec_ok: bool| {
-            let resolver = resolver.clone();
-            async move {
-                resolver
-                    .resolve_with_dnssec_ok(
-                        &name("www.test"),
-                        RecordType::A,
-                        RecordClass::IN,
-                        false,
-                        dnssec_ok,
-                    )
-                    .await
-            }
-        };
-        let plain = resolve(false).await;
-        assert!(!has_type(&plain.answers, RecordType::RRSIG));
-        assert_eq!(fixture.upstream_queries(), 1);
+    async fn rfc3225_non_validating_resolver_always_asks_with_do() {
+        for iterative in [false, true] {
+            let fixture = Fixture::new();
+            let (server, task) = fixture.serve(true).await;
+            let resolver = fixture.resolver(server, iterative, false, false);
+            let resolve = |dnssec_ok: bool| {
+                let resolver = resolver.clone();
+                async move {
+                    resolver
+                        .resolve_with_dnssec_ok(
+                            &name("www.test"),
+                            RecordType::A,
+                            RecordClass::IN,
+                            false,
+                            dnssec_ok,
+                        )
+                        .await
+                }
+            };
+            let plain = resolve(false).await;
+            assert!(has_type(&plain.answers, RecordType::A));
+            assert!(!has_type(&plain.answers, RecordType::RRSIG));
+            let sent = fixture.upstream_queries();
 
-        let signed = resolve(true).await;
-        assert!(
-            has_type(&signed.answers, RecordType::RRSIG),
-            "a DO=1 client gets the RRSIG: {:?}",
-            signed.answers
-        );
-        assert_eq!(fixture.upstream_queries(), 2, "fetched again with DO");
-
-        let plain_hit = resolve(false).await;
-        assert!(!has_type(&plain_hit.answers, RecordType::RRSIG));
-        let signed_hit = resolve(true).await;
-        assert!(has_type(&signed_hit.answers, RecordType::RRSIG));
-        assert_eq!(fixture.upstream_queries(), 2, "both served from the cache");
-        task.abort();
+            let signed = resolve(true).await;
+            assert!(
+                has_type(&signed.answers, RecordType::RRSIG),
+                "a DO=1 client gets the RRSIG: {:?}",
+                signed.answers
+            );
+            let plain = resolve(false).await;
+            assert!(!has_type(&plain.answers, RecordType::RRSIG));
+            assert_eq!(fixture.upstream_queries(), sent, "served from the cache");
+            task.abort();
+        }
     }
 }
 

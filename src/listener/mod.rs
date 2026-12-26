@@ -1562,7 +1562,7 @@ fn encode_cached_wire(
     let answers = select(&entry.answers);
     let authority = if keep_authority {
         select(&entry.authority)
-    } else if keep_dnssec_records && entry.dnssec_ok {
+    } else if keep_dnssec_records {
         // RFC 4035 §3.1.3.3: the proof of a wildcard expansion.
         entry.denial_proof()
     } else {
@@ -2317,9 +2317,7 @@ async fn handle_query_with_meta_inner(
 
         // Direct cache lookup (no resolver mode)
         let key = CacheKey::new(name.clone(), qtype, qclass);
-        let client_dnssec_ok = client_edns_ref.is_some_and(|edns| edns.dnssec_ok);
-        if let Some(entry) = cache.lookup_where(&key, |entry| !client_dnssec_ok || entry.dnssec_ok)
-        {
+        if let Some(entry) = cache.lookup(&key) {
             record_path(QueryPath::CacheHit);
             return build_cached_response_fast_with_options(
                 &entry,
@@ -6253,7 +6251,7 @@ mod cached_wire_tests {
         let mut signature = u16::from(RecordType::NSEC).to_be_bytes().to_vec();
         signature.extend_from_slice(&[0; 17]);
         signature.push(1);
-        let mut entry = crate::cache::entry::CacheEntry::new(
+        let entry = crate::cache::entry::CacheEntry::new(
             vec![record(RecordType::A, RData::A([192, 0, 2, 1].into()))],
             vec![
                 record(RecordType::NS, RData::NS(name.clone())),
@@ -6265,7 +6263,6 @@ mod cached_wire_tests {
             false,
             Rcode::NoError,
         );
-        entry.dnssec_ok = true;
         let answer = |dnssec_ok: bool| {
             let opt = crate::protocol::edns::EdnsOpt {
                 dnssec_ok,
