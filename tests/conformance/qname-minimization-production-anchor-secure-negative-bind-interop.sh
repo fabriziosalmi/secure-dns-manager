@@ -166,7 +166,7 @@ a.ns.nic.cz. IN A 198.18.0.54
 ZONE
 cat >"$WORK_DIR/root/hints-glue.zone" <<'ZONE'
 a.root-servers.net. IN A 198.41.0.4
-b.root-servers.net. IN A 199.9.14.201
+b.root-servers.net. IN A 170.247.170.2
 c.root-servers.net. IN A 192.33.4.12
 d.root-servers.net. IN A 199.7.91.13
 e.root-servers.net. IN A 192.203.230.10
