@@ -327,6 +327,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc8767-bind-interop.sh
+      - name: RFC 9156 questions seen by each zone level vs BIND 9.20.30 and Unbound interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc9156-bind-interop.sh
       - name: Wave 3 RFC 8484 DoH listener + RFC 7858 DoT upstream vs Unbound 1.26.2 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

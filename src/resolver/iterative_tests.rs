@@ -2272,3 +2272,153 @@ async fn a_failed_cached_delegation_is_refreshed_from_the_parent_once() {
     })
     .await;
 }
+
+/// RFC 9156 section 2 and table 2: a parent zone learns neither the client's
+/// QTYPE nor more labels than it needs. Answers to minimised questions save
+/// later ones.
+#[tokio::test]
+async fn rfc9156_parent_zones_do_not_see_the_client_qtype() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let com_v = virtual_address(192, 0, 2, 53);
+    let example_v = virtual_address(192, 0, 2, 54);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(referral(
+            query,
+            "com.",
+            &["ns.com."],
+            vec![a_record("ns.com.", 3600, Ipv4Addr::new(192, 0, 2, 53))],
+        ))
+    }))
+    .await;
+    let com = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(referral(
+            query,
+            "example.com.",
+            &["ns.example.com."],
+            vec![a_record(
+                "ns.example.com.",
+                3600,
+                Ipv4Addr::new(192, 0, 2, 54),
+            )],
+        ))
+    }))
+    .await;
+    let example = FakeServer::spawn(Arc::new(|query: &Message| {
+        let asked = qname(query);
+        if asked == name("www.example.com.") && query.questions[0].qtype == RecordType::A {
+            let mut ok = response(query, true, Rcode::NoError);
+            ok.answers.push(a_record(
+                "www.example.com.",
+                300,
+                Ipv4Addr::new(192, 0, 2, 80),
+            ));
+            return Some(finish(ok));
+        }
+        Some(nodata(query, "example.com."))
+    }))
+    .await;
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (com_v, com.address),
+        (example_v, example.address),
+    ]);
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+    let expect = |asked: &[(&str, RecordType)]| -> Vec<(String, RecordType)> {
+        asked
+            .iter()
+            .map(|(name, qtype)| (name.to_string(), *qtype))
+            .collect()
+    };
+    let mut seen = 0;
+    for (client, qtype, asked) in [
+        (
+            "example.com.",
+            RecordType::MX,
+            expect(&[("example.com.", RecordType::MX)]),
+        ),
+        (
+            "www.example.com.",
+            RecordType::AAAA,
+            expect(&[
+                ("www.example.com.", RecordType::A),
+                ("www.example.com.", RecordType::AAAA),
+            ]),
+        ),
+        // The address is cached now.
+        ("www.example.com.", RecordType::A, vec![]),
+        (
+            "www.example.com.",
+            RecordType::TXT,
+            expect(&[("www.example.com.", RecordType::TXT)]),
+        ),
+        (
+            "_dmarc.example.com.",
+            RecordType::TXT,
+            expect(&[("_dmarc.example.com.", RecordType::TXT)]),
+        ),
+        (
+            "a.empty.example.com.",
+            RecordType::A,
+            expect(&[
+                ("empty.example.com.", RecordType::A),
+                ("a.empty.example.com.", RecordType::A),
+            ]),
+        ),
+        // NODATA for empty.example.com A showed that no zone starts there.
+        (
+            "_b.empty.example.com.",
+            RecordType::TXT,
+            expect(&[("_b.empty.example.com.", RecordType::TXT)]),
+        ),
+    ] {
+        let answer = with_test_network(
+            routes.clone(),
+            resolver.resolve(&name(client), qtype, RecordClass::IN, false),
+        )
+        .await;
+        assert_eq!(answer.header.rcode, Rcode::NoError, "{client} {qtype:?}");
+        assert_eq!(answer.questions[0].qtype, qtype);
+        assert_eq!(example.questions()[seen..], asked, "{client} {qtype:?}");
+        seen = example.count();
+    }
+    assert_eq!(root.questions(), expect(&[("com.", RecordType::A)]));
+    assert_eq!(com.questions(), expect(&[("example.com.", RecordType::A)]));
+}
+
+/// Minimised questions within one zone do not use up `max_recursion_depth`:
+/// a PTR name for an IPv6 address has 34 labels.
+#[tokio::test]
+async fn rfc9156_long_names_resolve_with_a_low_recursion_depth() {
+    let root_v = virtual_address(198, 41, 0, 4);
+    let arpa_v = virtual_address(192, 0, 2, 53);
+    let root = FakeServer::spawn(Arc::new(|query: &Message| {
+        Some(referral(
+            query,
+            "ip6.arpa.",
+            &["ns.ip6.arpa."],
+            vec![a_record("ns.ip6.arpa.", 3600, Ipv4Addr::new(192, 0, 2, 53))],
+        ))
+    }))
+    .await;
+    let arpa =
+        FakeServer::spawn(Arc::new(|query: &Message| Some(nodata(query, "ip6.arpa.")))).await;
+    let mut resolver = Resolver::new(
+        CacheStore::new(1000, 0, 86400, 300),
+        vec![],
+        3,
+        DnssecValidator::new(false),
+        true,
+        30,
+    );
+    resolver.set_root_hints(vec![root_v]).unwrap();
+    let ptr = name(&format!("{}ip6.arpa.", "1.".repeat(32)));
+    let answer = with_test_network(
+        HashMap::from([(root_v, root.address), (arpa_v, arpa.address)]),
+        resolver.resolve(&ptr, RecordType::PTR, RecordClass::IN, false),
+    )
+    .await;
+    assert_eq!(answer.header.rcode, Rcode::NoError);
+    // Ten minimised questions at most (section 2.3), then the client's own.
+    assert_eq!(arpa.count(), 11, "{:?}", arpa.questions());
+    assert_eq!(arpa.questions()[10], (ptr.to_dotted(), RecordType::PTR));
+}

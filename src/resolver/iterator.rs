@@ -452,11 +452,10 @@ impl DelegationCache {
     }
 }
 
+/// DS is the only type whose authority lies at the parent side of a zone cut
+/// (RFC 4035 section 2.4, RFC 9156 section 3 step 1a).
 fn is_parent_side_qtype(qtype: RecordType) -> bool {
-    matches!(
-        qtype,
-        RecordType::DS | RecordType::NSEC | RecordType::NSEC3 | RecordType::OPT | RecordType::ANY
-    ) || matches!(u16::from(qtype), 249..=254)
+    qtype == RecordType::DS
 }
 
 fn cached_iteration_response(name: &DnsName, qtype: RecordType, entry: &CacheEntry) -> Message {
@@ -528,6 +527,16 @@ fn cached_negative_has_enclosing_soa(name: &DnsName, entry: &CacheEntry) -> bool
             && record.rclass == RecordClass::IN
             && name.is_subdomain_of(&record.name)
     })
+}
+
+/// Whether the SOA of a cached NODATA answer belongs to `zone` or to a zone
+/// above it: the name was then answered without crossing a cut below `zone`.
+fn cached_nodata_is_inside_zone(zone: &DnsName, entry: &CacheEntry) -> bool {
+    entry.negative
+        && entry
+            .authority
+            .iter()
+            .any(|record| record.rtype == RecordType::SOA && zone.is_subdomain_of(&record.name))
 }
 
 /// Restore DNAME processing to the original client QNAME after a minimized
@@ -885,10 +894,11 @@ fn iterate_in_context<'a>(
         }
 
         loop {
+            // Counts zone cuts. The questions within one zone are bounded by
+            // `MAX_QNAME_MINIMIZATION_STEPS` and the request budget.
             if depth >= config.max_depth {
                 anyhow::bail!("Max recursion depth ({}) exceeded", config.max_depth);
             }
-            depth += 1;
             let (query_name, query_type, final_query) = minimized_question_from_zone(
                 question_name,
                 question_type,
@@ -938,16 +948,45 @@ fn iterate_in_context<'a>(
                 } else if entry.negative_rcode == Rcode::NoError
                     && (!entry.negative || cached_negative_has_enclosing_soa(&query_name, &entry))
                 {
-                    if final_query {
+                    // The question itself, also when this step would still
+                    // hide its type.
+                    if query_name == *question_name {
                         return Ok(cached_iteration_response(
                             question_name,
                             question_type,
                             &entry,
                         ));
                     }
-                    minimization_step += 1;
-                    continue;
+                    if !entry.negative || cached_nodata_is_inside_zone(&current_zone, &entry) {
+                        minimization_step += 1;
+                        continue;
+                    }
                 }
+            }
+
+            // The same step for the answer to an earlier minimised question.
+            // NODATA from the current zone shows that no cut is here. An
+            // address does not, so it only saves the question that hides the
+            // client's type, not one that keeps labels from a parent zone.
+            if !final_query
+                && query_type != question_type
+                && let Some(entry) = answer_cache.and_then(|cache| {
+                    cache.lookup_internal(&CacheKey::new(
+                        query_name.clone(),
+                        query_type,
+                        RecordClass::IN,
+                    ))
+                })
+                && cached_entry_usable(&entry, validating)
+                && entry.negative_rcode == Rcode::NoError
+                && if entry.negative {
+                    cached_nodata_is_inside_zone(&current_zone, &entry)
+                } else {
+                    query_name == *question_name
+                }
+            {
+                minimization_step += 1;
+                continue;
             }
 
             let resp = match query_zone(
@@ -971,6 +1010,7 @@ fn iterate_in_context<'a>(
                         glueless = ?referral.glueless,
                         "Following referral"
                     );
+                    depth += 1;
                     if let Some(cache) = delegation_cache {
                         cache.store_referral(&referral.response, &referral.zone, &current_zone);
                     }
@@ -1035,6 +1075,7 @@ fn iterate_in_context<'a>(
                                 )
                             })
                             .unwrap_or_else(|| (DnsName::root(), context.root_servers.clone()));
+                        depth += 1;
                         failed = Some((current_zone, zone_servers.addresses));
                         cached_zone = None;
                         current_zone = zone;
@@ -1053,7 +1094,7 @@ fn iterate_in_context<'a>(
                         // Some servers answer minimised questions wrongly.
                         // Ask the full question once before giving up
                         // (RFC 9156 §3 step 6 and §4).
-                        minimization_step = MAX_QNAME_MINIMIZATION_STEPS - 1;
+                        minimization_step = FULL_QUESTION_STEP;
                         continue;
                     }
                     // Every server answered and every answer failed: report
@@ -1625,6 +1666,9 @@ fn reserve_outbound_query_attempt(budget: &AtomicUsize) -> bool {
 
 const MAX_QNAME_MINIMIZATION_STEPS: usize = 10;
 const MINIMISE_ONE_LAB: usize = 4;
+/// The step at which the client's question is sent as it is. One step more
+/// than the minimised ones: the last of those has the full name and type A.
+const FULL_QUESTION_STEP: usize = MAX_QNAME_MINIMIZATION_STEPS;
 const MAX_OUTBOUND_QUERY_ATTEMPTS: usize = 100;
 
 tokio::task_local! {
@@ -1744,7 +1788,7 @@ fn minimized_question_from_zone(
         0
     };
     let labels_beyond_zone = labels.len() - known_labels;
-    if labels_beyond_zone == 0 {
+    if labels_beyond_zone == 0 || step >= FULL_QUESTION_STEP {
         return Ok((original_name.clone(), original_type, true));
     }
 
@@ -1768,9 +1812,27 @@ fn minimized_question_from_zone(
         (MINIMISE_ONE_LAB + labels_per_step * completed_steps + extra_labels_in_last_steps)
             .min(labels_beyond_zone)
     };
-    let exposed = known_labels + newly_exposed;
+    let mut exposed = known_labels + newly_exposed;
+    // RFC 9156 section 2.3: labels with a leading underscore are not taken as
+    // zone boundaries. Once the name below them is known, the rest is the
+    // client's question.
+    let underscored = labels
+        .iter()
+        .take_while(|label| label.starts_with('_'))
+        .count();
+    let service_name = underscored < labels.len() && exposed + underscored > labels.len();
+    if service_name {
+        exposed = labels.len();
+    }
     let query_name = DnsName::from_labels(&labels[labels.len() - exposed..])?;
-    let final_query = exposed == labels.len();
+    // The server asked now may be the parent of a zone at the full name, and
+    // must not learn the client's QTYPE (section 2, table 2). A hides itself,
+    // and DS is a question for the parent.
+    let hide_type = !service_name
+        && original_type != RecordType::A
+        && !is_parent_side_qtype(original_type)
+        && step < labels_beyond_zone;
+    let final_query = exposed == labels.len() && !hide_type;
     let query_type = if final_query {
         original_type
     } else {
@@ -2189,7 +2251,14 @@ mod tests {
     #[test]
     fn qname_minimization_reveals_one_suffix_label_per_step_then_original_question() {
         let original = DnsName::from_str("www.example.com.").unwrap();
-        let expected = ["com.", "example.com.", "www.example.com."];
+        // The last name is asked twice: the server may turn out to be the
+        // parent of a zone there (RFC 9156 table 2).
+        let expected = [
+            "com.",
+            "example.com.",
+            "www.example.com.",
+            "www.example.com.",
+        ];
         for (step, expected_name) in expected.into_iter().enumerate() {
             let (name, qtype, final_query) =
                 minimized_question(&original, RecordType::MX, step, true).unwrap();
@@ -2202,7 +2271,29 @@ mod tests {
                     RecordType::A
                 }
             );
-            assert_eq!(final_query, step == 2);
+            assert_eq!(final_query, step == 3);
+        }
+
+        // A hides itself, DS is for the parent, and no zone is expected at an
+        // underscored name.
+        for (name, qtype, final_step) in [
+            ("www.example.com.", RecordType::A, 2),
+            ("www.example.com.", RecordType::DS, 2),
+            ("_dmarc.example.com.", RecordType::TXT, 2),
+            ("_25._tcp.example.com.", RecordType::from(52), 2),
+            ("_x.a._y.example.com.", RecordType::TXT, 4),
+            ("_tcp.", RecordType::TXT, 1),
+        ] {
+            let original = DnsName::from_str(name).unwrap();
+            let steps: Vec<_> = (0..=final_step)
+                .map(|step| minimized_question(&original, qtype, step, true).unwrap())
+                .collect();
+            assert_eq!(
+                steps.iter().position(|(_, _, last)| *last),
+                Some(final_step),
+                "{name} {qtype:?}: {steps:?}"
+            );
+            assert_eq!(steps[final_step], (original, qtype, true));
         }
     }
 
@@ -2211,6 +2302,11 @@ mod tests {
         let original = DnsName::from_str("a.b.c.d.e.f.g.h.i.j.k.example.").unwrap();
         let (bounded_name, bounded_type, final_query) =
             minimized_question(&original, RecordType::TXT, 9, true).unwrap();
+        assert_eq!(bounded_name, original);
+        assert_eq!(bounded_type, RecordType::A);
+        assert!(!final_query);
+        let (bounded_name, bounded_type, final_query) =
+            minimized_question(&original, RecordType::TXT, 10, true).unwrap();
         assert_eq!(bounded_name, original);
         assert_eq!(bounded_type, RecordType::TXT);
         assert!(final_query);
@@ -2231,7 +2327,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(".");
         let original = DnsName::from_str(&format!("{dotted}.")).unwrap();
-        let expected_exposed_labels = [1, 2, 3, 4, 6, 8, 10, 12, 15, 18];
+        let expected_exposed_labels = [1, 2, 3, 4, 6, 8, 10, 12, 15, 18, 18];
 
         for (step, expected_count) in expected_exposed_labels.into_iter().enumerate() {
             let (name, qtype, final_query) =
@@ -2239,13 +2335,13 @@ mod tests {
             assert_eq!(name.labels().len(), expected_count, "step {step}");
             assert_eq!(
                 qtype,
-                if step == 9 {
+                if step == 10 {
                     RecordType::MX
                 } else {
                     RecordType::A
                 }
             );
-            assert_eq!(final_query, step == 9);
+            assert_eq!(final_query, step == 10);
         }
 
         let known_zone = DnsName::from_str("l16.l17.").unwrap();
@@ -2285,6 +2381,13 @@ mod tests {
             cache.closest(&sub, RecordType::DS),
             Some((example.clone(), vec![example_server]))
         );
+        for qtype in [RecordType::NSEC, RecordType::ANY, RecordType::DNSKEY] {
+            assert_eq!(
+                cache.closest(&sub, qtype),
+                Some((sub.clone(), vec![sub_server])),
+                "{qtype:?} belongs to the zone itself"
+            );
+        }
         assert_eq!(
             cache.closest(
                 &DnsName::from_str("www.sub.example.com.").unwrap(),
@@ -2402,17 +2505,19 @@ mod tests {
         let example_server = example_socket.local_addr().unwrap();
 
         let example_task = tokio::spawn(async move {
-            let mut packet = [0u8; 2048];
-            let (len, peer) = example_socket.recv_from(&mut packet).await.unwrap();
-            let mut response = Message::decode(&packet[..len]).unwrap();
-            assert_eq!(response.questions[0].name.to_dotted(), "www.example.com.");
-            assert_eq!(response.questions[0].qtype, RecordType::MX);
-            response.header.qr = true;
-            response.header.aa = true;
-            example_socket
-                .send_to(&response.encode(), peer)
-                .await
-                .unwrap();
+            for expected in [RecordType::A, RecordType::MX] {
+                let mut packet = [0u8; 2048];
+                let (len, peer) = example_socket.recv_from(&mut packet).await.unwrap();
+                let mut response = Message::decode(&packet[..len]).unwrap();
+                assert_eq!(response.questions[0].name.to_dotted(), "www.example.com.");
+                assert_eq!(response.questions[0].qtype, expected);
+                response.header.qr = true;
+                response.header.aa = true;
+                example_socket
+                    .send_to(&response.encode(), peer)
+                    .await
+                    .unwrap();
+            }
         });
 
         let cache = DelegationCache::default();
@@ -2635,7 +2740,7 @@ mod tests {
         let server = upstream_socket.local_addr().unwrap();
         let upstream = tokio::spawn(async move {
             let mut seen = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let mut packet = [0u8; 2048];
                 let (len, peer) = upstream_socket.recv_from(&mut packet).await.unwrap();
                 let mut query = Message::decode(&packet[..len]).unwrap();
@@ -2702,6 +2807,7 @@ mod tests {
             upstream.await.unwrap(),
             vec![
                 ("example.com.".into(), RecordType::A),
+                ("www.example.com.".into(), RecordType::A),
                 ("www.example.com.".into(), RecordType::MX),
             ],
             "cached com MX answer must suppress the minimized com A query"
@@ -3060,14 +3166,14 @@ mod tests {
         let server = upstream_socket.local_addr().unwrap();
         let upstream = tokio::spawn(async move {
             let mut questions = Vec::new();
-            for index in 0..3 {
+            for index in 0..4 {
                 let mut packet = [0u8; 2048];
                 let (len, peer) = upstream_socket.recv_from(&mut packet).await.unwrap();
                 let mut message = Message::decode(&packet[..len]).unwrap();
                 let question = message.questions[0].clone();
                 questions.push((question.name.to_dotted(), question.qtype));
                 message.header.qr = true;
-                message.header.aa = index == 2;
+                message.header.aa = index == 3;
                 upstream_socket
                     .send_to(&message.encode(), peer)
                     .await
@@ -3094,6 +3200,7 @@ mod tests {
             vec![
                 ("com.".into(), RecordType::A),
                 ("example.com.".into(), RecordType::A),
+                ("www.example.com.".into(), RecordType::A),
                 ("www.example.com.".into(), RecordType::MX),
             ]
         );
@@ -3155,7 +3262,7 @@ mod tests {
         let server = upstream_socket.local_addr().unwrap();
         let upstream = tokio::spawn(async move {
             let mut questions = Vec::new();
-            for index in 0..2 {
+            for index in 0..3 {
                 let mut packet = [0u8; 2048];
                 let (len, peer) = upstream_socket.recv_from(&mut packet).await.unwrap();
                 let mut query = Message::decode(&packet[..len]).unwrap();
@@ -3198,6 +3305,7 @@ mod tests {
             upstream.await.unwrap(),
             vec![
                 ("invalid-example.".to_string(), RecordType::A),
+                ("www.invalid-example.".to_string(), RecordType::A),
                 ("www.invalid-example.".to_string(), RecordType::MX),
             ]
         );
