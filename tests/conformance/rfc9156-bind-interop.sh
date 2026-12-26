@@ -99,7 +99,7 @@ cat > "$WORK_DIR/unbound.conf" <<'CONF'
 server:
   username: ""
   chroot: ""
-  directory: "/tmp"
+  directory: "/"
   pidfile: ""
   interface: 0.0.0.0@53
   do-ip6: no
