@@ -624,9 +624,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forwarded_ttl_with_the_top_bit_set_reaches_the_resolver_as_zero() {
-        // RFC 2181 §8: the upstream sends TTL 0x80000001; the response the
-        // resolver caches and answers from must carry TTL 0, not 2^31+1.
+    async fn forwarded_ttl_with_the_top_bit_set_reaches_the_resolver_as_seven_days() {
+        // RFC 8767 §4: the upstream sends TTL 0x80000001; the response the
+        // resolver caches and answers from must carry 7 days, not 2^31+1.
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = udp.local_addr().unwrap();
         let upstream = tokio::spawn(async move {
@@ -660,7 +660,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.answers.len(), 1);
-        assert_eq!(response.answers[0].ttl, 0);
+        assert_eq!(response.answers[0].ttl, 604_800);
         upstream.await.unwrap();
     }
 

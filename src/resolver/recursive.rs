@@ -232,6 +232,8 @@ struct ResolverInner {
     /// recommends a small value — default 30 s — so clients re-query
     /// soon and pick up fresh data once upstream recovers).
     stale_answer_ttl: u32,
+    /// How long a client waits for fresh data before it gets expired data.
+    stale_response_timeout: Duration,
     /// Bounded failure recheck state for stale-answer refresh attempts.
     stale_refresh_rechecks: Mutex<HashMap<CacheKey, StaleRefreshRecheck>>,
     /// Reusable bounded connections for UDP-truncated upstream queries.
@@ -386,16 +388,27 @@ struct CachedDnssecKeys {
     anchor_fp: u64,
 }
 
-#[derive(Clone, Copy)]
 struct StaleRefreshRecheck {
     attempted_at: Instant,
-    in_flight: bool,
+    /// Set while the refresh runs. Dropping it wakes the clients that wait.
+    in_flight: Option<tokio::sync::watch::Sender<()>>,
+}
+
+/// What a client does that finds only expired data.
+enum StaleRefresh {
+    /// Ask upstream: no attempt was made lately.
+    Start,
+    /// Another client is asking: wait for it, for the rest of the time that
+    /// the first one waits.
+    Join(tokio::sync::watch::Receiver<()>, Duration),
+    /// An attempt failed lately: serve the expired data.
+    Serve,
 }
 
 const DNSSEC_KEY_CACHE_CAPACITY: usize = 4096;
 /// RFC 8767 §5 recommends giving refresh work a short chance to finish before
 /// returning eligible stale data, with a client response budget near 1.8 s.
-const STALE_REFRESH_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1800);
+pub const DEFAULT_STALE_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1800);
 /// RFC 8767 §5 recommends retrying failed refreshes no more often than this.
 const STALE_REFRESH_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_REFRESH_RECHECK_CAPACITY: usize = 4096;
@@ -422,6 +435,16 @@ impl Resolver {
             anyhow::anyhow!("resolver query timeout must be configured before sharing the resolver")
         })?;
         inner.query_timeout = timeout;
+        Ok(())
+    }
+
+    /// Set the RFC 8767 §5 client response timer before this resolver is
+    /// shared with listeners or other tasks.
+    pub fn set_stale_response_timeout(&mut self, timeout: Duration) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            anyhow::anyhow!("stale response timeout must be configured before sharing the resolver")
+        })?;
+        inner.stale_response_timeout = timeout;
         Ok(())
     }
 
@@ -670,28 +693,60 @@ impl Resolver {
         Err(last_error)
     }
 
-    fn begin_stale_refresh(&self, key: &CacheKey) -> bool {
+    /// The expired entry for `key`, unless a newer answer for another type
+    /// showed that the name became an alias (RFC 8767 §7).
+    fn lookup_stale_answer(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
+        let is_alias = |entry: &CacheEntry| {
+            entry
+                .answers
+                .iter()
+                .any(|record| record.rtype == RecordType::CNAME && record.name == key.name)
+        };
+        let cache = &self.inner.cache;
+        let stale = cache.lookup_stale(key)?;
+        let replaced = !is_alias(&stale)
+            && [
+                RecordType::A,
+                RecordType::AAAA,
+                RecordType::HTTPS,
+                RecordType::CNAME,
+            ]
+            .into_iter()
+            .filter(|rtype| *rtype != key.rtype)
+            .any(|rtype| {
+                let other = CacheKey::new(key.name.clone(), rtype, key.rclass);
+                cache
+                    .lookup_internal(&other)
+                    .or_else(|| cache.lookup_stale(&other))
+                    .is_some_and(|entry| entry.inserted_at > stale.inserted_at && is_alias(&entry))
+            });
+        (!replaced).then_some(stale)
+    }
+
+    fn begin_stale_refresh(&self, key: &CacheKey) -> StaleRefresh {
         let now = Instant::now();
         let Ok(mut rechecks) = self.inner.stale_refresh_rechecks.lock() else {
-            return false;
+            return StaleRefresh::Serve;
         };
         if let Some(state) = rechecks.get(key) {
-            if state.in_flight
-                || now.saturating_duration_since(state.attempted_at)
-                    < STALE_REFRESH_RECHECK_INTERVAL
-            {
-                return false;
+            let elapsed = now.saturating_duration_since(state.attempted_at);
+            if let Some(in_flight) = &state.in_flight {
+                let left = self.inner.stale_response_timeout.saturating_sub(elapsed);
+                return StaleRefresh::Join(in_flight.subscribe(), left);
+            }
+            if elapsed < STALE_REFRESH_RECHECK_INTERVAL {
+                return StaleRefresh::Serve;
             }
             rechecks.remove(key);
         }
         if rechecks.len() >= STALE_REFRESH_RECHECK_CAPACITY {
             let oldest_key = rechecks
                 .iter()
-                .filter(|(_, state)| !state.in_flight)
+                .filter(|(_, state)| state.in_flight.is_none())
                 .min_by_key(|(_, state)| state.attempted_at)
                 .map(|(key, _)| key.clone());
             let Some(oldest_key) = oldest_key else {
-                return false;
+                return StaleRefresh::Serve;
             };
             rechecks.remove(&oldest_key);
         }
@@ -699,10 +754,10 @@ impl Resolver {
             key.clone(),
             StaleRefreshRecheck {
                 attempted_at: now,
-                in_flight: true,
+                in_flight: Some(tokio::sync::watch::Sender::new(())),
             },
         );
-        true
+        StaleRefresh::Start
     }
 
     fn finish_stale_refresh(&self, key: &CacheKey, succeeded: bool) {
@@ -711,7 +766,7 @@ impl Resolver {
                 rechecks.remove(key);
             } else if let Some(state) = rechecks.get_mut(key) {
                 state.attempted_at = Instant::now();
-                state.in_flight = false;
+                state.in_flight = None;
             }
         }
     }
@@ -774,6 +829,7 @@ impl Resolver {
                 trust_anchors: root_trust_anchors(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
+                stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::default(),
@@ -828,6 +884,7 @@ impl Resolver {
                 trust_anchors: root_trust_anchors(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
+                stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
@@ -909,6 +966,7 @@ impl Resolver {
                 trust_anchors: root_trust_anchors(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
+                stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
                 stale_refresh_rechecks: Mutex::new(HashMap::new()),
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
@@ -1865,9 +1923,7 @@ impl Resolver {
         let stale_entry = if dnssec_passthrough {
             None
         } else {
-            self.inner
-                .cache
-                .lookup_stale(&key)
+            self.lookup_stale_answer(&key)
                 .map(|entry| (entry, key.clone()))
                 .or_else(|| {
                     self.inner
@@ -1880,9 +1936,26 @@ impl Resolver {
                 })
         };
         if let Some((stale, refresh_key)) = stale_entry {
-            if !self.begin_stale_refresh(&refresh_key) {
-                tracing::debug!(name = %name, rtype = %rtype, "Serving stale data during refresh recheck interval");
-                return self.build_stale_response(name, rtype, rclass, &stale);
+            match self.begin_stale_refresh(&refresh_key) {
+                StaleRefresh::Start => {}
+                StaleRefresh::Join(mut refresh, left) => {
+                    // The sender sends nothing: the end of the refresh drops it.
+                    if tokio::time::timeout(left, refresh.changed()).await.is_ok() {
+                        return Box::pin(self.resolve_with_shared_budget(
+                            name,
+                            rtype,
+                            rclass,
+                            checking_disabled,
+                            client_dnssec_ok,
+                        ))
+                        .await;
+                    }
+                    return self.build_stale_response(name, rtype, rclass, &stale);
+                }
+                StaleRefresh::Serve => {
+                    tracing::debug!(name = %name, rtype = %rtype, "Serving stale data during refresh recheck interval");
+                    return self.build_stale_response(name, rtype, rclass, &stale);
+                }
             }
             let resolver = self.clone();
             let refresh_name = name.clone();
@@ -1920,8 +1993,12 @@ impl Resolver {
                     )
                     .await
                 }));
-            match tokio::time::timeout(STALE_REFRESH_RESPONSE_TIMEOUT, &mut refresh).await {
-                Ok(Ok(response)) => return response,
+            match tokio::time::timeout(self.inner.stale_response_timeout, &mut refresh).await {
+                // An error is a failure to refresh, also when it is this
+                // resolver's own because the new data failed validation: the
+                // expired data was valid.
+                Ok(Ok(response)) if matches!(response.rcode_value(), 0 | 3) => return response,
+                Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
                     self.finish_stale_refresh(&refresh_key, false);
                     tracing::warn!(name = %name, error = %error, "Background stale refresh task failed");
@@ -2091,9 +2168,7 @@ impl Resolver {
                 // cache entry by the normal success path below.
                 if !dnssec_passthrough
                     && let Some(stale) = self
-                        .inner
-                        .cache
-                        .lookup_stale(&key)
+                        .lookup_stale_answer(&key)
                         .or_else(|| self.inner.cache.lookup_stale(&nxdomain_key))
                         .filter(|entry| {
                             stale_entry_is_servable(entry, validation_required, current_anchor_fp)
@@ -2345,9 +2420,7 @@ impl Resolver {
                 // returns None otherwise.
                 if !dnssec_passthrough
                     && let Some(stale) = self
-                        .inner
-                        .cache
-                        .lookup_stale(&key)
+                        .lookup_stale_answer(&key)
                         .or_else(|| self.inner.cache.lookup_stale(&nxdomain_key))
                         .filter(|entry| {
                             stale_entry_is_servable(entry, validation_required, current_anchor_fp)

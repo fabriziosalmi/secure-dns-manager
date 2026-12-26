@@ -385,6 +385,16 @@ impl DelegationCache {
     }
 
     fn closest(&self, name: &DnsName, qtype: RecordType) -> Option<(DnsName, Vec<SocketAddr>)> {
+        self.closest_above(name, qtype, None)
+    }
+
+    /// Like `closest`, but only for cuts above `failed`.
+    fn closest_above(
+        &self,
+        name: &DnsName,
+        qtype: RecordType,
+        failed: Option<&DnsName>,
+    ) -> Option<(DnsName, Vec<SocketAddr>)> {
         let parent_side_query = is_parent_side_qtype(qtype);
         let now = tokio::time::Instant::now();
         let entries = self.entries.read();
@@ -395,7 +405,9 @@ impl DelegationCache {
             } else {
                 DnsName::from_labels(&labels[labels.len() - suffix_len..]).ok()?
             };
-            if parent_side_query && name == &zone {
+            if (parent_side_query && name == &zone)
+                || failed.is_some_and(|failed| zone.is_subdomain_of(failed))
+            {
                 continue;
             }
             if let Some(delegation) = entries.get(&zone)
@@ -860,10 +872,15 @@ fn iterate_in_context<'a>(
         let mut depth = 0;
         let mut minimization_step = 0usize;
         let mut current_zone = DnsName::root();
+        // The zone whose servers came from the cache, not from a referral.
+        let mut cached_zone = None;
+        // A cached delegation that failed, with the servers that were asked.
+        let mut failed: Option<(DnsName, Vec<SocketAddr>)> = None;
         if let Some((zone, cached_servers)) =
             delegation_cache.and_then(|cache| cache.closest(question_name, question_type))
         {
             zone_servers.addresses = cached_servers;
+            cached_zone = Some(zone.clone());
             current_zone = zone;
         }
 
@@ -958,19 +975,29 @@ fn iterate_in_context<'a>(
                         cache.store_referral(&referral.response, &referral.zone, &current_zone);
                     }
                     current_zone = referral.zone;
+                    cached_zone = None;
                     zone_servers = ZoneServers {
                         addresses: referral.addresses,
                         glueless: referral.glueless,
                         ns_ttl: referral.ns_ttl,
                     };
+                    if let Some((zone, asked)) = &failed
+                        && *zone == current_zone
+                    {
+                        // Do not ask again the servers that just failed.
+                        zone_servers
+                            .addresses
+                            .retain(|server| !asked.contains(server));
+                    }
                     // Use a deeper cut already learned (for example by a
                     // concurrent query), or addresses learned earlier for this
                     // cut. An ancestor returned because this referral was not
                     // cacheable is never used: that would query the parent
                     // again and loop until `max_depth`.
-                    if let Some((zone, cached_servers)) = delegation_cache
-                        .and_then(|cache| cache.closest(question_name, question_type))
-                    {
+                    let failed_zone = failed.as_ref().map(|(zone, _)| zone);
+                    if let Some((zone, cached_servers)) = delegation_cache.and_then(|cache| {
+                        cache.closest_above(question_name, question_type, failed_zone)
+                    }) {
                         if zone == current_zone {
                             for server in cached_servers {
                                 if !zone_servers.addresses.contains(&server) {
@@ -978,6 +1005,7 @@ fn iterate_in_context<'a>(
                                 }
                             }
                         } else if zone.is_subdomain_of(&current_zone) {
+                            cached_zone = Some(zone.clone());
                             current_zone = zone;
                             zone_servers = ZoneServers {
                                 addresses: cached_servers,
@@ -990,6 +1018,34 @@ fn iterate_in_context<'a>(
                     continue;
                 }
                 ZoneOutcome::Exhausted { error, responded } => {
+                    // RFC 8767 §5: the zone may have moved since its
+                    // delegation was cached. Ask the parent again, once.
+                    if failed.is_none()
+                        && (final_query || !responded)
+                        && cached_zone.as_ref() == Some(&current_zone)
+                        && current_zone != DnsName::root()
+                    {
+                        tracing::debug!(zone = %current_zone, %error, "Refreshing a failed cached delegation");
+                        let (zone, addresses) = delegation_cache
+                            .and_then(|cache| {
+                                cache.closest_above(
+                                    question_name,
+                                    question_type,
+                                    Some(&current_zone),
+                                )
+                            })
+                            .unwrap_or_else(|| (DnsName::root(), context.root_servers.clone()));
+                        failed = Some((current_zone, zone_servers.addresses));
+                        cached_zone = None;
+                        current_zone = zone;
+                        zone_servers = ZoneServers {
+                            addresses,
+                            glueless: Vec::new(),
+                            ns_ttl: 0,
+                        };
+                        minimization_step = 0;
+                        continue;
+                    }
                     if !responded {
                         return Err(error);
                     }

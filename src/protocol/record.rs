@@ -264,6 +264,9 @@ pub enum RecordEncodeError {
     RdataTooLong(usize),
 }
 
+/// The cap on TTLs that RFC 8767 §4 recommends: 7 days.
+const MAX_RECOMMENDED_TTL: u32 = 604_800;
+
 impl ResourceRecord {
     /// Decode a resource record from wire format.
     pub fn decode(buf: &[u8], offset: usize) -> Result<(Self, usize), RecordError> {
@@ -277,11 +280,12 @@ impl ResourceRecord {
         let rtype = RecordType::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
         let rclass = RecordClass::from(u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]));
         let mut ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
-        // RFC 2181 §8: a received TTL with the most significant bit set is
-        // treated as if the whole value were zero. The OPT pseudo-RR uses this
+        // RFC 8767 §4: a received TTL with the most significant bit set is a
+        // very large one, not zero as in RFC 2181 §8, and TTLs should be
+        // capped at 7 days. The caches cap the others. The OPT pseudo-RR uses this
         // field for the extended RCODE, VERSION and flags (RFC 6891 §6.1.3).
         if ttl & 0x8000_0000 != 0 && rtype != RecordType::OPT {
-            ttl = 0;
+            ttl = MAX_RECOMMENDED_TTL;
         }
         let rdlength = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
 
@@ -495,12 +499,12 @@ mod tests {
     }
 
     #[test]
-    fn received_ttl_with_the_top_bit_set_is_read_as_zero() {
-        // RFC 2181 §8.
+    fn received_ttl_with_the_top_bit_set_is_read_as_seven_days() {
+        // RFC 8767 §4.
         for (received, expected) in [
-            (0x8000_0001, 0),
-            (0x8000_0000, 0),
-            (u32::MAX, 0),
+            (0x8000_0001, 604_800),
+            (0x8000_0000, 604_800),
+            (u32::MAX, 604_800),
             (0x7fff_ffff, 0x7fff_ffff),
             (300, 300),
             (0, 0),
@@ -521,7 +525,7 @@ mod tests {
         ] {
             let wire = rr_wire(rtype, 0x8000_0001, rdata);
             let (rr, _) = ResourceRecord::decode(&wire, 0).unwrap();
-            assert_eq!(rr.ttl, 0, "TYPE{rtype} with a top-bit TTL");
+            assert_eq!(rr.ttl, 604_800, "TYPE{rtype} with a top-bit TTL");
         }
         // OPT carries extended RCODE, VERSION and DO in the TTL field.
         let wire = rr_wire(41, 0xff00_8000, &[]);

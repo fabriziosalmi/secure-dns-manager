@@ -109,6 +109,7 @@ max_bytes = 268_435_456
 serve_stale = true
 stale_max_ttl = 86400
 stale_answer_ttl = 30
+stale_response_timeout_ms = 1800
 ```
 
 ## Security hardening and rate limiting

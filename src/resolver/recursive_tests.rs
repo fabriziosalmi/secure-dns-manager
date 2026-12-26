@@ -2493,7 +2493,7 @@ async fn rfc8767_returns_stale_after_response_budget_and_keeps_refresh_running()
         .expect("refresh query reaches upstream")
         .unwrap();
     let stale_response = tokio::time::timeout(
-        STALE_REFRESH_RESPONSE_TIMEOUT + Duration::from_secs(1),
+        DEFAULT_STALE_RESPONSE_TIMEOUT + Duration::from_secs(1),
         request,
     )
     .await
@@ -2562,13 +2562,19 @@ fn rfc8767_refresh_recheck_state_expires_and_stays_bounded() {
         )
     };
     let first_key = key_at(0);
-    assert!(resolver.begin_stale_refresh(&first_key));
-    assert!(!resolver.begin_stale_refresh(&first_key));
+    let start = |key: &CacheKey| matches!(resolver.begin_stale_refresh(key), StaleRefresh::Start);
+    let serve = |key: &CacheKey| matches!(resolver.begin_stale_refresh(key), StaleRefresh::Serve);
+    assert!(start(&first_key));
+    assert!(matches!(
+        resolver.begin_stale_refresh(&first_key),
+        StaleRefresh::Join(..)
+    ));
 
     for index in 1..=STALE_REFRESH_RECHECK_CAPACITY {
         let key = key_at(index);
-        assert!(resolver.begin_stale_refresh(&key));
+        assert!(start(&key));
         resolver.finish_stale_refresh(&key, false);
+        assert!(serve(&key));
     }
     assert_eq!(
         resolver.inner.stale_refresh_rechecks.lock().unwrap().len(),
@@ -2587,19 +2593,19 @@ fn rfc8767_refresh_recheck_state_expires_and_stays_bounded() {
                 attempted_at: Instant::now()
                     - STALE_REFRESH_RECHECK_INTERVAL
                     - Duration::from_secs(1),
-                in_flight: false,
+                in_flight: None,
             },
         );
-    assert!(resolver.begin_stale_refresh(&key));
+    assert!(start(&key));
 
     {
         let mut rechecks = resolver.inner.stale_refresh_rechecks.lock().unwrap();
         for state in rechecks.values_mut() {
             state.attempted_at = Instant::now();
-            state.in_flight = true;
+            state.in_flight = Some(tokio::sync::watch::Sender::new(()));
         }
     }
-    assert!(!resolver.begin_stale_refresh(&key_at(STALE_REFRESH_RECHECK_CAPACITY + 1)));
+    assert!(serve(&key_at(STALE_REFRESH_RECHECK_CAPACITY + 1)));
     assert_eq!(
         resolver.inner.stale_refresh_rechecks.lock().unwrap().len(),
         STALE_REFRESH_RECHECK_CAPACITY,
@@ -11927,6 +11933,172 @@ mod fail_closed {
         assert!(has_address(&recovered, "192.0.2.222"));
         assert!(recovered.answers[0].ttl > 30);
 
+        task.abort();
+    }
+
+    /// Make a cached entry expire `secs` seconds ago.
+    fn expire(cache: &CacheStore, owner: &str, rtype: RecordType, secs: u64) {
+        let key = CacheKey::new(name(owner), rtype, RecordClass::IN);
+        let mut entry = (*cache.lookup_internal(&key).unwrap()).clone();
+        let age = Duration::from_secs(u64::from(entry.original_ttl) + secs);
+        entry.inserted_at = std::time::Instant::now() - age;
+        entry.wire = Default::default();
+        entry.wire_without_dnssec = Default::default();
+        cache.insert_preserving_ttl(key, entry);
+    }
+
+    fn cache_answer(cache: &CacheStore, owner: &str, rtype: RecordType, answer: ResourceRecord) {
+        cache.insert_preserving_ttl(
+            CacheKey::new(name(owner), rtype, RecordClass::IN),
+            CacheEntry::new(vec![answer], vec![], vec![], 60, false, Rcode::NoError),
+        );
+    }
+
+    /// RFC 8767 §7: expired data is for failed refreshes. Clients that arrive
+    /// while another one's refresh runs wait for it too, and share its query.
+    #[tokio::test]
+    async fn rfc8767_clients_wait_for_a_running_refresh() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let task = tokio::spawn(async move {
+            let mut packet = [0u8; 2048];
+            loop {
+                let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reply = Message::decode(&packet[..len]).unwrap();
+                reply.header.qr = true;
+                reply.answers = vec![a("busy.example", "192.0.2.2", 60)];
+                reply.header.an_count = 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                upstream.send_to(&reply.encode(), peer).await.unwrap();
+            }
+        });
+        let cache = CacheStore::new(64, 0, 3600, 300);
+        cache.set_stale_window(300);
+        cache_answer(
+            &cache,
+            "busy.example",
+            RecordType::A,
+            a("busy.example", "192.0.2.1", 60),
+        );
+        expire(&cache, "busy.example", RecordType::A, 5);
+        let mut resolver = Resolver::new(
+            cache.clone(),
+            vec![address],
+            5,
+            DnssecValidator::new(false),
+            false,
+            30,
+        );
+        let busy = name("busy.example");
+        let ask = |resolver: &Resolver| {
+            let (resolver, busy) = (resolver.clone(), busy.clone());
+            async move {
+                resolver
+                    .resolve(&busy, RecordType::A, RecordClass::IN, false)
+                    .await
+            }
+        };
+        let answers = tokio::join!(ask(&resolver), ask(&resolver), ask(&resolver));
+        for answer in [answers.0, answers.1, answers.2] {
+            assert!(has_address(&answer, "192.0.2.2"), "{answer:?}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A shorter client response timer gives the expired data sooner.
+        resolver = Resolver::new(
+            cache.clone(),
+            vec![address],
+            5,
+            DnssecValidator::new(false),
+            false,
+            30,
+        );
+        resolver
+            .set_stale_response_timeout(Duration::from_millis(50))
+            .unwrap();
+        expire(&cache, "busy.example", RecordType::A, 5);
+        let answers = tokio::join!(ask(&resolver), ask(&resolver));
+        assert_eq!(
+            (answers.0.answers[0].ttl, answers.1.answers[0].ttl),
+            (30, 30)
+        );
+        task.abort();
+    }
+
+    /// RFC 8767 §7: after a name became an alias, its older address is not
+    /// served for a type that was not asked since.
+    #[tokio::test]
+    async fn rfc8767_newer_alias_replaces_older_stale_data() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        for alias_is_newer in [true, false] {
+            let cache = CacheStore::new(64, 0, 3600, 300);
+            cache.set_stale_window(3600);
+            cache_answer(
+                &cache,
+                "moved.example",
+                RecordType::A,
+                a("moved.example", "192.0.2.1", 60),
+            );
+            let mut alias = a("moved.example", "192.0.2.1", 60);
+            alias.rtype = RecordType::CNAME;
+            alias.rdata = RData::CNAME(name("new.example"));
+            cache_answer(&cache, "moved.example", RecordType::AAAA, alias);
+            let (address_age, alias_age) = if alias_is_newer { (90, 5) } else { (5, 90) };
+            expire(&cache, "moved.example", RecordType::A, address_age);
+            expire(&cache, "moved.example", RecordType::AAAA, alias_age);
+            let mut resolver = Resolver::new(
+                cache,
+                vec![address],
+                5,
+                DnssecValidator::new(false),
+                false,
+                30,
+            );
+            resolver
+                .set_query_timeout(Duration::from_millis(200))
+                .unwrap();
+            let answer = resolver
+                .resolve(
+                    &name("moved.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_eq!(has_address(&answer, "192.0.2.1"), !alias_is_newer);
+        }
+    }
+
+    /// New data that fails validation is a failed refresh: the first client
+    /// gets the expired data that was valid, like the next ones.
+    #[tokio::test]
+    async fn rfc8767_bogus_refresh_serves_the_validated_stale_answer() {
+        let hierarchy = Hierarchy::new();
+        let (forwarder, task) = hierarchy.serve().await;
+        let cache = CacheStore::new(100, 0, 3600, 300);
+        cache.set_stale_window(3600);
+        let resolver = hierarchy.resolver(forwarder, cache.clone());
+        let www = name("www.example");
+        let ask = || resolver.resolve(&www, RecordType::A, RecordClass::IN, false);
+        assert!(ask().await.header.ad);
+        expire(&cache, "www.example", RecordType::A, 5);
+        hierarchy.answer(
+            "www.example",
+            RecordType::A,
+            vec![a("www.example", "192.0.2.66", 60)],
+        );
+        for attempt in ["first", "recheck interval"] {
+            let answer = ask().await;
+            assert_eq!(answer.header.rcode, Rcode::NoError, "{attempt}");
+            assert!(has_address(&answer, "192.0.2.80"), "{attempt}");
+            assert!(!has_address(&answer, "192.0.2.66"), "{attempt}");
+            assert!(!answer.header.ad, "{attempt}");
+        }
         task.abort();
     }
 

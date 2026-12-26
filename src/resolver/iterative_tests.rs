@@ -2194,3 +2194,81 @@ async fn wave9a_encrypted_forward_zones_route_per_domain_over_dot_doh_doq_and_fa
     let _ = tokio::time::timeout(Duration::from_secs(2), doq_task).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// RFC 8767 §5: a zone moved since its delegation was cached. When none of the
+/// cached servers helps, the parent is asked again, once; servers that failed
+/// are not asked twice.
+#[tokio::test]
+async fn a_failed_cached_delegation_is_refreshed_from_the_parent_once() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    const OLD: u8 = 11;
+    const NEW: u8 = 12;
+    let root_v = virtual_address(192, 0, 2, 1);
+    let old_v = virtual_address(192, 0, 2, OLD);
+    let new_v = virtual_address(192, 0, 2, NEW);
+    let current = Arc::new(AtomicU8::new(OLD));
+    let parent = Arc::clone(&current);
+    let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let server = Ipv4Addr::new(192, 0, 2, parent.load(Ordering::SeqCst));
+        let glue = vec![a_record("ns.example.", 3600, server)];
+        Some(referral(query, "example.", &["ns.example."], glue))
+    }))
+    .await;
+    let mode = Arc::new(AtomicU8::new(0));
+    let old_mode = Arc::clone(&mode);
+    let answer = |query: &Message| {
+        let owner = qname(query).to_dotted();
+        authoritative_answer(
+            query,
+            vec![a_record(&owner, 60, Ipv4Addr::new(192, 0, 2, 99))],
+        )
+    };
+    let old = FakeServer::spawn(Arc::new(move |query: &Message| {
+        match old_mode.load(Ordering::SeqCst) {
+            0 => Some(answer(query)),
+            1 => None,
+            _ => Some(response(query, false, Rcode::Refused)),
+        }
+    }))
+    .await;
+    let new = FakeServer::spawn(Arc::new(move |query: &Message| Some(answer(query)))).await;
+    let routes = HashMap::from([
+        (root_v, root.address),
+        (old_v, old.address),
+        (new_v, new.address),
+    ]);
+    with_test_network(routes, async {
+        for (failure, moved) in [(1, true), (2, true), (1, false), (2, false)] {
+            current.store(OLD, Ordering::SeqCst);
+            mode.store(0, Ordering::SeqCst);
+            let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+            let ask = |owner: &'static str| {
+                let resolver = resolver.clone();
+                async move {
+                    let owner = name(owner);
+                    resolver
+                        .resolve(&owner, RecordType::A, RecordClass::IN, false)
+                        .await
+                        .header
+                        .rcode
+                }
+            };
+            assert_eq!(ask("a.example.").await, Rcode::NoError);
+
+            mode.store(failure, Ordering::SeqCst);
+            if moved {
+                current.store(NEW, Ordering::SeqCst);
+            }
+            let before = (root.count(), old.count());
+            let expected = if moved {
+                Rcode::NoError
+            } else {
+                Rcode::ServFail
+            };
+            assert_eq!(ask("b.example.").await, expected, "{failure} {moved}");
+            assert_eq!(root.count() - before.0, 1, "{failure} {moved}");
+            assert!(old.count() - before.1 <= 2, "{failure} {moved}");
+        }
+    })
+    .await;
+}
