@@ -393,6 +393,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc2136-nsupdate-bind-interop.sh
+      - name: RFC 2136 update forwarding between nsupdate, rDNS and BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2136-update-forwarding-interop.sh
       - name: RFC 6781 key and algorithm rollovers judged by BIND 9.20.30 and Unbound 1.26.2
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
