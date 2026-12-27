@@ -102,6 +102,9 @@ impl ZoneCatalog {
         for problem in super::cds::problems(&zone, signer.is_some()) {
             tracing::warn!(zone = %zone.origin, problem, "CDS or CDNSKEY records need attention");
         }
+        for problem in zone.delegation_problems() {
+            tracing::warn!(zone = %zone.origin, problem, "Zone data needs attention (RFC 1035 section 5.2)");
+        }
         match signer {
             Some(signer) => {
                 signer.record_zone_ttl(&zone, current_unix_secs());

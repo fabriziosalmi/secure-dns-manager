@@ -7,6 +7,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Zone files can use the whole syntax of RFC 1035.** New are quoted strings that span lines, quoted names, escapes and quotes in `$ORIGIN` and `$INCLUDE`, empty HINFO strings, and the names of all types in the IANA registry, also in NSEC records. A type without a text form here, such as APL, takes its data as `\# length hex`.
+- **The server warns about delegations that do not work.** When it loads a zone, it logs name servers that need an address in the zone and have none, and records below a delegation, which are never served.
 - **A signed zone can change its algorithm (RFC 6781).** `start_algorithm_rollover`, then `advance_algorithm_rollover`, move a zone that `rdns` signs from one algorithm to another without a moment in which it does not validate. Until now a zone kept the algorithm of its first keys. See [Changing DNSSEC keys](https://fabriziosalmi.github.io/secure-dns-manager/operations#changing-dnssec-keys).
 - **Key rollovers show the next step and when it is safe.** The UI, the API, `rdns-admin zones dnssec` and MCP list what each rollover waits for, and say for each DS record whether the parent zone should publish it, wait or remove it. The UI can now also complete a KSK rollover.
 - `propagation_delay_secs`, `parent_ds_ttl` and `parent_propagation_delay_secs` in `[authoritative.dnssec]` set the parts of the waits that the server cannot know.
@@ -27,10 +29,14 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Changed
+- **A record without a TTL in a zone file takes the last TTL written before it (RFC 1035).** Until now it was always 3600 seconds when the file has no `$TTL`. This is still so before the first TTL of the file. If records of one name and type get different TTLs this way, the file is refused; add `$TTL` or write the TTLs. The import of BIND zone files is unchanged.
 - **The steps of a DNSSEC key rollover wait (RFC 6781).** `activate_zsk`, `purge_retired` and `finish_ksk_rollover` ran at once, also when resolvers still needed the key that they removed, so that the zone failed validation. They are now refused with 409 `dnssec_step_too_early` until the TTLs have passed. `finish_ksk_rollover` also needs the new action `ds_published`, which confirms the DS record in the parent zone. Scripts that ran the steps one after the other have to wait, or set `force` for a compromised key.
 - During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
 
 ### Fixed
+- **`udp_payload_size` above 4096 works.** The server told other servers and clients that it accepts UDP messages of that size, but cut them at 4096 bytes, so that the answer was lost.
+- A no-break space or another Unicode space in unquoted zone-file text no longer splits it into two strings.
+- Answers with MB, MD and MF records carry the addresses of the host, as RFC 1035 asks.
 - **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:
   - the waiting time of a new key followed a TTL that is not signed, so someone able to change the traffic could delay the key without end; it now follows the signed one;
   - a configured root key without the SEP flag made the state file unreadable at the next start, and `rdns` did not start;

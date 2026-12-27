@@ -241,7 +241,7 @@ pub(super) async fn exchange_udp(
     may_retry: impl Fn() -> bool,
 ) -> anyhow::Result<UdpExchange> {
     let jar = pool.cookies();
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; crate::protocol::edns::runtime().udp_receive_size()];
     let mut retried = false;
     loop {
         let socket = pool.sources().udp_socket(server).await?;

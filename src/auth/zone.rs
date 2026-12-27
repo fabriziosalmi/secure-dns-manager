@@ -446,6 +446,68 @@ impl Zone {
         self.validate_srv_targets()
     }
 
+    /// The checks of RFC 1035 §5.2 on delegations: the glue that a referral
+    /// needs is there, and the zone has nothing else below a delegation. What
+    /// they find does not stop the zone, because its other names are fine.
+    pub fn delegation_problems(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        let mut hidden = Vec::new();
+        let is_address = |rtype| matches!(rtype, RecordType::A | RecordType::AAAA);
+        let has_cuts = self
+            .rrsets
+            .values()
+            .any(|rrset| rrset.rtype == RecordType::NS && rrset.name != self.origin);
+        for rrset in self.rrsets.values() {
+            if rrset.rtype == RecordType::NS {
+                for record in &rrset.records {
+                    let RData::NS(host) = &record.rdata else {
+                        continue;
+                    };
+                    let has_address = |name: &DnsName| {
+                        self.lookup(name, RecordType::A).is_some()
+                            || self.lookup(name, RecordType::AAAA).is_some()
+                    };
+                    if host.is_subdomain_of(&rrset.name)
+                        && !has_address(host)
+                        && !self
+                            .wildcard_source(host)
+                            .is_some_and(|name| has_address(&name))
+                    {
+                        missing.push(format!("{host} (name server of {})", rrset.name));
+                    }
+                }
+            }
+            if has_cuts
+                && !is_address(rrset.rtype)
+                && !matches!(rrset.rtype, RecordType::RRSIG | RecordType::NSEC3)
+                && let Some(ZoneCut::Delegation(cut)) = self.find_cut(&rrset.name)
+                && cut.name != rrset.name
+            {
+                hidden.push(format!("{} {}", rrset.name, rrset.rtype));
+            }
+        }
+        let summary = |mut found: Vec<String>, what: &str| {
+            found.sort();
+            let rest = found.len().saturating_sub(3);
+            let mut text = format!("{what}: {}", found[..found.len() - rest].join(", "));
+            if rest > 0 {
+                text.push_str(&format!(" and {rest} more"));
+            }
+            text
+        };
+        let mut problems = Vec::new();
+        if !missing.is_empty() {
+            problems.push(summary(missing, "name servers without an address"));
+        }
+        if !hidden.is_empty() {
+            problems.push(summary(
+                hidden,
+                "records below a delegation, which are never served",
+            ));
+        }
+        problems
+    }
+
     /// RFC 2181 §10.1: a CNAME owner holds one CNAME and no other data
     /// except the DNSSEC records RFC 4035 §2.5 places at every signed owner
     /// (RRSIG, NSEC), the same set the management API admits (RR-008). The
@@ -736,6 +798,38 @@ mod tests {
         .unwrap();
 
         zone
+    }
+
+    #[test]
+    fn rfc1035_delegations_are_checked_for_glue_and_stray_records() {
+        let problems = |records: &str| {
+            let origin = DnsName::from_str("example.com.").unwrap();
+            crate::auth::zone_parser::parse_zone_str(
+                &format!("$TTL 300\n@ SOA ns hostmaster 1 3600 600 86400 120\n{records}"),
+                &origin,
+            )
+            .unwrap()
+            .delegation_problems()
+        };
+        let apex = "@ NS ns\nns A 192.0.2.1\n";
+        for fine in [
+            "@ NS ns.example.net.\n".to_string(),
+            "@ NS ns\n* A 192.0.2.1\n".to_string(),
+            format!("{apex}sub NS ns.sub\nns.sub AAAA 2001:db8::1\nsub NS ns.example.net.\n"),
+            // Sibling glue is useful, not required.
+            format!("{apex}a NS ns.b\nb NS ns.example.net.\n"),
+        ] {
+            assert_eq!(problems(&fine), Vec::<String>::new(), "{fine}");
+        }
+        assert_eq!(
+            problems(
+                "@ NS ns\nsub NS ns.sub\nx.sub TXT x\nx.sub A 192.0.2.1\na.sub MX 1 x\nb.sub MX 1 x\nc.sub MX 1 x\n"
+            ),
+            [
+                "name servers without an address: ns.example.com. (name server of example.com.), ns.sub.example.com. (name server of sub.example.com.)",
+                "records below a delegation, which are never served: a.sub.example.com. MX, b.sub.example.com. MX, c.sub.example.com. MX and 1 more",
+            ]
+        );
     }
 
     #[test]
