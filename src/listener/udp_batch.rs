@@ -16,12 +16,10 @@ use std::os::fd::AsFd;
 
 /// Maximum packets to receive/send in a single syscall
 const BATCH_SIZE: usize = 64;
-/// Maximum DNS UDP packet size
-const PKT_SIZE: usize = 4096;
 
 /// A received UDP packet with its source address and length.
 pub struct RecvPacket {
-    pub buf: [u8; PKT_SIZE],
+    pub buf: Vec<u8>,
     pub len: usize,
     pub src: SocketAddr,
     /// The address the packet was sent to; `None` when the socket is bound to
@@ -272,9 +270,10 @@ pub fn sendmmsg_batch(_fd: i32, _packets: &[SendPacket]) -> io::Result<usize> {
 
 /// Create pre-allocated receive packet batch.
 pub fn alloc_recv_batch(count: usize) -> Vec<RecvPacket> {
+    let size = crate::protocol::edns::runtime().udp_receive_size();
     (0..count)
         .map(|_| RecvPacket {
-            buf: [0u8; PKT_SIZE],
+            buf: vec![0u8; size],
             len: 0,
             src: SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             local: None,

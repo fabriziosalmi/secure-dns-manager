@@ -13,7 +13,8 @@
 //! [`plan_update`] evaluates an update against a zone without side effects.
 //! An [`UpdateStore`] applies the plan to stable storage before the reply is
 //! sent (RFC 2136 §3.5): with `source = "database"` that is one PostgreSQL
-//! transaction. A server without a store answers NOTIMP.
+//! transaction. A server without a store answers NOTIMP. Updates for a
+//! secondary zone go on to its primary (`update_forward`).
 
 use super::cds;
 use super::engine::AuthEngine;
@@ -30,6 +31,7 @@ use crate::protocol::{Opcode, Rcode};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// RFC 2136 CLASS = NONE (254).
 const CLASS_NONE: u16 = 254;
@@ -49,11 +51,14 @@ struct UpdateRr {
 }
 
 #[derive(Debug)]
-struct ParsedUpdate {
+pub(super) struct ParsedUpdate {
     header: Header,
-    zone: Question,
+    pub(super) zone: Question,
     prerequisites: Vec<UpdateRr>,
     updates: Vec<UpdateRr>,
+    /// Offset and type of the last record of the message, if it is in the
+    /// additional section: the place of an OPT or a SIG(0).
+    pub(super) last_additional: Option<(usize, RecordType)>,
 }
 
 fn decode_update_rr(buf: &[u8], offset: usize) -> Result<(UpdateRr, usize), Rcode> {
@@ -97,7 +102,7 @@ fn decode_update_rr(buf: &[u8], offset: usize) -> Result<(UpdateRr, usize), Rcod
     ))
 }
 
-fn parse_rfc2136_update(unsigned_wire: &[u8]) -> Result<ParsedUpdate, Rcode> {
+pub(super) fn parse_rfc2136_update(unsigned_wire: &[u8]) -> Result<ParsedUpdate, Rcode> {
     let header = Header::decode(unsigned_wire).map_err(|_| Rcode::FormErr)?;
     if header.opcode != Opcode::Update || header.qd_count != 1 {
         return Err(Rcode::FormErr);
@@ -124,8 +129,10 @@ fn parse_rfc2136_update(unsigned_wire: &[u8]) -> Result<ParsedUpdate, Rcode> {
     }
 
     // Consume additional section (e.g. OPT); reject trailing garbage.
+    let mut last_additional = None;
     for _ in 0..header.ar_count {
-        let (_rr, consumed) = decode_update_rr(unsigned_wire, offset)?;
+        let (rr, consumed) = decode_update_rr(unsigned_wire, offset)?;
+        last_additional = Some((offset, rr.rtype));
         offset += consumed;
     }
     if offset != unsigned_wire.len() {
@@ -137,10 +144,11 @@ fn parse_rfc2136_update(unsigned_wire: &[u8]) -> Result<ParsedUpdate, Rcode> {
         zone,
         prerequisites,
         updates,
+        last_additional,
     })
 }
 
-fn build_update_response(
+pub(super) fn build_update_response(
     req_header: &Header,
     zone: Option<&Question>,
     rcode: Rcode,
@@ -249,7 +257,10 @@ fn evaluate_prerequisites(zone: &Zone, prereqs: &[UpdateRr]) -> Result<(), Rcode
                 .iter_mut()
                 .find(|(n, t, _)| *n == pr.name && *t == pr.rtype)
             {
-                entry.2.push(rdata.clone());
+                // RFC 2136 §3.2.3 compares sets: a repeated RR counts once.
+                if !entry.2.contains(rdata) {
+                    entry.2.push(rdata.clone());
+                }
             } else {
                 value_dependent.push((pr.name.clone(), pr.rtype, vec![rdata.clone()]));
             }
@@ -305,11 +316,21 @@ fn is_owner_dnssec_type(rtype: RecordType) -> bool {
     matches!(rtype, RecordType::RRSIG | RecordType::NSEC)
 }
 
+/// Address and protocol of a WKS record (RFC 1035 §3.4.2). RFC 2136 §3.4.2.2:
+/// a WKS update RR replaces the one with the same address and protocol.
+fn wks_service(rtype: RecordType, rdata: &RData) -> Option<&[u8]> {
+    match rdata {
+        RData::Raw { data, .. } if rtype == RecordType::Unknown(11) => data.get(..5),
+        _ => None,
+    }
+}
+
 /// Why adding an RR of `rtype` at `owner` would break the CNAME (RFC 2136
 /// §3.4.2.2, RFC 2181 §10.1) or DNAME (RFC 6672) rules of the working zone,
 /// if it would. RFC 2136 ignores such an update RR; the rest of the update
 /// is applied. An existing CNAME or DNAME at `owner` is replaced, not a
-/// conflict, so it is not counted here.
+/// conflict, so it is not counted here. A DNAME above existing names is not a
+/// conflict either: it hides them (RFC 6672 §5.2).
 fn add_conflict(
     working: &[ResourceRecord],
     origin: &DnsName,
@@ -347,13 +368,6 @@ fn add_conflict(
         }
         if owner != origin && at_owner(&|t| t == RecordType::NS) {
             return Some("a DNAME cannot be added beside a non-apex NS (RFC 6672 section 2.3)");
-        }
-        if working.iter().any(|record| {
-            record.name != *owner
-                && record.name.is_subdomain_of(owner)
-                && !matches!(record.rtype, RecordType::NSEC3 | RecordType::RRSIG)
-        }) {
-            return Some("a DNAME cannot be added above existing data (RFC 6672 section 2.4)");
         }
     }
     if rtype == RecordType::NS && owner != origin && at_owner(&|t| t == RecordType::DNAME) {
@@ -426,6 +440,13 @@ pub fn plan_update(zone: &Zone, update: &PreparedUpdate) -> Result<Option<Zone>,
                     "Ignored an RFC 2136 update RR"
                 );
                 continue;
+            }
+            if let Some(service) = wks_service(up.rtype, rdata) {
+                working.retain(|r| {
+                    r.name != up.name
+                        || r.rdata == *rdata
+                        || wks_service(r.rtype, &r.rdata) != Some(service)
+                });
             }
             let singleton = matches!(up.rtype, RecordType::CNAME | RecordType::DNAME);
             let duplicate = working
@@ -601,11 +622,22 @@ pub fn is_update(wire: &[u8]) -> bool {
 
 /// Answer an RFC 2136 UPDATE received over UDP, TCP or DoT. `None` when
 /// `wire` is not an UPDATE or zone transfers and updates are disabled, so
-/// the caller handles it as any other message.
-pub async fn handle_update(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) -> Option<Vec<u8>> {
+/// the caller handles it as any other message. An update that goes on to the
+/// primary of a secondary zone is answered within `forward_budget`.
+pub async fn handle_update(
+    wire: &[u8],
+    client_ip: IpAddr,
+    auth: &AuthEngine,
+    forward_budget: Duration,
+) -> Option<Vec<u8>> {
     let policy = auth.transfer_policy();
     if !policy.is_enabled() || !is_update(wire) {
         return None;
+    }
+    if let Some(reply) =
+        super::update_forward::forward_update(wire, client_ip, auth, forward_budget).await
+    {
+        return Some(reply);
     }
     let opt = crate::listener::reply_opt(wire, client_ip);
     let (raw_header, unsigned_wire, verified_tsig) =
@@ -689,6 +721,7 @@ fn prepare_update(
     };
 
     // RFC 2136 §3.1: never locally mutate a secondary/slave zone via DDNS.
+    // An update that may go on to the primary has been forwarded already.
     if auth
         .secondary_zones()
         .iter()
@@ -820,7 +853,7 @@ mod tests {
     use std::sync::Arc;
 
     async fn send(wire: &[u8], client_ip: IpAddr, auth: &AuthEngine) -> Rcode {
-        let reply = handle_update(wire, client_ip, auth)
+        let reply = handle_update(wire, client_ip, auth, Duration::from_secs(5))
             .await
             .expect("an UPDATE is handled when transfers are enabled");
         Header::decode(&reply).unwrap().rcode
@@ -1044,6 +1077,7 @@ mod tests {
                     origin: origin.clone(),
                     primaries: vec!["127.0.0.1:5353".parse().unwrap()],
                     tsig_key: None,
+                    allow_update_forwarding: RecursionAcl::from_cidrs(&[]),
                     min_refresh_secs: 60,
                     max_refresh_secs: 3600,
                 }],
@@ -1112,6 +1146,35 @@ mod tests {
 
     fn rdatas(zone: &Zone, owner: &str, rtype: RecordType) -> Vec<RData> {
         zone_rrset_records(zone, &DnsName::from_str(owner).unwrap(), rtype)
+    }
+
+    #[tokio::test]
+    async fn rfc2136_wks_replacement_and_repeated_prerequisites() {
+        let origin = DnsName::from_str("small.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN small.test.\n$TTL 300\n@ IN SOA ns1 admin 1 3600 600 86400 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // §3.4.2.2: address 192.0.2.1 with TCP is replaced, with UDP added.
+        let wks = |protocol: u8, ports: u8| [192, 0, 2, 1, protocol, ports];
+        let owner = "svc.small.test.";
+        for rdata in [wks(6, 1), wks(17, 1), wks(6, 2)] {
+            let wire = encode_raw_update(1, "small.test.", &[], &[(owner, 11, 1, 60, &rdata)]);
+            assert_eq!(send(&wire, ip, &auth).await, Rcode::NoError);
+        }
+        let zone = catalog.find_zone(&origin).unwrap();
+        let wks_type = RecordType::Unknown(11);
+        let stored = rdatas(&zone, owner, wks_type);
+        assert_eq!(stored.len(), 2);
+        for rdata in [wks(17, 1), wks(6, 2)] {
+            assert!(stored.contains(&RData::decode(wks_type, &rdata, 0, 6).unwrap()));
+        }
+
+        // §3.2.3: a repeated prerequisite RR is one member of the set.
+        let same: RawRr<'_> = ("ns1.small.test.", 1, 1, 0, &[192, 0, 2, 1]);
+        let wire = encode_raw_update(2, "small.test.", &[same, same], &[]);
+        assert_eq!(send(&wire, ip, &auth).await, Rcode::NoError);
     }
 
     /// RFC 8078 §4: a delete signal never shares its RRset. An update that
@@ -1217,9 +1280,8 @@ mod tests {
                 ("host.rules.test.", 5, 1, 300, &cname_other),
                 ("alias.rules.test.", 1, 1, 300, &[192, 0, 2, 9]),
                 ("rules.test.", 5, 1, 300, &cname_other),
-                // RFC 6672: below a DNAME, DNAME above data, wildcard, non-apex NS.
+                // RFC 6672: below a DNAME, wildcard, non-apex NS.
                 ("x.dn.rules.test.", 1, 1, 300, &[192, 0, 2, 10]),
-                ("parent.rules.test.", 39, 1, 300, &dname_new),
                 ("*.wild.rules.test.", 39, 1, 300, &dname_new),
                 ("deleg.rules.test.", 39, 1, 300, &dname_new),
                 ("dn.rules.test.", 2, 1, 300, &ns_any),
@@ -1240,7 +1302,6 @@ mod tests {
         assert!(rdatas(&zone, "alias.rules.test.", RecordType::A).is_empty());
         assert!(rdatas(&zone, "rules.test.", RecordType::CNAME).is_empty());
         assert!(rdatas(&zone, "x.dn.rules.test.", RecordType::A).is_empty());
-        assert!(rdatas(&zone, "parent.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "*.wild.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "deleg.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "dn.rules.test.", RecordType::NS).is_empty());
@@ -1258,6 +1319,85 @@ mod tests {
         );
         zone.validate_for_serving()
             .expect("the published zone keeps the loader's rules");
+    }
+
+    /// RFC 6672 §5.2: "Adding a DNAME RR to a zone occludes any domain names
+    /// that may exist under the added DNAME." RFC 2136 §7.18: they stay in the
+    /// zone for transfers and become visible again without the DNAME.
+    #[tokio::test]
+    async fn rfc6672_a_dname_added_above_names_hides_them_until_it_is_removed() {
+        let origin = DnsName::from_str("rules.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN rules.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 10 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nold IN TXT \"kept\"\nwww.old IN A 192.0.2.3\n\
+             a.b.old IN A 192.0.2.4\nsub.old IN NS ns.sub.old\nns.sub.old IN A 192.0.2.5\n\
+             _sip._tcp.old IN SRV 1 1 5060 www.old\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let dname = name_rdata("new.example.");
+        let ask = |qname: &str, qtype| {
+            let crate::auth::engine::AuthResult::Answer(message) = auth.query(
+                &DnsName::from_str(qname).unwrap(),
+                qtype,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("{qname} is in the zone");
+            };
+            message
+        };
+        let send_one = async |id: u16, rr| {
+            let update = encode_raw_update(id, "rules.test.", &[], &[rr]);
+            assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+            catalog.find_zone(&origin).unwrap()
+        };
+
+        let zone = send_one(50, ("old.rules.test.", 39, 1, 300, &dname[..])).await;
+        for (qname, target) in [
+            ("www.old.rules.test.", "www.new.example."),
+            ("a.b.old.rules.test.", "a.b.new.example."),
+            ("x.sub.old.rules.test.", "x.sub.new.example."),
+            ("sub.old.rules.test.", "sub.new.example."),
+        ] {
+            for qtype in [RecordType::A, RecordType::DS, RecordType::NS] {
+                let answer = ask(qname, qtype);
+                assert!(answer.header.aa, "{qname} {qtype}");
+                assert_eq!(answer.answers.len(), 2, "{qname} {qtype}");
+                assert_eq!(answer.answers[0].rtype, RecordType::DNAME);
+                assert_eq!(
+                    answer.answers[1].rdata,
+                    RData::CNAME(DnsName::from_str(target).unwrap())
+                );
+                assert!(answer.authority.is_empty() && answer.additional.is_empty());
+            }
+        }
+        // Data beside the DNAME is not hidden, and transfers carry the rest.
+        assert_eq!(ask("old.rules.test.", RecordType::TXT).answers.len(), 1);
+        let transferred = zone_non_soa_records_sorted(&zone);
+        assert_eq!(transferred.len(), 9);
+        assert!(
+            transferred
+                .iter()
+                .any(|record| record.name == DnsName::from_str("www.old.rules.test.").unwrap())
+        );
+
+        // Hidden data can be removed, and nothing can be added to it.
+        let zone = send_one(51, ("new.old.rules.test.", 1, 1, 300, &[192, 0, 2, 6][..])).await;
+        assert!(rdatas(&zone, "new.old.rules.test.", RecordType::A).is_empty());
+        let zone = send_one(52, ("a.b.old.rules.test.", 1, 255, 0, &[][..])).await;
+        assert!(rdatas(&zone, "a.b.old.rules.test.", RecordType::A).is_empty());
+
+        send_one(53, ("old.rules.test.", 39, 255, 0, &[][..])).await;
+        let answer = ask("www.old.rules.test.", RecordType::A);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(
+            answer.answers[0].rdata,
+            RData::A("192.0.2.3".parse().unwrap())
+        );
+        let referral = ask("x.sub.old.rules.test.", RecordType::A);
+        assert!(!referral.header.aa);
+        assert_eq!(referral.additional.len(), 1);
     }
 
     #[tokio::test]

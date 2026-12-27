@@ -93,6 +93,21 @@ impl ZoneCatalog {
         signer.sign_zone(zone).map(|_| ())
     }
 
+    /// The delegation problems that the loaded version of `zone` does not have,
+    /// so that the log names each of them once and not at every change.
+    fn new_delegation_problems(&self, zone: &Zone) -> Vec<String> {
+        let mut problems = zone.delegation_problems();
+        if !problems.is_empty()
+            && let Some(current) = self
+                .find_zone(&zone.origin)
+                .filter(|current| current.origin == zone.origin)
+        {
+            let known = current.delegation_problems();
+            problems.retain(|problem| !known.contains(problem));
+        }
+        problems
+    }
+
     fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
         let signer = self
             .signer
@@ -101,6 +116,9 @@ impl ZoneCatalog {
             .filter(|signer| signer.should_sign(&zone.origin));
         for problem in super::cds::problems(&zone, signer.is_some()) {
             tracing::warn!(zone = %zone.origin, problem, "CDS or CDNSKEY records need attention");
+        }
+        for problem in self.new_delegation_problems(&zone) {
+            tracing::warn!(zone = %zone.origin, problem, "Zone data needs attention (RFC 1035 section 5.2)");
         }
         match signer {
             Some(signer) => {
@@ -153,6 +171,20 @@ impl ZoneCatalog {
     /// zone snapshot is replaced with a newer SOA serial.
     pub fn set_notify_sender(&self, tx: tokio::sync::mpsc::Sender<DnsName>) {
         *self.notify_tx.write() = Some(tx);
+    }
+
+    /// RFC 6672 §2.4: "a server ought to refuse to load a zone subordinate to
+    /// the owner of a DNAME record in the ancestor zone". The two zones can
+    /// have different owners and load in any order, so the zone is served to
+    /// those who ask this server for it, and the log says who will not.
+    fn warn_if_hidden(tree: &ZoneTree, origin: &DnsName) {
+        if let Some(parent) = tree.zone_with_dname_above(origin) {
+            tracing::warn!(
+                zone = %origin,
+                parent = %parent,
+                "A DNAME in the parent zone redirects every name of this zone; resolvers that start at the parent do not reach it (RFC 6672 section 2.4)"
+            );
+        }
     }
 
     fn emit_zone_change(&self, old: Option<Arc<Zone>>, new: &Zone) {
@@ -296,6 +328,7 @@ impl ZoneCatalog {
                 }
             }
             for origin in next.zone_names().into_iter().cloned().collect::<Vec<_>>() {
+                Self::warn_if_hidden(&next, &origin);
                 if let (Some(prev), Some(curr)) = (tree.find_zone(&origin), next.find_zone(&origin))
                     && prev.origin == origin
                     && curr.origin == origin
@@ -348,6 +381,7 @@ impl ZoneCatalog {
                 .filter(|z| z.origin == origin)
                 .map(Arc::clone);
             tree.insert(zone);
+            Self::warn_if_hidden(&tree, &origin);
             let curr = tree
                 .find_zone(&origin)
                 .filter(|z| z.origin == origin)
@@ -409,6 +443,7 @@ impl ZoneCatalog {
             zone.source_zone_id = Some(zone_id);
             zone.source_revision = Some(revision);
             tree.insert(zone);
+            Self::warn_if_hidden(&tree, &origin);
             let curr = tree
                 .find_zone(&origin)
                 .filter(|z| z.origin == origin)
@@ -534,6 +569,23 @@ mod tests {
             .unwrap();
         }
         zone
+    }
+
+    #[test]
+    fn delegation_problems_are_reported_once() {
+        let catalog = ZoneCatalog::new();
+        let origin = DnsName::from_str("example.test").unwrap();
+        let zone = |extra: &str| {
+            let text = format!("$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns.other.test.\n{extra}");
+            zone_parser::parse_zone_str(&text, &origin).unwrap()
+        };
+        let broken = zone("sub NS ns.sub\n");
+        assert_eq!(catalog.new_delegation_problems(&broken).len(), 1);
+        catalog.insert(broken);
+        let changed = zone("sub NS ns.sub\nwww A 192.0.2.1\n");
+        assert!(catalog.new_delegation_problems(&changed).is_empty());
+        let worse = zone("sub NS ns.sub\ntwo NS ns.two\n");
+        assert_eq!(catalog.new_delegation_problems(&worse).len(), 1);
     }
 
     #[test]

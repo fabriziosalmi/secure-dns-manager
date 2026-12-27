@@ -925,6 +925,17 @@ pub struct ResolverConfig {
     #[serde(default = "default_dns64_prefix")]
     pub dns64_prefix: String,
 
+    /// IPv4 ranges that DNS64 gives another prefix than `dns64_prefix`, or
+    /// none (RFC 6147 §5.1.7). The most specific range counts.
+    #[serde(default)]
+    pub dns64_ranges: Vec<Dns64RangeConfig>,
+
+    /// Also use the Well-Known Prefix `64:ff9b::/96` for private addresses
+    /// (RFC 1918 and RFC 6598). RFC 6052 §3.1 forbids it, and a translator
+    /// may drop such packets.
+    #[serde(default)]
+    pub dns64_well_known_prefix_for_private: bool,
+
     /// Additional IPv6 prefix ranges whose AAAA answers DNS64 treats as
     /// excluded. The mandatory `::ffff:0:0/96` exclusion is always active.
     /// Values must use canonical `network/prefix-length` notation.
@@ -1191,6 +1202,16 @@ pub struct ForwardZoneConfig {
     pub dnssec: bool,
 }
 
+/// The DNS64 prefix of one IPv4 range.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns64RangeConfig {
+    /// `network/prefix-length`, e.g. "10.0.0.0/8".
+    pub ipv4: String,
+    /// An RFC 6052 prefix, or "none" for no AAAA records.
+    pub prefix: String,
+}
+
 /// Mutually exclusive validated transport selection for a [`ForwardZoneConfig`].
 #[derive(Debug, Clone, Copy)]
 pub enum ForwardZoneTransport<'a> {
@@ -1335,6 +1356,10 @@ pub struct SecondaryZoneConfig {
     /// Optional TSIG key name referencing `[[authoritative.transfer.tsig_keys]]`.
     #[serde(default)]
     pub tsig_key: Option<String>,
+    /// Clients (CIDR) whose RFC 2136 updates for the zone go on to the
+    /// primaries. Empty (default): updates for the zone are refused.
+    #[serde(default)]
+    pub allow_update_forwarding: Vec<String>,
     /// Lower clamp for SOA refresh/retry intervals in seconds (default 5).
     #[serde(default = "default_secondary_min_refresh_secs")]
     pub min_refresh_secs: u32,
@@ -2191,6 +2216,8 @@ impl Default for ResolverConfig {
             forward_zones: Vec::new(),
             dns64: false,
             dns64_prefix: default_dns64_prefix(),
+            dns64_ranges: Vec::new(),
+            dns64_well_known_prefix_for_private: false,
             dns64_excluded_ipv6_prefixes: Vec::new(),
             query_timeout_ms: 0,
         }
@@ -2517,6 +2544,20 @@ impl AuthoritativeConfig {
                         primary
                     )
                 })?;
+            }
+            for cidr in &sec.allow_update_forwarding {
+                crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.secondary_zones '{}' allow_update_forwarding {e}",
+                        sec.zone
+                    )
+                })?;
+            }
+            if !sec.allow_update_forwarding.is_empty() && !self.transfer.enabled {
+                anyhow::bail!(
+                    "authoritative.secondary_zones '{}' allow_update_forwarding requires authoritative.transfer.enabled = true",
+                    sec.zone
+                );
             }
             if sec.min_refresh_secs == 0 || sec.max_refresh_secs < sec.min_refresh_secs {
                 anyhow::bail!(
@@ -3875,6 +3916,38 @@ allow_update = [{zone}]
             assert!(validate(with_source("database", global, zone)).is_ok());
         }
         assert!(validate(with_source("zone-files", "", "")).is_ok());
+    }
+
+    #[test]
+    fn update_forwarding_needs_transfers_and_valid_networks() {
+        let validate = |enabled: bool, cidr: &str| {
+            let toml = format!(
+                r#"
+[server]
+mode = "authoritative"
+
+[authoritative]
+source = "none"
+
+[authoritative.transfer]
+enabled = {enabled}
+
+[[authoritative.secondary_zones]]
+zone = "example.test."
+primaries = ["192.0.2.1:53"]
+allow_update_forwarding = ["{cidr}"]
+"#
+            );
+            toml::from_str::<super::Config>(&toml)
+                .unwrap()
+                .validate()
+                .map_err(|error| error.to_string())
+        };
+        validate(true, "10.0.0.0/8").unwrap();
+        let disabled = validate(false, "10.0.0.0/8").unwrap_err();
+        assert!(disabled.contains("transfer.enabled = true"), "{disabled}");
+        let network = validate(true, "10.0.0.0/40").unwrap_err();
+        assert!(network.contains("allow_update_forwarding"), "{network}");
     }
 
     #[test]

@@ -287,6 +287,13 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/dns64-bind-interop.sh
+      - name: DNS64 prefixes vs BIND 9.20.30 and the TAYGA NAT64 translator
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: |
+          mkdir "$RUNNER_TEMP/tayga" && cd "$RUNNER_TEMP/tayga"
+          sudo apt-get update -q && apt-get download tayga && dpkg-deb -x tayga_*.deb .
+          TAYGA="$PWD/usr/sbin/tayga" bash "$GITHUB_WORKSPACE/tests/conformance/dns64-nat64-interop.sh"
       - name: RFC 9460 SVCB/HTTPS AliasMode/ServiceMode vs BIND 9.20.30 interop
         run: bash tests/conformance/rfc9460-bind-interop.sh
       - name: RFC 2782 SRV vs BIND 9.20.30 interop
@@ -393,10 +400,22 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/secondary-zone-bind-interop.sh
+      - name: RFC 1035 master file and large UDP messages vs BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc1035-master-file-interop.sh
       - name: Wave 6B RFC 2136 Dynamic DNS Update (DDNS) + TSIG vs BIND 9.20.30 nsupdate
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc2136-nsupdate-bind-interop.sh
+      - name: RFC 6672 DNAME above existing names and cached DNAME vs BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc6672-dname-update-interop.sh
+      - name: RFC 2136 update forwarding between nsupdate, rDNS and BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2136-update-forwarding-interop.sh
       - name: RFC 6781 key and algorithm rollovers judged by BIND 9.20.30 and Unbound 1.26.2
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

@@ -81,6 +81,12 @@ impl Default for EdnsRuntime {
 }
 
 impl EdnsRuntime {
+    /// The size of a buffer for one UDP message: at least what this server
+    /// tells its peers that it can receive (RFC 6891 section 6.2.3).
+    pub fn udp_receive_size(&self) -> usize {
+        usize::from(self.udp_payload_size).max(4096)
+    }
+
     /// Clamp to RFC-legal bounds. Under 512 is a protocol violation;
     /// pragmatic upper bound of 65535 (u16 max) matches OPT CLASS field.
     pub fn from_config(udp_payload_size: u16) -> Self {
@@ -622,6 +628,14 @@ mod tests {
     fn runtime_preserves_valid_values() {
         for &sz in &[512u16, 1232, 4096, 16384, 65535] {
             assert_eq!(EdnsRuntime::from_config(sz).udp_payload_size, sz);
+        }
+    }
+
+    #[test]
+    fn receive_buffers_hold_what_the_server_advertises() {
+        for (advertised, buffer) in [(512, 4096), (1232, 4096), (4096, 4096), (65535, 65535)] {
+            let runtime = EdnsRuntime::from_config(advertised);
+            assert_eq!(runtime.udp_receive_size(), buffer);
         }
     }
 

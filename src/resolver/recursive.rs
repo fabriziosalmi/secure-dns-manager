@@ -1,3 +1,4 @@
+use super::dns64::Dns64Mapping;
 use crate::cache::CacheStore;
 use crate::cache::entry::{CacheEntry, CacheKey};
 use crate::config::{ForwardZoneConfig, ForwardZoneTransport};
@@ -15,6 +16,9 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+use crate::resolver::dname::{
+    DnameTargetError, complete_dname_answer, dname_overflows, dname_target,
+};
 use crate::resolver::tcp_pool::TcpUpstreamPool;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -295,6 +299,9 @@ struct ResolverInner {
     forward_zones: arc_swap::ArcSwap<ForwardZoneSet>,
     /// DNS64 (RFC 6147) synthesis prefix; `None` disables synthesis.
     dns64_prefix: Option<Dns64Prefix>,
+    /// IPv4 ranges with their own prefix, and the limits of the Well-Known
+    /// Prefix.
+    dns64_mapping: Dns64Mapping,
     /// Configured DNS64 exclusion ranges. The IPv4-mapped range is mandatory.
     dns64_excluded_prefixes: Vec<Dns64ExclusionPrefix>,
     /// Shared lock-free runtime metrics registry.
@@ -329,7 +336,7 @@ impl Dns64Prefix {
         Some(Self { address, length })
     }
 
-    fn embed(self, address: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
+    pub(super) fn embed(self, address: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
         let prefix_octets = usize::from(self.length / 8);
         let mut output = [0; 16];
         output[..prefix_octets].copy_from_slice(&self.address.octets()[..prefix_octets]);
@@ -346,10 +353,15 @@ impl Dns64Prefix {
         std::net::Ipv6Addr::from(output)
     }
 
+    /// Whether bits 64 to 71 of a /96 prefix are zero (RFC 6052 §2.2).
+    pub(crate) fn has_zero_u_octet(self) -> bool {
+        self.address.octets()[8] == 0
+    }
+
     /// Extract the IPv4 address encoded by this RFC 6052 prefix, rejecting
-    /// addresses with a different prefix, a nonzero reserved u octet, or a
-    /// nonzero suffix.
-    fn extract(self, address: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    /// addresses with a different prefix or a nonzero reserved u octet. The
+    /// bits after the IPv4 address are ignored (RFC 6052 §2.2).
+    pub(super) fn extract(self, address: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         let octets = address.octets();
         let prefix_octets = usize::from(self.length / 8);
         if octets[..prefix_octets] != self.address.octets()[..prefix_octets] {
@@ -368,9 +380,6 @@ impl Dns64Prefix {
         ipv4[..before_u_octets].copy_from_slice(&octets[prefix_octets..8]);
         let after_u_octets = 4 - before_u_octets;
         ipv4[before_u_octets..].copy_from_slice(&octets[9..9 + after_u_octets]);
-        if octets[9 + after_u_octets..].iter().any(|octet| *octet != 0) {
-            return None;
-        }
         Some(ipv4.into())
     }
 }
@@ -887,6 +896,7 @@ impl Resolver {
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::default(),
                 dns64_prefix: None,
+                dns64_mapping: Dns64Mapping::default(),
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
             }),
@@ -943,6 +953,7 @@ impl Resolver {
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
                 dns64_prefix: None,
+                dns64_mapping: Dns64Mapping::default(),
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
             }),
@@ -1026,6 +1037,7 @@ impl Resolver {
                 tcp_upstream_pool: TcpUpstreamPool::new(),
                 forward_zones: arc_swap::ArcSwap::from_pointee(forward_zones),
                 dns64_prefix: None,
+                dns64_mapping: Dns64Mapping::default(),
                 dns64_excluded_prefixes: vec![Dns64ExclusionPrefix::mapped_ipv4()],
                 telemetry: Arc::new(crate::telemetry::MetricsRegistry::new()),
             }),
@@ -1037,9 +1049,9 @@ impl Resolver {
     /// the caller can use its RCODE and negative-answer sections as required
     /// by RFC 6147 §5.1.6.
     ///
-    /// Follows CNAME and DNAME chains itself (bounded): a forwarded upstream
-    /// that doesn't chase aliases must still reach terminal A records before
-    /// synthesis.
+    /// Follows alias chains itself (bounded): a forwarded upstream that
+    /// doesn't chase aliases must still reach terminal A records before
+    /// synthesis. A DNAME already has its synthesized CNAME here.
     /// Each hop goes through `resolve`, so it benefits from (and
     /// populates) the per-name A cache; re-entry into synthesis is
     /// impossible because the inner queries have `rtype == A`.
@@ -1090,7 +1102,9 @@ impl Resolver {
                 prepend_dns64_cname_chain(&mut terminal, &mut chain);
                 return Err(Box::new(terminal));
             }
-            let records = synthesize_aaaa_records(&a_resp.answers, prefix, ttl_ceiling);
+            let records = synthesize_aaaa_records(&a_resp.answers, ttl_ceiling, |address| {
+                self.inner.dns64_mapping.embed(prefix, address)
+            });
             if records.iter().any(|r| r.rtype == RecordType::AAAA) {
                 chain.extend(records);
                 return Ok(Dns64Synthesis {
@@ -1100,61 +1114,31 @@ impl Resolver {
                     validation_status,
                 });
             }
+            if a_resp.answers.iter().any(|rr| rr.rtype == RecordType::A) {
+                // None of the addresses can be represented: no AAAA data.
+                let mut terminal = a_resp;
+                terminal.answers = records;
+                prepend_dns64_cname_chain(&mut terminal, &mut chain);
+                return Err(Box::new(terminal));
+            }
             // No A records in this hop — follow the terminal CNAME, if any.
             let target = a_resp.answers.iter().rev().find_map(|rr| match &rr.rdata {
                 RData::CNAME(t) => Some(t.clone()),
                 _ => None,
             });
-            let mut dname_match = None;
-            let mut dname_error = None;
-            for record in &a_resp.answers {
-                match dname_target(&qname, record) {
-                    Ok(Some(target)) => {
-                        dname_match = Some((record, target));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        dname_error = Some(error);
-                        break;
-                    }
-                }
-            }
             chain.extend(records);
             if let Some(target) = target {
                 qname = target;
-            } else if matches!(&dname_error, Some(DnameTargetError::NameTooLong)) {
-                let mut response = a_resp;
-                response.header.rcode = Rcode::YxDomain;
-                prepend_dns64_cname_chain(&mut response, &mut chain);
-                return Err(Box::new(response));
-            } else if dname_error.is_some() {
+            } else if a_resp.answers.iter().any(|record| {
+                matches!(
+                    dname_target(&qname, record),
+                    Err(DnameTargetError::Malformed)
+                )
+            }) {
                 let mut response = self.build_servfail(name, RecordType::A, rclass);
                 chain.clear();
                 prepend_dns64_cname_chain(&mut response, &mut chain);
                 return Err(Box::new(response));
-            } else if let Some((dname, target)) = dname_match {
-                chain.extend(
-                    a_resp
-                        .answers
-                        .iter()
-                        .filter(|record| {
-                            record.name == dname.name
-                                && record.rtype == RecordType::RRSIG
-                                && matches!(&record.rdata, RData::Raw { data, .. }
-                                    if RrsigData::from_rdata(data)
-                                        .is_some_and(|sig| sig.type_covered == 39))
-                        })
-                        .cloned(),
-                );
-                chain.push(ResourceRecord {
-                    name: qname,
-                    rtype: RecordType::CNAME,
-                    rclass: RecordClass::IN,
-                    ttl: dname.ttl,
-                    rdata: RData::CNAME(target.clone()),
-                });
-                qname = target;
             } else {
                 let mut terminal = a_resp;
                 prepend_dns64_cname_chain(&mut terminal, &mut chain);
@@ -1174,6 +1158,88 @@ impl Resolver {
             tracing::error!("with_dns64 called after the resolver was shared; DNS64 NOT enabled");
         }
         self
+    }
+
+    /// Give IPv4 ranges their own DNS64 prefix. Builder-style, like
+    /// [`Self::with_dns64`].
+    pub fn with_dns64_mapping(mut self, mapping: Dns64Mapping) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.dns64_mapping = mapping;
+        } else {
+            tracing::error!("with_dns64_mapping called after the resolver was shared");
+        }
+        self
+    }
+
+    /// The IN-ADDR.ARPA name for a name in IP6.ARPA whose address DNS64 made.
+    fn dns64_ptr_target(&self, name: &DnsName) -> Option<DnsName> {
+        let prefix = self.inner.dns64_prefix?;
+        dns64_ptr_target(name, |address| {
+            self.inner.dns64_mapping.extract(prefix, address)
+        })
+    }
+
+    /// Whether a trust anchor proves that `name` is in an unsigned zone, so
+    /// that no AAAA denial for it could be validated.
+    async fn is_proven_unsigned(&self, name: &DnsName) -> bool {
+        let mut unproven = self.build_servfail(name, RecordType::AAAA, RecordClass::IN);
+        unproven.header.rcode = Rcode::NoError;
+        self.validate_response(name, RecordType::AAAA, &unproven)
+            .await
+            == ValidationStatus::Insecure
+    }
+
+    /// RFC 6147 §5.1.2 and §5.1.3: an AAAA lookup that failed counts as an
+    /// empty answer. `response` is the failure. A validating resolver comes
+    /// here only for a name in an unsigned zone.
+    async fn dns64_after_failure(
+        &self,
+        key: &CacheKey,
+        mut response: Message,
+        prefix: Dns64Prefix,
+        dnssec_passthrough: bool,
+        validating: bool,
+    ) -> Message {
+        let ttl_ceiling = dns64_synthesis_ttl(&response);
+        let synthesized = match self
+            .dns64_synthesize(&key.name, key.rclass, prefix, ttl_ceiling, validating)
+            .await
+        {
+            Ok(synthesis) => {
+                response.header.rcode = Rcode::NoError;
+                response.answers = synthesis.answers;
+                response.authority = synthesis.authority;
+                response.additional = synthesis.additional;
+                response.header.an_count = response.answers.len() as u16;
+                response.header.ns_count = response.authority.len() as u16;
+                response.header.ar_count = response.additional.len() as u16;
+                // Synthetic data is unsigned; never claim AD.
+                response.header.ad = false;
+                true
+            }
+            Err(a_response) => {
+                use_dns64_a_response(&mut response, *a_response);
+                false
+            }
+        };
+        if !dnssec_passthrough {
+            let (status, anchor_fp) = if validating {
+                (
+                    ValidationStatus::Insecure,
+                    self.current_trust_anchor_fingerprint().await,
+                )
+            } else {
+                (ValidationStatus::Indeterminate, 0)
+            };
+            self.cache_upstream_response(
+                key,
+                &response,
+                status,
+                validating && synthesized,
+                anchor_fp,
+            );
+        }
+        response
     }
 
     /// Add IPv6 ranges that DNS64 must treat as though their AAAA data were
@@ -1956,18 +2022,13 @@ impl Resolver {
             && self.inner.dns64_prefix.is_some()
             && rclass == RecordClass::IN
             && (rtype == RecordType::AAAA
-                || (rtype == RecordType::PTR
-                    && self
-                        .inner
-                        .dns64_prefix
-                        .is_some_and(|prefix| dns64_ptr_target(name, prefix).is_some())));
+                || (rtype == RecordType::PTR && self.dns64_ptr_target(name).is_some()));
         // This synthesized reverse alias is local DNS64 behavior and must
         // precede positive or negative cache entries under IP6.ARPA.
         if !dns64_forbidden
             && rtype == RecordType::PTR
             && rclass == RecordClass::IN
-            && let Some(prefix) = self.inner.dns64_prefix
-            && let Some(target) = dns64_ptr_target(name, prefix)
+            && let Some(target) = self.dns64_ptr_target(name)
         {
             let mut response = self
                 .resolve_with_dnssec_ok(
@@ -2258,20 +2319,137 @@ impl Resolver {
         None
     }
 
-    /// Send one client question upstream: to the forward zone that holds the
-    /// name, else to the global forwarders, else to the authoritative servers.
-    async fn query_upstream(
+    /// RFC 6672 §3.4.1 step 1: the DNAME of the closest ancestor of `name`
+    /// that has one in the cache, with the CNAME synthesized from it. Only a
+    /// record that this resolver validated as Secure is used: a DNAME speaks
+    /// for every name below it, so a forged one would do more harm than any
+    /// other record (§3.4).
+    fn cached_dname_answer(
         &self,
         name: &DnsName,
         rtype: RecordType,
-        rclass: RecordClass,
+        current_anchor_fp: u64,
+    ) -> Option<Message> {
+        let labels = name.labels();
+        for first_label in 1..labels.len() {
+            let owner = DnsName::from_labels(&labels[first_label..]).ok()?;
+            if !self.same_upstream_path(name, &owner) || self.is_above_trust_anchor(&owner, name) {
+                return None;
+            }
+            let key = CacheKey::new(owner.clone(), RecordType::DNAME, RecordClass::IN);
+            let Some(entry) = self.inner.cache.lookup_internal(&key).filter(|entry| {
+                !entry.negative
+                    && entry.validation_status == Some(ValidationStatus::Secure)
+                    && entry.trust_anchor_fingerprint == current_anchor_fp
+                    && unix_time().is_some_and(|now| !entry.signatures_expired_at(now))
+            }) else {
+                continue;
+            };
+            let mut response = self.build_cached_response(name, rtype, RecordClass::IN, &entry);
+            response
+                .answers
+                .retain(|record| is_dname_or_its_signature(record, &owner));
+            response.authority.clear();
+            complete_dname_answer(&mut response, name);
+            response.header.ns_count = 0;
+            let redirects = is_dname_overflow(&response)
+                || response
+                    .answers
+                    .iter()
+                    .any(|record| record.name == *name && record.rtype == RecordType::CNAME);
+            return redirects.then_some(response);
+        }
+        None
+    }
+
+    /// Cache each DNAME of a validated answer under its own name, so that it
+    /// redirects the other names below it (RFC 6672 §3.4). A DNAME that is not
+    /// Secure stays part of the answer it came with, and one that was expanded
+    /// from a wildcard says nothing about other names (§3.3).
+    async fn cache_validated_dnames(
+        &self,
+        asked: &DnsName,
+        response: &Message,
+        trust_anchor_fingerprint: u64,
+    ) {
+        if !self.inner.cache.is_enabled() {
+            return;
+        }
+        let Some(now) = unix_time() else {
+            return;
+        };
+        for rrset in group_rrsets(response) {
+            if rrset[0].rtype != RecordType::DNAME || rrset[0].ttl == 0 {
+                continue;
+            }
+            let owner = rrset[0].name.clone();
+            let key = CacheKey::new(owner.clone(), RecordType::DNAME, RecordClass::IN);
+            let known = self.inner.cache.lookup_internal(&key).is_some_and(|entry| {
+                entry.validation_status == Some(ValidationStatus::Secure)
+                    && entry.trust_anchor_fingerprint == trust_anchor_fingerprint
+                    && !entry.signatures_expired_at(now)
+                    && entry
+                        .answers
+                        .iter()
+                        .any(|record| record.rdata == rrset[0].rdata)
+            });
+            if known {
+                continue;
+            }
+            let all_records = message_records(response);
+            let outcome = chain::with_validation_budget(self.classify_rrset(
+                asked,
+                response,
+                &all_records,
+                &rrset,
+                now,
+            ))
+            .await;
+            let verified = outcome.status == ValidationStatus::Secure
+                && outcome.verified_by.is_some_and(|(_, labels)| {
+                    !crate::dnssec::denial::is_wildcard_expansion(&owner, labels)
+                });
+            if !verified {
+                continue;
+            }
+            let answers: Vec<_> = response
+                .answers
+                .iter()
+                .filter(|record| is_dname_or_its_signature(record, &owner))
+                .cloned()
+                .collect();
+            let ttl = answers.iter().map(|record| record.ttl).min().unwrap_or(0);
+            if ttl == 0 {
+                continue;
+            }
+            let signatures_expire_at =
+                crate::cache::entry::earliest_signature_expiration(answers.iter(), now);
+            let mut entry = CacheEntry::new(answers, vec![], vec![], ttl, false, Rcode::NoError);
+            entry.validation_status = Some(ValidationStatus::Secure);
+            entry.signatures_expire_at = signatures_expire_at;
+            entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
+            self.inner
+                .cache
+                .remove(&CacheKey::nxdomain(owner, RecordClass::IN));
+            self.inner.cache.insert_preserving_ttl(key, entry);
+        }
+    }
+
+    /// Send one client question upstream: to the forward zone that holds the
+    /// name, else to the global forwarders, else to the authoritative servers.
+    /// `cached_dname` is the redirection that the cache already gives.
+    async fn query_upstream(
+        &self,
+        question: &CacheKey,
         checking_disabled: bool,
         validation_required: bool,
         dnssec_passthrough: bool,
+        cached_dname: Option<Message>,
     ) -> anyhow::Result<Message> {
+        let (name, rtype, rclass) = (&question.name, question.rtype, question.rclass);
         // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
         // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
-        let ask = async |name: &DnsName| {
+        let ask_upstream = async |name: &DnsName| {
             let forward_cd = checking_disabled
                 || (validation_required && !self.is_validation_exempt(name, name));
             if let Some(forward_zone) = self.match_forward_zone(name) {
@@ -2291,7 +2469,28 @@ impl Resolver {
                     .await
             }
         };
-        let mut response = ask(name).await?;
+        let ask = async |name: &DnsName| {
+            let mut response = ask_upstream(name).await?;
+            complete_dname_answer(&mut response, name);
+            Ok::<_, anyhow::Error>(response)
+        };
+        let mut response = match cached_dname {
+            Some(alias) => match alias_left_open(&alias, name, rtype) {
+                Some(target) => {
+                    let next = ask(&target).await?;
+                    if answers_alias(&next) {
+                        let mut response = alias;
+                        append_alias_answer(&mut response, next);
+                        response
+                    } else {
+                        ask(name).await?
+                    }
+                }
+                // The name is too long after the substitution.
+                None => alias,
+            },
+            None => ask(name).await?,
+        };
         // An authoritative server used as a forwarder follows an alias only
         // inside its own zones. Ask for the rest of the chain here, each name
         // on its own path. If that fails, the answer stays as it was.
@@ -2301,12 +2500,7 @@ impl Resolver {
             };
             tracing::debug!(original = %name, target = %target, "Following an alias that the forwarder left open");
             match ask(&target).await {
-                Ok(next)
-                    if matches!(next.header.rcode, Rcode::NoError | Rcode::NxDomain)
-                        && !(next.answers.is_empty() && next.authority.is_empty()) =>
-                {
-                    append_alias_answer(&mut response, next);
-                }
+                Ok(next) if answers_alias(&next) => append_alias_answer(&mut response, next),
                 _ => break,
             }
         }
@@ -2341,11 +2535,7 @@ impl Resolver {
             && self.inner.dns64_prefix.is_some()
             && rclass == RecordClass::IN
             && (rtype == RecordType::AAAA
-                || (rtype == RecordType::PTR
-                    && self
-                        .inner
-                        .dns64_prefix
-                        .is_some_and(|prefix| dns64_ptr_target(name, prefix).is_some())));
+                || (rtype == RecordType::PTR && self.dns64_ptr_target(name).is_some()));
         let key = CacheKey::new(name.clone(), rtype, rclass);
         let nxdomain_key = CacheKey::nxdomain(name.clone(), rclass);
         let validation_required = request_dnssec && !checking_disabled && rclass == RecordClass::IN;
@@ -2364,20 +2554,26 @@ impl Resolver {
             refused.header.rcode = Rcode::Refused;
             return refused;
         }
-        let ask = || {
+        // RFC 6672 §3.4.1 step 1: a validated DNAME in the cache redirects the
+        // names below it without asking for them.
+        let cached_dname = (validation_required && current_anchor_fp != 0)
+            .then(|| self.cached_dname_answer(name, rtype, current_anchor_fp))
+            .flatten();
+        let ask = |cached_dname| {
             self.query_upstream(
-                name,
-                rtype,
-                rclass,
+                &key,
                 checking_disabled,
                 validation_required,
                 dnssec_passthrough,
+                cached_dname,
             )
         };
-        let ask_and_validate = async || {
-            let result = ask().await;
+        let ask_and_validate = async |cached_dname| {
+            let result = ask(cached_dname).await;
             let status = match &result {
-                Ok(response) if matches!(response.rcode_value(), 0 | 3) => {
+                Ok(response)
+                    if matches!(response.rcode_value(), 0 | 3) || is_dname_overflow(response) =>
+                {
                     Some(self.validate_response(name, rtype, response).await)
                 }
                 _ => None,
@@ -2386,12 +2582,12 @@ impl Resolver {
         };
         let (result, validated) = if validation_required {
             let first_attempt = super::resend::FirstAttempt::default();
-            let mut outcome = Box::pin(first_attempt.observe(ask_and_validate())).await;
+            let mut outcome = Box::pin(first_attempt.observe(ask_and_validate(cached_dname))).await;
             // RFC 4035 §5.4: a denial proof may be incomplete because of the
             // server or the path, so ask again, once.
             if outcome.1 == Some(ValidationStatus::Bogus) {
                 tracing::debug!(name = %name, rtype = %rtype, "Response did not validate; asking again");
-                let second = Box::pin(first_attempt.resend(ask_and_validate())).await;
+                let second = Box::pin(first_attempt.resend(ask_and_validate(None))).await;
                 if second
                     .1
                     .is_some_and(ValidationStatus::is_servable_after_validation)
@@ -2401,7 +2597,7 @@ impl Resolver {
             }
             outcome
         } else {
-            (ask().await, None)
+            (ask(None).await, None)
         };
 
         match result {
@@ -2417,6 +2613,14 @@ impl Resolver {
                 // (an intercepting path was measured answering SERVFAIL with
                 // AA, RA and AD set) must not reach the client.
                 response.header.ad = false;
+                if let Some(status) = validated
+                    && !status.is_servable_after_validation()
+                {
+                    self.record_dnssec_status(status);
+                    let mut failure = self.build_servfail(name, rtype, rclass);
+                    add_validation_failure_ede(&mut failure, status);
+                    return failure;
+                }
                 // RFC 8767: responses other than NOERROR and NXDOMAIN do
                 // not refresh cached data. SERVFAIL (and other upstream
                 // errors) may therefore fall back to an eligible stale
@@ -2439,15 +2643,30 @@ impl Resolver {
                     );
                     return self.build_stale_response(name, rtype, rclass, &stale);
                 }
+                // RFC 6672 §2.2: the name has no data of any type, so there is
+                // nothing for DNS64 to look up either.
+                if is_dname_overflow(&response) {
+                    if let Some(status) = validated {
+                        self.record_dnssec_status(status);
+                        if let Some(now) = unix_time() {
+                            cap_ttls_to_signatures(&mut response, now);
+                        }
+                        self.cache_validated_dnames(name, &response, current_anchor_fp)
+                            .await;
+                    }
+                    return response;
+                }
                 if request_dnssec
                     && !checking_disabled
                     && self.inner.dns64_prefix.is_some()
                     && rtype == RecordType::AAAA
                     && rclass == RecordClass::IN
+                    && !self.is_proven_unsigned(name).await
                 {
                     // RFC 6147 §5.5 requires validating the AAAA denial
                     // before querying A. An upstream error is not an
-                    // authenticated denial and cannot authorize synthesis.
+                    // authenticated denial and cannot authorize synthesis,
+                    // except where the zone has no signatures at all.
                     return self.build_servfail(name, rtype, rclass);
                 }
                 // RFC 6147 §5.1.2: an AAAA response other than NXDOMAIN is
@@ -2461,40 +2680,15 @@ impl Resolver {
                     && rclass == RecordClass::IN
                     && let Some(prefix) = self.inner.dns64_prefix
                 {
-                    let ttl_ceiling = dns64_synthesis_ttl(&response);
-                    match self
-                        .dns64_synthesize(
-                            name,
-                            rclass,
+                    return self
+                        .dns64_after_failure(
+                            &key,
+                            response,
                             prefix,
-                            ttl_ceiling,
+                            dnssec_passthrough,
                             request_dnssec && !checking_disabled,
                         )
-                        .await
-                    {
-                        Ok(synthesis) => {
-                            response.header.rcode = Rcode::NoError;
-                            response.answers = synthesis.answers;
-                            response.authority = synthesis.authority;
-                            response.additional = synthesis.additional;
-                            response.header.an_count = response.answers.len() as u16;
-                            response.header.ns_count = response.authority.len() as u16;
-                            response.header.ar_count = response.additional.len() as u16;
-                            // Synthetic data is unsigned; never claim AD.
-                            response.header.ad = false;
-                        }
-                        Err(a_response) => use_dns64_a_response(&mut response, *a_response),
-                    }
-                    if !dnssec_passthrough {
-                        self.cache_upstream_response(
-                            &key,
-                            &response,
-                            ValidationStatus::Indeterminate,
-                            false,
-                            0,
-                        );
-                    }
-                    return response;
+                        .await;
                 }
                 if !dnssec_passthrough
                     && !checking_disabled
@@ -2541,9 +2735,18 @@ impl Resolver {
                 } else {
                     None
                 };
-                if dns64_in_scope {
+                let excluded_aaaa = dns64_in_scope
+                    && response.answers.iter().any(|record| {
+                        is_dns64_excluded_aaaa(record, &self.inner.dns64_excluded_prefixes)
+                    });
+                if excluded_aaaa {
+                    if validation_required && let Some(now) = unix_time() {
+                        cap_ttls_to_signatures(&mut response, now);
+                    }
+                    // The signatures cover the whole RRset, not what is left.
                     response.answers.retain(|record| {
                         !is_dns64_excluded_aaaa(record, &self.inner.dns64_excluded_prefixes)
+                            && !is_rrsig_over_aaaa(record)
                     });
                     response.header.an_count = response.answers.len() as u16;
                 }
@@ -2593,6 +2796,11 @@ impl Resolver {
                                 });
                             synthesized_dns64 = true;
                         }
+                        // RFC 6147 §5.4: without an A record either, the
+                        // client gets the answer to its own question, whose
+                        // proof covers AAAA.
+                        Err(a_response)
+                            if a_response.header.rcode == Rcode::NoError && !excluded_aaaa => {}
                         Err(a_response) => {
                             use_dns64_a_response(&mut response, *a_response);
                             dns64_a_fallback = true;
@@ -2606,9 +2814,6 @@ impl Resolver {
                     ValidationStatus::Indeterminate
                 } else if synthesized_dns64 {
                     dns64_validation_status.unwrap_or(ValidationStatus::Indeterminate)
-                } else if dns64_in_scope && validation_required {
-                    // DNS64 may have removed excluded addresses.
-                    self.validate_response(name, rtype, &response).await
                 } else if let Some(status) = validated {
                     status
                 } else {
@@ -2639,6 +2844,7 @@ impl Resolver {
                     && let Some(now) = unix_time()
                 {
                     cap_ttls_to_signatures(&mut response, now);
+                    complete_dname_answer(&mut response, name);
                 }
                 add_validation_ede(&mut response, status);
                 DnssecValidator::set_ad_bit(&mut response, status);
@@ -2663,6 +2869,10 @@ impl Resolver {
                         synthesized_dns64,
                         anchor_fp,
                     );
+                    if validation_required && anchor_fp != 0 && !dns64_a_fallback {
+                        self.cache_validated_dnames(name, &response, anchor_fp)
+                            .await;
+                    }
                 }
                 response
             }
@@ -2699,6 +2909,7 @@ impl Resolver {
                     && self.inner.dns64_prefix.is_some()
                     && rtype == RecordType::AAAA
                     && rclass == RecordClass::IN
+                    && !self.is_proven_unsigned(name).await
                 {
                     // RFC 6147 §5.1.3 maps timeout to SERVFAIL. Without an
                     // authenticated AAAA denial, do not query A or synthesize.
@@ -2722,38 +2933,16 @@ impl Resolver {
                     && rclass == RecordClass::IN
                     && let Some(prefix) = self.inner.dns64_prefix
                 {
-                    let mut response = self.build_servfail(name, rtype, rclass);
-                    match self
-                        .dns64_synthesize(
-                            name,
-                            rclass,
+                    let failure = self.build_servfail(name, rtype, rclass);
+                    let response = self
+                        .dns64_after_failure(
+                            &key,
+                            failure,
                             prefix,
-                            600,
+                            dnssec_passthrough,
                             request_dnssec && !checking_disabled,
                         )
-                        .await
-                    {
-                        Ok(synthesis) => {
-                            response.header.rcode = Rcode::NoError;
-                            response.answers = synthesis.answers;
-                            response.authority = synthesis.authority;
-                            response.additional = synthesis.additional;
-                            response.header.an_count = response.answers.len() as u16;
-                            response.header.ns_count = response.authority.len() as u16;
-                            response.header.ar_count = response.additional.len() as u16;
-                            response.header.ad = false;
-                        }
-                        Err(a_response) => use_dns64_a_response(&mut response, *a_response),
-                    }
-                    if !dnssec_passthrough {
-                        self.cache_upstream_response(
-                            &key,
-                            &response,
-                            ValidationStatus::Indeterminate,
-                            false,
-                            0,
-                        );
-                    }
+                        .await;
                     tracing::debug!(name = %name, "DNS64 recovered from AAAA lookup failure");
                     return response;
                 }
@@ -2819,14 +3008,21 @@ impl Resolver {
             .authority
             .iter()
             .any(|record| matches!(record.rtype, RecordType::NSEC | RecordType::NSEC3));
-        if let Some(terminal) = negative_cname_target(response, qname, qtype)
+        // RFC 6672 §2.2: YXDOMAIN needs no proof of absence. The DNAME, which
+        // is validated below, shows that the name cannot exist.
+        let overflow = is_dname_overflow(response);
+        if overflow && !dname_overflows(&response.answers, qname) {
+            return ValidationStatus::Bogus;
+        }
+        if !overflow
+            && let Some(terminal) = negative_cname_target(response, qname, qtype)
             && (response.header.rcode == Rcode::NxDomain || has_denial_proof)
         {
             return self
                 .validate_denial(qname, &terminal, qtype, response)
                 .await;
         }
-        if response.header.rcode != Rcode::NoError || response.answers.is_empty() {
+        if (response.header.rcode != Rcode::NoError && !overflow) || response.answers.is_empty() {
             return self
                 .validate_negative_response(qname, qtype, response)
                 .await;
@@ -2891,6 +3087,7 @@ impl Resolver {
         // target. If the aliases are Secure, a missing proof is as wrong as
         // it is without aliases (RFC 4035 section 5.4).
         if status == ValidationStatus::Secure
+            && !overflow
             && qtype != RecordType::ANY
             && let Some(terminal) = negative_cname_target(response, qname, qtype)
         {
@@ -3688,6 +3885,9 @@ impl Resolver {
         // and preserve the terminal negative proof and RCODE.
         let mut merged = response;
         for _ in 0..16 {
+            if merged.header.rcode == Rcode::YxDomain {
+                break;
+            }
             let Some(cname_target) = super::iterator::follow_cnames(&merged, name, rtype) else {
                 break;
             };
@@ -4543,6 +4743,29 @@ fn alias_left_open(response: &Message, qname: &DnsName, qtype: RecordType) -> Op
     super::iterator::follow_cnames(response, qname, qtype)
 }
 
+/// Whether a response says something about the target of an alias.
+fn answers_alias(response: &Message) -> bool {
+    matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain)
+        && !(response.answers.is_empty() && response.authority.is_empty())
+        || is_dname_overflow(response)
+}
+
+/// Whether the response is the YXDOMAIN of a DNAME (RFC 6672 section 2.2), as
+/// opposed to an error of the server.
+fn is_dname_overflow(response: &Message) -> bool {
+    response.rcode_value() == 6
+        && response
+            .answers
+            .iter()
+            .any(|record| record.rtype == RecordType::DNAME)
+}
+
+fn is_dname_or_its_signature(record: &ResourceRecord, owner: &DnsName) -> bool {
+    record.name == *owner
+        && (record.rtype == RecordType::DNAME
+            || rrsig_type_covered(record) == Some(u16::from(RecordType::DNAME)))
+}
+
 /// Add the answer for the target of an alias to the answer with the alias.
 fn append_alias_answer(response: &mut Message, next: Message) {
     response.header.rcode = next.header.rcode;
@@ -4847,25 +5070,25 @@ fn is_in_bailiwick_authority(record_name: &DnsName, query_name: &DnsName) -> boo
 /// Transform an A answer set into a DNS64 AAAA answer set (RFC 6147 §5.1):
 /// CNAME and DNAME chain records, and signatures covering those retained
 /// records, pass through unchanged. Each A becomes a AAAA with the IPv4
-/// embedded in `prefix`; unrelated records and signatures for replaced A
+/// embedded by `embed`, which can leave an address out; unrelated records and signatures for replaced A
 /// records are dropped. TTLs are preserved per record (the cache applies its
 /// usual min/max clamps).
 fn synthesize_aaaa_records(
     answers: &[crate::protocol::record::ResourceRecord],
-    prefix: Dns64Prefix,
     ttl_ceiling: u32,
+    embed: impl Fn(std::net::Ipv4Addr) -> Option<std::net::Ipv6Addr>,
 ) -> Vec<crate::protocol::record::ResourceRecord> {
     use crate::protocol::rdata::RData;
     use crate::protocol::record::ResourceRecord;
     answers
         .iter()
         .filter_map(|rr| match &rr.rdata {
-            RData::A(v4) => Some(ResourceRecord {
+            RData::A(v4) => embed(*v4).map(|v6| ResourceRecord {
                 name: rr.name.clone(),
                 rtype: RecordType::AAAA,
                 rclass: rr.rclass,
                 ttl: rr.ttl.min(ttl_ceiling),
-                rdata: RData::AAAA(prefix.embed(*v4)),
+                rdata: RData::AAAA(v6),
             }),
             RData::CNAME(_) => Some(rr.clone()),
             _ if rr.rtype == RecordType::DNAME => Some(rr.clone()),
@@ -4885,46 +5108,6 @@ fn synthesize_aaaa_records(
             _ => None,
         })
         .collect()
-}
-
-/// Return the target name produced by applying a DNAME RR to a strict
-/// descendant of its owner. DNAME RDATA is stored as uncompressed type-39
-/// wire data, so require a complete, valid target name before substitution.
-enum DnameTargetError {
-    NameTooLong,
-    Malformed,
-}
-
-fn dname_target(
-    name: &DnsName,
-    record: &ResourceRecord,
-) -> Result<Option<DnsName>, DnameTargetError> {
-    if record.rtype != RecordType::DNAME
-        || record.rclass != RecordClass::IN
-        || name == &record.name
-        || !name.is_subdomain_of(&record.name)
-    {
-        return Ok(None);
-    }
-    let RData::Raw {
-        type_code: 39,
-        data,
-    } = &record.rdata
-    else {
-        return Err(DnameTargetError::Malformed);
-    };
-    let (target, consumed) = DnsName::decode(data, 0).map_err(|_| DnameTargetError::Malformed)?;
-    if consumed != data.len() {
-        return Err(DnameTargetError::Malformed);
-    }
-    match name
-        .replace_suffix(&record.name, &target)
-        .ok_or(DnameTargetError::Malformed)?
-    {
-        Ok(target) => Ok(Some(target)),
-        Err(crate::protocol::name::NameError::NameTooLong(_)) => Err(DnameTargetError::NameTooLong),
-        Err(_) => Err(DnameTargetError::Malformed),
-    }
 }
 
 /// RFC 9824 section 5: a compact answer says NOERROR for a name that does not
@@ -5023,7 +5206,17 @@ fn is_dns64_excluded_aaaa(record: &ResourceRecord, exclusions: &[Dns64ExclusionP
     exclusions.iter().any(|prefix| prefix.contains(*address))
 }
 
-fn dns64_ptr_target(query_name: &DnsName, prefix: Dns64Prefix) -> Option<DnsName> {
+fn is_rrsig_over_aaaa(record: &ResourceRecord) -> bool {
+    matches!(&record.rdata, RData::Raw { data, .. }
+        if record.rtype == RecordType::RRSIG
+            && RrsigData::from_rdata(data)
+                .is_some_and(|signature| signature.type_covered == u16::from(RecordType::AAAA)))
+}
+
+fn dns64_ptr_target(
+    query_name: &DnsName,
+    extract: impl Fn(std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr>,
+) -> Option<DnsName> {
     let labels = query_name.labels();
     if labels.len() != 34
         || labels[32] != "ip6"
@@ -5045,9 +5238,7 @@ fn dns64_ptr_target(query_name: &DnsName, prefix: Dns64Prefix) -> Option<DnsName
         }
     }
     let address = std::net::Ipv6Addr::from(octets);
-    let ipv4 = prefix
-        .extract(address)
-        .or_else(|| Dns64Prefix::parse("64:ff9b::/96")?.extract(address))?;
+    let ipv4 = extract(address)?;
     let mut reverse_labels = ipv4
         .octets()
         .iter()

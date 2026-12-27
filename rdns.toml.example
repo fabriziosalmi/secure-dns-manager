@@ -98,6 +98,14 @@ max_recursion_depth = 30
 # (default: the well-known 64:ff9b::/96).
 # dns64 = true
 # dns64_prefix = "64:ff9b::/96"
+# 64:ff9b::/96 is for public IPv4 addresses only (RFC 6052): names that have
+# just a private address get no AAAA record. Give such ranges a prefix of your
+# own that the translator also uses, or "none". The most specific range counts.
+# [[resolver.dns64_ranges]]
+# ipv4 = "10.0.0.0/8"
+# prefix = "fd64:0:1:2::/96"
+# If your translator accepts private addresses under 64:ff9b::/96:
+# dns64_well_known_prefix_for_private = true
 # Additional canonical IPv6 CIDR ranges treated as excluded AAAA data.
 # The mandatory ::ffff:0:0/96 range is always excluded automatically.
 # dns64_excluded_ipv6_prefixes = ["2001:db8:dead::/48", "fd00::/8"]
@@ -147,6 +155,9 @@ any_hinfo_ttl = 3789
 # zone = "secondary.example.com."
 # primaries = ["10.0.0.1:53"]
 # tsig_key = "xfr-primary.example.com."   # optional; references [[authoritative.transfer.tsig_keys]]
+# allow_update_forwarding = ["10.0.0.0/8"] # pass RFC 2136 updates of these clients on to the primaries;
+#                                         # needs [authoritative.transfer] enabled = true. Unsigned updates
+#                                         # arrive there with the address of this server: use TSIG
 # min_refresh_secs = 5
 # max_refresh_secs = 86400
 

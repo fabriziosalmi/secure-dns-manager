@@ -28,7 +28,7 @@ use crate::auth::rollover::{
     NextStep, ParentDs, RolloverAction, RolloverOutcome, RolloverRefusal, RolloverTiming,
     TtlHistory,
 };
-use crate::auth::zone::Zone;
+use crate::auth::zone::{Zone, ZoneCut};
 use crate::dnssec::algorithms::{
     Algorithm, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL, DigestType, DnskeyData,
     DsData, RrsigData,
@@ -709,23 +709,14 @@ impl OnlineDnssecSigner {
             base_records.extend(rrset.records.iter().cloned());
         }
 
-        // Identify zone cuts (non-apex NS owners) so glue below cuts is never
-        // signed or included in NSEC/NSEC3 chains (RFC 4035 §2.2).
-        let delegation_cuts: Vec<DnsName> = base_records
-            .iter()
-            .filter(|rr| rr.rtype == RecordType::NS && rr.name != origin)
-            .map(|rr| rr.name.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let is_below_delegation = |name: &DnsName| -> bool {
-            delegation_cuts
-                .iter()
-                .any(|cut| name != cut && name.is_subdomain_of(cut))
+        // Data below a zone cut or a DNAME is never signed or included in
+        // NSEC/NSEC3 chains (RFC 4035 §2.2, RFC 6672 §2.4).
+        let is_occluded = |name: &DnsName| match zone.find_cut(name) {
+            Some(ZoneCut::Delegation(ns)) => ns.name != *name,
+            Some(ZoneCut::Dname(_)) => true,
+            None => false,
         };
-        let is_delegation_apex =
-            |name: &DnsName| -> bool { delegation_cuts.iter().any(|cut| cut == name) };
+        let is_delegation_apex = |name: &DnsName| zone.is_delegation_point(name);
 
         // 2. Emit published DNSKEY records (Active + Published + Retired).
         let mut dnskey_records: Vec<ResourceRecord> = Vec::with_capacity(bundle.keys.len());
@@ -845,7 +836,7 @@ impl OnlineDnssecSigner {
             .chain(cds_cdnskey_records.iter())
             .chain(nsec3param_records.iter())
         {
-            if is_below_delegation(&rr.name) {
+            if is_occluded(&rr.name) {
                 continue;
             }
             if is_delegation_apex(&rr.name) && !matches!(rr.rtype, RecordType::NS | RecordType::DS)
@@ -970,7 +961,9 @@ impl OnlineDnssecSigner {
             .chain(denial_records.iter())
             .chain(std::iter::once(&soa_rr))
         {
-            if is_below_delegation(&rr.name) {
+            // The hashed owner of an NSEC3 record is below the apex, also when
+            // the apex holds a DNAME (RFC 5155 §7.1).
+            if rr.rtype != RecordType::NSEC3 && is_occluded(&rr.name) {
                 continue;
             }
             if is_delegation_apex(&rr.name)
@@ -1770,6 +1763,102 @@ pub(super) mod tests {
                 }),
                 "delegation NS MUST NOT be signed"
             );
+        }
+    }
+
+    /// RFC 6672 §2.4 and §5.2: names below a DNAME are not in the zone as
+    /// DNSSEC sees it. They get no signature and no place in the denial chain.
+    #[test]
+    fn rfc6672_names_below_a_dname_are_not_signed_or_in_the_denial_chain() {
+        let now = 1_800_000_000u32;
+        let name = |text: &str| DnsName::from_str(text).unwrap();
+        for denial in [
+            DenialMode::Nsec,
+            DenialMode::Nsec3 {
+                salt: Vec::new(),
+                iterations: 0,
+                opt_out: false,
+            },
+        ] {
+            for owner in ["deep.ent.signed.test.", "signed.test."] {
+                let key_dir = TempKeyDir::new();
+                let mut policy = policy(key_dir.0.clone(), SigningAlgorithm::Ed25519);
+                policy.denial = denial.clone();
+                let signer = OnlineDnssecSigner::new(policy).unwrap();
+                let mut unsigned = unsigned_sample_zone();
+                let mut target = Vec::new();
+                name("new.example.").encode(&mut target);
+                for (below, rtype, rdata) in [
+                    (
+                        "",
+                        RecordType::DNAME,
+                        RData::Raw {
+                            type_code: 39,
+                            data: target,
+                        },
+                    ),
+                    (
+                        "x.y.",
+                        RecordType::A,
+                        RData::A("192.0.2.1".parse().unwrap()),
+                    ),
+                    ("sub.", RecordType::NS, RData::NS(name("ns.example."))),
+                ] {
+                    unsigned
+                        .add_record(ResourceRecord {
+                            name: name(&format!("{below}{owner}")),
+                            rtype,
+                            rclass: RecordClass::IN,
+                            ttl: 300,
+                            rdata,
+                        })
+                        .unwrap();
+                }
+                let signed = signer.sign_zone_at(&unsigned, now).unwrap();
+                let owner = name(owner);
+                let hidden =
+                    |candidate: &DnsName| *candidate != owner && candidate.is_subdomain_of(&owner);
+                assert!(
+                    signed
+                        .lookup(&name(&format!("x.y.{owner}")), RecordType::A)
+                        .is_some()
+                );
+                for rrset in signed.rrsets.values() {
+                    for record in &rrset.records {
+                        let RData::Raw { data, .. } = &record.rdata else {
+                            continue;
+                        };
+                        let covers_nsec3 = RrsigData::from_rdata(data)
+                            .is_some_and(|sig| sig.type_covered == u16::from(RecordType::NSEC3));
+                        match record.rtype {
+                            RecordType::NSEC => {
+                                assert!(!hidden(&record.name), "{}", record.name);
+                                let (next, _) = DnsName::decode(data, 0).unwrap();
+                                assert!(!hidden(&next), "{} -> {next}", record.name);
+                            }
+                            RecordType::RRSIG if !covers_nsec3 => {
+                                assert!(!hidden(&record.name), "{}", record.name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let visible = if owner == signed.origin { 1 } else { 8 };
+                if matches!(denial, DenialMode::Nsec3 { .. }) {
+                    let nsec3 = || {
+                        signed
+                            .rrsets
+                            .values()
+                            .filter(|rrset| rrset.rtype == RecordType::NSEC3)
+                    };
+                    assert_eq!(nsec3().count(), visible);
+                    assert!(
+                        nsec3()
+                            .all(|rrset| signed.lookup(&rrset.name, RecordType::RRSIG).is_some()),
+                        "every NSEC3 record is signed"
+                    );
+                }
+            }
         }
     }
 

@@ -15,7 +15,6 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-const MAX_UDP_RECV: usize = 4096;
 /// Datagrams to drain per `recvmmsg`/`sendmmsg` syscall on Linux. Matches the
 /// batch module's internal cap; one reactor wakeup amortizes up to this many
 /// packets.
@@ -33,7 +32,7 @@ const UDP_BATCH_SIZE: usize = 64;
 /// typical DNS stub-resolver first retry (5 s on glibc / BSD libc / dig),
 /// so a client that doesn't get an answer in this window will retry before
 /// its own deadline rather than timing out on the user.
-const UDP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(super) const UDP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Shared context for all UDP query handlers.
 struct QueryContext {
@@ -251,7 +250,7 @@ async fn recv_loop(
     ctx: Arc<QueryContext>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut buf = [0u8; MAX_UDP_RECV];
+    let mut buf = vec![0u8; crate::protocol::edns::runtime().udp_receive_size()];
     let mut queries = JoinSet::new();
 
     loop {

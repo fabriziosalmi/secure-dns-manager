@@ -397,13 +397,17 @@ impl Zone {
 
     /// Check RFC 2782 target constraints that can be proven from this zone.
     /// Targets outside the zone and targets below a delegation are resolved
-    /// by their respective authoritative zones and are not checked here.
+    /// by their respective authoritative zones and are not checked here. An
+    /// SRV record below a DNAME is never served, so it is not checked either.
     pub fn validate_srv_targets(&self) -> Result<(), ZoneRecordError> {
         for rrset in self
             .rrsets
             .values()
             .filter(|rrset| rrset.rtype == RecordType::SRV)
         {
+            if self.is_below_dname(&rrset.name) {
+                continue;
+            }
             for record in &rrset.records {
                 let crate::protocol::rdata::RData::SRV(srv) = &record.rdata else {
                     continue;
@@ -436,7 +440,10 @@ impl Zone {
     /// The rules a zone must meet before it is served, whatever loaded it
     /// (zone file or PostgreSQL snapshot): RFC 6672 §2.4 DNAME owners, RFC
     /// 2181 §10.1 CNAME exclusivity, an apex NS RRset (RFC 2181 §6.1,
-    /// AUTH-009) and RFC 2782 in-zone SRV targets.
+    /// AUTH-009) and RFC 2782 in-zone SRV targets. Data below a DNAME is
+    /// allowed: a dynamic update can add a DNAME above it (RFC 6672 §5.2),
+    /// and `find_cut` hides it from every query. Zone files and imports
+    /// refuse it with `validate_nothing_below_dname`.
     pub fn validate_for_serving(&self) -> Result<(), ZoneRecordError> {
         self.validate_dname_owners()?;
         self.validate_cname_owners()?;
@@ -444,6 +451,68 @@ impl Zone {
             return Err(ZoneRecordError::MissingApexNs);
         }
         self.validate_srv_targets()
+    }
+
+    /// The checks of RFC 1035 §5.2 on delegations: the glue that a referral
+    /// needs is there, and the zone has nothing else below a delegation. What
+    /// they find does not stop the zone, because its other names are fine.
+    pub fn delegation_problems(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        let mut hidden = Vec::new();
+        let is_address = |rtype| matches!(rtype, RecordType::A | RecordType::AAAA);
+        let has_cuts = self
+            .rrsets
+            .values()
+            .any(|rrset| rrset.rtype == RecordType::NS && rrset.name != self.origin);
+        for rrset in self.rrsets.values() {
+            if rrset.rtype == RecordType::NS {
+                for record in &rrset.records {
+                    let RData::NS(host) = &record.rdata else {
+                        continue;
+                    };
+                    let has_address = |name: &DnsName| {
+                        self.lookup(name, RecordType::A).is_some()
+                            || self.lookup(name, RecordType::AAAA).is_some()
+                    };
+                    if host.is_subdomain_of(&rrset.name)
+                        && !has_address(host)
+                        && !self
+                            .wildcard_source(host)
+                            .is_some_and(|name| has_address(&name))
+                    {
+                        missing.push(format!("{host} (name server of {})", rrset.name));
+                    }
+                }
+            }
+            if has_cuts
+                && !is_address(rrset.rtype)
+                && !matches!(rrset.rtype, RecordType::RRSIG | RecordType::NSEC3)
+                && let Some(ZoneCut::Delegation(cut)) = self.find_cut(&rrset.name)
+                && cut.name != rrset.name
+            {
+                hidden.push(format!("{} {}", rrset.name, rrset.rtype));
+            }
+        }
+        let summary = |mut found: Vec<String>, what: &str| {
+            found.sort();
+            let rest = found.len().saturating_sub(3);
+            let mut text = format!("{what}: {}", found[..found.len() - rest].join(", "));
+            if rest > 0 {
+                text.push_str(&format!(" and {rest} more"));
+            }
+            text
+        };
+        let mut problems = Vec::new();
+        if !missing.is_empty() {
+            problems.push(summary(missing, "name servers without an address"));
+        }
+        if !hidden.is_empty() {
+            problems.push(summary(
+                hidden,
+                "records below a delegation, which are never served",
+            ));
+        }
+        problems
     }
 
     /// RFC 2181 §10.1: a CNAME owner holds one CNAME and no other data
@@ -477,13 +546,9 @@ impl Zone {
     }
 
     /// RFC 6672 §2.3/§2.4/§3.3: no DNAME beside non-apex NS, no wildcard
-    /// DNAME owners, no records below a DNAME owner, and one DNAME per owner;
-    /// RFC 2181 §10.1: no CNAME beside a DNAME. NSEC3 records and the RRSIGs
-    /// over them are exempt from the descendant rule: their hashed owners sit
-    /// below the apex by construction (RFC 5155 §7.1), also when the apex
-    /// holds a DNAME.
+    /// DNAME owners, and one DNAME per owner; RFC 2181 §10.1: no CNAME beside
+    /// a DNAME.
     pub fn validate_dname_owners(&self) -> Result<(), ZoneRecordError> {
-        let mut dname_owners = HashSet::new();
         for rrset in self.rrsets.values().filter(|rrset| rrset.rtype == DNAME) {
             if rrset.records.len() > 1 {
                 return Err(ZoneRecordError::MultipleDname);
@@ -497,8 +562,21 @@ impl Zone {
             if rrset.name != self.origin && self.lookup(&rrset.name, RecordType::NS).is_some() {
                 return Err(ZoneRecordError::NonApexNsAndDname);
             }
-            dname_owners.insert(rrset.name.clone());
         }
+        Ok(())
+    }
+
+    /// RFC 6672 §2.4: "A server MAY refuse to load a zone that has data at a
+    /// subdomain of a domain name owning a DNAME RR." NSEC3 records and the
+    /// RRSIGs over them are exempt: their hashed owners sit below the apex by
+    /// construction (RFC 5155 §7.1), also when the apex holds a DNAME.
+    pub fn validate_nothing_below_dname(&self) -> Result<(), ZoneRecordError> {
+        let dname_owners: HashSet<&DnsName> = self
+            .rrsets
+            .values()
+            .filter(|rrset| rrset.rtype == DNAME)
+            .map(|rrset| &rrset.name)
+            .collect();
         if dname_owners.is_empty() {
             return Ok(());
         }
@@ -568,6 +646,19 @@ impl Zone {
             }
         }
         None
+    }
+
+    /// Whether a DNAME above `name` hides it (RFC 6672 §2.4, RFC 2136 §7.18).
+    /// The data of such a name stays in the zone and in its transfers, but it
+    /// is never in a response, signed, or in a denial chain.
+    pub fn is_below_dname(&self, name: &DnsName) -> bool {
+        matches!(self.find_cut(name), Some(ZoneCut::Dname(_)))
+    }
+
+    /// Whether `name` is a delegation point that is itself visible: not below
+    /// another cut or a DNAME.
+    pub fn is_delegation_point(&self, name: &DnsName) -> bool {
+        matches!(self.find_cut(name), Some(ZoneCut::Delegation(ns)) if ns.name == *name)
     }
 
     /// The source of synthesis for a name that does not exist (RFC 4592
@@ -736,6 +827,38 @@ mod tests {
         .unwrap();
 
         zone
+    }
+
+    #[test]
+    fn rfc1035_delegations_are_checked_for_glue_and_stray_records() {
+        let problems = |records: &str| {
+            let origin = DnsName::from_str("example.com.").unwrap();
+            crate::auth::zone_parser::parse_zone_str(
+                &format!("$TTL 300\n@ SOA ns hostmaster 1 3600 600 86400 120\n{records}"),
+                &origin,
+            )
+            .unwrap()
+            .delegation_problems()
+        };
+        let apex = "@ NS ns\nns A 192.0.2.1\n";
+        for fine in [
+            "@ NS ns.example.net.\n".to_string(),
+            "@ NS ns\n* A 192.0.2.1\n".to_string(),
+            format!("{apex}sub NS ns.sub\nns.sub AAAA 2001:db8::1\nsub NS ns.example.net.\n"),
+            // Sibling glue is useful, not required.
+            format!("{apex}a NS ns.b\nb NS ns.example.net.\n"),
+        ] {
+            assert_eq!(problems(&fine), Vec::<String>::new(), "{fine}");
+        }
+        assert_eq!(
+            problems(
+                "@ NS ns\nsub NS ns.sub\nx.sub TXT x\nx.sub A 192.0.2.1\na.sub MX 1 x\nb.sub MX 1 x\nc.sub MX 1 x\n"
+            ),
+            [
+                "name servers without an address: ns.example.com. (name server of example.com.), ns.sub.example.com. (name server of sub.example.com.)",
+                "records below a delegation, which are never served: a.sub.example.com. MX, b.sub.example.com. MX, c.sub.example.com. MX and 1 more",
+            ]
+        );
     }
 
     #[test]
