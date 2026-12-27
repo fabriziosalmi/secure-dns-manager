@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolver::dns64::Dns64Range;
 
 #[test]
 fn query_timeout_override_applies_before_resolver_is_shared() {
@@ -5715,7 +5716,7 @@ async fn validating_bind_signed_dname_answer_authenticates_synthesized_cname() {
         false,
         5,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     let inner = Arc::get_mut(&mut resolver.inner).expect("resolver is uniquely owned");
     inner.trust_anchors = vec![test_root_anchor(ksk)];
     inner.root_hints = vec![server];
@@ -5818,7 +5819,7 @@ async fn validating_bind_signed_dname_answer_authenticates_synthesized_cname() {
         synthesized.answers.iter().any(|rr| {
             rr.name == DnsName::from_str("host.mapped.test.").unwrap()
                 && rr.rtype == RecordType::AAAA
-                && rr.rdata == RData::AAAA("64:ff9b::c000:25b".parse().unwrap())
+                && rr.rdata == RData::AAAA("2001:db8:64::c000:25b".parse().unwrap())
         }),
         "expected DNS64 AAAA synthesized from the signed DNAME target A: {synthesized:?}"
     );
@@ -7691,26 +7692,34 @@ fn rfc6147_ptr_reverse_maps_rfc6052_prefixes_to_ipv4_reverse_names() {
         let synthesized = prefix.embed(ipv4);
         assert_eq!(prefix.extract(synthesized), Some(ipv4));
         let reverse_name = ipv6_reverse_name(synthesized);
-        assert_eq!(
-            dns64_ptr_target(&reverse_name, prefix),
-            Some(expected.clone())
-        );
+        assert_eq!(ptr_target(&reverse_name, prefix), Some(expected.clone()));
     }
 
     let configured = Dns64Prefix::parse("2001:db8:122:344::/64").unwrap();
     let well_known_address = Dns64Prefix::parse("64:ff9b::/96").unwrap().embed(ipv4);
     assert_eq!(
-        dns64_ptr_target(&ipv6_reverse_name(well_known_address), configured),
+        ptr_target(&ipv6_reverse_name(well_known_address), configured),
         Some(expected)
     );
+    let upper_case = "A.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.B.9.F.F.4.6.0.0.IP6.ARPA";
     assert_eq!(
-        dns64_ptr_target(
+        ptr_target(&DnsName::from_str(upper_case).unwrap(), configured),
+        Some(DnsName::from_str("10.0.0.0.in-addr.arpa").unwrap())
+    );
+    assert_eq!(
+        ptr_target(
             &ipv6_reverse_name("2001:db8::1".parse().unwrap()),
             configured
         ),
         None,
         "unrelated IPv6 addresses must not be rewritten"
     );
+}
+
+fn ptr_target(name: &DnsName, prefix: Dns64Prefix) -> Option<DnsName> {
+    dns64_ptr_target(name, |address| {
+        Dns64Mapping::default().extract(prefix, address)
+    })
 }
 
 fn ipv6_reverse_name(address: std::net::Ipv6Addr) -> DnsName {
@@ -8146,7 +8155,7 @@ async fn rfc6147_dns64_preserves_dname_chain_when_synthesizing_terminal_a() {
         }
     });
 
-    let prefix = Dns64Prefix::parse("64:ff9b::/96").unwrap();
+    let prefix = Dns64Prefix::parse("2001:db8:64::/96").unwrap();
     let resolver = Resolver::new(
         CacheStore::new(8, 1, 3600, 300),
         vec![upstream_addr],
@@ -8279,7 +8288,7 @@ fn test_dns64_synthesize_records() {
     use crate::protocol::rdata::RData;
     use crate::protocol::record::ResourceRecord;
 
-    let prefix = Dns64Prefix::parse("64:ff9b::/96").unwrap();
+    let prefix = Dns64Prefix::parse("2001:db8:64::/96").unwrap();
     let name = DnsName::from_str("v4only.example.com").unwrap();
     let cname_target = DnsName::from_str("origin.example.com").unwrap();
     let answers = vec![
@@ -8308,7 +8317,7 @@ fn test_dns64_synthesize_records() {
         },
     ];
 
-    let out = synthesize_aaaa_records(&answers, prefix, 600);
+    let out = synthesize_aaaa_records(&answers, 600, |v4| Some(prefix.embed(v4)));
     assert_eq!(out.len(), 2, "CNAME passthrough + one synthesized AAAA");
     assert_eq!(out[0].rtype, RecordType::CNAME);
     assert_eq!(out[1].rtype, RecordType::AAAA);
@@ -8316,14 +8325,16 @@ fn test_dns64_synthesize_records() {
     match &out[1].rdata {
         RData::AAAA(v6) => assert_eq!(
             *v6,
-            "64:ff9b::c000:207".parse::<std::net::Ipv6Addr>().unwrap()
+            "2001:db8:64::c000:207"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
         ),
         other => panic!("expected AAAA rdata, got {other:?}"),
     }
 
     // A CNAME-only answer set synthesizes nothing usable.
     let cname_only = vec![answers[0].clone()];
-    let out = synthesize_aaaa_records(&cname_only, prefix, 600);
+    let out = synthesize_aaaa_records(&cname_only, 600, |v4| Some(prefix.embed(v4)));
     assert!(out.iter().all(|r| r.rtype != RecordType::AAAA));
 }
 
@@ -8957,7 +8968,7 @@ async fn rfc6147_validating_dns64_authenticates_aaaa_denial_and_a_data() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     let expires_at = Instant::now() + Duration::from_secs(120);
     for zone in [
         DnsName::root(),
@@ -9014,7 +9025,7 @@ async fn rfc6147_validating_dns64_authenticates_aaaa_denial_and_a_data() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     let expires_at = Instant::now() + Duration::from_secs(120);
     for zone in [
         DnsName::root(),
@@ -9048,7 +9059,7 @@ async fn rfc6147_validating_dns64_authenticates_aaaa_denial_and_a_data() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     let expires_at = Instant::now() + Duration::from_secs(120);
     for zone in [
         DnsName::root(),
@@ -9237,7 +9248,7 @@ async fn rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     for zone in [
         DnsName::root(),
         DnsName::from_str("test").unwrap(),
@@ -9317,7 +9328,7 @@ async fn rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery() {
     assert!(response.answers.iter().any(|record| {
         record.name == mapped_target
             && record.rtype == RecordType::AAAA
-            && record.rdata == RData::AAAA("64:ff9b::c000:25b".parse().unwrap())
+            && record.rdata == RData::AAAA("2001:db8:64::c000:25b".parse().unwrap())
     }));
     assert!(!response.answers.iter().any(|record| {
         record.rtype == RecordType::RRSIG
@@ -9352,7 +9363,7 @@ async fn rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     for zone in [
         DnsName::root(),
         DnsName::from_str("test").unwrap(),
@@ -9376,6 +9387,228 @@ async fn rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery() {
         5,
         "a Bogus DNAME is asked for again once and must not trigger the A fallback"
     );
+}
+
+/// A forwarder on loopback that gives `answer` its queries.
+async fn dns64_test_upstream(
+    answer: impl Fn(&Message) -> (Rcode, Vec<ResourceRecord>, Vec<ResourceRecord>) + Send + 'static,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut packet = [0u8; 4096];
+        loop {
+            let (len, peer) = upstream.recv_from(&mut packet).await.unwrap();
+            let query = Message::decode(&packet[..len]).unwrap();
+            let (rcode, answers, authority) = answer(&query);
+            let mut response = query;
+            response.header.qr = true;
+            response.header.ra = true;
+            response.header.rcode = rcode;
+            response.header.an_count = answers.len() as u16;
+            response.header.ns_count = authority.len() as u16;
+            response.header.ar_count = 0;
+            response.answers = answers;
+            response.authority = authority;
+            response.additional.clear();
+            upstream.send_to(&response.encode(), peer).await.unwrap();
+        }
+    });
+    (address, task)
+}
+
+#[tokio::test]
+async fn rfc6147_validating_dns64_serves_reduced_and_empty_signed_answers() {
+    use ring::signature::Ed25519KeyPair;
+
+    let (_, signer, key) = signed_test_answer();
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[41; 32]).unwrap();
+    let now = unix_time().unwrap();
+    let mixed = DnsName::from_str("www.example.test").unwrap();
+    let empty = DnsName::from_str("empty.example.test").unwrap();
+    let addresses = ["::ffff:198.41.0.4", "2001:db8::1"].map(|address| ResourceRecord {
+        name: mixed.clone(),
+        rtype: RecordType::AAAA,
+        rclass: RecordClass::IN,
+        ttl: 60,
+        rdata: RData::AAAA(address.parse().unwrap()),
+    });
+    let mut mixed_answer = addresses.to_vec();
+    mixed_answer.push(test_sign_rrset(&addresses, &signer, &key, &pair, now));
+    let nsec = test_nsec_record("empty.example.test", "z.example.test", &[16, 46, 47]);
+    let denial = vec![
+        nsec.clone(),
+        test_sign_rrset(std::slice::from_ref(&nsec), &signer, &key, &pair, now),
+    ];
+    let mixed_name = mixed.clone();
+    let (upstream, task) = dns64_test_upstream(move |query| {
+        if query.questions[0].name == mixed_name {
+            assert_eq!(query.questions[0].qtype, RecordType::AAAA);
+            (Rcode::NoError, mixed_answer.clone(), Vec::new())
+        } else {
+            (Rcode::NoError, Vec::new(), denial.clone())
+        }
+    })
+    .await;
+    let resolver = Resolver::new(
+        CacheStore::new(32, 1, 3600, 300),
+        vec![upstream],
+        5,
+        DnssecValidator::new(true),
+        false,
+        30,
+    )
+    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    for zone in [DnsName::root(), DnsName::from_str("test").unwrap(), signer] {
+        resolver
+            .cache_zone_keys(
+                zone,
+                vec![key.clone()],
+                Instant::now() + Duration::from_secs(120),
+            )
+            .await;
+    }
+    for attempt in ["uncached", "cached"] {
+        let response = resolver
+            .resolve_with_dnssec_ok(&mixed, RecordType::AAAA, RecordClass::IN, false, true)
+            .await;
+        assert_eq!(response.header.rcode, Rcode::NoError, "{attempt}");
+        assert!(
+            response.header.ad,
+            "{attempt}: the whole RRset was validated"
+        );
+        assert_eq!(
+            response.answers,
+            [addresses[1].clone()],
+            "{attempt}: neither the excluded address nor a signature that no longer fits"
+        );
+        // Without an A record the client gets the validated denial itself.
+        let response = resolver
+            .resolve_with_dnssec_ok(&empty, RecordType::AAAA, RecordClass::IN, false, true)
+            .await;
+        assert_eq!(response.header.rcode, Rcode::NoError, "{attempt}");
+        assert!(response.header.ad, "{attempt}");
+        assert!(response.answers.is_empty(), "{attempt}");
+        assert_eq!(response.authority.len(), 2, "{attempt}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn rfc6147_validating_dns64_recovers_from_aaaa_errors_in_unsigned_zones() {
+    let (upstream, task) = dns64_test_upstream(|query| match query.questions[0].qtype {
+        RecordType::A => (
+            Rcode::NoError,
+            vec![ResourceRecord {
+                name: query.questions[0].name.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A("198.41.0.4".parse().unwrap()),
+            }],
+            Vec::new(),
+        ),
+        _ => (Rcode::ServFail, Vec::new(), Vec::new()),
+    })
+    .await;
+    let resolver = Resolver::try_with_forward_zones(
+        CacheStore::new(32, 1, 3600, 300),
+        Vec::new(),
+        5,
+        DnssecValidator::new(true),
+        false,
+        30,
+        &[crate::config::ForwardZoneConfig {
+            name: "corp.test".into(),
+            forwarders: vec![upstream.to_string()],
+            dot_forwarders: vec![],
+            doh_forwarders: vec![],
+            doq_forwarders: vec![],
+            dnssec: false,
+        }],
+    )
+    .unwrap()
+    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    let name = DnsName::from_str("www.corp.test").unwrap();
+    for attempt in ["uncached", "cached"] {
+        let response = resolver
+            .resolve_with_dnssec_ok(&name, RecordType::AAAA, RecordClass::IN, false, true)
+            .await;
+        assert_eq!(response.header.rcode, Rcode::NoError, "{attempt}");
+        assert!(!response.header.ad, "{attempt}");
+        assert_eq!(response.answers.len(), 1, "{attempt}");
+        assert_eq!(
+            response.answers[0].rdata,
+            RData::AAAA("64:ff9b::c629:4".parse().unwrap()),
+            "{attempt}"
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn rfc6052_private_addresses_get_aaaa_records_only_with_their_own_prefix() {
+    let (upstream, task) = dns64_test_upstream(|query| {
+        let name = query.questions[0].name.clone();
+        let answers = match query.questions[0].qtype {
+            RecordType::A => ["10.0.0.1", "198.41.0.4"]
+                .iter()
+                .take(if name.labels()[0] == "both" { 2 } else { 1 })
+                .map(|address| ResourceRecord {
+                    name: name.clone(),
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl: 60,
+                    rdata: RData::A(address.parse().unwrap()),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (Rcode::NoError, answers, Vec::new())
+    })
+    .await;
+    let own_prefix = Dns64Range::parse("10.0.0.0/8", "2001:db8:64::/96").unwrap();
+    for (mapping, private, both) in [
+        (Dns64Mapping::default(), vec![], vec!["64:ff9b::c629:4"]),
+        (
+            Dns64Mapping::new(vec![own_prefix], false),
+            vec!["2001:db8:64::a00:1"],
+            vec!["2001:db8:64::a00:1", "64:ff9b::c629:4"],
+        ),
+    ] {
+        let resolver = Resolver::new(
+            CacheStore::new(32, 1, 3600, 300),
+            vec![upstream],
+            5,
+            DnssecValidator::new(false),
+            false,
+            30,
+        )
+        .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap())
+        .with_dns64_mapping(mapping);
+        for (name, expected) in [("private.test", private), ("both.test", both)] {
+            let response = resolver
+                .resolve(
+                    &DnsName::from_str(name).unwrap(),
+                    RecordType::AAAA,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_eq!(response.header.rcode, Rcode::NoError, "{name}");
+            let mut addresses = response
+                .answers
+                .iter()
+                .map(|record| match &record.rdata {
+                    RData::AAAA(address) => address.to_string(),
+                    other => panic!("{name}: {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            addresses.sort();
+            assert_eq!(addresses, expected, "{name}");
+        }
+    }
+    task.abort();
 }
 
 #[tokio::test]
@@ -9418,7 +9651,12 @@ async fn validating_dns64_does_not_synthesize_after_aaaa_error_or_timeout() {
                 };
                 let query = Message::decode(&packet[..len]).unwrap();
                 server_requests.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(query.questions[0].qtype, RecordType::AAAA);
+                // The resolver looks for a proof that the zone is unsigned. It
+                // must not ask for A without one.
+                assert!(matches!(
+                    query.questions[0].qtype,
+                    RecordType::AAAA | RecordType::DNSKEY | RecordType::DS
+                ));
                 if simulate_timeout {
                     continue;
                 }
@@ -9454,7 +9692,7 @@ async fn validating_dns64_does_not_synthesize_after_aaaa_error_or_timeout() {
             false,
             30,
         )
-        .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+        .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
         Arc::get_mut(&mut resolver.inner).unwrap().query_timeout = Duration::from_millis(30);
         let name = DnsName::from_str("must-not-synthesize.example.test").unwrap();
         let response = resolver
@@ -9550,6 +9788,8 @@ async fn rfc6147_dns64_follows_dname_to_terminal_a_record() {
                 vec![server_overflow_dname.clone()]
             } else if question.name == server_malformed_name {
                 vec![server_malformed_dname.clone()]
+            } else if question.name == server_dname_target && question.qtype != RecordType::A {
+                vec![]
             } else if question.name == server_dname_target {
                 vec![ResourceRecord {
                     name: question.name.clone(),
@@ -9596,7 +9836,7 @@ async fn rfc6147_dns64_follows_dname_to_terminal_a_record() {
         false,
         30,
     )
-    .with_dns64(Dns64Prefix::parse("64:ff9b::/96").unwrap());
+    .with_dns64(Dns64Prefix::parse("2001:db8:64::/96").unwrap());
     let response = resolver
         .resolve(&name, RecordType::AAAA, RecordClass::IN, false)
         .await;
@@ -9615,9 +9855,10 @@ async fn rfc6147_dns64_follows_dname_to_terminal_a_record() {
     assert!(response.answers.iter().any(|record| {
         record.rtype == RecordType::AAAA
             && record.name == DnsName::from_str("host.mapped.example.test").unwrap()
-            && record.rdata == RData::AAAA("64:ff9b::c000:24d".parse().unwrap())
+            && record.rdata == RData::AAAA("2001:db8:64::c000:24d".parse().unwrap())
     }));
-    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    // AAAA and A, each at the name and at the target of the DNAME.
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
     let overflow_response = resolver
         .resolve(&overflow_name, RecordType::AAAA, RecordClass::IN, false)
         .await;
@@ -10502,6 +10743,283 @@ mod fail_closed {
     }
 
     type QuestionLog = Arc<std::sync::Mutex<Vec<(DnsName, RecordType, &'static str)>>>;
+
+    fn dname(owner: &str, target: &str, ttl: u32) -> ResourceRecord {
+        let mut data = Vec::new();
+        name(target).encode(&mut data);
+        ResourceRecord {
+            name: name(owner),
+            rtype: RecordType::DNAME,
+            rclass: RecordClass::IN,
+            ttl,
+            rdata: RData::Raw {
+                type_code: 39,
+                data,
+            },
+        }
+    }
+
+    /// `old.example. DNAME new.example.` and addresses at its targets; the
+    /// server sends no CNAME, or one with `cname_ttl`.
+    fn dname_hierarchy(cname_ttl: Option<u32>) -> Hierarchy {
+        let hierarchy = Hierarchy::new();
+        let sign = |rrset: &[ResourceRecord]| hierarchy.signed(rrset, &hierarchy.example);
+        for host in ["a", "b", "c"] {
+            let mut answers = sign(&[dname("old.example", "new.example", 60)]);
+            if let Some(ttl) = cname_ttl {
+                answers.push(ResourceRecord {
+                    ttl,
+                    ..cname(
+                        &format!("{host}.old.example"),
+                        &format!("{host}.new.example"),
+                    )
+                });
+            }
+            hierarchy.answer(&format!("{host}.old.example"), RecordType::A, answers);
+            let target = format!("{host}.new.example");
+            hierarchy.answer(&target, RecordType::A, sign(&[a(&target, "192.0.2.7", 60)]));
+        }
+        hierarchy
+    }
+
+    fn questions_for(log: &QuestionLog, qname: &str) -> usize {
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter(|(asked, ..)| *asked == name(qname))
+            .count()
+    }
+
+    fn assert_redirected(response: &Message, host: &str) {
+        assert_eq!(response.header.rcode, Rcode::NoError, "{host}");
+        let alias = name(&format!("{host}.old.example"));
+        let target = name(&format!("{host}.new.example"));
+        let ttl_of = |owner: &DnsName, rtype| {
+            let mut records = response.answers.iter();
+            records
+                .find(|record| record.name == *owner && record.rtype == rtype)
+                .unwrap_or_else(|| panic!("{owner} {rtype}: {response:?}"))
+                .ttl
+        };
+        let synthesized = response
+            .answers
+            .iter()
+            .find(|record| record.name == alias)
+            .unwrap();
+        assert_eq!(synthesized.rdata, RData::CNAME(target.clone()));
+        assert_eq!(
+            synthesized.ttl,
+            ttl_of(&name("old.example"), RecordType::DNAME),
+            "RFC 6672 section 3.1"
+        );
+        ttl_of(&target, RecordType::A);
+    }
+
+    /// RFC 6672 §3.4: the resolver makes the CNAME that a server leaves out,
+    /// and §3.1: a CNAME with TTL 0 gets the TTL of the DNAME, so the answer
+    /// is cached.
+    #[tokio::test]
+    async fn rfc6672_missing_or_zero_ttl_cname_is_synthesized_and_cached() {
+        for (cname_ttl, validate) in [
+            (None, true),
+            (Some(0), true),
+            (None, false),
+            (Some(0), false),
+        ] {
+            let hierarchy = dname_hierarchy(cname_ttl);
+            let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+            let resolver = if validate {
+                hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300))
+            } else {
+                Resolver::new(
+                    CacheStore::new(100, 0, 3600, 300),
+                    vec![server],
+                    16,
+                    DnssecValidator::new(false),
+                    false,
+                    30,
+                )
+            };
+            for _ in 0..2 {
+                let response = resolver
+                    .resolve(
+                        &name("a.old.example"),
+                        RecordType::A,
+                        RecordClass::IN,
+                        false,
+                    )
+                    .await;
+                assert_redirected(&response, "a");
+                assert_eq!(response.header.ad, validate, "{cname_ttl:?}");
+            }
+            assert_eq!(questions_for(&log, "a.old.example"), 1);
+            assert_eq!(questions_for(&log, "a.new.example"), 1);
+
+            // Only a validated DNAME redirects the other names below it.
+            let response = resolver
+                .resolve(
+                    &name("b.old.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_redirected(&response, "b");
+            assert_eq!(response.header.ad, validate);
+            assert_eq!(questions_for(&log, "b.old.example"), usize::from(!validate));
+        }
+    }
+
+    /// RFC 6672 §3.4.1 step 1, for the queries that a cached DNAME must not
+    /// answer: with CD, and after a change of the zone that makes the redirect
+    /// fail. §3.4: "drop the longer domain name" is not done, so older data
+    /// below the DNAME lives until its TTL ends.
+    #[tokio::test]
+    async fn rfc6672_cached_dname_is_not_the_last_word() {
+        let hierarchy = dname_hierarchy(Some(60));
+        let sign = |rrset: &[ResourceRecord]| hierarchy.signed(rrset, &hierarchy.example);
+        hierarchy.answer(
+            "older.old.example",
+            RecordType::A,
+            sign(&[a("older.old.example", "192.0.2.8", 60)]),
+        );
+        let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+        let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+        let resolve = async |qname: &str, cd| {
+            resolver
+                .resolve(&name(qname), RecordType::A, RecordClass::IN, cd)
+                .await
+        };
+        assert!(resolve("older.old.example", false).await.header.ad);
+        assert_redirected(&resolve("a.old.example", false).await, "a");
+        let older = resolve("older.old.example", false).await;
+        assert_eq!(older.answers[0].name, name("older.old.example"));
+
+        assert_redirected(&resolve("b.old.example", true).await, "b");
+        assert_eq!(
+            questions_for(&log, "b.old.example"),
+            1,
+            "CD asks the server"
+        );
+
+        // The DNAME went away: its target has no usable answer, the name has.
+        hierarchy.answer(
+            "c.old.example",
+            RecordType::A,
+            sign(&[a("c.old.example", "192.0.2.9", 60)]),
+        );
+        hierarchy.fixtures.lock().unwrap().insert(
+            (name("c.new.example"), RecordType::A),
+            Fixture {
+                rcode: Some(Rcode::Refused),
+                ..Fixture::default()
+            },
+        );
+        let changed = resolve("c.old.example", false).await;
+        assert_eq!(changed.header.rcode, Rcode::NoError);
+        assert!(changed.header.ad);
+        assert_eq!(
+            changed.answers[0].rdata,
+            RData::A("192.0.2.9".parse().unwrap())
+        );
+    }
+
+    /// RFC 6672 §3.4: a DNAME that is not Secure is not used for other names,
+    /// and one that is Secure is, also if its target is in an unsigned zone.
+    #[tokio::test]
+    async fn rfc6672_only_a_secure_dname_is_reused() {
+        let hierarchy = Hierarchy::new();
+        let secure = hierarchy.signed(&[dname("out.example", "unsigned", 60)], &hierarchy.example);
+        let insecure = vec![dname("alias.unsigned", "unsigned", 60)];
+        for (records, owner) in [(secure, "out.example"), (insecure, "alias.unsigned")] {
+            for host in ["x", "y"] {
+                let answers = records.clone();
+                hierarchy.answer(&format!("{host}.{owner}"), RecordType::A, answers);
+            }
+        }
+        let y = vec![a("y.unsigned", "192.0.2.98", 60)];
+        hierarchy.answer("y.unsigned", RecordType::A, y);
+        let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+        let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+        for (owner, asked_again) in [("out.example", 0), ("alias.unsigned", 1)] {
+            for host in ["x", "y"] {
+                let qname = name(&format!("{host}.{owner}"));
+                let response = resolver
+                    .resolve(&qname, RecordType::A, RecordClass::IN, false)
+                    .await;
+                assert_eq!(response.header.rcode, Rcode::NoError, "{qname}");
+                assert!(!response.header.ad, "RFC 6672 section 5.3.3: {qname}");
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| record.rtype == RecordType::A)
+                );
+            }
+            assert_eq!(questions_for(&log, &format!("y.{owner}")), asked_again);
+        }
+    }
+
+    /// RFC 6672 §2.2: a name that is too long after the substitution is
+    /// YXDOMAIN, from the server or made here, and only with a DNAME that
+    /// validates.
+    #[tokio::test]
+    async fn rfc6672_overflow_is_yxdomain_only_with_a_valid_dname() {
+        let long = format!("{}.{}.{}", "t".repeat(63), "u".repeat(63), "v".repeat(63));
+        let host = format!("{}.old.example", "h".repeat(63));
+        let other = format!("{}.old.example", "i".repeat(63));
+        let record = dname("old.example", &long, 60);
+        let rcodes = [None, Some(Rcode::YxDomain)];
+        for (rcode, signed) in rcodes.into_iter().flat_map(|r| [(r, true), (r, false)]) {
+            let hierarchy = Hierarchy::new();
+            let answers = if signed {
+                hierarchy.signed(std::slice::from_ref(&record), &hierarchy.example)
+            } else {
+                vec![record.clone()]
+            };
+            hierarchy.set(
+                &host,
+                RecordType::A,
+                Fixture {
+                    rcode,
+                    answers,
+                    ..Fixture::default()
+                },
+            );
+            let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+            let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+            let resolve = async |qname: &str| {
+                resolver
+                    .resolve(&name(qname), RecordType::A, RecordClass::IN, false)
+                    .await
+            };
+            let response = resolve(&host).await;
+            assert!(!response.header.ad);
+            if !signed {
+                assert_eq!(response.header.rcode, Rcode::ServFail, "{rcode:?}");
+                assert!(response.answers.is_empty());
+                continue;
+            }
+            assert_eq!(response.header.rcode, Rcode::YxDomain, "{rcode:?}");
+            assert_eq!(response.answers[0], record);
+            assert_eq!(resolve(&other).await.header.rcode, Rcode::YxDomain);
+            assert_eq!(questions_for(&log, &other), 0, "from the cached DNAME");
+        }
+        // A signed DNAME that does not overflow does not excuse YXDOMAIN.
+        let hierarchy = Hierarchy::new();
+        let fits = [dname("old.example", "new.example", 60)];
+        hierarchy.set(
+            "a.old.example",
+            RecordType::A,
+            Fixture {
+                rcode: Some(Rcode::YxDomain),
+                answers: hierarchy.signed(&fits, &hierarchy.example),
+                ..Fixture::default()
+            },
+        );
+        hierarchy
+            .assert_fails_closed("a.old.example", RecordType::A, "false overflow")
+            .await;
+    }
 
     /// Serve one set of fixtures over UDP and another over TCP.
     async fn serve_transports(

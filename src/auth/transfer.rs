@@ -196,7 +196,7 @@ impl Default for ZoneTransferRule {
 }
 
 impl ZoneTransferRule {
-    fn key_allowed(&self, key: Option<&TsigKey>) -> bool {
+    pub(super) fn key_allowed(&self, key: Option<&TsigKey>) -> bool {
         if self.require_tsig || !self.allowed_tsig_keys.is_empty() {
             let Some(k) = key else {
                 return false;
@@ -1032,7 +1032,14 @@ mod tests {
                 };
                 let mut wire = with_opt(request.clone(), Some(&opt));
                 let mac = signed.then(|| sign_request(&mut wire, &key).unwrap());
-                let frames = match handle_update(&wire, ip, &auth).await {
+                let frames = match handle_update(
+                    &wire,
+                    ip,
+                    &auth,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                {
                     Some(reply) => vec![reply],
                     None => handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap(),
                 };
@@ -1084,10 +1091,15 @@ mod tests {
             for (mut wire, rcode) in [(other_version, 16), (two, 1)] {
                 for signed in [false, true] {
                     let mac = signed.then(|| sign_request(&mut wire, &key).unwrap());
-                    let frames = match handle_update(&wire, ip, &auth).await {
-                        Some(reply) => vec![reply],
-                        None => handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap(),
-                    };
+                    let frames =
+                        match handle_update(&wire, ip, &auth, std::time::Duration::from_secs(5))
+                            .await
+                        {
+                            Some(reply) => vec![reply],
+                            None => {
+                                handle_stream_transfer(&wire, ip, Some(&auth), &policy).unwrap()
+                            }
+                        };
                     assert_eq!(frames.len(), 1);
                     if let Some(mac) = mac {
                         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();

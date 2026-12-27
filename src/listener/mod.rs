@@ -101,6 +101,18 @@ pub(crate) fn effective_query_timeout(default: Duration) -> Duration {
     }
 }
 
+/// How long an update may wait for the primary of a secondary zone. A little
+/// less than the listener waits, so that the client gets SERVFAIL (RFC 2136
+/// §2.2) and not silence.
+fn forward_budget(is_udp: bool) -> Duration {
+    let limit = if is_udp {
+        udp::UDP_QUERY_TIMEOUT
+    } else {
+        tcp::TCP_QUERY_TIMEOUT.min(tls::DOT_QUERY_TIMEOUT)
+    };
+    effective_query_timeout(limit) * 9 / 10
+}
+
 /// Read one framed DNS message from a stream shared by DNS/TCP and DoT.
 ///
 /// Both transports use the RFC 7766 two-octet length prefix. Keep prefix,
@@ -1926,7 +1938,9 @@ pub(crate) async fn handle_update_or_query(
     meta: ClientRequestMeta,
 ) -> Vec<u8> {
     if let (Some(engine), Some(client_ip)) = (auth.as_ref(), meta.client_ip)
-        && let Some(reply) = crate::auth::ddns::handle_update(buf, client_ip, engine).await
+        && let Some(reply) =
+            crate::auth::ddns::handle_update(buf, client_ip, engine, forward_budget(meta.is_udp))
+                .await
     {
         return reply;
     }

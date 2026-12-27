@@ -150,7 +150,7 @@ impl AuthEngine {
         if rtype == RecordType::DS
             && name == &zone.origin
             && let Some(parent) = self.catalog.find_parent_zone(name)
-            && parent.lookup(name, RecordType::NS).is_some()
+            && parent.is_delegation_point(name)
         {
             return Some(parent);
         }
@@ -391,7 +391,7 @@ impl AuthEngine {
             && self
                 .catalog
                 .find_parent_zone(name)
-                .is_none_or(|parent| parent.lookup(name, RecordType::NS).is_none())
+                .is_none_or(|parent| !parent.is_delegation_point(name))
             && recursion_available
         {
             return None;
@@ -411,10 +411,7 @@ impl AuthEngine {
         // DS belongs to the parent zone at the delegation owner. Answer it
         // authoritatively before the ordinary delegation path returns a
         // referral; an unsigned delegation is authoritative NODATA instead.
-        if rtype == RecordType::DS
-            && name != &zone.origin
-            && zone.lookup(name, RecordType::NS).is_some()
-        {
+        if rtype == RecordType::DS && name != &zone.origin && zone.is_delegation_point(name) {
             if let Some(ds_rrset) = zone.lookup(name, RecordType::DS) {
                 return Some(Step::exact(self.build_answer(
                     name,
@@ -579,6 +576,7 @@ impl AuthEngine {
         let mut additional = Vec::new();
         let mut seen_additional = std::collections::HashSet::new();
         for rr in &answers {
+            let mailbox_host;
             let (hostname, types): (&DnsName, &[RecordType]) = match &rr.rdata {
                 RData::MX { exchange, .. } | RData::NS(exchange) => {
                     (exchange, &[RecordType::A, RecordType::AAAA])
@@ -593,9 +591,21 @@ impl AuthEngine {
                     intermediate_host,
                     &[RecordType::A, RecordType::X25, RecordType::ISDN],
                 ),
+                // MD, MF and MB (RFC 1035 sections 3.3.3 to 3.3.5).
+                RData::Raw {
+                    type_code: 3 | 4 | 7,
+                    data,
+                } => match DnsName::decode_uncompressed(data, 0) {
+                    Ok((name, _)) => {
+                        mailbox_host = name;
+                        (&mailbox_host, &[RecordType::A, RecordType::AAAA])
+                    }
+                    Err(_) => continue,
+                },
                 _ => continue,
             };
-            if !zone.contains_name(hostname) {
+            // A host below a DNAME has no addresses of its own.
+            if !zone.contains_name(hostname) || zone.is_below_dname(hostname) {
                 continue;
             }
             for additional_type in types {
@@ -838,7 +848,9 @@ impl AuthEngine {
             .records
             .iter()
             .filter_map(|record| match &record.rdata {
-                RData::NS(server) if zone.contains_name(server) => Some(server),
+                RData::NS(server) if zone.contains_name(server) && !zone.is_below_dname(server) => {
+                    Some(server)
+                }
                 _ => None,
             })
             .partition(|server| server.is_subdomain_of(&ns_rrset.name));
@@ -1196,6 +1208,37 @@ ns2 IN  A   192.0.2.2
                 assert_eq!(msg.answers.len(), 2);
             }
             AuthResult::NotAuthoritative => panic!("Expected authoritative answer"),
+        }
+    }
+
+    #[test]
+    fn rfc1035_mailbox_records_bring_the_address_of_their_host() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns hostmaster 1 3600 900 604800 300\n@ IN NS ns\nns IN A 192.0.2.53\nns IN AAAA 2001:db8::53\nm MB ns\nm MD ns\nm MF ns\nm MG ns\nm MR ns\nm MINFO ns ns\nx MB ns.example.net.\n",
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        for (owner, code, addresses) in [
+            ("m", 7, 2),
+            ("m", 3, 2),
+            ("m", 4, 2),
+            ("m", 8, 0),
+            ("m", 9, 0),
+            ("m", 14, 0),
+            ("x", 7, 0),
+        ] {
+            let name = DnsName::from_str(&format!("{owner}.example.com.")).unwrap();
+            let AuthResult::Answer(response) =
+                engine.query(&name, RecordType::from(code), RecordClass::IN, false)
+            else {
+                panic!("expected an authoritative answer");
+            };
+            assert_eq!(response.answers.len(), 1, "{owner} {code}");
+            assert_eq!(response.additional.len(), addresses, "{owner} {code}");
         }
     }
 

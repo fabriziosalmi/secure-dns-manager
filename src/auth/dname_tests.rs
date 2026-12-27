@@ -332,3 +332,117 @@ fn rfc6672_zone_file_load_refuses_data_below_a_dname_owner() {
     let below_apex = parse_zone_str(&format!("{apex}www A 192.0.2.1\n"), &origin);
     assert!(below_apex.is_err());
 }
+
+/// A zone as a dynamic update leaves it: `text`, then a DNAME at `owner`.
+fn zone_with_late_dname(text: &str, owner: &str) -> super::zone::Zone {
+    let origin = DnsName::from_str("example.com").unwrap();
+    let mut zone = parse_zone_str(
+        &format!(
+            "$TTL 300\n@ SOA ns.example.net. admin.example.com. 1 3600 900 604800 300\n@ NS ns.example.net.\n{text}"
+        ),
+        &origin,
+    )
+    .unwrap();
+    let mut target = Vec::new();
+    DnsName::from_str("new.example.net")
+        .unwrap()
+        .encode(&mut target);
+    zone.add_record(ResourceRecord {
+        name: DnsName::from_str(owner).unwrap(),
+        rtype: RecordType::DNAME,
+        rclass: RecordClass::IN,
+        ttl: 300,
+        rdata: crate::protocol::rdata::RData::Raw {
+            type_code: DNAME,
+            data: target,
+        },
+    })
+    .unwrap();
+    zone
+}
+
+/// RFC 6672 §2.4 and §5.2: data below a DNAME is in no response, not even as
+/// the address of an MX or name server, and its DS and NS records give no
+/// parent side for a child zone.
+#[test]
+fn rfc6672_data_below_a_dname_is_in_no_section_of_a_response() {
+    let zone = zone_with_late_dname(
+        "@ MX 10 mail.old\n@ MX 20 mail\nmail A 192.0.2.1\nmail.old A 192.0.2.2\n\
+         sub NS ns.old\nsub NS ns.sub\nns.old A 192.0.2.3\nns.sub A 192.0.2.4\n\
+         child.old NS ns.example.net.\nchild.old DS 1 15 2 \
+         0000000000000000000000000000000000000000000000000000000000000000\n",
+        "old.example.com",
+    );
+    zone.validate_for_serving().unwrap();
+    assert!(zone.validate_nothing_below_dname().is_err());
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    let engine = AuthEngine::new(catalog);
+    let ask = |qname: &str, qtype| {
+        let AuthResult::Answer(message) = engine.query(
+            &DnsName::from_str(qname).unwrap(),
+            qtype,
+            RecordClass::IN,
+            false,
+        ) else {
+            panic!("{qname} is in the zone");
+        };
+        message
+    };
+    let owners = |message: &Message| -> Vec<String> {
+        let section = message.additional.iter();
+        section.map(|record| record.name.to_dotted()).collect()
+    };
+    let mx = ask("example.com", RecordType::MX);
+    assert_eq!(mx.answers.len(), 2);
+    assert_eq!(owners(&mx), ["mail.example.com."]);
+    let referral = ask("x.sub.example.com", RecordType::A);
+    assert_eq!(referral.authority.len(), 2);
+    assert_eq!(owners(&referral), ["ns.sub.example.com."]);
+    let ds = ask("child.old.example.com", RecordType::DS);
+    assert_eq!(ds.answers[0].rtype, RecordType::DNAME);
+    assert_eq!(ds.answers[1].rtype, RecordType::CNAME);
+}
+
+/// RFC 6672 §5.1: an SRV target is not below a DNAME. An SRV record that is
+/// itself below one is never served, so its target does not matter.
+#[test]
+fn rfc6672_srv_records_are_checked_only_where_they_are_visible() {
+    let hidden = zone_with_late_dname(
+        "_sip._tcp.old SRV 1 1 5060 www.old\nwww.old A 192.0.2.1\n",
+        "old.example.com",
+    );
+    assert!(hidden.validate_for_serving().is_ok());
+    let visible = zone_with_late_dname(
+        "_sip._tcp SRV 1 1 5060 www.old\nwww.old A 192.0.2.1\n",
+        "old.example.com",
+    );
+    assert_eq!(
+        visible.validate_for_serving().unwrap_err().to_string(),
+        "SRV target is an alias"
+    );
+}
+
+/// RFC 9460 §4.1 with RFC 6672 §5.2: a target below a DNAME brings the DNAME
+/// and what it leads to, never the hidden records of the name itself.
+#[test]
+fn rfc9460_targets_below_a_dname_bring_no_hidden_records() {
+    let zone = zone_with_late_dname(
+        "svc HTTPS 1 www.old\nalias HTTPS 0 svc.old\nwww.old A 192.0.2.1\nsvc.old HTTPS 1 www.old\n",
+        "old.example.com",
+    );
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    let engine = AuthEngine::new(catalog);
+    for name in ["svc.example.com", "alias.example.com"] {
+        let name = DnsName::from_str(name).unwrap();
+        let AuthResult::Answer(response) =
+            engine.query(&name, RecordType::HTTPS, RecordClass::IN, false)
+        else {
+            panic!("expected an authoritative answer");
+        };
+        assert_eq!(response.answers.len(), 1);
+        let types: Vec<_> = response.additional.iter().map(|rr| rr.rtype).collect();
+        assert_eq!(types, [RecordType::DNAME, RecordType::CNAME], "{name}");
+    }
+}

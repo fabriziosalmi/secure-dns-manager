@@ -22,7 +22,18 @@ use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, onesho
 const MAX_UPSTREAM_CONNECTIONS: usize = 256;
 const MAX_IN_FLIGHT_PER_CONNECTION: usize = 256;
 const MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES: usize = 1024;
+/// How long a TLS connection without queries stays open, any connection for
+/// which the server announces a longer timeout (RFC 7828), and one on which
+/// queries wait but nothing arrives.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for plain TCP, which mostly carries single large answers:
+/// RFC 7766 §6.2.3 wants the client to keep the idle time short.
+const PLAIN_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a query over plain TCP waits, while nothing at all arrives on its
+/// connection, before it is sent again on a new one. A server can stop reading
+/// a connection for good: BIND 9.20.30 does so now and then when queries come
+/// in while it waits for the client to read the answers.
+const STALLED_AFTER: Duration = Duration::from_millis(1500);
 /// How often a connection that the server asked to close is checked for
 /// queries that ended without an answer.
 const DRAIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -205,7 +216,7 @@ impl TcpUpstreamPool {
                 Err(error) => return Err(error),
             };
             match connection
-                .query(message.clone(), deadline, global_slot)
+                .query(message.clone(), deadline, attempt < 2, global_slot)
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -364,18 +375,25 @@ async fn connect(server: SocketAddr, pool: &PoolInner) -> anyhow::Result<Arc<Tcp
         stream,
         MAX_IN_FLIGHT_PER_TLS_CONNECTION,
         Some(ABANDONED_QUERY_TIMEOUT),
+        CONNECTION_IDLE_TIMEOUT,
     ))
 }
 
 impl TcpConnection {
     fn start(stream: TcpStream) -> Arc<Self> {
-        Self::start_with(stream, MAX_IN_FLIGHT_PER_CONNECTION, None)
+        Self::start_with(
+            stream,
+            MAX_IN_FLIGHT_PER_CONNECTION,
+            None,
+            PLAIN_TCP_IDLE_TIMEOUT,
+        )
     }
 
     fn start_with<S>(
         stream: S,
         max_in_flight: usize,
         abandoned_after: Option<Duration>,
+        idle_timeout: Duration,
     ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
@@ -422,6 +440,7 @@ impl TcpConnection {
                 reader_pending.clone(),
                 stop_rx,
                 reader_stop_tx.clone(),
+                idle_timeout,
                 CONNECTION_IDLE_TIMEOUT,
                 reader_closed.clone(),
                 reader_partial_frame,
@@ -450,6 +469,7 @@ impl TcpConnection {
         &self,
         mut message: Message,
         deadline: tokio::time::Instant,
+        can_retry: bool,
         global_slot: OwnedSemaphorePermit,
     ) -> anyhow::Result<Message> {
         let original_id = message.header.id;
@@ -520,8 +540,16 @@ impl TcpConnection {
                 .send(frame)
                 .await
                 .map_err(|_| anyhow::anyhow!("upstream TCP writer is unavailable"))?;
-            response_rx
-                .await
+            let response = tokio::select! {
+                response = response_rx => response,
+                () = self.stalled(tokio::time::Instant::now()), if can_retry && !self.replace_if_silent => {
+                    // Later queries get another connection. Those that wait
+                    // here may still be answered, so it stays open for them.
+                    self.closed.store(true, Ordering::Release);
+                    anyhow::bail!("upstream TCP connection stalled, closed to further queries")
+                }
+            };
+            response
                 .map_err(|_| anyhow::anyhow!("upstream TCP response dispatcher stopped"))?
                 .map_err(anyhow::Error::msg)
         })
@@ -536,7 +564,11 @@ impl TcpConnection {
             }
             Ok(Err(error)) => {
                 if let Some(id) = registered_id {
-                    self.pending.lock().await.remove(&id);
+                    let mut pending = self.pending.lock().await;
+                    pending.remove(&id);
+                    if pending.is_empty() && self.closed.load(Ordering::Acquire) {
+                        let _ = self.stop.send(true);
+                    }
                 }
                 Err(error)
             }
@@ -556,6 +588,24 @@ impl TcpConnection {
                     let _ = self.stop.send(true);
                 }
                 anyhow::bail!("upstream TCP DNS query timed out")
+            }
+        }
+    }
+
+    /// Returns when nothing has arrived for [`STALLED_AFTER`] since `sent`. A
+    /// message that is still arriving counts as something.
+    async fn stalled(&self, sent: tokio::time::Instant) {
+        let mut until = sent + STALLED_AFTER;
+        loop {
+            tokio::time::sleep_until(until).await;
+            let silent_until = *self.last_read.lock() + STALLED_AFTER;
+            let now = tokio::time::Instant::now();
+            if self.partial_frame.load(Ordering::Acquire) {
+                until = now + STALLED_AFTER;
+            } else if silent_until > now {
+                until = silent_until;
+            } else {
+                return;
             }
         }
     }
@@ -599,6 +649,7 @@ async fn read_loop<R>(
     pending: Arc<Mutex<Pending>>,
     mut stop: watch::Receiver<bool>,
     stop_tx: watch::Sender<bool>,
+    mut idle_timeout: Duration,
     max_idle: Duration,
     closed: Arc<AtomicBool>,
     partial_frame: Arc<AtomicBool>,
@@ -607,7 +658,6 @@ async fn read_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut idle_timeout = max_idle;
     loop {
         if *stop.borrow() {
             break;
@@ -1016,6 +1066,7 @@ mod tests {
                 .query(
                     query(42, "cancelled.example."),
                     tokio::time::Instant::now() + Duration::from_secs(5),
+                    false,
                     reserve_query_slot(&query_budget).unwrap(),
                 )
                 .await
@@ -1151,6 +1202,84 @@ mod tests {
                 .await
                 .unwrap();
         }
+        upstream.await.unwrap();
+    }
+
+    /// RFC 7766 §6.2.3: the idle time is short, but a query that waits longer
+    /// than that for its answer still gets it on the same connection.
+    #[tokio::test]
+    async fn a_plain_connection_closes_soon_after_its_last_answer() {
+        const IDLE: Duration = Duration::from_millis(200);
+        const { assert!(PLAIN_TCP_IDLE_TIMEOUT.as_secs() <= 10) };
+        let (tcp, server) = bind_upstream().await;
+        let stream = super::super::outgoing::Sources::default()
+            .tcp_stream(server)
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        let connection = TcpConnection::start_with(stream, 8, None, IDLE);
+        let (mut upstream, _) = tcp.accept().await.unwrap();
+        let peer = tokio::spawn(async move {
+            let request = read_frame(&mut upstream).await;
+            tokio::time::sleep(IDLE * 4).await;
+            write_frame(&mut upstream, &answer(&request, None)).await;
+            assert_closed_within(&mut upstream, IDLE * 10).await;
+        });
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        connection
+            .query(query(1, "slow.example."), deadline, false, slot)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        assert!(connection.closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_query_on_a_connection_that_went_silent_is_sent_again_on_a_new_one() {
+        let (tcp, server) = bind_upstream().await;
+        let pool = TcpUpstreamPool::new();
+        let upstream = tokio::spawn(async move {
+            let (mut stalled, _) = tcp.accept().await.unwrap();
+            echo_query_frames(&mut stalled, 1).await;
+            // Two queries arrive; only one is ever answered here, and late.
+            let mut late = read_frame(&mut stalled).await;
+            if late.questions[0].name.to_dotted() != "late.example." {
+                late = read_frame(&mut stalled).await;
+            } else {
+                read_frame(&mut stalled).await;
+            }
+            let (mut replacement, _) = tcp.accept().await.unwrap();
+            let lost = read_frame(&mut replacement).await;
+            assert_eq!(lost.questions[0].name.to_dotted(), "lost.example.");
+            write_frame(&mut replacement, &answer(&lost, None)).await;
+            write_frame(&mut stalled, &answer(&late, None)).await;
+            assert_closed_within(&mut stalled, Duration::from_secs(1)).await;
+            replacement
+        });
+
+        let ask = |id, name| pool.query(server, query(id, name), Duration::from_secs(5));
+        ask(1, "first.example.").await.unwrap();
+        let started = tokio::time::Instant::now();
+        let connection = pool
+            .connection(server, started + STALLED_AFTER)
+            .await
+            .unwrap();
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        // The query called late cannot be sent again and waits for its answer.
+        let (lost, late) = tokio::join!(
+            ask(2, "lost.example."),
+            connection.query(
+                query(3, "late.example."),
+                started + Duration::from_secs(5),
+                false,
+                slot
+            )
+        );
+        assert_eq!(lost.unwrap().header.id, 2);
+        assert_eq!(late.unwrap().header.id, 3);
+        assert!(started.elapsed() >= STALLED_AFTER);
+        assert!(started.elapsed() < STALLED_AFTER * 2);
         upstream.await.unwrap();
     }
 
@@ -1650,7 +1779,12 @@ mod tests {
 
         let error = tokio::time::timeout(
             Duration::from_millis(500),
-            connection.query(query(19, "registry-deadline.example."), deadline, slot),
+            connection.query(
+                query(19, "registry-deadline.example."),
+                deadline,
+                false,
+                slot,
+            ),
         )
         .await
         .expect("absolute deadline must bound waiting for pending-query registration")
@@ -2505,6 +2639,7 @@ mod tests {
             stop_rx,
             stop_tx.clone(),
             Duration::from_millis(10),
+            CONNECTION_IDLE_TIMEOUT,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())),
@@ -3829,6 +3964,7 @@ mod tests {
             .query(
                 query(42, "limit.example."),
                 tokio::time::Instant::now() + Duration::from_millis(10),
+                false,
                 reserve_query_slot(&query_budget).unwrap(),
             )
             .await

@@ -22,7 +22,7 @@ const TCP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for overall query resolution.
-const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 static PROFILE: super::stream::StreamProfile = super::stream::StreamProfile {
     name: "TCP",

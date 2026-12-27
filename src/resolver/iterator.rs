@@ -6,6 +6,9 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType};
+use crate::resolver::dname::{
+    DnameTargetError, complete_dname_answer, dname_overflows, dname_target,
+};
 use crate::resolver::tcp_pool::TcpUpstreamPool;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -560,8 +563,7 @@ fn cached_nodata_is_inside_zone(zone: &DnsName, entry: &CacheEntry) -> bool {
 }
 
 /// Restore DNAME processing to the original client QNAME after a minimized
-/// query receives a DNAME answer. DNAME is represented as RFC 3597-style raw
-/// RDATA (type 39), so decode its uncompressed target name here.
+/// query receives a DNAME answer.
 enum MinimizedDnameResult {
     NoMatch,
     Rewritten(Message),
@@ -585,26 +587,9 @@ fn restore_minimized_dname_response(
     }) else {
         return MinimizedDnameResult::NoMatch;
     };
-    let RData::Raw {
-        type_code: 39,
-        data,
-    } = &dname.rdata
-    else {
-        return MinimizedDnameResult::NoMatch;
-    };
-    let Ok((target, consumed)) = DnsName::decode(data, 0) else {
-        return MinimizedDnameResult::NoMatch;
-    };
-    if consumed != data.len() {
-        return MinimizedDnameResult::NoMatch;
-    }
-
-    let Some(rewritten) = original_name.replace_suffix(&dname.name, &target) else {
-        return MinimizedDnameResult::NoMatch;
-    };
-    let rewritten_name = match rewritten {
-        Ok(name) => name,
-        Err(crate::protocol::name::NameError::NameTooLong(_)) => {
+    let rewritten_name = match dname_target(original_name, dname) {
+        Ok(Some(name)) => name,
+        Err(DnameTargetError::NameTooLong) => {
             let mut response = response.clone();
             response.questions = vec![Question {
                 name: original_name.clone(),
@@ -615,7 +600,7 @@ fn restore_minimized_dname_response(
             response.header.rcode = Rcode::YxDomain;
             return MinimizedDnameResult::YxDomain(response);
         }
-        Err(_) => return MinimizedDnameResult::NoMatch,
+        Ok(None) | Err(DnameTargetError::Malformed) => return MinimizedDnameResult::NoMatch,
     };
 
     let mut restored = response.clone();
@@ -1146,7 +1131,10 @@ fn iterate_in_context<'a>(
 
             if final_query {
                 // `classify_response` admitted only an authoritative answer,
-                // NODATA or NXDOMAIN, scrubbed to the zone's bailiwick.
+                // NODATA, NXDOMAIN or the YXDOMAIN of a DNAME, scrubbed to the
+                // zone's bailiwick.
+                let mut resp = resp;
+                complete_dname_answer(&mut resp, question_name);
                 return Ok(resp);
             }
 
@@ -1536,10 +1524,13 @@ fn classify_response(
     final_query: bool,
     zone: &DnsName,
 ) -> Classified {
-    if !matches!(response.rcode_value(), 0 | 3) {
+    // RFC 6672 §2.2: YXDOMAIN is an answer when a DNAME makes a name that is
+    // too long.
+    let overflow = response.rcode_value() == 6;
+    if !matches!(response.rcode_value(), 0 | 3) && !overflow {
         return Classified::Failure("error RCODE");
     }
-    if let Some(child) = closest_referral_owner(&response, query_name, zone) {
+    if !overflow && let Some(child) = closest_referral_owner(&response, query_name, zone) {
         return match referral_from_response(response, child, zone) {
             Some(referral) => Classified::Referral(referral),
             None => Classified::Failure("referral without a usable name server"),
@@ -1547,6 +1538,9 @@ fn classify_response(
     }
     let had_answers = !response.answers.is_empty();
     let response = scrub_response(response, query_name, zone);
+    if overflow && !dname_overflows(&response.answers, query_name) {
+        return Classified::Failure("error RCODE");
+    }
     if final_query {
         if !response.header.aa {
             return Classified::Failure(

@@ -76,6 +76,13 @@ impl ZoneTree {
         self.zones.get(&DnsName::root())
     }
 
+    /// The closest enclosing zone whose DNAME hides the zone `origin` from
+    /// everyone who resolves its names from the parent (RFC 6672 §2.4).
+    pub fn zone_with_dname_above(&self, origin: &DnsName) -> Option<&DnsName> {
+        let parent = self.find_parent_zone(origin)?;
+        parent.is_below_dname(origin).then_some(&parent.origin)
+    }
+
     pub fn source_version(&self, origin: &DnsName) -> Option<ZoneSourceVersion> {
         self.source_versions.get(origin).copied()
     }
@@ -157,6 +164,35 @@ mod tests {
                 .origin,
             DnsName::from_str("com").unwrap()
         );
+    }
+
+    #[test]
+    fn rfc6672_a_dname_in_the_parent_zone_hides_a_loaded_zone() {
+        let name = |text: &str| DnsName::from_str(text).unwrap();
+        let mut parent = make_zone("example.com");
+        let mut data = Vec::new();
+        name("example.net").encode(&mut data);
+        parent
+            .add_record(crate::protocol::record::ResourceRecord {
+                name: name("old.example.com"),
+                rtype: crate::protocol::record::RecordType::DNAME,
+                rclass: crate::protocol::record::RecordClass::IN,
+                ttl: 300,
+                rdata: crate::protocol::rdata::RData::Raw {
+                    type_code: 39,
+                    data,
+                },
+            })
+            .unwrap();
+        let mut tree = ZoneTree::new();
+        tree.insert(parent);
+        assert_eq!(
+            tree.zone_with_dname_above(&name("a.b.old.example.com")),
+            Some(&name("example.com"))
+        );
+        for visible in ["old.example.com", "new.example.com", "example.com", "org"] {
+            assert_eq!(tree.zone_with_dname_above(&name(visible)), None);
+        }
     }
 
     #[test]

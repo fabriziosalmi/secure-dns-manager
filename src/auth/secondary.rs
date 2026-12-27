@@ -18,6 +18,7 @@ use crate::protocol::rdata::{RData, SoaData};
 use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
 use crate::protocol::tsig::{TsigKey, TsigResponseVerifier, sign_request};
 use crate::protocol::{Opcode, Rcode};
+use crate::security::acl::RecursionAcl;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +39,8 @@ pub struct SecondaryZoneSpec {
     pub origin: DnsName,
     pub primaries: Vec<SocketAddr>,
     pub tsig_key: Option<TsigKey>,
+    /// Clients whose RFC 2136 updates go on to the primaries.
+    pub allow_update_forwarding: RecursionAcl,
     pub min_refresh_secs: u32,
     pub max_refresh_secs: u32,
 }
@@ -75,7 +78,7 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn next_query_id() -> u16 {
+pub(super) fn next_query_id() -> u16 {
     // RFC 5452 §9.2: unpredictable transaction IDs for outbound SOA probes and transfers.
     let mut bytes = [0u8; 2];
     if getrandom::fill(&mut bytes).is_ok() {
@@ -174,7 +177,7 @@ fn build_transfer_query(
     Ok((txid, wire, req_mac, is_ixfr))
 }
 
-async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<()> {
+pub(super) async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<()> {
     let len = u16::try_from(wire.len())
         .map_err(|_| anyhow::anyhow!("DNS TCP frame exceeds 65535 bytes"))?;
     tokio::time::timeout(TRANSFER_IO_TIMEOUT, async {
@@ -187,7 +190,7 @@ async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<
     Ok(())
 }
 
-async fn read_tcp_frame(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>>> {
+pub(super) async fn read_tcp_frame(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
     match tokio::time::timeout(TRANSFER_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await {
         Ok(Ok(_)) => {}
@@ -250,6 +253,14 @@ async fn probe_soa_over_udp(
     Ok(None)
 }
 
+/// RFC 7766 §7: a question section in the response must be that of the query.
+/// Without one, the ID on this connection is all there is to compare.
+fn answers_question(response: &Message, origin: &DnsName, qtype: RecordType) -> bool {
+    response.questions.iter().all(|question| {
+        question.name == *origin && question.qtype == qtype && question.qclass == RecordClass::IN
+    })
+}
+
 /// Probe a primary's apex SOA over UDP (falling back to TCP on TC=1, timeout or
 /// UDP error). When `tsig_key` is configured, an unsigned or invalidly signed
 /// response is rejected.
@@ -288,6 +299,9 @@ pub async fn query_primary_soa(
             msg.header.qr,
             msg.header.id
         );
+    }
+    if !answers_question(&msg, origin, RecordType::SOA) {
+        anyhow::bail!("primary SOA response is for another question");
     }
     if msg.header.rcode != Rcode::NoError {
         anyhow::bail!("primary SOA query returned {:?}", msg.header.rcode);
@@ -560,13 +574,14 @@ async fn run_tcp_transfer(
     current_zone: Option<&Zone>,
     tsig_key: Option<&TsigKey>,
 ) -> anyhow::Result<(Option<Zone>, SecondarySyncOutcome)> {
-    let (expected_txid, wire, req_mac, _is_ixfr) =
+    let (expected_txid, wire, req_mac, is_ixfr) =
         build_transfer_query(origin, current_zone, tsig_key)?;
     let mut stream = tokio::time::timeout(TRANSFER_CONNECT_TIMEOUT, TcpStream::connect(primary))
         .await
         .map_err(|_| anyhow::anyhow!("TCP transfer connect to {primary} timed out"))??;
     write_tcp_frame(&mut stream, &wire).await?;
 
+    let qtype = RecordType::Unknown(if is_ixfr { QTYPE_IXFR } else { QTYPE_AXFR });
     let mut verifier = tsig_key.map(|k| TsigResponseVerifier::new(k.clone(), req_mac));
     let mut all_records: Vec<ResourceRecord> = Vec::new();
     let mut progress = TransferProgress::default();
@@ -596,6 +611,9 @@ async fn run_tcp_transfer(
                 msg.header.qr,
                 msg.header.id
             );
+        }
+        if !answers_question(&msg, origin, qtype) {
+            anyhow::bail!("transfer frame {msg_idx} is for another question");
         }
         if msg.header.rcode != Rcode::NoError {
             anyhow::bail!(
@@ -1279,6 +1297,60 @@ mod tests {
         }
     }
 
+    /// RFC 7766 §7: the ID alone does not make a response the right one.
+    #[tokio::test]
+    async fn a_response_to_another_question_is_refused() {
+        let origin = DnsName::from_str("xfr-in.test.").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = listener.local_addr().unwrap();
+        let (questions, mut next) = tokio::sync::mpsc::unbounded_channel::<Vec<Question>>();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request = read_tcp_frame(&mut stream).await.unwrap().unwrap();
+                let mut reply = Message::decode(&request).unwrap();
+                reply.header.qr = true;
+                reply.questions = next.recv().await.unwrap();
+                reply.header.qd_count = reply.questions.len() as u16;
+                let transfer =
+                    Message::decode(&request).unwrap().questions[0].qtype != RecordType::SOA;
+                reply.answers = vec![soa(1); if transfer { 2 } else { 1 }];
+                write_tcp_frame(&mut stream, &reply.encode()).await.unwrap();
+            }
+        });
+        let question = |name: &str, qtype| {
+            vec![Question {
+                name: DnsName::from_str(name).unwrap(),
+                qtype,
+                qclass: RecordClass::IN,
+            }]
+        };
+        let axfr = RecordType::Unknown(QTYPE_AXFR);
+        for (reply, accepted) in [
+            (Vec::new(), true),
+            (question("XFR-in.test.", axfr), true),
+            (question("other.test.", axfr), false),
+            (question("xfr-in.test.", RecordType::A), false),
+        ] {
+            questions.send(reply).unwrap();
+            let result = run_tcp_transfer(&origin, primary, None, None).await;
+            match result {
+                Ok(_) => assert!(accepted),
+                Err(error) => {
+                    assert!(!accepted, "{error}");
+                    assert!(error.to_string().contains("another question"), "{error}");
+                }
+            }
+        }
+        for (reply, accepted) in [
+            (question("xfr-in.test.", RecordType::SOA), true),
+            (question("other.test.", RecordType::SOA), false),
+        ] {
+            questions.send(reply).unwrap();
+            let result = query_primary_soa(&origin, primary, None).await;
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
+
     #[tokio::test]
     async fn soa_probe_ignores_packets_that_are_not_the_signed_response() {
         let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1346,6 +1418,7 @@ mod tests {
             origin: origin.clone(),
             primaries: primaries.clone(),
             tsig_key: None,
+            allow_update_forwarding: RecursionAcl::from_cidrs(&[]),
             min_refresh_secs: 60,
             max_refresh_secs: 3600,
         };

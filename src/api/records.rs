@@ -268,7 +268,7 @@ pub(super) async fn create_record(
             None,
         )
         .await?;
-        enforce_dname_rules(&mut tx, zone_id, &zone_name, &input, None).await?;
+        enforce_dname_rules(&mut tx, zone_id, &zone_name, &input, None, false).await?;
         enforce_cds_delete_rule(&mut tx, zone_id, &input, None).await?;
         enforce_rrset_ttl(
             &mut tx,
@@ -427,6 +427,7 @@ pub(super) async fn update_record(
             &zone_name,
             &merged,
             Some(record_id),
+            current.active && current.name == merged.name && current.rtype == merged.rtype,
         )
         .await?;
         enforce_cds_delete_rule(&mut tx, current.zone_id, &merged, Some(record_id)).await?;
@@ -1025,13 +1026,16 @@ fn is_nsec3_chain_record(rtype: &str, rdata: &str) -> bool {
 
 /// RFC 6672 §2.3/§2.4/§3.3: no DNAME beside non-apex NS, no wildcard DNAME
 /// owners, no resource records below a DNAME owner, and DNAME is a singleton
-/// type.
+/// type. A dynamic update can hide active records below a new DNAME (§5.2);
+/// with `keeps_place` an edit of an active record that keeps its owner and
+/// type may then leave them there.
 async fn enforce_dname_rules(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     zone_id: i64,
     zone_name: &str,
     input: &CreateRecord,
     exclude_id: Option<i64>,
+    keeps_place: bool,
 ) -> Result<(), ApiError> {
     let conflict = |message: &str| {
         ApiError::conflict_field(ErrorCode::DnameConflict, "name", message.to_string())
@@ -1041,7 +1045,7 @@ async fn enforce_dname_rules(
     })?;
     let origin = DnsName::from_str(zone_name)
         .map_err(|error| ApiError::internal(format!("stored zone name is invalid: {error}")))?;
-    if !is_nsec3_chain_record(&input.rtype, &input.rdata) {
+    if !keeps_place && !is_nsec3_chain_record(&input.rtype, &input.rdata) {
         let labels = owner.labels();
         let ancestors = (1..=labels.len().saturating_sub(origin.labels().len()))
             .map(|start| DnsName::from_labels(&labels[start..]).map(|name| name.to_dotted()))
@@ -1115,6 +1119,9 @@ async fn enforce_dname_rules(
     .map_err(ApiError::internal)?;
     if second_dname {
         return Err(conflict("an owner can hold only one active DNAME record"));
+    }
+    if keeps_place {
+        return Ok(());
     }
     let suffix = format!(".{}", input.name);
     let data_below = sqlx::query_scalar::<_, bool>(

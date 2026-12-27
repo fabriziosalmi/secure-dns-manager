@@ -1,4 +1,6 @@
 mod cookies;
+mod dname;
+pub(crate) mod dns64;
 pub mod dnssec_probe;
 pub mod doh_upstream;
 pub mod doq_upstream;
