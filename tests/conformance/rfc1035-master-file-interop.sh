@@ -71,8 +71,8 @@ box MB ns
 box MG mail
 box MR mail
 box MINFO mail ns.example.net.
-wks WKS 192.0.2.1 TCP ( smtp
-  telnet ) 
+wks WKS 192.0.2.1 6 ( 25
+  23 ) 
 ptr PTR ns
 types NSEC types A NS APL DSYNC KEY SPF TYPE65400
 addresses APL \# 7 0001 1503 c0a820

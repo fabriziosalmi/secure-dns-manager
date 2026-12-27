@@ -132,6 +132,7 @@ tests = [
   "auth::engine::tests::auth001_nested_zones_ent_refused_and_rfc9471_referral_matrix",
   "auth::engine::tests::rfc1035_mailbox_records_bring_the_address_of_their_host",
   "auth::zone::tests::rfc1035_delegations_are_checked_for_glue_and_stray_records",
+  "auth::catalog::tests::delegation_problems_are_reported_once",
   "auth::engine::tests::rfc9471_referral_has_all_glue_with_in_domain_glue_first",
   "auth::dname_tests::rfc6672_dname_loop_ends_with_the_chain_collected_so_far",
   "auth::dname_tests::rfc6672_dname_query_at_the_owner_and_below_it",

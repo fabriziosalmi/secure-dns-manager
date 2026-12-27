@@ -8,7 +8,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Added
 - **Zone files can use the whole syntax of RFC 1035.** New are quoted strings that span lines, quoted names, escapes and quotes in `$ORIGIN` and `$INCLUDE`, empty HINFO strings, and the names of all types in the IANA registry, also in NSEC records. A type without a text form here, such as APL, takes its data as `\# length hex`.
-- **The server warns about delegations that do not work.** When it loads a zone, it logs name servers that need an address in the zone and have none, and records below a delegation, which are never served.
+- **The server warns about delegations that do not work.** It logs name servers that need an address in the zone and have none, and records below a delegation, which are never served. Each problem is logged when it appears, not at every change of the zone.
 - **A signed zone can change its algorithm (RFC 6781).** `start_algorithm_rollover`, then `advance_algorithm_rollover`, move a zone that `rdns` signs from one algorithm to another without a moment in which it does not validate. Until now a zone kept the algorithm of its first keys. See [Changing DNSSEC keys](https://fabriziosalmi.github.io/secure-dns-manager/operations#changing-dnssec-keys).
 - **Key rollovers show the next step and when it is safe.** The UI, the API, `rdns-admin zones dnssec` and MCP list what each rollover waits for, and say for each DS record whether the parent zone should publish it, wait or remove it. The UI can now also complete a KSK rollover.
 - `propagation_delay_secs`, `parent_ds_ttl` and `parent_propagation_delay_secs` in `[authoritative.dnssec]` set the parts of the waits that the server cannot know.
