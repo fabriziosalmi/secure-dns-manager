@@ -54,7 +54,7 @@ Helm, release archives, systemd, FreeBSD and source builds are in the [installat
 
 - Transfers, NOTIFY and RFC 2136 updates answer `NOTIMP` until `[authoritative.transfer]` is enabled.
 - Online DNSSEC signing is opt-in per zone, with Ed25519 (algorithm 15), ECDSA P-256 (algorithm 13) or RSA/SHA-256 (algorithm 8). There is no HSM or PKCS#11 support.
-- The DNSSEC validator is not a complete validating resolver; see [RFC conformance](https://fabriziosalmi.github.io/secure-dns-manager/RFC_COMPLIANCE).
+- Automatic rollover of DNSSEC trust anchors (RFC 5011) covers the root zone only; anchors of other zones are changed in the configuration. See [RFC conformance](https://fabriziosalmi.github.io/secure-dns-manager/RFC_COMPLIANCE).
 - Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.
 - Two roles, `admin` and `readonly`, with optional per-zone token scope. Import accepts the JSON export format and BIND zone files without `$INCLUDE` or `$GENERATE`.
 - Linux confinement is Landlock (kernel 5.13 and later) with no seccomp filter; FreeBSD uses Capsicum; macOS has no sandbox.

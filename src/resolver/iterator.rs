@@ -1999,7 +1999,9 @@ fn extract_ns_names(response: &Message, referral_zone: &DnsName) -> Vec<DnsName>
         .collect()
 }
 
-/// Follow CNAME chains in a response.
+/// The name at which resolution of `original_type` goes on, if the response
+/// has aliases and no data for the last target. A query for CNAME or ANY is
+/// about the alias itself (RFC 1034 section 3.6.2), unless a DNAME made it.
 pub fn follow_cnames(
     response: &Message,
     original_name: &DnsName,
@@ -2018,6 +2020,16 @@ pub fn follow_cnames(
             }
             None
         });
+
+        if matches!(original_type, RecordType::CNAME | RecordType::ANY)
+            && !response.answers.iter().any(|rr| {
+                rr.rtype == RecordType::DNAME
+                    && current != rr.name
+                    && current.is_subdomain_of(&rr.name)
+            })
+        {
+            return None;
+        }
 
         match cname_target {
             Some(target) => {
@@ -2980,6 +2992,15 @@ mod tests {
             Some(DnsName::from_str("www.example.net.").unwrap()),
             "the recursive resolver must restart resolution at the DNAME target"
         );
+        // Without the DNAME the CNAME is a stored one: the answer to a
+        // query for it, and an alias for every other type.
+        let mut alias = response;
+        alias
+            .answers
+            .retain(|record| record.rtype == RecordType::CNAME);
+        assert!(follow_cnames(&alias, &original, RecordType::MX).is_some());
+        assert_eq!(follow_cnames(&alias, &original, RecordType::CNAME), None);
+        assert_eq!(follow_cnames(&alias, &original, RecordType::ANY), None);
     }
 
     #[tokio::test]

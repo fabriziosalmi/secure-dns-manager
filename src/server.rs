@@ -1600,11 +1600,19 @@ fn build_dnssec_signer(
         crate::auth::signer::SigningAlgorithm::parse(&cfg.algorithm).expect("validated algorithm");
     let denial = match cfg.denial.trim().to_ascii_lowercase().as_str() {
         "nsec" => crate::auth::signer::DenialMode::Nsec,
-        _ => crate::auth::signer::DenialMode::Nsec3 {
-            salt: crate::config::decode_hex_salt(&cfg.nsec3_salt_hex)?,
-            iterations: cfg.nsec3_iterations,
-            opt_out: cfg.nsec3_opt_out,
-        },
+        _ => {
+            if cfg.nsec3_iterations > 0 {
+                tracing::warn!(
+                    nsec3_iterations = cfg.nsec3_iterations,
+                    "RFC 9276 section 3.1 requires 0 additional NSEC3 iterations; validating resolvers may treat the signed zones as unsigned or fail"
+                );
+            }
+            crate::auth::signer::DenialMode::Nsec3 {
+                salt: crate::config::decode_hex_salt(&cfg.nsec3_salt_hex)?,
+                iterations: cfg.nsec3_iterations,
+                opt_out: cfg.nsec3_opt_out,
+            }
+        }
     };
     let mut zones = std::collections::HashSet::with_capacity(cfg.zones.len());
     for z in &cfg.zones {

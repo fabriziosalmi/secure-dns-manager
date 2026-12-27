@@ -143,6 +143,26 @@ pub fn select_denial_proofs(
     (!selected.is_empty()).then_some(selected)
 }
 
+/// Whether the zone has an NSEC3 record with the hash of `qname`. Such a
+/// record proves that the name exists, so a name that does not exist cannot
+/// be denied (RFC 5155 section 7.2.9).
+pub fn nsec3_matches(qname: &DnsName, records: &[ResourceRecord]) -> bool {
+    parse_nsec3_set(qname, records).is_ok_and(|nsecs| {
+        let hash = nsec3_hash(qname, &nsecs[0].salt, nsecs[0].iterations);
+        nsecs.iter().any(|nsec| nsec.owner_hash == hash)
+    })
+}
+
+/// Whether an RRset at `owner`, signed with this RRSIG Labels value, was
+/// expanded from a wildcard (RFC 4035 section 5.3.4). The Labels field does
+/// not count a leading asterisk (RFC 4034 section 3.1.3), so the wildcard's
+/// own RRset, asked for by its name, is not an expansion.
+pub fn is_wildcard_expansion(owner: &DnsName, labels: u8) -> bool {
+    let owner_labels = owner.labels();
+    let asterisk = usize::from(owner_labels.first().is_some_and(|label| label == "*"));
+    usize::from(labels) < owner_labels.len() - asterisk
+}
+
 /// Select the NSEC or NSEC3 record an authoritative answer synthesized from
 /// the wildcard at `closest_encloser` must carry: the one proving that the
 /// next closer name, and so any closer match for QNAME, does not exist (RFC
@@ -336,7 +356,19 @@ fn select_nsec3_proof_owners(
         )
         .ok()?;
         let wildcard_hash = nsec3_hash(&wildcard, &first.salt, first.iterations);
-        let wildcard_exact = nsecs.iter().find(|nsec| nsec.owner_hash == wildcard_hash)?;
+        let Some(wildcard_exact) = nsecs.iter().find(|nsec| nsec.owner_hash == wildcard_hash)
+        else {
+            // An empty non-terminal above nothing but unsigned delegations
+            // needs no NSEC3 under Opt-Out, so there is none to send for it
+            // (section 7.2.3). The closest provable encloser proof tells the
+            // validator that the answer is insecure.
+            if covered.flags & 1 != 0 {
+                add(closest);
+                add(covered);
+                return Some(owners);
+            }
+            return None;
+        };
         if wildcard_exact.types.contains(&u16::from(qtype))
             || wildcard_exact.types.contains(&u16::from(RecordType::CNAME))
             || (wildcard_exact.types.contains(&u16::from(RecordType::NS))

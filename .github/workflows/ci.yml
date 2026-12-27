@@ -224,6 +224,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
         run: bash tests/conformance/online-dnssec-signing-interop.sh
+      - name: RFC 4035 and RFC 5155 signed answers judged by BIND 9.20.30 delv, Unbound 1.26.2 and rDNS
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-dnssec-conformance:ci
+        run: bash tests/conformance/rfc4035-signed-answers-interop.sh
 
   interop-conformance:
     name: interop-conformance

@@ -115,11 +115,15 @@ pub(crate) struct SignedZone {
 impl SignedZone {
     /// example.com with an apex NS, a two-record A RRset, a wildcard A, a
     /// wildcard CNAME into the zone, an empty non-terminal (leaf), an
-    /// empty-non-terminal wildcard (*.ent, above sub.*.ent) and an unsigned
-    /// delegation (insecure), signed with NSEC or NSEC3 (all NSEC3 records
-    /// with Opt-Out, and no NSEC3 for the unsigned delegation, when
-    /// `opt_out`).
+    /// empty-non-terminal wildcard (*.ent, above sub.*.ent) and two unsigned
+    /// delegations (insecure and only.deep), signed with NSEC or NSEC3 (all
+    /// NSEC3 records with Opt-Out, and no NSEC3 for the unsigned delegations
+    /// and the empty non-terminal above one of them, when `opt_out`).
     pub(crate) fn new(denial: Denial) -> Self {
+        Self::with_salt(denial, &[])
+    }
+
+    fn with_salt(denial: Denial, salt: &[u8]) -> Self {
         let origin = name("example.com.");
         let pair = Ed25519KeyPair::from_seed_unchecked(&[0x5a; 32]).unwrap();
         let key = DnskeyData {
@@ -137,7 +141,10 @@ impl SignedZone {
             expire: 604800,
             minimum: SOA_MINIMUM,
         };
-        let delegation = name("insecure.example.com.");
+        let delegations = [
+            name("insecure.example.com."),
+            name("only.deep.example.com."),
+        ];
         let mut records = vec![
             record(
                 &origin,
@@ -193,19 +200,21 @@ impl SignedZone {
                 300,
                 RData::A([192, 0, 2, 20].into()),
             ),
+        ];
+        records.extend(delegations.iter().map(|delegation| {
             record(
-                &delegation,
+                delegation,
                 RecordType::NS,
                 300,
                 RData::NS(name("ns.insecure.example.net.")),
-            ),
-        ];
+            )
+        }));
         if let Denial::Nsec3 { .. } = denial {
             records.push(record(
                 &origin,
                 NSEC3PARAM,
                 0,
-                raw(NSEC3PARAM, vec![1, 0, 0, 0, 0]),
+                raw(NSEC3PARAM, [&[1, 0, 0, 0, salt.len() as u8], salt].concat()),
             ));
         }
 
@@ -245,16 +254,16 @@ impl SignedZone {
                 // 5155 §7.1), except an unsigned delegation under Opt-Out.
                 let mut names: BTreeMap<Vec<u8>, BTreeSet<u16>> = BTreeMap::new();
                 for (owner, owner_types) in types.values() {
-                    if opt_out && *owner == delegation {
+                    if opt_out && delegations.contains(owner) {
                         continue;
                     }
                     let labels = owner.labels();
                     for start in 0..=(labels.len() - origin.labels().len()) {
                         let ancestor = DnsName::from_labels(&labels[start..]).unwrap();
-                        names.entry(nsec3_hash(&ancestor, &[], 0)).or_default();
+                        names.entry(nsec3_hash(&ancestor, salt, 0)).or_default();
                     }
                     let mut bitmap_types = owner_types.clone();
-                    if *owner == delegation {
+                    if delegations.contains(owner) {
                         bitmap_types = BTreeSet::from([u16::from(RecordType::NS)]);
                     } else {
                         bitmap_types.insert(rrsig);
@@ -262,12 +271,14 @@ impl SignedZone {
                     if *owner == origin {
                         bitmap_types.insert(u16::from(RecordType::SOA));
                     }
-                    names.insert(nsec3_hash(owner, &[], 0), bitmap_types);
+                    names.insert(nsec3_hash(owner, salt, 0), bitmap_types);
                 }
                 let hashes: Vec<_> = names.keys().cloned().collect();
                 for (index, (hash, bitmap_types)) in names.iter().enumerate() {
                     let next = &hashes[(index + 1) % hashes.len()];
-                    let mut data = vec![1, u8::from(opt_out), 0, 0, 0, next.len() as u8];
+                    let mut data = vec![1, u8::from(opt_out), 0, 0, salt.len() as u8];
+                    data.extend_from_slice(salt);
+                    data.push(next.len() as u8);
                     data.extend_from_slice(next);
                     data.extend(type_bitmap(bitmap_types));
                     let owner = name(&format!("{}.example.com.", base32hex_encode(hash)));
@@ -314,6 +325,28 @@ impl SignedZone {
             engine: AuthEngine::new(catalog),
             origin,
             key,
+        }
+    }
+
+    /// This zone with the denial records of `other` too, and the NSEC3PARAM
+    /// of `other` if `announced`.
+    fn with_denial_of(self, other: &Self, announced: bool) -> Self {
+        let mut zone = (*self.engine.catalog().find_zone(&self.origin).unwrap()).clone();
+        let other = other.engine.catalog().find_zone(&self.origin).unwrap();
+        let wanted = |rtype: RecordType| {
+            matches!(rtype, RecordType::NSEC | RecordType::NSEC3)
+                || (announced && rtype == NSEC3PARAM)
+        };
+        for rr in other.rrsets.values().flat_map(|rrset| &rrset.records) {
+            if wanted(covered_type(rr).unwrap_or(rr.rtype)) {
+                zone.add_record(rr.clone()).unwrap();
+            }
+        }
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        Self {
+            engine: AuthEngine::new(catalog),
+            ..self
         }
     }
 
@@ -809,4 +842,216 @@ alias-nodata 300 IN CNAME www.neg.example.test.
             signed.assert_signed(&decoded);
         }
     }
+}
+
+/// RFC 5155 §7.2.3: under Opt-Out, an empty non-terminal above nothing but
+/// unsigned delegations has no NSEC3 of its own. The closest provable
+/// encloser proof is sent, which makes the answer insecure and not bogus.
+#[test]
+fn rfc5155_opt_out_empty_non_terminal_carries_the_closest_provable_encloser() {
+    for denial in ALL {
+        let zone = SignedZone::new(denial);
+        let response = zone.query("deep.example.com.", RecordType::A);
+        assert_eq!(response.header.rcode, Rcode::NoError, "{denial:?}");
+        zone.assert_signed(&response);
+        assert_eq!(
+            prove_denial(
+                &name("deep.example.com."),
+                RecordType::A,
+                false,
+                &response.authority
+            ),
+            expected(denial),
+            "{denial:?}: {:?}",
+            denial_owners(&response.authority)
+        );
+    }
+}
+
+/// RFC 5155 §7.2.8: the owner of an NSEC3 record does not exist as a name,
+/// whatever the QTYPE, and neither does what is below it.
+#[test]
+fn rfc5155_nsec3_owner_names_do_not_exist() {
+    for opt_out in [false, true] {
+        let denial = Denial::Nsec3 { opt_out };
+        let zone = SignedZone::new(denial);
+        let hash = base32hex_encode(&nsec3_hash(&zone.origin, &[], 0));
+        for qname in [
+            format!("{hash}.example.com."),
+            format!("x.{hash}.example.com."),
+        ] {
+            for rtype in [
+                RecordType::A,
+                RecordType::NSEC3,
+                RecordType::RRSIG,
+                RecordType::ANY,
+            ] {
+                let response = zone.query(&qname, rtype);
+                assert_eq!(response.header.rcode, Rcode::NxDomain, "{qname} {rtype}");
+                assert!(response.answers.is_empty(), "{qname} {rtype}");
+                zone.assert_signed(&response);
+                assert_eq!(
+                    prove_denial(&name(&qname), rtype, true, &response.authority),
+                    expected(denial),
+                    "{qname} {rtype}"
+                );
+            }
+        }
+    }
+}
+
+/// RFC 5155 §7.3, §10.4 and §10.5: a zone that changes its denial records
+/// has two chains for a while. NSEC3PARAM says which NSEC3 chain is
+/// complete, NSEC is served without it, and one response never mixes them.
+#[test]
+fn rfc5155_a_zone_with_two_chains_is_served_from_one() {
+    let nsec3 = Denial::Nsec3 { opt_out: false };
+    let salt: [u8; 8] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
+    let cases = [
+        (
+            "NSEC to NSEC3",
+            SignedZone::new(Denial::Nsec).with_denial_of(&SignedZone::new(nsec3), true),
+            RecordType::NSEC3,
+        ),
+        (
+            "NSEC3 not complete",
+            SignedZone::new(Denial::Nsec).with_denial_of(&SignedZone::new(nsec3), false),
+            RecordType::NSEC,
+        ),
+        (
+            "new salt",
+            SignedZone::new(nsec3).with_denial_of(&SignedZone::with_salt(nsec3, &salt), true),
+            RecordType::NSEC3,
+        ),
+        (
+            "new salt not complete",
+            SignedZone::new(nsec3).with_denial_of(&SignedZone::with_salt(nsec3, &salt), false),
+            RecordType::NSEC3,
+        ),
+        (
+            "old salt not removed yet",
+            SignedZone::with_salt(nsec3, &salt).with_denial_of(&SignedZone::new(nsec3), false),
+            RecordType::NSEC3,
+        ),
+    ];
+    for (case, zone, served) in cases {
+        for (qname, rtype, nxdomain) in [
+            ("gone.example.com.", RecordType::A, true),
+            ("www.example.com.", RecordType::TXT, false),
+            ("leaf.example.com.", RecordType::A, false),
+            ("x.wild.example.com.", RecordType::TXT, false),
+        ] {
+            let response = zone.query(qname, rtype);
+            zone.assert_signed(&response);
+            assert!(
+                response
+                    .authority
+                    .iter()
+                    .filter(|rr| matches!(rr.rtype, RecordType::NSEC | RecordType::NSEC3))
+                    .all(|rr| rr.rtype == served),
+                "{case}: {qname} {rtype}"
+            );
+            assert_eq!(
+                prove_denial(&name(qname), rtype, nxdomain, &response.authority),
+                DenialProof::Proven,
+                "{case}: {qname} {rtype}: {:?}",
+                denial_owners(&response.authority)
+            );
+        }
+        let answer = zone.query("x.wild.example.com.", RecordType::A);
+        zone.assert_signed(&answer);
+        assert_eq!(denial_owners(&answer.authority).len(), 1, "{case}");
+    }
+}
+
+/// RFC 5155 §7.2.9: a name that does not exist, but whose hash has an NSEC3
+/// record, cannot be denied. Such a record stays behind when a name is
+/// removed without its NSEC3.
+#[test]
+fn rfc5155_name_with_the_hash_of_an_nsec3_record_is_servfail() {
+    let mut signed = SignedZone::new(Denial::Nsec3 { opt_out: false });
+    let full = signed.engine.catalog().find_zone(&signed.origin).unwrap();
+    let mut zone = Zone::new(signed.origin.clone(), full.soa.clone(), full.soa_ttl);
+    let removed = name("www.example.com.");
+    for rr in full.rrsets.values().flat_map(|rrset| &rrset.records) {
+        if rr.name != removed {
+            zone.add_record(rr.clone()).unwrap();
+        }
+    }
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    signed.engine = AuthEngine::new(catalog);
+    let AuthResult::Answer(response) = signed.engine.query(
+        &name("www.example.com."),
+        RecordType::A,
+        RecordClass::IN,
+        true,
+    ) else {
+        panic!("the name is in the served zone");
+    };
+    assert_eq!(response.header.rcode, Rcode::ServFail);
+    assert!(!response.header.aa);
+    assert!(response.authority.is_empty());
+    let other = signed.query("gone.example.com.", RecordType::A);
+    assert_eq!(other.header.rcode, Rcode::NxDomain);
+}
+
+/// RFC 2181 §10.1: a CNAME cannot be beside an NSEC3 record. A zone that has
+/// one cannot be signed, so the write that adds it is refused.
+#[test]
+fn rfc2181_cname_at_the_owner_of_an_nsec3_record_is_refused() {
+    let signed = SignedZone::new(Denial::Nsec3 { opt_out: false });
+    let mut zone = (*signed.engine.catalog().find_zone(&signed.origin).unwrap()).clone();
+    zone.validate_cname_owners().unwrap();
+    let owner = zone
+        .rrsets
+        .values()
+        .find(|rrset| rrset.rtype == RecordType::NSEC3)
+        .unwrap()
+        .name
+        .clone();
+    zone.add_record(ResourceRecord {
+        name: owner,
+        rtype: RecordType::CNAME,
+        rclass: RecordClass::IN,
+        ttl: 300,
+        rdata: RData::CNAME(name("www.example.com.")),
+    })
+    .unwrap();
+    assert!(matches!(
+        zone.validate_cname_owners(),
+        Err(crate::auth::zone::ZoneRecordError::CnameAndOtherData)
+    ));
+}
+
+/// RFC 5155 §7.2.8 is about the records of the zone's chain, one label below
+/// the apex. An NSEC3 record stored elsewhere is answered like other data.
+#[test]
+fn nsec3_record_outside_the_chain_is_served_as_data() {
+    let origin = name("example.com.");
+    let signed = SignedZone::new(Denial::Nsec3 { opt_out: false });
+    let full = signed.engine.catalog().find_zone(&origin).unwrap();
+    let mut record = full
+        .rrsets
+        .values()
+        .find(|rrset| rrset.rtype == RecordType::NSEC3)
+        .unwrap()
+        .records[0]
+        .clone();
+    let hash = record.name.labels()[0].clone();
+    let mut zone = Zone::new(origin, full.soa.clone(), full.soa_ttl);
+    let stored = name(&format!("{hash}.nsec3.example.com."));
+    record.name = stored.clone();
+    zone.add_record(record.clone()).unwrap();
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    let AuthResult::Answer(response) =
+        AuthEngine::new(catalog).query(&stored, RecordType::NSEC3, RecordClass::IN, false)
+    else {
+        panic!("the name is in the served zone");
+    };
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert_eq!(response.answers, vec![record]);
 }

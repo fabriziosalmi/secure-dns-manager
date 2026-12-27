@@ -16,7 +16,7 @@ mode = "resolver"
 
 [resolver]
 forwarders = ["1.1.1.1", "9.9.9.9"]
-# DNSSEC validation covers a defined subset of cases; see RFC Compliance.
+# DNSSEC validation is enabled by default.
 dnssec = true
 qname_minimization = true
 

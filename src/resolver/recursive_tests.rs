@@ -7866,6 +7866,18 @@ async fn rfc6147_ptr_does_not_synthesize_empty_or_existing_reverse_aliases() {
                 }
                 _ => unreachable!(),
             }
+            // The aliases lead to a PTR record, and are still not extended.
+            if let Some(RData::CNAME(alias_target)) =
+                target_response.answers.last().map(|rr| rr.rdata.clone())
+            {
+                target_response.answers.push(ResourceRecord {
+                    name: alias_target,
+                    rtype: RecordType::PTR,
+                    rclass: RecordClass::IN,
+                    ttl: 60,
+                    rdata: RData::PTR(DnsName::from_str("host.example.test").unwrap()),
+                });
+            }
             target_response.header.an_count = target_response.answers.len() as u16;
             upstream
                 .send_to(&target_response.encode(), peer)
@@ -11659,6 +11671,261 @@ mod fail_closed {
             .await;
         assert_eq!(control.header.rcode, Rcode::NxDomain);
         assert!(control.header.ad);
+    }
+
+    /// `rrset` with the signature that the wildcard above it has.
+    fn expanded(hierarchy: &Hierarchy, rrset: &[ResourceRecord]) -> Vec<ResourceRecord> {
+        let labels = rrset[0].name.labels().len() - 1;
+        let mut records = rrset.to_vec();
+        records.push(test_sign_rrset_with_labels(
+            rrset,
+            &hierarchy.example.name,
+            &hierarchy.example.key,
+            &hierarchy.example.pair,
+            hierarchy.now,
+            labels as u8,
+        ));
+        records
+    }
+
+    /// RFC 4035 §5.3.4: an alias expanded from *.near.example needs the proof
+    /// that no closer name exists, also in front of a denial. Without it the
+    /// alias can be replayed at a name that has other data.
+    #[tokio::test]
+    async fn rfc4035_wildcard_alias_before_a_denial_needs_its_own_proof() {
+        let hierarchy = Hierarchy::new();
+        let signed_nsec = |owner: &str, next: &str, types: &[u16]| {
+            hierarchy.signed(&[test_nsec_record(owner, next, types)], &hierarchy.example)
+        };
+        let soa = hierarchy.signed(&[soa("example")], &hierarchy.example);
+        let no_txt = signed_nsec("www.example", "example", &[1, 46, 47]);
+        let no_name = signed_nsec("*.near.example", "www.example", &[5, 46, 47]);
+        let no_wildcard = signed_nsec("example", "*.near.example", &[2, 6, 46, 47, 48]);
+        let existing = signed_nsec("x.near.example", "y.near.example", &[16, 46, 47]);
+        for (label, target, rcode, denial) in [
+            ("NODATA", "www.example", Rcode::NoError, vec![no_txt]),
+            (
+                "NXDOMAIN",
+                "gone.example",
+                Rcode::NxDomain,
+                vec![no_wildcard],
+            ),
+        ] {
+            let answers = expanded(&hierarchy, &[cname("x.near.example", target)]);
+            let without: Vec<_> = [vec![soa.clone()], denial].concat().concat();
+            for (proof, secure) in [
+                (vec![], false),
+                (existing.clone(), false),
+                (no_name.clone(), true),
+            ] {
+                hierarchy.set(
+                    "x.near.example",
+                    RecordType::TXT,
+                    Fixture {
+                        rcode: Some(rcode),
+                        answers: answers.clone(),
+                        authority: [without.clone(), proof].concat(),
+                    },
+                );
+                if secure {
+                    let response = hierarchy
+                        .resolve("x.near.example", RecordType::TXT, false)
+                        .await;
+                    assert_eq!(response.header.rcode, rcode, "{label}");
+                    assert!(response.header.ad, "{label}");
+                } else {
+                    hierarchy
+                        .assert_fails_closed("x.near.example", RecordType::TXT, label)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// An alias with an SOA record and no data is NODATA for its target, and
+    /// a signed zone has to prove that. www.example has an A record here. In
+    /// an unsigned zone there is nothing to prove, and no AD.
+    #[tokio::test]
+    async fn rfc4035_nodata_after_an_alias_needs_a_proof() {
+        for with_soa in [true, false] {
+            let hierarchy = Hierarchy::new();
+            let authority = if with_soa {
+                hierarchy.signed(&[soa("example")], &hierarchy.example)
+            } else {
+                vec![]
+            };
+            hierarchy.set(
+                "alias.example",
+                RecordType::A,
+                Fixture {
+                    answers: hierarchy
+                        .signed(&[cname("alias.example", "www.example")], &hierarchy.example),
+                    authority,
+                    ..Fixture::default()
+                },
+            );
+            let response = hierarchy
+                .resolve("alias.example", RecordType::A, false)
+                .await;
+            if with_soa {
+                assert_eq!(response.header.rcode, Rcode::ServFail);
+            } else {
+                // Without an SOA record the chain is not complete.
+                assert!(has_address(&response, "192.0.2.80"), "{response:?}");
+                assert!(response.header.ad);
+            }
+
+            hierarchy.answer(
+                "alias.example",
+                RecordType::TXT,
+                hierarchy.signed(&[cname("alias.example", "x.unsigned")], &hierarchy.example),
+            );
+            let unsigned = hierarchy
+                .resolve("alias.example", RecordType::TXT, false)
+                .await;
+            assert_eq!(unsigned.header.rcode, Rcode::NoError);
+            assert!(!unsigned.header.ad);
+        }
+    }
+
+    /// The server of a forward zone leaves an alias to a public name open.
+    /// The target is asked on the public path and is validated; the answer
+    /// has no AD, because the alias comes from a zone without validation.
+    #[tokio::test]
+    async fn alias_that_a_forward_zone_leaves_open_is_followed_on_its_own_path() {
+        let hierarchy = Hierarchy::new();
+        deny_local(&hierarchy);
+        let private = private_zone("corp.local");
+        private.answer(
+            "app.corp.local",
+            RecordType::A,
+            vec![cname("app.corp.local", "www.example")],
+        );
+        private.answer(
+            "app.corp.local",
+            RecordType::CNAME,
+            vec![cname("app.corp.local", "www.example")],
+        );
+        let (global, global_task) = hierarchy.serve().await;
+        let (server, private_task) = private.serve().await;
+        let resolver = forwarding_resolver(&hierarchy, global, &[("corp.local", server, false)]);
+        let response = ask(&resolver, "app.corp.local", RecordType::A).await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(has_address(&response, "192.0.2.80"), "{response:?}");
+        assert!(!response.header.ad);
+        // A query for the alias itself is not followed, so the denial of its
+        // target does not get into the answer.
+        hierarchy.nxdomain("www.example", RecordType::CNAME, vec![soa("example")]);
+        let alias = ask(&resolver, "app.corp.local", RecordType::CNAME).await;
+        assert_eq!(alias.header.rcode, Rcode::NoError);
+        assert_eq!(alias.answers, vec![cname("app.corp.local", "www.example")]);
+
+        // The public path cannot forge the target.
+        hierarchy.answer(
+            "www.example",
+            RecordType::A,
+            vec![a("www.example", "203.0.113.66", 60)],
+        );
+        let strict = forwarding_resolver(&hierarchy, global, &[("corp.local", server, false)]);
+        let forged = ask(&strict, "app.corp.local", RecordType::A).await;
+        assert_eq!(forged.header.rcode, Rcode::ServFail);
+        global_task.abort();
+        private_task.abort();
+    }
+
+    /// An alias expanded from a wildcard can lead to a name in another zone.
+    /// The response then has proofs of both zones, and an unsigned target
+    /// makes the answer insecure instead of bogus.
+    #[tokio::test]
+    async fn rfc4035_wildcard_alias_to_another_zone_uses_the_proofs_of_both() {
+        let hierarchy = Hierarchy::new();
+        let no_name = hierarchy.signed(
+            &[test_nsec_record(
+                "*.near.example",
+                "www.example",
+                &[5, 46, 47],
+            )],
+            &hierarchy.example,
+        );
+        let root_denial = hierarchy.signed(
+            &[test_nsec_record("example", "unsigned", &[2, 43, 46, 47])],
+            &hierarchy.root,
+        );
+        let root_apex = hierarchy.signed(
+            &[test_nsec_record(".", "example", &[2, 6, 46, 47, 48])],
+            &hierarchy.root,
+        );
+        for (target, authority, ad) in [
+            (
+                "other",
+                [
+                    hierarchy.signed(&[soa(".")], &hierarchy.root),
+                    root_denial,
+                    root_apex,
+                    no_name.clone(),
+                ]
+                .concat(),
+                true,
+            ),
+            (
+                "gone.unsigned",
+                [vec![soa("unsigned")], no_name].concat(),
+                false,
+            ),
+        ] {
+            hierarchy.set(
+                "x.near.example",
+                RecordType::TXT,
+                Fixture {
+                    rcode: Some(Rcode::NxDomain),
+                    answers: expanded(&hierarchy, &[cname("x.near.example", target)]),
+                    authority,
+                },
+            );
+            let response = hierarchy
+                .resolve("x.near.example", RecordType::TXT, false)
+                .await;
+            assert_eq!(response.header.rcode, Rcode::NxDomain, "{target}");
+            assert_eq!(response.header.ad, ad, "{target}");
+        }
+    }
+
+    /// RFC 4034 §3.1.3: the Labels field does not count the asterisk, so the
+    /// RRset of a wildcard, asked for by its own name, needs no proof.
+    #[tokio::test]
+    async fn rfc4034_wildcard_asked_by_its_own_name_is_not_an_expansion() {
+        let hierarchy = Hierarchy::new();
+        hierarchy.answer(
+            "*.near.example",
+            RecordType::A,
+            expanded(&hierarchy, &[a("*.near.example", "192.0.2.10", 60)]),
+        );
+        let response = hierarchy
+            .resolve("*.near.example", RecordType::A, false)
+            .await;
+        assert_eq!(response.header.rcode, Rcode::NoError);
+        assert!(response.header.ad);
+    }
+
+    /// The NSEC record of *.near.example has a signature that verifies at
+    /// each name that the wildcard matches. Replayed at x.near.example, which
+    /// has an MX record, it must not prove that there is none.
+    #[tokio::test]
+    async fn expanded_wildcard_nsec_cannot_deny_the_data_of_a_name() {
+        let hierarchy = Hierarchy::new();
+        let mut authority = hierarchy.signed(&[soa("example")], &hierarchy.example);
+        authority.extend(expanded(
+            &hierarchy,
+            &[test_nsec_record(
+                "x.near.example",
+                "y.near.example",
+                &[1, 46, 47],
+            )],
+        ));
+        hierarchy.nodata("x.near.example", RecordType::MX, authority);
+        hierarchy
+            .assert_fails_closed("x.near.example", RecordType::MX, "expanded NSEC")
+            .await;
     }
 
     /// A DNSKEY with an arbitrary Ed25519 public key whose key tag is

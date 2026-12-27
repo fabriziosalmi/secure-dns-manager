@@ -13,7 +13,7 @@ Iterative resolution from root hints (with authenticated, TTL-bounded, bogon-fil
 ```toml
 [resolver]
 forwarders = []
-# DNSSEC validation is enabled by default and covers a defined subset of cases.
+# DNSSEC validation is enabled by default.
 dnssec = true
 # RFC 9156 minimization applies to iterative resolution.
 qname_minimization = true
