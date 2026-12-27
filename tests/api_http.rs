@@ -2940,7 +2940,7 @@ async fn txt_with_several_character_strings_is_stored_canonically_and_served_exa
 
 /// Issue #36, ARCH-004: rows written to PostgreSQL outside the API that break
 /// a serving rule (a CNAME beside other data or a second CNAME, RFC 2181
-/// §10.1; no active apex NS, AUTH-009; data below a DNAME, RFC 6672 §2.4)
+/// §10.1; no active apex NS, AUTH-009; two DNAMEs at one owner, RFC 6672 §2.4)
 /// make the loader refuse the snapshot, and the last good version keeps
 /// answering on the wire. Each bad snapshot also changes the A RRset of
 /// `www`; once the rule is repaired, that change is served, which shows the
@@ -3024,12 +3024,12 @@ async fn a_database_snapshot_that_breaks_a_serving_rule_keeps_the_last_good_zone
             vec![apex_ns(true)],
         ),
         (
-            "data below a DNAME",
+            "two DNAMEs at one owner",
             vec![
                 insert("d.", "DNAME", "t.example.net."),
-                insert("x.d.", "A", "192.0.2.9"),
+                insert("d.", "DNAME", "u.example.net."),
             ],
-            vec![delete("x.d.", "A")],
+            vec![delete("d.", "DNAME")],
         ),
     ];
     let bump = format!(
@@ -3254,6 +3254,105 @@ async fn dname_is_substituted_on_the_wire_and_data_below_it_is_refused() {
         "dname_conflict",
         Some("records"),
     );
+}
+
+/// RFC 6672 §5.2: a dynamic update can leave active records below a DNAME.
+/// The zone still loads, the DNAME answers for them, and the API can change
+/// or delete each record where it is, but not add or move one there.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn records_that_a_dname_hides_stay_editable() {
+    let (api, dns_port) = start_with_dns().await;
+    let zone = format!("{}.example.", unique("hidden"));
+    let records = format!("/api/v1/zones/{}/records", zone.trim_end_matches('.'));
+    api.create_zone(&zone).await;
+    let body = |owner: &str, rtype: &str, rdata: &str| json!({"name": format!("{owner}{zone}"), "rtype": rtype, "rclass": "IN", "ttl": 300, "rdata": rdata, "active": true});
+    api.add_record(&zone, body("", "NS", "ns1.example.net."))
+        .await;
+    api.add_record(&zone, body("x.d.", "A", "192.0.2.9")).await;
+    let activated = api
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+            Some(json!({"active": true})),
+            api.zone(&zone).await.etag.as_deref(),
+        )
+        .await;
+    assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+
+    // As the UPDATE transaction stores it.
+    let pool = sqlx::PgPool::connect(&database_url()).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO records (zone_id, name, rtype, rclass, ttl, rdata, active) SELECT id, 'd.' || name, 'DNAME', 'IN', 300, 'target.example.net.', TRUE FROM zones WHERE name = $1")
+        .bind(&zone)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE zones SET revision = revision + 1, soa_serial = soa_serial + 1 WHERE name = $1",
+    )
+    .bind(&zone)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let hidden = format!("x.d.{zone}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let answered_types = |expected: &[u16]| {
+        let (answers, rcode, _) = dns_answers(dns_port, &hidden, 1);
+        rcode == 0
+            && answers
+                .iter()
+                .map(|answer| answer.1)
+                .eq(expected.iter().copied())
+    };
+    while !answered_types(&[39, 5]) {
+        assert!(Instant::now() < deadline, "the DNAME does not answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let id_of = async |rtype: &str| {
+        let list = api
+            .call(Method::GET, &format!("{records}?limit=1000"), None, None)
+            .await;
+        let items = list.body["items"].as_array().unwrap().clone();
+        let item = items.iter().find(|item| item["rtype"] == rtype).unwrap();
+        item["id"].clone()
+    };
+    let (a, dname) = (id_of("A").await, id_of("DNAME").await);
+    let put = async |id: &Value, change: Value| {
+        let etag = api.zone(&zone).await.etag;
+        let path = format!("{records}/{id}");
+        api.call(Method::PUT, &path, Some(change), etag.as_deref())
+            .await
+    };
+    for (id, change) in [
+        (&a, json!({"rdata": "192.0.2.10"})),
+        (&dname, json!({"rdata": "other.example.net."})),
+    ] {
+        let reply = put(id, change).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    }
+    for (id, change) in [
+        (&a, json!({"name": format!("y.d.{zone}")})),
+        (&dname, json!({"active": false})),
+        (&dname, json!({"active": true})),
+    ] {
+        let deactivates = change["active"] == false;
+        let reply = put(id, change).await;
+        if deactivates {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        } else {
+            assert_error(&reply, StatusCode::CONFLICT, "dname_conflict", Some("name"));
+        }
+    }
+    // Without the DNAME the record is visible again.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !answered_types(&[1]) {
+        assert!(Instant::now() < deadline, "the record is still hidden");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    pool.close().await;
 }
 
 /// MGMT-025: every error category the API returns over HTTP carries a

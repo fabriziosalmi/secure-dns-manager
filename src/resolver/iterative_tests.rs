@@ -2422,3 +2422,83 @@ async fn rfc9156_long_names_resolve_with_a_low_recursion_depth() {
     assert_eq!(arpa.count(), 11, "{:?}", arpa.questions());
     assert_eq!(arpa.questions()[10], (ptr.to_dotted(), RecordType::PTR));
 }
+
+/// RFC 6672 over iteration, without DNSSEC: the resolver makes the CNAME that
+/// the authoritative server leaves out (§3.4), and takes YXDOMAIN as an answer
+/// only with a DNAME that makes the name too long (§2.2).
+#[tokio::test]
+async fn rfc6672_dname_answers_of_authoritative_servers_are_completed() {
+    let long = format!("{}.{}.{}", "t".repeat(63), "u".repeat(63), "v".repeat(63));
+    let too_long = format!("{}.long.example.", "h".repeat(63));
+    let root_v = virtual_address(198, 41, 0, 4);
+    let root = FakeServer::spawn(Arc::new(move |query: &Message| {
+        let dname = |owner: &str, target: &str| {
+            let mut data = Vec::new();
+            name(target).encode(&mut data);
+            ResourceRecord {
+                name: name(owner),
+                rtype: RecordType::DNAME,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::Raw {
+                    type_code: 39,
+                    data,
+                },
+            }
+        };
+        let below = |owner: &str| {
+            let qname = qname(query);
+            qname != name(owner) && qname.is_subdomain_of(&name(owner))
+        };
+        let error = |records: Vec<ResourceRecord>| {
+            let mut reply = response(query, true, Rcode::YxDomain);
+            reply.answers = records;
+            Some(finish(reply))
+        };
+        if below("old.example.") {
+            Some(authoritative_answer(
+                query,
+                vec![dname("old.example.", "new.example.")],
+            ))
+        } else if below("long.example.") {
+            error(vec![dname("long.example.", &long)])
+        } else if below("wrong.example.") {
+            error(vec![dname("wrong.example.", "new.example.")])
+        } else if below("broken.example.") {
+            error(vec![])
+        } else if qname(query) == name("www.new.example.")
+            && query.questions[0].qtype == RecordType::A
+        {
+            Some(authoritative_answer(
+                query,
+                vec![a_record(
+                    "www.new.example.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 1),
+                )],
+            ))
+        } else {
+            Some(nodata(query, "."))
+        }
+    }))
+    .await;
+    let resolver = iterative_resolver(root_v, CacheStore::new(1000, 0, 86400, 300));
+    let routes = HashMap::from([(root_v, root.address)]);
+    for (qname, rcode, types) in [
+        (
+            "www.old.example.",
+            Rcode::NoError,
+            vec![RecordType::DNAME, RecordType::CNAME, RecordType::A],
+        ),
+        (&too_long, Rcode::YxDomain, vec![RecordType::DNAME]),
+        ("www.wrong.example.", Rcode::ServFail, vec![]),
+        ("www.broken.example.", Rcode::ServFail, vec![]),
+    ] {
+        let asked = name(qname);
+        let query = resolver.resolve(&asked, RecordType::A, RecordClass::IN, false);
+        let response = with_test_network(routes.clone(), query).await;
+        assert_eq!(response.header.rcode, rcode, "{qname}");
+        let answered: Vec<_> = response.answers.iter().map(|record| record.rtype).collect();
+        assert_eq!(answered, types, "{qname}");
+    }
+}

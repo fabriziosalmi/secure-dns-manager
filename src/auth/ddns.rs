@@ -309,7 +309,8 @@ fn is_owner_dnssec_type(rtype: RecordType) -> bool {
 /// §3.4.2.2, RFC 2181 §10.1) or DNAME (RFC 6672) rules of the working zone,
 /// if it would. RFC 2136 ignores such an update RR; the rest of the update
 /// is applied. An existing CNAME or DNAME at `owner` is replaced, not a
-/// conflict, so it is not counted here.
+/// conflict, so it is not counted here. A DNAME above existing names is not a
+/// conflict either: it hides them (RFC 6672 §5.2).
 fn add_conflict(
     working: &[ResourceRecord],
     origin: &DnsName,
@@ -347,13 +348,6 @@ fn add_conflict(
         }
         if owner != origin && at_owner(&|t| t == RecordType::NS) {
             return Some("a DNAME cannot be added beside a non-apex NS (RFC 6672 section 2.3)");
-        }
-        if working.iter().any(|record| {
-            record.name != *owner
-                && record.name.is_subdomain_of(owner)
-                && !matches!(record.rtype, RecordType::NSEC3 | RecordType::RRSIG)
-        }) {
-            return Some("a DNAME cannot be added above existing data (RFC 6672 section 2.4)");
         }
     }
     if rtype == RecordType::NS && owner != origin && at_owner(&|t| t == RecordType::DNAME) {
@@ -1217,9 +1211,8 @@ mod tests {
                 ("host.rules.test.", 5, 1, 300, &cname_other),
                 ("alias.rules.test.", 1, 1, 300, &[192, 0, 2, 9]),
                 ("rules.test.", 5, 1, 300, &cname_other),
-                // RFC 6672: below a DNAME, DNAME above data, wildcard, non-apex NS.
+                // RFC 6672: below a DNAME, wildcard, non-apex NS.
                 ("x.dn.rules.test.", 1, 1, 300, &[192, 0, 2, 10]),
-                ("parent.rules.test.", 39, 1, 300, &dname_new),
                 ("*.wild.rules.test.", 39, 1, 300, &dname_new),
                 ("deleg.rules.test.", 39, 1, 300, &dname_new),
                 ("dn.rules.test.", 2, 1, 300, &ns_any),
@@ -1240,7 +1233,6 @@ mod tests {
         assert!(rdatas(&zone, "alias.rules.test.", RecordType::A).is_empty());
         assert!(rdatas(&zone, "rules.test.", RecordType::CNAME).is_empty());
         assert!(rdatas(&zone, "x.dn.rules.test.", RecordType::A).is_empty());
-        assert!(rdatas(&zone, "parent.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "*.wild.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "deleg.rules.test.", RecordType::DNAME).is_empty());
         assert!(rdatas(&zone, "dn.rules.test.", RecordType::NS).is_empty());
@@ -1258,6 +1250,85 @@ mod tests {
         );
         zone.validate_for_serving()
             .expect("the published zone keeps the loader's rules");
+    }
+
+    /// RFC 6672 §5.2: "Adding a DNAME RR to a zone occludes any domain names
+    /// that may exist under the added DNAME." RFC 2136 §7.18: they stay in the
+    /// zone for transfers and become visible again without the DNAME.
+    #[tokio::test]
+    async fn rfc6672_a_dname_added_above_names_hides_them_until_it_is_removed() {
+        let origin = DnsName::from_str("rules.test.").unwrap();
+        let (auth, catalog) = acl_engine(
+            &origin,
+            "$ORIGIN rules.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 10 3600 600 86400 120\n\
+             @ IN NS ns1\nns1 IN A 192.0.2.1\nold IN TXT \"kept\"\nwww.old IN A 192.0.2.3\n\
+             a.b.old IN A 192.0.2.4\nsub.old IN NS ns.sub.old\nns.sub.old IN A 192.0.2.5\n\
+             _sip._tcp.old IN SRV 1 1 5060 www.old\n",
+        );
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let dname = name_rdata("new.example.");
+        let ask = |qname: &str, qtype| {
+            let crate::auth::engine::AuthResult::Answer(message) = auth.query(
+                &DnsName::from_str(qname).unwrap(),
+                qtype,
+                RecordClass::IN,
+                false,
+            ) else {
+                panic!("{qname} is in the zone");
+            };
+            message
+        };
+        let send_one = async |id: u16, rr| {
+            let update = encode_raw_update(id, "rules.test.", &[], &[rr]);
+            assert_eq!(send(&update, ip, &auth).await, Rcode::NoError);
+            catalog.find_zone(&origin).unwrap()
+        };
+
+        let zone = send_one(50, ("old.rules.test.", 39, 1, 300, &dname[..])).await;
+        for (qname, target) in [
+            ("www.old.rules.test.", "www.new.example."),
+            ("a.b.old.rules.test.", "a.b.new.example."),
+            ("x.sub.old.rules.test.", "x.sub.new.example."),
+            ("sub.old.rules.test.", "sub.new.example."),
+        ] {
+            for qtype in [RecordType::A, RecordType::DS, RecordType::NS] {
+                let answer = ask(qname, qtype);
+                assert!(answer.header.aa, "{qname} {qtype}");
+                assert_eq!(answer.answers.len(), 2, "{qname} {qtype}");
+                assert_eq!(answer.answers[0].rtype, RecordType::DNAME);
+                assert_eq!(
+                    answer.answers[1].rdata,
+                    RData::CNAME(DnsName::from_str(target).unwrap())
+                );
+                assert!(answer.authority.is_empty() && answer.additional.is_empty());
+            }
+        }
+        // Data beside the DNAME is not hidden, and transfers carry the rest.
+        assert_eq!(ask("old.rules.test.", RecordType::TXT).answers.len(), 1);
+        let transferred = zone_non_soa_records_sorted(&zone);
+        assert_eq!(transferred.len(), 9);
+        assert!(
+            transferred
+                .iter()
+                .any(|record| record.name == DnsName::from_str("www.old.rules.test.").unwrap())
+        );
+
+        // Hidden data can be removed, and nothing can be added to it.
+        let zone = send_one(51, ("new.old.rules.test.", 1, 1, 300, &[192, 0, 2, 6][..])).await;
+        assert!(rdatas(&zone, "new.old.rules.test.", RecordType::A).is_empty());
+        let zone = send_one(52, ("a.b.old.rules.test.", 1, 255, 0, &[][..])).await;
+        assert!(rdatas(&zone, "a.b.old.rules.test.", RecordType::A).is_empty());
+
+        send_one(53, ("old.rules.test.", 39, 255, 0, &[][..])).await;
+        let answer = ask("www.old.rules.test.", RecordType::A);
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(
+            answer.answers[0].rdata,
+            RData::A("192.0.2.3".parse().unwrap())
+        );
+        let referral = ask("x.sub.old.rules.test.", RecordType::A);
+        assert!(!referral.header.aa);
+        assert_eq!(referral.additional.len(), 1);
     }
 
     #[tokio::test]
