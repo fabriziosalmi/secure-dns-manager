@@ -290,11 +290,15 @@ id = "AUTH-007"
 state = "verified"
 tests = [
   "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+  "auth::update_forward_tests::rfc2136_unsigned_update_reaches_the_primary_with_a_new_id",
+  "auth::update_forward_tests::rfc8945_update_with_a_shared_key_is_signed_with_the_key_of_the_primary",
+  "auth::update_forward_tests::rfc8945_update_with_a_key_for_the_primary_is_forwarded_unchanged",
 ]
 break_tests = [
   "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+  "auth::update_forward_tests::updates_are_forwarded_only_for_the_networks_of_the_zone",
 ]
-note = "Code: src/listener/mod.rs; src/config.rs (deny_unknown_fields); docs/api.md."
+note = "Code: src/listener/mod.rs; src/auth/ddns.rs; src/auth/update_forward.rs; src/config.rs (deny_unknown_fields); docs/api.md."
 gaps = '''
 Verified as written: RFC 2136 Dynamic Update (Opcode::Update) remains disabled fail-closed across live UDP, live TCP, and handler paths (answering NOTIMP with AA=0 without mutating zone records or SOA serials), and unrecognized dynamic-update config keys are rejected at startup.'''
 
