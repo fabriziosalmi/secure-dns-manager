@@ -906,7 +906,9 @@ fn rfc5155_nsec3_owner_names_do_not_exist() {
 #[test]
 fn rfc5155_a_zone_with_two_chains_is_served_from_one() {
     let nsec3 = Denial::Nsec3 { opt_out: false };
-    let salt = [0xaa, 0xbb];
+    let salt: [u8; 8] = ring::rand::generate(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .expose();
     let cases = [
         (
             "NSEC to NSEC3",
