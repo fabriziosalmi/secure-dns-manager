@@ -98,7 +98,7 @@ if [[ -z "${RDNS_PREBUILT_IMAGE:-}" ]]; then docker build -t "$RDNS_IMAGE" "$ROO
 docker network create --internal "$RUN_ID" >/dev/null
 address() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$RUN_ID-$1"; }
 cat > "$WORK_DIR/auth.conf" <<'CONF'
-options { directory "/var/cache/bind"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; minimal-responses yes; dnssec-validation no; pid-file "/tmp/named.pid"; };
+options { directory "/tmp"; listen-on port 53 { any; }; listen-on-v6 { none; }; recursion no; allow-query { any; }; minimal-responses yes; dnssec-validation no; pid-file "/tmp/named.pid"; };
 zone "." { type primary; file "/work/zones/root.zone.signed"; };
 zone "corp" { type primary; file "/work/zones/live.signed"; };
 CONF
