@@ -578,6 +578,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                         origin,
                         primaries,
                         tsig_key,
+                        allow_update_forwarding: crate::security::acl::RecursionAcl::from_cidrs(
+                            &sec.allow_update_forwarding,
+                        ),
                         min_refresh_secs: sec.min_refresh_secs,
                         max_refresh_secs: sec.max_refresh_secs,
                     });

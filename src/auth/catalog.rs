@@ -93,6 +93,21 @@ impl ZoneCatalog {
         signer.sign_zone(zone).map(|_| ())
     }
 
+    /// The delegation problems that the loaded version of `zone` does not have,
+    /// so that the log names each of them once and not at every change.
+    fn new_delegation_problems(&self, zone: &Zone) -> Vec<String> {
+        let mut problems = zone.delegation_problems();
+        if !problems.is_empty()
+            && let Some(current) = self
+                .find_zone(&zone.origin)
+                .filter(|current| current.origin == zone.origin)
+        {
+            let known = current.delegation_problems();
+            problems.retain(|problem| !known.contains(problem));
+        }
+        problems
+    }
+
     fn maybe_sign_zone(&self, zone: Zone) -> anyhow::Result<Zone> {
         let signer = self
             .signer
@@ -101,6 +116,9 @@ impl ZoneCatalog {
             .filter(|signer| signer.should_sign(&zone.origin));
         for problem in super::cds::problems(&zone, signer.is_some()) {
             tracing::warn!(zone = %zone.origin, problem, "CDS or CDNSKEY records need attention");
+        }
+        for problem in self.new_delegation_problems(&zone) {
+            tracing::warn!(zone = %zone.origin, problem, "Zone data needs attention (RFC 1035 section 5.2)");
         }
         match signer {
             Some(signer) => {
@@ -551,6 +569,23 @@ mod tests {
             .unwrap();
         }
         zone
+    }
+
+    #[test]
+    fn delegation_problems_are_reported_once() {
+        let catalog = ZoneCatalog::new();
+        let origin = DnsName::from_str("example.test").unwrap();
+        let zone = |extra: &str| {
+            let text = format!("$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns.other.test.\n{extra}");
+            zone_parser::parse_zone_str(&text, &origin).unwrap()
+        };
+        let broken = zone("sub NS ns.sub\n");
+        assert_eq!(catalog.new_delegation_problems(&broken).len(), 1);
+        catalog.insert(broken);
+        let changed = zone("sub NS ns.sub\nwww A 192.0.2.1\n");
+        assert!(catalog.new_delegation_problems(&changed).is_empty());
+        let worse = zone("sub NS ns.sub\ntwo NS ns.two\n");
+        assert_eq!(catalog.new_delegation_problems(&worse).len(), 1);
     }
 
     #[test]

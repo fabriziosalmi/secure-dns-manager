@@ -155,6 +155,9 @@ any_hinfo_ttl = 3789
 # zone = "secondary.example.com."
 # primaries = ["10.0.0.1:53"]
 # tsig_key = "xfr-primary.example.com."   # optional; references [[authoritative.transfer.tsig_keys]]
+# allow_update_forwarding = ["10.0.0.0/8"] # pass RFC 2136 updates of these clients on to the primaries;
+#                                         # needs [authoritative.transfer] enabled = true. Unsigned updates
+#                                         # arrive there with the address of this server: use TSIG
 # min_refresh_secs = 5
 # max_refresh_secs = 86400
 

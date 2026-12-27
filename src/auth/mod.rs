@@ -17,6 +17,9 @@ mod rollover_tests;
 pub mod secondary;
 pub mod signer;
 pub mod transfer;
+mod update_forward;
+#[cfg(test)]
+mod update_forward_tests;
 pub mod zone;
 pub mod zone_parser;
 pub mod zone_tree;

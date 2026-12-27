@@ -1356,6 +1356,10 @@ pub struct SecondaryZoneConfig {
     /// Optional TSIG key name referencing `[[authoritative.transfer.tsig_keys]]`.
     #[serde(default)]
     pub tsig_key: Option<String>,
+    /// Clients (CIDR) whose RFC 2136 updates for the zone go on to the
+    /// primaries. Empty (default): updates for the zone are refused.
+    #[serde(default)]
+    pub allow_update_forwarding: Vec<String>,
     /// Lower clamp for SOA refresh/retry intervals in seconds (default 5).
     #[serde(default = "default_secondary_min_refresh_secs")]
     pub min_refresh_secs: u32,
@@ -2540,6 +2544,20 @@ impl AuthoritativeConfig {
                         primary
                     )
                 })?;
+            }
+            for cidr in &sec.allow_update_forwarding {
+                crate::security::acl::RecursionAcl::validate_cidr(cidr).map_err(|e| {
+                    anyhow::anyhow!(
+                        "authoritative.secondary_zones '{}' allow_update_forwarding {e}",
+                        sec.zone
+                    )
+                })?;
+            }
+            if !sec.allow_update_forwarding.is_empty() && !self.transfer.enabled {
+                anyhow::bail!(
+                    "authoritative.secondary_zones '{}' allow_update_forwarding requires authoritative.transfer.enabled = true",
+                    sec.zone
+                );
             }
             if sec.min_refresh_secs == 0 || sec.max_refresh_secs < sec.min_refresh_secs {
                 anyhow::bail!(
@@ -3898,6 +3916,38 @@ allow_update = [{zone}]
             assert!(validate(with_source("database", global, zone)).is_ok());
         }
         assert!(validate(with_source("zone-files", "", "")).is_ok());
+    }
+
+    #[test]
+    fn update_forwarding_needs_transfers_and_valid_networks() {
+        let validate = |enabled: bool, cidr: &str| {
+            let toml = format!(
+                r#"
+[server]
+mode = "authoritative"
+
+[authoritative]
+source = "none"
+
+[authoritative.transfer]
+enabled = {enabled}
+
+[[authoritative.secondary_zones]]
+zone = "example.test."
+primaries = ["192.0.2.1:53"]
+allow_update_forwarding = ["{cidr}"]
+"#
+            );
+            toml::from_str::<super::Config>(&toml)
+                .unwrap()
+                .validate()
+                .map_err(|error| error.to_string())
+        };
+        validate(true, "10.0.0.0/8").unwrap();
+        let disabled = validate(false, "10.0.0.0/8").unwrap_err();
+        assert!(disabled.contains("transfer.enabled = true"), "{disabled}");
+        let network = validate(true, "10.0.0.0/40").unwrap_err();
+        assert!(network.contains("allow_update_forwarding"), "{network}");
     }
 
     #[test]

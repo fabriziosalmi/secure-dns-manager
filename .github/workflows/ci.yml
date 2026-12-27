@@ -396,6 +396,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/secondary-zone-bind-interop.sh
+      - name: RFC 1035 master file and large UDP messages vs BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc1035-master-file-interop.sh
       - name: Wave 6B RFC 2136 Dynamic DNS Update (DDNS) + TSIG vs BIND 9.20.30 nsupdate
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
@@ -404,6 +408,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc6672-dname-update-interop.sh
+      - name: RFC 2136 update forwarding between nsupdate, rDNS and BIND 9.20.30
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc2136-update-forwarding-interop.sh
       - name: RFC 6781 key and algorithm rollovers judged by BIND 9.20.30 and Unbound 1.26.2
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

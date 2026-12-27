@@ -3,6 +3,7 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rdata::{CaaData, RData, SoaData, SrvData};
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -82,6 +83,34 @@ static WKS_IANA_REGISTRY: LazyLock<WksIanaRegistry> = LazyLock::new(|| {
     registry
 });
 
+/// The mnemonics of the pinned IANA registry of RR types.
+static IANA_TYPE_CODES: LazyLock<HashMap<String, u16>> = LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    struct Registry {
+        records: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        #[serde(rename = "type")]
+        mnemonic: String,
+        value: String,
+        category: String,
+    }
+    let registry: Registry = serde_json::from_str(include_str!("../../spec/iana/dns-rrtypes.json"))
+        .expect("the pinned IANA registry of RR types is valid JSON");
+    registry
+        .records
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.category.as_str(),
+                "assigned_data_type" | "reserved_future_use" | "meta_type"
+            )
+        })
+        .filter_map(|entry| Some((entry.mnemonic, entry.value.parse().ok()?)))
+        .collect()
+});
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("IO error: {0}")]
@@ -100,11 +129,12 @@ pub enum ParseError {
 /// The TTL of a record that carries none, in a file without `$TTL`.
 #[derive(Clone, Copy)]
 enum OmittedTtl {
-    /// 3600 seconds: zone files the server loads itself.
-    Fixed,
-    /// The rule of BIND: the last TTL written before it (RFC 1035 section
-    /// 5.1). An SOA record that comes before any TTL uses its MINIMUM, which
-    /// is then the default for the rest of the file.
+    /// The last TTL written before it (RFC 1035 section 5.1), and 3600
+    /// seconds before the first one: zone files the server loads itself.
+    LastOr3600,
+    /// The rule of BIND: also the last TTL written before it, but an SOA
+    /// record that comes before any TTL uses its MINIMUM, which is then the
+    /// default for the rest of the file.
     LikeBind,
 }
 
@@ -132,7 +162,7 @@ impl ZoneBuild {
             zone_origin: origin.clone(),
             current_origin: origin.clone(),
             default_ttl: None,
-            omitted_ttl: OmittedTtl::Fixed,
+            omitted_ttl: OmittedTtl::LastOr3600,
             last_ttl: None,
             last_name: origin.clone(),
             records: Vec::new(),
@@ -270,14 +300,14 @@ fn parse_zone_content(
             .next()
             .is_some_and(|directive| directive.eq_ignore_ascii_case("$ORIGIN"))
         {
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts = split_masterfile_tokens(line);
             if parts.len() != 2 {
                 return Err(ParseError::Syntax {
                     line: line_num,
                     message: "$ORIGIN requires exactly one domain name".into(),
                 });
             }
-            build.current_origin = resolve_name(parts[1], &build.current_origin)
+            build.current_origin = resolve_written_name(parts[1], &build.current_origin)
                 .map_err(|error| error.at_line(line_num))?;
             continue;
         }
@@ -332,7 +362,12 @@ fn parse_zone_content(
                     message: "$INCLUDE has no containing file".into(),
                 });
             };
-            let requested = Path::new(tokens[1]);
+            let file_name =
+                included_file_name(tokens[1]).map_err(|message| ParseError::Syntax {
+                    line: line_num,
+                    message,
+                })?;
+            let requested = Path::new(&file_name);
             let joined = if requested.is_absolute() {
                 requested.to_path_buf()
             } else {
@@ -377,7 +412,8 @@ fn parse_zone_content(
             let prior_origin = build.current_origin.clone();
             let prior_name = build.last_name.clone();
             if tokens.len() == 3 {
-                build.current_origin = resolve_name(tokens[2], &build.current_origin)?;
+                build.current_origin = resolve_written_name(tokens[2], &build.current_origin)
+                    .map_err(|error| error.at_line(line_num))?;
             }
             let parse_result = parse_zone_content(
                 &included_content,
@@ -418,6 +454,12 @@ fn parse_zone_content(
         .map_err(|error| error.at_line(line_num))?;
 
         build.last_name = name.clone();
+        let rdata_tokens =
+            unquote_names(rtype, rdata_tokens).map_err(|message| ParseError::Syntax {
+                line: line_num,
+                message,
+            })?;
+        let rdata_tokens: Vec<&str> = rdata_tokens.iter().map(AsRef::as_ref).collect();
 
         let rdata = parse_rdata(rtype, &rdata_tokens, &build.current_origin)
             .and_then(|rdata| validate_new_rdata(rtype, &rdata).map(|()| rdata))
@@ -432,7 +474,7 @@ fn parse_zone_content(
                 ttl
             }
             (None, Some(ttl), _) => ttl,
-            (None, None, OmittedTtl::Fixed) => 3600,
+            (None, None, OmittedTtl::LastOr3600) => build.last_ttl.unwrap_or(3600),
             (None, None, OmittedTtl::LikeBind) => match (build.last_ttl, &rdata) {
                 (Some(ttl), _) => ttl,
                 (None, RData::SOA(soa)) => {
@@ -500,24 +542,27 @@ fn parse_zone_content(
 /// Split zone content into logical records, returned with the 1-indexed line
 /// each record starts on. Comments are stripped and parenthesized groups
 /// (RFC 1035 §5.1) are joined onto one line. `;`, `(` and `)` inside quoted
-/// strings are literal, so TXT data such as `"v=DKIM1; k=rsa"` survives.
+/// strings are literal, so TXT data such as `"v=DKIM1; k=rsa"` survives. A
+/// line end inside a quoted string belongs to it and is written as `\010`.
 fn logical_lines(content: &str) -> Result<Vec<(usize, String, bool)>, ParseError> {
     let mut out = Vec::new();
     let mut buf = String::new();
     let mut start_line = 0;
     let mut depth = 0usize;
+    let mut in_quotes = false;
     let mut owner_omitted = false;
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_num = idx + 1;
-        if depth == 0 {
+        if in_quotes {
+            buf.push_str("\\010");
+        } else if depth == 0 {
             start_line = line_num;
-            owner_omitted = raw_line.starts_with(char::is_whitespace);
+            owner_omitted = raw_line.starts_with(|ch: char| ch.is_ascii_whitespace());
         } else {
             buf.push(' ');
         }
 
-        let mut in_quotes = false;
         let mut escaped = false;
         for ch in raw_line.chars() {
             if escaped {
@@ -550,15 +595,21 @@ fn logical_lines(content: &str) -> Result<Vec<(usize, String, bool)>, ParseError
             }
         }
 
-        if depth == 0 {
-            let line = buf.trim_end();
-            if !line.trim_start().is_empty() {
+        if depth == 0 && !in_quotes {
+            let line = buf.trim_ascii_end();
+            if !line.trim_ascii_start().is_empty() {
                 out.push((start_line, line.to_string(), owner_omitted));
             }
             buf.clear();
         }
     }
 
+    if in_quotes {
+        return Err(ParseError::Syntax {
+            line: start_line,
+            message: "unterminated quoted character-string".into(),
+        });
+    }
     if depth > 0 {
         return Err(ParseError::Syntax {
             line: start_line,
@@ -590,7 +641,7 @@ fn parse_rr_tokens<'a>(
         origin.clone()
     } else {
         idx += 1;
-        resolve_name(tokens[0], origin)?
+        resolve_written_name(tokens[0], origin)?
     };
 
     // Parse optional TTL and class (can appear in either order)
@@ -663,7 +714,7 @@ pub(crate) fn split_masterfile_tokens(line: &str) -> Vec<&str> {
             start.get_or_insert(index);
             continue;
         }
-        if ch.is_whitespace() && !quoted {
+        if ch.is_ascii_whitespace() && !quoted {
             if let Some(token_start) = start.take() {
                 tokens.push(&line[token_start..index]);
             }
@@ -921,12 +972,8 @@ pub(crate) fn parse_rdata(
         }
         RecordType::HINFO => {
             let fields = parse_txt_rdata(&tokens.join(" "))?;
-            if fields.len() != 2
-                || fields
-                    .iter()
-                    .any(|field| field.is_empty() || field.len() > 255)
-            {
-                return Err("HINFO requires CPU and OS character strings of 1 to 255 bytes".into());
+            if fields.len() != 2 {
+                return Err("HINFO requires CPU and OS character strings".into());
             }
             Ok(RData::HINFO {
                 cpu: fields[0].clone(),
@@ -1195,8 +1242,7 @@ pub(crate) fn parse_rdata(
             })
         }
         _ => Err(format!(
-            "{} RDATA is not supported by the zone-file parser; refusing to load empty data",
-            rtype
+            "{rtype} RDATA has no text form here: write it as \\# length hex-data (RFC 3597)"
         )),
     }
 }
@@ -2489,6 +2535,84 @@ fn has_trailing_unescaped_backslash(name: &str) -> bool {
     !backslashes.is_multiple_of(2)
 }
 
+/// The text between the quotes of a token that is one quoted string, `None`
+/// for a token without quotes.
+fn quoted_text(token: &str) -> Result<Option<&str>, String> {
+    let mut quotes = Vec::new();
+    let mut escaped = false;
+    for (index, ch) in token.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quotes.push(index),
+            _ => {}
+        }
+    }
+    match quotes[..] {
+        [] => Ok(None),
+        [0, last] if last + 1 == token.len() => Ok(Some(&token[1..last])),
+        _ => Err(format!(
+            "a quote may only start or end a name; write \\\" for a literal quote: {token}"
+        )),
+    }
+}
+
+/// A name as a zone file writes it: RFC 1035 section 5.1 expresses labels as
+/// character-strings, so it may be in quotes. Whitespace gets escaped to keep
+/// the name one token.
+fn unquote_name(token: &str) -> Result<Cow<'_, str>, String> {
+    Ok(match quoted_text(token)? {
+        None => Cow::Borrowed(token),
+        Some(text) if !text.contains([' ', '\t']) => Cow::Borrowed(text),
+        Some(text) => Cow::Owned(
+            text.replace("\\ ", "\\032")
+                .replace(' ', "\\032")
+                .replace("\\\t", "\\009")
+                .replace('\t', "\\009"),
+        ),
+    })
+}
+
+fn resolve_written_name(token: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
+    let name = unquote_name(token).map_err(|message| ParseError::Syntax { line: 0, message })?;
+    resolve_name(&name, origin)
+}
+
+/// The RDATA of a type that has names and no character-strings, without the
+/// quotes around names. The other types read their quotes themselves.
+fn unquote_names(rtype: RecordType, tokens: Vec<&str>) -> Result<Vec<Cow<'_, str>>, String> {
+    let has_names = matches!(
+        rtype,
+        RecordType::NS
+            | RecordType::CNAME
+            | RecordType::SOA
+            | RecordType::PTR
+            | RecordType::MX
+            | RecordType::AFSDB
+            | RecordType::RT
+            | RecordType::SRV
+            | RecordType::DNAME
+            | RecordType::NSEC
+            | RecordType::RRSIG
+            | RecordType::Unknown(3 | 4 | 7 | 8 | 9 | 14 | 17)
+    );
+    if has_names {
+        tokens.into_iter().map(unquote_name).collect()
+    } else {
+        Ok(tokens.into_iter().map(Cow::Borrowed).collect())
+    }
+}
+
+/// The file name of `$INCLUDE`, a character-string.
+fn included_file_name(token: &str) -> Result<String, String> {
+    let mut strings = crate::protocol::character_string::parse_presentation_strings_up_to(
+        token,
+        u16::MAX as usize,
+    )?;
+    let name = strings.pop().ok_or("$INCLUDE requires a file name")?;
+    String::from_utf8(name.octets).map_err(|_| "the file name is not valid UTF-8".to_string())
+}
+
 /// Resolve a name relative to the origin. Names ending with an unescaped "."
 /// are absolute (RFC 1035 §5.1).
 fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
@@ -2590,10 +2714,8 @@ fn parse_record_type(s: &str) -> Option<RecordType> {
         "SVCB" => Some(RecordType::SVCB),
         "HTTPS" => Some(RecordType::HTTPS),
         "NSEC3PARAM" => Some(RecordType::Unknown(51)),
-        _ => s
-            .strip_prefix("TYPE")
-            .and_then(|code| code.parse::<u16>().ok())
-            .map(RecordType::from),
+        // Its RDATA is written in the generic form of RFC 3597.
+        _ => IANA_TYPE_CODES.get(&upper).copied().map(RecordType::from),
     }
 }
 
@@ -4110,6 +4232,31 @@ mod tests {
     }
 
     #[test]
+    fn rfc1035_include_takes_a_quoted_file_name() {
+        let dir = std::env::temp_dir().join(format!("rdns-include-quoted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("more hosts.db"), "a A 192.0.2.2\n").unwrap();
+        let zone_file = dir.join("example.com.zone");
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let content = |origin: &str| {
+            format!(
+                "$TTL 300\n@ SOA ns hostmaster 1 3600 600 86400 120\n@ NS ns\nns A 192.0.2.1\n$INCLUDE \"more hosts.db\" {origin}\n"
+            )
+        };
+        std::fs::write(&zone_file, content("\"sub\"")).unwrap();
+        let zone = parse_zone_file(&zone_file, &origin).unwrap();
+        let name = DnsName::from_str("a.sub.example.com.").unwrap();
+        assert!(zone.lookup(&name, RecordType::A).is_some());
+        // An error in the origin names its line.
+        std::fs::write(&zone_file, content("a..b")).unwrap();
+        let error = parse_zone_file(&zone_file, &origin)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("line 5:"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn include_rejects_cycles_and_paths_outside_zone_directory() {
         static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4694,6 +4841,132 @@ mail IN A   93.184.216.35
         let ns = zone.lookup(&origin, RecordType::NS);
         assert!(ns.is_some());
         assert_eq!(ns.unwrap().records.len(), 2);
+    }
+
+    fn zone_with(records: &str) -> Result<Vec<String>, String> {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let content = format!(
+            "$TTL 300\n@ IN SOA ns hostmaster 1 3600 600 86400 120\n@ IN NS ns\nns IN A 192.0.2.1\n{records}"
+        );
+        let zone = parse_zone_str(&content, &origin).map_err(|error| error.to_string())?;
+        let mut found: Vec<String> = zone
+            .rrsets
+            .values()
+            .flat_map(|rrset| &rrset.records)
+            .filter(|rr| rr.name != origin && !rr.name.to_dotted().starts_with("ns."))
+            .map(|rr| {
+                let rdata = crate::protocol::presentation::format_rdata(&rr.rdata)
+                    .unwrap_or_else(|| format!("{:?}", rr.rdata));
+                format!("{} {} {rdata}", rr.name.to_presentation(), rr.rtype)
+            })
+            .collect();
+        found.sort();
+        Ok(found)
+    }
+
+    #[test]
+    fn rfc1035_omitted_ttl_is_the_last_stated_one() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let ttls = |content: &str| {
+            let zone = parse_zone_str(content, &origin).unwrap();
+            ["ns", "a", "b"].map(|owner| {
+                let name = DnsName::from_str(&format!("{owner}.example.com.")).unwrap();
+                zone.lookup(&name, RecordType::A).unwrap().ttl
+            })
+        };
+        let soa = "IN SOA ns hostmaster 1 3600 600 86400 120";
+        assert_eq!(
+            ttls(&format!(
+                "@ {soa}\n@ NS ns\nns A 192.0.2.1\na 90 A 192.0.2.2\nb A 192.0.2.3\n"
+            )),
+            [3600, 90, 90]
+        );
+        // RFC 2308 section 4: $TTL counts for every record after it.
+        assert_eq!(
+            ttls(&format!(
+                "@ 700 {soa}\n@ NS ns\nns A 192.0.2.1\n$TTL 60\na 90 A 192.0.2.2\nb A 192.0.2.3\n"
+            )),
+            [700, 90, 60]
+        );
+    }
+
+    #[test]
+    fn rfc1035_quoted_strings_can_span_lines() {
+        assert_eq!(
+            zone_with("t TXT ( \"one ; (\r\n  two\" ; comment\n \"three\" )\nu A 192.0.2.2\n"),
+            Ok(vec![
+                "t.example.com. TXT \"one ; (\\010  two\" \"three\"".to_string(),
+                "u.example.com. A 192.0.2.2".to_string(),
+            ])
+        );
+        assert_eq!(
+            zone_with("t TXT \"one\nu A 192.0.2.2\n"),
+            Err("line 5: unterminated quoted character-string".to_string())
+        );
+        assert!(zone_with("t TXT \"one\nu TXT \"two\"\nv A 192.0.2.2\n").is_err());
+    }
+
+    #[test]
+    fn rfc1035_names_can_be_quoted_and_escaped() {
+        assert_eq!(
+            zone_with(
+                "\"a\" A 192.0.2.2\n\"b c\" CNAME \"d e\"\n$ORIGIN x\\ y\nf MX 10 \"g.example.com.\"\n"
+            ),
+            Ok(vec![
+                "a.example.com. A 192.0.2.2".to_string(),
+                "b\\032c.example.com. CNAME d\\032e.example.com.".to_string(),
+                "f.x\\032y.example.com. MX 10 g.example.com.".to_string(),
+            ])
+        );
+        for broken in [
+            "a\"b\" A 192.0.2.2\n",
+            "a CNAME \"b\"c\n",
+            "\"\" A 192.0.2.2\n",
+        ] {
+            assert!(zone_with(broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn only_ascii_whitespace_separates_items() {
+        assert_eq!(
+            zone_with("t TXT a\u{a0}b\n"),
+            Ok(vec!["t.example.com. TXT \"a\\194\\160b\"".to_string()])
+        );
+    }
+
+    #[test]
+    fn rfc1035_hinfo_strings_can_be_empty() {
+        assert_eq!(
+            zone_with("h HINFO \"\" \"\"\n"),
+            Ok(vec!["h.example.com. HINFO \"\" \"\"".to_string()])
+        );
+        assert!(zone_with("h HINFO \"\"\n").is_err());
+    }
+
+    #[test]
+    fn every_iana_mnemonic_names_its_type() {
+        for (mnemonic, code) in [("APL", 42), ("DSYNC", 66), ("nxname", 128), ("DLV", 32769)] {
+            assert_eq!(
+                parse_record_type(mnemonic).map(u16::from),
+                Some(code),
+                "{mnemonic}"
+            );
+        }
+        for (mnemonic, code) in IANA_TYPE_CODES.iter() {
+            assert_eq!(parse_record_type(mnemonic).map(u16::from), Some(*code));
+        }
+        for unknown in ["AXFR", "RESERVED", "*", "APLX", "TYPE", "TYPE65536"] {
+            assert_eq!(parse_record_type(unknown), None, "{unknown}");
+        }
+        // The bitmap of BIND for the same list.
+        assert_eq!(
+            encode_type_bitmaps(&["A", "APL", "DSYNC", "KEY", "SPF"], false),
+            encode_type_bitmaps(&["TYPE1", "TYPE42", "TYPE66", "TYPE25", "TYPE99"], false)
+        );
+        assert!(zone_with("n EUI48 \\# 6 00005e00532a\n").is_ok());
+        assert!(zone_with("n EUI48 00-00-5e-00-53-2a\n").is_err());
+        assert!(zone_with("n TSIG \\# 1 00\n").is_err());
     }
 
     #[test]

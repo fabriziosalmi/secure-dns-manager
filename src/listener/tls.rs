@@ -35,7 +35,7 @@ const DOT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DOT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for overall query resolution.
-const DOT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DOT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 static PROFILE: super::stream::StreamProfile = super::stream::StreamProfile {
     name: "DoT",
