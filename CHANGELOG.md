@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Trust anchors of zones follow their key changes (RFC 5011).** With `dnssec_trust_anchor_state_file` set, `rdns` now follows not only the root but every zone in `dnssec_trust_anchors`: a new key is trusted after 30 days, and a revoked one never again. Each zone has its own file next to the one that is configured. Without the setting nothing changes.
 - **Zones can be signed with RSA/SHA-256 (RFC 5702, RFC 9904).** `algorithm = "rsa-sha256"` in `[authoritative.dnssec]` makes 2048-bit keys. The default stays Ed25519.
 - **DNSSEC trust anchors can be configured (RFC 4035).** `dnssec_trust_anchors` in `[resolver]` takes DS and DNSKEY records, so that a signed private zone validates without the public DNS, or a private root replaces the packaged root keys.
 - **`[cache] stale_response_timeout_ms`** sets how long a client waits for fresh data before it gets expired data (100 to 10000, 1800 by default).
@@ -23,6 +24,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Fixed
+- **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:
+  - the waiting time of a new key followed a TTL that is not signed, so someone able to change the traffic could delay the key without end; it now follows the signed one;
+  - a configured root key without the SEP flag made the state file unreadable at the next start, and `rdns` did not start;
+  - a key published both with and without the REVOKE flag, or a full list of 64 old keys, stopped every later update.
+- **One unusable DNSKEY record no longer breaks a zone (RFC 4034).** A record without the Zone Key flag made the validation of the whole zone fail. It is now ignored.
 - **Security: signed data could be denied without a proof.** With DNSSEC validation on, someone able to change the traffic of the resolver could make it answer "no data", with the AD bit, in three cases: for a name behind a signed alias, by removing the data and the proof; for a name next to a wildcard alias, by replaying that alias; and for a name next to a wildcard, by replaying the wildcard's NSEC record. All three are now SERVFAIL (RFC 4035 §5.3.4, §5.4).
 - **More correct answers from the validating resolver.** A query for the wildcard name itself (`*.example.com`) and an alias from a wildcard to a name in another zone gave SERVFAIL. An alias from a wildcard under NSEC3 Opt-Out had the AD bit although it is not proven (RFC 5155 §9.2).
 - **An alias that a forwarder leaves open is followed.** When the server of a forward zone answered with only a CNAME to a name outside its zones, the client got no address. The resolver now asks for the target, on the path that is configured for it. In iterative mode a query for the CNAME record itself no longer takes the status of the alias target.

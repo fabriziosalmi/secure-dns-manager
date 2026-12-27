@@ -271,6 +271,8 @@ jobs:
         run: bash tests/conformance/rfc5011-bind-rollover-interop.sh
       - name: REC-005 BIND 9 + Unbound staged RFC 5011 add/promote/revoke/remove interop
         run: bash tests/conformance/rfc5011-bind-staged-rollover-interop.sh
+      - name: REC-005 RFC 5011 rollover of a zone below the root, rDNS compared with BIND 9.20.30 and Unbound 1.26.2
+        run: bash tests/conformance/rfc5011-zone-rollover-interop.sh
       - name: REC-006 BIND 9 RFC 9156/8020 QNAME minimization NXDOMAIN-cut and DNAME interop
         run: bash tests/conformance/qname-minimization-bind-interop.sh
       - name: REC-006 BIND 9 signed NSEC/NSEC3 QNAME minimization intermediate-cache interop

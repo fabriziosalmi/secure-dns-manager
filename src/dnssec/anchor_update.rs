@@ -1,10 +1,10 @@
-//! RFC 5011 root trust-anchor rollover state.
+//! RFC 5011 trust-anchor rollover state of one trust point.
 //!
 //! The state machine accepts only DNSKEY RRsets that the caller has already
-//! authenticated through the current root trust anchors. Revocation inputs
+//! authenticated through the current trust anchors of the zone. Revocation inputs
 //! must have passed [`crate::dnssec::rrsig::verify_revocation_rrset`].
 
-use super::algorithms::{DNSKEY_FLAG_REVOKE, DigestType, DnskeyData, DsData};
+use super::algorithms::{DNSKEY_FLAG_REVOKE, DnskeyData};
 use super::trust_anchor::TrustAnchor;
 use crate::protocol::name::DnsName;
 use serde::{Deserialize, Serialize};
@@ -48,10 +48,14 @@ struct ManagedKey {
     revoked_missing_since: Option<u64>,
 }
 
-/// Serializable state for RFC 5011's root trust point.
+/// Serializable state of an RFC 5011 trust point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustAnchorUpdateState {
     version: u8,
+    /// The zone of the trust point: a DS digest covers its name. Each zone
+    /// has a file of its own, whose name says which.
+    #[serde(skip, default = "DnsName::root")]
+    zone: DnsName,
     keys: BTreeMap<String, ManagedKey>,
 }
 
@@ -59,6 +63,7 @@ impl Default for TrustAnchorUpdateState {
     fn default() -> Self {
         Self {
             version: STATE_VERSION,
+            zone: DnsName::root(),
             keys: BTreeMap::new(),
         }
     }
@@ -68,10 +73,8 @@ impl Default for TrustAnchorUpdateState {
 pub enum AnchorUpdateError {
     #[error("unsupported trust-anchor state version")]
     UnsupportedVersion,
-    #[error("root DNSKEY observation exceeds the supported key bound")]
+    #[error("DNSKEY observation exceeds the supported key bound")]
     TooManyKeys,
-    #[error("root DNSKEY observation contains duplicate key identities")]
-    DuplicateKey,
     #[error("DNSKEY observation contains an invalid zone key")]
     InvalidKey,
     #[error("a validating key was not in the authenticated DNSKEY RRset")]
@@ -104,12 +107,11 @@ impl TrustAnchorUpdateState {
             };
             if key != &key_id(&entry.identity_rdata).ok_or(AnchorUpdateError::InvalidState)?
                 || !identity.is_zone_key()
-                || !identity.is_ksk()
                 || identity.is_revoked()
                 || entry.authorizers.len() > MAX_TRACKED_KEYS
                 || entry.authorizers.iter().any(|wire| {
                     DnskeyData::from_rdata(wire).is_none_or(|authorizer| {
-                        authorizer.is_revoked() || !authorizer.is_zone_key() || !authorizer.is_ksk()
+                        authorizer.is_revoked() || !authorizer.is_zone_key()
                     })
                 })
             {
@@ -175,8 +177,11 @@ impl TrustAnchorUpdateState {
                 return Err(AnchorUpdateError::InvalidKey);
             }
             let id = key_id(&key.to_rdata()).ok_or(AnchorUpdateError::InvalidKey)?;
-            if observed.insert(id, key).is_some() {
-                return Err(AnchorUpdateError::DuplicateKey);
+            // Of a key that is there with and without REVOKE, the revoked
+            // form counts.
+            let seen = observed.entry(id).or_insert(key);
+            if key.is_revoked() {
+                *seen = key;
             }
         }
 
@@ -187,7 +192,7 @@ impl TrustAnchorUpdateState {
                     || !observed_rdata.contains(&key.to_rdata())
                     || (!packaged_anchors
                         .iter()
-                        .any(|anchor| anchor.matches_key(key))
+                        .any(|anchor| anchor.matches_key_of(&self.zone, key))
                         && self
                             .keys
                             .get(&key_id(&key.to_rdata()).unwrap_or_default())
@@ -215,7 +220,7 @@ impl TrustAnchorUpdateState {
             unrevoked.flags &= !DNSKEY_FLAG_REVOKE;
             let is_packaged = packaged_anchors
                 .iter()
-                .any(|anchor| anchor.matches_key(&unrevoked));
+                .any(|anchor| anchor.matches_key_of(&self.zone, &unrevoked));
             if !is_packaged {
                 continue;
             }
@@ -330,7 +335,7 @@ impl TrustAnchorUpdateState {
                     && !key.is_revoked()
                     && !packaged_anchors
                         .iter()
-                        .any(|anchor| anchor.matches_key(key))
+                        .any(|anchor| anchor.matches_key_of(&self.zone, key))
                     && !self
                         .keys
                         .contains_key(&key_id(&key.to_rdata()).unwrap_or_default())
@@ -345,11 +350,11 @@ impl TrustAnchorUpdateState {
             if self.keys.contains_key(&id)
                 || packaged_anchors
                     .iter()
-                    .any(|anchor| anchor.matches_key(key))
+                    .any(|anchor| anchor.matches_key_of(&self.zone, key))
             {
                 continue;
             }
-            if self.keys.len() >= MAX_TRACKED_KEYS {
+            if self.keys.len() >= MAX_TRACKED_KEYS && !self.purge_oldest_removed(packaged_anchors) {
                 return Err(AnchorUpdateError::TooManyKeys);
             }
             let add_hold_down_secs = ADD_HOLD_DOWN_SECS.max(u64::from(original_ttl));
@@ -368,6 +373,47 @@ impl TrustAnchorUpdateState {
             );
         }
         Ok(())
+    }
+
+    /// Make room for a new key: forget the removed key that was seen last the
+    /// longest ago (RFC 5011 section 4.2). A configured one stays, or its
+    /// configuration would make it valid again.
+    fn purge_oldest_removed(&mut self, packaged_anchors: &[TrustAnchor]) -> bool {
+        let oldest = self
+            .keys
+            .iter()
+            .filter(|(_, entry)| {
+                entry.status == AnchorKeyStatus::Removed
+                    && DnskeyData::from_rdata(&entry.identity_rdata).is_some_and(|key| {
+                        !packaged_anchors
+                            .iter()
+                            .any(|anchor| anchor.matches_key_of(&self.zone, &key))
+                    })
+            })
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(id, _)| id.clone());
+        oldest.is_some_and(|id| self.keys.remove(&id).is_some())
+    }
+
+    /// The keys whose status differs from `previous`, for the log.
+    fn log_changes(&self, previous: &Self) {
+        for (id, entry) in &self.keys {
+            let before = previous.keys.get(id).map(|entry| entry.status);
+            if before == Some(entry.status) {
+                continue;
+            }
+            let Some(key) = DnskeyData::from_rdata(&entry.identity_rdata) else {
+                continue;
+            };
+            tracing::info!(
+                zone = %self.zone,
+                key_tag = key.key_tag(),
+                algorithm = u8::from(key.algorithm),
+                from = ?before,
+                to = ?entry.status,
+                "RFC 5011 trust anchor changed state"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -400,7 +446,7 @@ impl TrustAnchorUpdateState {
                     let Some(key) = DnskeyData::from_rdata(&entry.identity_rdata) else {
                         return false;
                     };
-                    packaged_anchor.matches_key(&key)
+                    packaged_anchor.matches_key_of(&self.zone, &key)
                         && matches!(
                             entry.status,
                             AnchorKeyStatus::Revoked | AnchorKeyStatus::Removed
@@ -410,10 +456,13 @@ impl TrustAnchorUpdateState {
             .cloned()
             .collect::<Vec<_>>();
         for key in self.active_keys() {
-            if packaged.iter().any(|anchor| anchor.matches_key(&key)) {
+            if packaged
+                .iter()
+                .any(|anchor| anchor.matches_key_of(&self.zone, &key))
+            {
                 continue;
             }
-            let anchor = dynamic_anchor(&key);
+            let anchor = TrustAnchor::for_key(&self.zone, &key);
             if !active.iter().any(|existing| {
                 existing.key_tag == anchor.key_tag
                     && existing.algorithm == anchor.algorithm
@@ -482,7 +531,8 @@ impl TrustAnchorUpdateState {
                 continue;
             }
             let packaged = packaged_anchors.iter().any(|anchor| {
-                DnskeyData::from_rdata(&identity_rdata).is_some_and(|key| anchor.matches_key(&key))
+                DnskeyData::from_rdata(&identity_rdata)
+                    .is_some_and(|key| anchor.matches_key_of(&self.zone, &key))
             });
             if !existing_active && !packaged {
                 continue;
@@ -521,8 +571,16 @@ pub struct PersistentTrustAnchorStore {
 }
 
 impl PersistentTrustAnchorStore {
+    /// Open the state of the root zone.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AnchorUpdateError> {
         Self::open_with(path.into(), remove_stale_state_temps)
+    }
+
+    /// Open the state of another zone, in a file next to `root_path`.
+    pub fn open_zone(root_path: &Path, zone: &DnsName) -> Result<Self, AnchorUpdateError> {
+        let mut store = Self::open(zone_state_path(root_path, zone))?;
+        store.state.get_mut().zone = zone.clone();
+        Ok(store)
     }
 
     fn open_with<F>(path: PathBuf, cleanup_stale_temps: F) -> Result<Self, AnchorUpdateError>
@@ -538,6 +596,16 @@ impl PersistentTrustAnchorStore {
             _lock_file: lock_file,
             state: Mutex::new(state),
         })
+    }
+
+    /// Hand the active anchors to `publish`, in the order of the changes.
+    pub async fn publish_active_anchors(
+        &self,
+        packaged: &[TrustAnchor],
+        publish: impl FnOnce(Vec<TrustAnchor>),
+    ) {
+        let state = self.state.lock().await;
+        publish(state.active_anchors(packaged));
     }
 
     pub async fn active_anchors(&self, packaged: &[TrustAnchor]) -> Vec<TrustAnchor> {
@@ -572,6 +640,7 @@ impl PersistentTrustAnchorStore {
             .await
             .map_err(|error| AnchorUpdateError::StateStore(error.to_string()))??;
         let deleted = candidate.trust_point_deleted(packaged_anchors);
+        candidate.log_changes(&state);
         *state = candidate;
         Ok(deleted)
     }
@@ -605,9 +674,39 @@ impl PersistentTrustAnchorStore {
         tokio::task::spawn_blocking(move || persist_state(&path, &encoded))
             .await
             .map_err(|error| AnchorUpdateError::StateStore(error.to_string()))??;
+        candidate.log_changes(&state);
         *state = candidate;
         Ok(state.active_anchors(packaged_anchors))
     }
+}
+
+/// The state file of a zone below the root: `anchors.json` has
+/// `anchors.json.zone-corp.example.json` next to it. A name that is long or
+/// has other characters than letters, digits, hyphens and underscores is
+/// written as its SHA-256 digest.
+fn zone_state_path(root_path: &Path, zone: &DnsName) -> PathBuf {
+    let dotted = zone.to_dotted();
+    let name = dotted.trim_end_matches('.');
+    let plain = name.len() <= 100
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    let label = if plain {
+        name.to_string()
+    } else {
+        let mut wire = Vec::new();
+        zone.encode_canonical(&mut wire);
+        format!(
+            "sha256-{}",
+            Sha256::digest(&wire)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    };
+    let mut path = root_path.as_os_str().to_os_string();
+    path.push(format!(".zone-{label}.json"));
+    PathBuf::from(path)
 }
 
 fn acquire_state_lock(path: &Path) -> Result<File, AnchorUpdateError> {
@@ -1039,27 +1138,6 @@ fn key_id(rdata: &[u8]) -> Option<String> {
     )
 }
 
-fn dnskey_ds(root: &DnsName, key: &DnskeyData) -> DsData {
-    let mut input = Vec::new();
-    root.encode(&mut input);
-    input.extend_from_slice(&key.to_rdata());
-    DsData {
-        key_tag: key.key_tag(),
-        algorithm: key.algorithm,
-        digest_type: DigestType::Sha256,
-        digest: Sha256::digest(input).to_vec(),
-    }
-}
-
-fn dynamic_anchor(key: &DnskeyData) -> TrustAnchor {
-    let ds = dnskey_ds(&DnsName::root(), key);
-    TrustAnchor {
-        key_tag: ds.key_tag,
-        algorithm: ds.algorithm,
-        digest_hex: ds.digest.iter().map(|byte| format!("{byte:02X}")).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// Some tests spawn this test binary as a child process. A fork briefly
@@ -1084,7 +1162,7 @@ mod tests {
     }
 
     fn anchor(key: &DnskeyData) -> TrustAnchor {
-        dynamic_anchor(key)
+        TrustAnchor::for_key(&DnsName::root(), key)
     }
 
     #[test]
@@ -2742,5 +2820,185 @@ mod tests {
                 if message.contains("state parent must not be group- or world-writable")
         ));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn observe(
+        state: &mut TrustAnchorUpdateState,
+        now: u64,
+        keys: &[DnskeyData],
+        signer: &DnskeyData,
+        anchors: &[TrustAnchor],
+    ) -> Result<(), AnchorUpdateError> {
+        let revoked: Vec<_> = keys
+            .iter()
+            .filter(|key| key.is_revoked())
+            .cloned()
+            .collect();
+        state.observe_validated_root_rrset(
+            now,
+            3600,
+            keys,
+            std::slice::from_ref(signer),
+            &revoked,
+            anchors,
+        )
+    }
+
+    #[tokio::test]
+    async fn each_zone_has_its_own_state_that_survives_a_restart() {
+        let _process_guard = STORE_PROCESS_GUARD.lock().await;
+        let directory = std::env::temp_dir().join(format!(
+            "rdns-rfc5011-zones-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let root_path = directory.join("anchors.json");
+        let zone = DnsName::from_str("corp.example.").unwrap();
+        let (original, added) = (key(120, 257), key(121, 257));
+        // A configured key does not need the SEP flag (RFC 4034 section 2.1.1).
+        let without_sep = key(122, 256);
+        let anchors = [
+            TrustAnchor::for_key(&zone, &original),
+            TrustAnchor::for_key(&zone, &without_sep),
+        ];
+        let rrset = [original.clone(), without_sep.clone(), added.clone()];
+        let root = PersistentTrustAnchorStore::open(&root_path).unwrap();
+        let store = PersistentTrustAnchorStore::open_zone(&root_path, &zone).unwrap();
+        for now in [100, 100 + ADD_HOLD_DOWN_SECS] {
+            store
+                .observe_validated_root_rrset(
+                    now,
+                    3600,
+                    &rrset,
+                    &[original.clone(), without_sep.clone()],
+                    &[],
+                    &anchors,
+                )
+                .await
+                .unwrap();
+        }
+        drop(store);
+        let store = PersistentTrustAnchorStore::open_zone(&root_path, &zone).unwrap();
+        let active = store.active_anchors(&anchors).await;
+        for key in &rrset {
+            assert!(
+                active
+                    .iter()
+                    .any(|anchor| anchor.matches_key_of(&zone, key))
+            );
+        }
+        assert!(root.key_status(&added).await.is_none());
+        drop((root, store));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn state_files_of_different_zones_never_collide() {
+        let root = Path::new("/state/anchors.json");
+        let long = format!("{0}.{0}.{0}.", "a".repeat(60));
+        let paths: HashSet<PathBuf> = ["corp.", "corp.lock.", "corp.json.", "corp.json.lock."]
+            .into_iter()
+            .chain(["a\\/b.", "a\\/c.", &long])
+            .flat_map(|zone| {
+                let path = zone_state_path(root, &DnsName::from_str(zone).unwrap());
+                assert_eq!(path.parent(), root.parent(), "{zone}");
+                let mut lock = path.clone().into_os_string();
+                lock.push(".lock");
+                [path, PathBuf::from(lock)]
+            })
+            .chain([
+                root.to_path_buf(),
+                PathBuf::from("/state/anchors.json.lock"),
+            ])
+            .collect();
+        assert_eq!(paths.len(), 2 * 7 + 2);
+        assert_eq!(
+            zone_state_path(root, &DnsName::from_str("Corp.Example.").unwrap()),
+            Path::new("/state/anchors.json.zone-corp.example.json")
+        );
+    }
+
+    #[test]
+    fn key_published_with_and_without_revoke_is_revoked() {
+        let (old, other) = (key(123, 257), key(124, 257));
+        let anchors = [anchor(&old), anchor(&other)];
+        let mut state = TrustAnchorUpdateState::default();
+        observe(
+            &mut state,
+            100,
+            &[old.clone(), other.clone()],
+            &other,
+            &anchors,
+        )
+        .unwrap();
+        let mut gone = old.clone();
+        gone.flags |= DNSKEY_FLAG_REVOKE;
+        let rrset = [old.clone(), gone, other.clone()];
+        observe(&mut state, 200, &rrset, &other, &anchors).unwrap();
+        assert_eq!(state.key_status(&old), Some(AnchorKeyStatus::Revoked));
+        assert_eq!(state.key_status(&other), Some(AnchorKeyStatus::Valid));
+        assert_eq!(state.active_keys().len(), 1);
+    }
+
+    /// A zone that changes its key every month fills the table with removed
+    /// keys. The oldest one makes room, but not a configured one.
+    #[test]
+    fn oldest_removed_key_makes_room_for_a_new_one() {
+        let (configured, current) = (key(1, 257), key(2, 257));
+        let anchors = [anchor(&configured), anchor(&current)];
+        let mut state = TrustAnchorUpdateState::default();
+        observe(
+            &mut state,
+            100,
+            &[configured.clone(), current.clone()],
+            &current,
+            &anchors,
+        )
+        .unwrap();
+        let template = state.keys[&key_id(&configured.to_rdata()).unwrap()].clone();
+        state
+            .keys
+            .get_mut(&key_id(&configured.to_rdata()).unwrap())
+            .unwrap()
+            .status = AnchorKeyStatus::Removed;
+        for seed in 3..=MAX_TRACKED_KEYS as u8 {
+            let removed = key(seed, 257).to_rdata();
+            state.keys.insert(
+                key_id(&removed).unwrap(),
+                ManagedKey {
+                    identity_rdata: removed,
+                    status: AnchorKeyStatus::Removed,
+                    last_seen: 200 + u64::from(seed),
+                    ..template.clone()
+                },
+            );
+        }
+        assert_eq!(state.keys.len(), MAX_TRACKED_KEYS);
+        let added = key(200, 257);
+        observe(
+            &mut state,
+            1000,
+            &[current.clone(), added.clone()],
+            &current,
+            &anchors,
+        )
+        .unwrap();
+        assert_eq!(state.key_status(&added), Some(AnchorKeyStatus::AddPending));
+        assert_eq!(state.key_status(&key(3, 257)), None);
+        assert_eq!(
+            state.key_status(&key(4, 257)),
+            Some(AnchorKeyStatus::Removed)
+        );
+        assert_eq!(
+            state.key_status(&configured),
+            Some(AnchorKeyStatus::Removed)
+        );
+        assert_eq!(state.keys.len(), MAX_TRACKED_KEYS);
     }
 }

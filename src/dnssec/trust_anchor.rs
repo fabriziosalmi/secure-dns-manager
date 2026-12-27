@@ -141,7 +141,7 @@ pub struct TrustAnchor {
 
 impl TrustAnchor {
     /// The SHA-256 anchor for a DNSKEY of `zone`.
-    fn for_key(zone: &DnsName, key: &DnskeyData) -> Self {
+    pub(super) fn for_key(zone: &DnsName, key: &DnskeyData) -> Self {
         let mut input = Vec::new();
         zone.encode_canonical(&mut input);
         input.extend_from_slice(&key.to_rdata());
@@ -156,6 +156,7 @@ impl TrustAnchor {
     }
 
     /// Verify that a root DNSKEY matches this trust anchor.
+    #[cfg(test)]
     pub fn matches_key(&self, key: &DnskeyData) -> bool {
         self.matches_key_of(&DnsName::root(), key)
     }
