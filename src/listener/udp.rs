@@ -32,7 +32,7 @@ const UDP_BATCH_SIZE: usize = 64;
 /// typical DNS stub-resolver first retry (5 s on glibc / BSD libc / dig),
 /// so a client that doesn't get an answer in this window will retry before
 /// its own deadline rather than timing out on the user.
-const UDP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub(super) const UDP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Shared context for all UDP query handlers.
 struct QueryContext {

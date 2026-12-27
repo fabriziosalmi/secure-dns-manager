@@ -143,6 +143,10 @@ tests = [
   "auth::dname_tests::rfc6672_qtype_cname_below_a_dname_restarts_at_the_substituted_name",
   "auth::dname_tests::rfc6672_substitution_overflow_is_yxdomain_with_the_dname",
   "auth::dname_tests::rfc6672_zone_file_load_refuses_data_below_a_dname_owner",
+  "auth::dname_tests::rfc6672_data_below_a_dname_is_in_no_section_of_a_response",
+  "auth::dname_tests::rfc6672_srv_records_are_checked_only_where_they_are_visible",
+  "auth::ddns::tests::rfc6672_a_dname_added_above_names_hides_them_until_it_is_removed",
+  "auth::zone_tree::tests::rfc6672_a_dname_in_the_parent_zone_hides_a_loaded_zone",
   "auth::dnssec_proof_tests::rfc4035_wildcard_answer_carries_the_expanded_rrsig_and_the_closer_match_proof",
   "auth::dnssec_proof_tests::rfc4035_chased_wildcard_cname_keeps_its_closer_match_proof",
   "auth::dnssec_proof_tests::rfc4035_rfc5155_negative_answers_at_and_below_empty_non_terminals_are_proven",
@@ -193,10 +197,11 @@ harness = [
   { suite = "parity", pass = "PASS AUTH-001 DNAME substitution on the wire: a name below the DNAME owner gets the DNAME, a CNAME synthesized with the DNAME TTL, then the in-zone target A, with AA and NOERROR" },
   { suite = "parity", pass = "PASS AUTH-001 DNAME owner data below it is refused by the API with 409 dname_conflict and nothing is written" },
   { suite = "api", pass = "PASS cargo-test dname_is_substituted_on_the_wire_and_data_below_it_is_refused" },
+  { suite = "api", pass = "PASS cargo-test records_that_a_dname_hides_stay_editable" },
   { suite = "parity", pass = "PASS authoritative A query follows a two-hop in-zone CNAME chain on the wire: CNAME, CNAME, then the target A with exact RDATA" },
 ]
 gaps = '''
-Verified as written: 50 in-process cargo tests (covering longest matching zone, nested active zones, ancestor-only ENTs, parent/child cuts, referrals, RFC 9471 in-domain glue and TC truncation, wildcards, ENT wildcards, CNAME chains/loops, DNAME RFC 6672, NSEC/NSEC3/Opt-Out proofs, and REFUSED AA=0/RA=0 outside served zones/classes) plus parity/API harness checks and continuous CI conformance jobs against independent BIND 9 delv, Unbound 1.26.2, and Knot Resolver (tests/conformance/dnssec-authoritative-interop.sh and tests/conformance/rfc9471-unbound-glue-interop.sh in .github/workflows/ci.yml).'''
+Verified as written: 60 in-process cargo tests (covering longest matching zone, nested active zones, ancestor-only ENTs, parent/child cuts, referrals, RFC 9471 in-domain glue and TC truncation, wildcards, ENT wildcards, CNAME chains/loops, DNAME RFC 6672, NSEC/NSEC3/Opt-Out proofs, and REFUSED AA=0/RA=0 outside served zones/classes) plus parity/API harness checks and continuous CI conformance jobs against independent BIND 9 delv, Unbound 1.26.2, and Knot Resolver (tests/conformance/dnssec-authoritative-interop.sh and tests/conformance/rfc9471-unbound-glue-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "AUTH-002"
@@ -293,11 +298,15 @@ id = "AUTH-007"
 state = "verified"
 tests = [
   "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+  "auth::update_forward_tests::rfc2136_unsigned_update_reaches_the_primary_with_a_new_id",
+  "auth::update_forward_tests::rfc8945_update_with_a_shared_key_is_signed_with_the_key_of_the_primary",
+  "auth::update_forward_tests::rfc8945_update_with_a_key_for_the_primary_is_forwarded_unchanged",
 ]
 break_tests = [
   "listener::ra_header_tests::auth007_dynamic_update_disabled_across_udp_tcp_and_config_fail_closed",
+  "auth::update_forward_tests::updates_are_forwarded_only_for_the_networks_of_the_zone",
 ]
-note = "Code: src/listener/mod.rs; src/config.rs (deny_unknown_fields); docs/api.md."
+note = "Code: src/listener/mod.rs; src/auth/ddns.rs; src/auth/update_forward.rs; src/config.rs (deny_unknown_fields); docs/api.md."
 gaps = '''
 Verified as written: RFC 2136 Dynamic Update (Opcode::Update) remains disabled fail-closed across live UDP, live TCP, and handler paths (answering NOTIMP with AA=0 without mutating zone records or SOA serials), and unrecognized dynamic-update config keys are rejected at startup.'''
 
@@ -311,6 +320,7 @@ tests = [
   "auth::signer::tests::online_signer_output_validates_with_every_algorithm_and_denial_mode",
   "auth::signer::tests::rfc4035_every_rrset_is_signed_with_each_algorithm_of_the_zone",
   "auth::signer::tests::rfc5702_rsasha256_keys_have_2048_bits_and_survive_a_reload",
+  "auth::signer::tests::rfc6672_names_below_a_dname_are_not_signed_or_in_the_denial_chain",
   "auth::signer::tests::rfc6781_zsk_prepublish_and_ksk_double_signature_rollovers_preserve_validation",
   "auth::rollover_tests::rfc6781_zsk_rollover_waits_for_the_caches",
   "auth::rollover_tests::rfc6781_ksk_rollover_waits_for_the_caches_and_the_parent",
@@ -394,6 +404,7 @@ tests = [
   "resolver::iterative_tests::non_in_qclass_is_refused_iteratively_and_forwarded_with_original_class",
   "resolver::iterative_tests::out_of_bailiwick_answer_and_additional_data_is_not_accepted",
   "resolver::iterative_tests::out_of_bailiwick_authority_data_is_not_accepted",
+  "resolver::iterative_tests::rfc6672_dname_answers_of_authoritative_servers_are_completed",
   "resolver::iterative_tests::forwarded_queries_vary_source_port_and_id",
   "resolver::iterative_tests::forwarded_response_on_another_query_port_is_rejected",
   "resolver::iterative_tests::dead_first_forwarder_fails_over_inside_the_udp_client_budget",
@@ -415,6 +426,8 @@ tests = [
   "cache::fast_store::tests::test_fast_cache_ttl_clamping",
   "protocol::record::tests::received_ttl_with_the_top_bit_set_is_read_as_seven_days",
   "resolver::recursive::tests::rfc2308_negative_cache_uses_name_scope_and_bounded_soa_ttl",
+  "resolver::recursive::tests::fail_closed::rfc6672_only_a_secure_dname_is_reused",
+  "resolver::recursive::tests::fail_closed::rfc6672_cached_dname_is_not_the_last_word",
   "resolver::recursive::tests::fail_closed::cached_answer_with_an_expired_signature_is_refetched",
   "resolver::iterative_tests::rfc8020_minimised_nxdomain_cuts_later_queries_below_it",
   "resolver::iterator::tests::delegation_cache_caps_ttl_at_configured_max_ttl",

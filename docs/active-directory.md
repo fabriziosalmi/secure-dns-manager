@@ -88,7 +88,7 @@ Keep the DCs themselves pointed at the DCs for DNS, not at `rdns`.
 
 ## Dynamic updates
 
-Domain members send their updates to the primary server named in the zone's SOA record, which `rdns` returns unchanged. They must therefore reach the DCs on port 53, UDP and TCP, even when `rdns` is their only configured resolver. `rdns` does not pass updates on.
+Domain members send their updates to the primary server named in the zone's SOA record, which `rdns` returns unchanged. They must therefore reach the DCs on port 53, UDP and TCP, even when `rdns` is their only configured resolver. `rdns` refuses updates for its copy of a zone. With `allow_update_forwarding` it passes them on to the DCs, but that does not help domain members whose zone takes only secure updates: `rdns` does not pass on the key negotiation (GSS-TSIG) that those need.
 
 ## Check it
 

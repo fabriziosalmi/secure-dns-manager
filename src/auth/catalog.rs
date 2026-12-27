@@ -173,6 +173,20 @@ impl ZoneCatalog {
         *self.notify_tx.write() = Some(tx);
     }
 
+    /// RFC 6672 §2.4: "a server ought to refuse to load a zone subordinate to
+    /// the owner of a DNAME record in the ancestor zone". The two zones can
+    /// have different owners and load in any order, so the zone is served to
+    /// those who ask this server for it, and the log says who will not.
+    fn warn_if_hidden(tree: &ZoneTree, origin: &DnsName) {
+        if let Some(parent) = tree.zone_with_dname_above(origin) {
+            tracing::warn!(
+                zone = %origin,
+                parent = %parent,
+                "A DNAME in the parent zone redirects every name of this zone; resolvers that start at the parent do not reach it (RFC 6672 section 2.4)"
+            );
+        }
+    }
+
     fn emit_zone_change(&self, old: Option<Arc<Zone>>, new: &Zone) {
         if let Some(prev) = old {
             self.journal.record_transition(&prev, new);
@@ -314,6 +328,7 @@ impl ZoneCatalog {
                 }
             }
             for origin in next.zone_names().into_iter().cloned().collect::<Vec<_>>() {
+                Self::warn_if_hidden(&next, &origin);
                 if let (Some(prev), Some(curr)) = (tree.find_zone(&origin), next.find_zone(&origin))
                     && prev.origin == origin
                     && curr.origin == origin
@@ -366,6 +381,7 @@ impl ZoneCatalog {
                 .filter(|z| z.origin == origin)
                 .map(Arc::clone);
             tree.insert(zone);
+            Self::warn_if_hidden(&tree, &origin);
             let curr = tree
                 .find_zone(&origin)
                 .filter(|z| z.origin == origin)
@@ -427,6 +443,7 @@ impl ZoneCatalog {
             zone.source_zone_id = Some(zone_id);
             zone.source_revision = Some(revision);
             tree.insert(zone);
+            Self::warn_if_hidden(&tree, &origin);
             let curr = tree
                 .find_zone(&origin)
                 .filter(|z| z.origin == origin)

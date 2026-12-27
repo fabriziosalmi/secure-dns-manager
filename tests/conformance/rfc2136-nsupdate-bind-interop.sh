@@ -25,6 +25,7 @@ chmod 0755 "$WORK_DIR"
 
 RDNS_CONTAINER="rdns-ddns-$$"
 PG_CONTAINER="rdns-ddns-pg-$$"
+BIND_CONTAINER="rdns-ddns-bind-$$"
 
 cleanup() {
   local exit_code=$?
@@ -33,7 +34,7 @@ cleanup() {
     echo "=== logs: $RDNS_CONTAINER ===" >&2
     docker logs "$RDNS_CONTAINER" 2>&1 || true
   fi
-  docker rm -f "$RDNS_CONTAINER" >/dev/null 2>&1 || true
+  docker rm -f -v "$RDNS_CONTAINER" "$BIND_CONTAINER" >/dev/null 2>&1 || true
   docker rm -f -v "$PG_CONTAINER" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
   if (( OWN_IMAGE == 1 )); then
@@ -131,6 +132,7 @@ secret = "env:RDNS_DDNS_TSIG_SECRET"
 [[authoritative.transfer.zones]]
 zone = "ddns-interop.test."
 allow_update = ["${SUBNET}"]
+allow_transfer = ["${SUBNET}"]
 tsig_keys = ["ddns-key.test."]
 require_tsig = true
 
@@ -304,5 +306,38 @@ grep -q "ns1.ddns-interop.test." <<< "$alias_out" || { echo "Expected the CNAME 
 soa5="$(bind_dig @"$RDNS_IP" -p 1053 +short +time=2 +tries=1 ddns-interop.test. SOA)"
 grep -q "2026121804" <<< "$soa5" || { echo "Expected SOA serial to stay 2026121804, got: $soa5" >&2; exit 1; }
 echo "PASS nsupdate_a_record_at_a_cname_owner_ignored"
+
+# 8. RFC 2136 §6: a BIND secondary forwards an update to rDNS. The TSIG of the
+#    client covers another message ID than the one that BIND chose.
+cat > "$WORK_DIR/named.conf" <<NAMED
+options { directory "/tmp"; listen-on port 5353 { any; }; listen-on-v6 { none; }; recursion no; dnssec-validation no; };
+key "ddns-key.test." { algorithm hmac-sha256; secret "${TSIG_SECRET_GOOD}"; };
+zone "ddns-interop.test." {
+  type secondary; file "/tmp/zone.db";
+  primaries { ${RDNS_IP} port 1053 key "ddns-key.test."; };
+  allow-update-forwarding { any; };
+};
+NAMED
+docker run -d --name "$BIND_CONTAINER" --network "$NETWORK" \
+  -v "$WORK_DIR/named.conf:/etc/bind/named.conf:ro" "$BIND_IMAGE" -g -c /etc/bind/named.conf >/dev/null
+BIND_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$BIND_CONTAINER")"
+bind_ready=0
+for _ in $(seq 1 40); do
+  if bind_dig @"$BIND_IP" -p 5353 +short +time=2 +tries=1 ddns-interop.test. SOA 2>/dev/null | grep -q 2026121804; then
+    bind_ready=1
+    break
+  fi
+  sleep 0.25
+done
+(( bind_ready == 1 )) || { docker logs "$BIND_CONTAINER" >&2; echo "BIND did not transfer the zone" >&2; exit 1; }
+bind_nsupdate -v -y "hmac-sha256:ddns-key.test.:${TSIG_SECRET_GOOD}" <<EOF
+server ${BIND_IP} 5353
+zone ddns-interop.test.
+update add forwarded.ddns-interop.test. 60 A 192.0.2.77
+send
+EOF
+fwd_out="$(bind_dig @"$RDNS_IP" -p 1053 +short +time=2 +tries=1 forwarded.ddns-interop.test. A)"
+[[ "$fwd_out" == "192.0.2.77" ]] || { echo "Expected the forwarded update at rDNS, got: $fwd_out" >&2; exit 1; }
+echo "PASS nsupdate_forwarded_by_a_bind_secondary"
 
 echo "PASS rfc2136-nsupdate-bind-interop (RFC 2136 DDNS + RFC 8945 TSIG verified with BIND 9.20.30 nsupdate, stored in PostgreSQL)"

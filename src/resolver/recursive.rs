@@ -15,6 +15,9 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+use crate::resolver::dname::{
+    DnameTargetError, complete_dname_answer, dname_overflows, dname_target,
+};
 use crate::resolver::tcp_pool::TcpUpstreamPool;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -1037,9 +1040,9 @@ impl Resolver {
     /// the caller can use its RCODE and negative-answer sections as required
     /// by RFC 6147 §5.1.6.
     ///
-    /// Follows CNAME and DNAME chains itself (bounded): a forwarded upstream
-    /// that doesn't chase aliases must still reach terminal A records before
-    /// synthesis.
+    /// Follows alias chains itself (bounded): a forwarded upstream that
+    /// doesn't chase aliases must still reach terminal A records before
+    /// synthesis. A DNAME already has its synthesized CNAME here.
     /// Each hop goes through `resolve`, so it benefits from (and
     /// populates) the per-name A cache; re-entry into synthesis is
     /// impossible because the inner queries have `rtype == A`.
@@ -1105,56 +1108,19 @@ impl Resolver {
                 RData::CNAME(t) => Some(t.clone()),
                 _ => None,
             });
-            let mut dname_match = None;
-            let mut dname_error = None;
-            for record in &a_resp.answers {
-                match dname_target(&qname, record) {
-                    Ok(Some(target)) => {
-                        dname_match = Some((record, target));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        dname_error = Some(error);
-                        break;
-                    }
-                }
-            }
             chain.extend(records);
             if let Some(target) = target {
                 qname = target;
-            } else if matches!(&dname_error, Some(DnameTargetError::NameTooLong)) {
-                let mut response = a_resp;
-                response.header.rcode = Rcode::YxDomain;
-                prepend_dns64_cname_chain(&mut response, &mut chain);
-                return Err(Box::new(response));
-            } else if dname_error.is_some() {
+            } else if a_resp.answers.iter().any(|record| {
+                matches!(
+                    dname_target(&qname, record),
+                    Err(DnameTargetError::Malformed)
+                )
+            }) {
                 let mut response = self.build_servfail(name, RecordType::A, rclass);
                 chain.clear();
                 prepend_dns64_cname_chain(&mut response, &mut chain);
                 return Err(Box::new(response));
-            } else if let Some((dname, target)) = dname_match {
-                chain.extend(
-                    a_resp
-                        .answers
-                        .iter()
-                        .filter(|record| {
-                            record.name == dname.name
-                                && record.rtype == RecordType::RRSIG
-                                && matches!(&record.rdata, RData::Raw { data, .. }
-                                    if RrsigData::from_rdata(data)
-                                        .is_some_and(|sig| sig.type_covered == 39))
-                        })
-                        .cloned(),
-                );
-                chain.push(ResourceRecord {
-                    name: qname,
-                    rtype: RecordType::CNAME,
-                    rclass: RecordClass::IN,
-                    ttl: dname.ttl,
-                    rdata: RData::CNAME(target.clone()),
-                });
-                qname = target;
             } else {
                 let mut terminal = a_resp;
                 prepend_dns64_cname_chain(&mut terminal, &mut chain);
@@ -2258,20 +2224,137 @@ impl Resolver {
         None
     }
 
-    /// Send one client question upstream: to the forward zone that holds the
-    /// name, else to the global forwarders, else to the authoritative servers.
-    async fn query_upstream(
+    /// RFC 6672 §3.4.1 step 1: the DNAME of the closest ancestor of `name`
+    /// that has one in the cache, with the CNAME synthesized from it. Only a
+    /// record that this resolver validated as Secure is used: a DNAME speaks
+    /// for every name below it, so a forged one would do more harm than any
+    /// other record (§3.4).
+    fn cached_dname_answer(
         &self,
         name: &DnsName,
         rtype: RecordType,
-        rclass: RecordClass,
+        current_anchor_fp: u64,
+    ) -> Option<Message> {
+        let labels = name.labels();
+        for first_label in 1..labels.len() {
+            let owner = DnsName::from_labels(&labels[first_label..]).ok()?;
+            if !self.same_upstream_path(name, &owner) || self.is_above_trust_anchor(&owner, name) {
+                return None;
+            }
+            let key = CacheKey::new(owner.clone(), RecordType::DNAME, RecordClass::IN);
+            let Some(entry) = self.inner.cache.lookup_internal(&key).filter(|entry| {
+                !entry.negative
+                    && entry.validation_status == Some(ValidationStatus::Secure)
+                    && entry.trust_anchor_fingerprint == current_anchor_fp
+                    && unix_time().is_some_and(|now| !entry.signatures_expired_at(now))
+            }) else {
+                continue;
+            };
+            let mut response = self.build_cached_response(name, rtype, RecordClass::IN, &entry);
+            response
+                .answers
+                .retain(|record| is_dname_or_its_signature(record, &owner));
+            response.authority.clear();
+            complete_dname_answer(&mut response, name);
+            response.header.ns_count = 0;
+            let redirects = is_dname_overflow(&response)
+                || response
+                    .answers
+                    .iter()
+                    .any(|record| record.name == *name && record.rtype == RecordType::CNAME);
+            return redirects.then_some(response);
+        }
+        None
+    }
+
+    /// Cache each DNAME of a validated answer under its own name, so that it
+    /// redirects the other names below it (RFC 6672 §3.4). A DNAME that is not
+    /// Secure stays part of the answer it came with, and one that was expanded
+    /// from a wildcard says nothing about other names (§3.3).
+    async fn cache_validated_dnames(
+        &self,
+        asked: &DnsName,
+        response: &Message,
+        trust_anchor_fingerprint: u64,
+    ) {
+        if !self.inner.cache.is_enabled() {
+            return;
+        }
+        let Some(now) = unix_time() else {
+            return;
+        };
+        for rrset in group_rrsets(response) {
+            if rrset[0].rtype != RecordType::DNAME || rrset[0].ttl == 0 {
+                continue;
+            }
+            let owner = rrset[0].name.clone();
+            let key = CacheKey::new(owner.clone(), RecordType::DNAME, RecordClass::IN);
+            let known = self.inner.cache.lookup_internal(&key).is_some_and(|entry| {
+                entry.validation_status == Some(ValidationStatus::Secure)
+                    && entry.trust_anchor_fingerprint == trust_anchor_fingerprint
+                    && !entry.signatures_expired_at(now)
+                    && entry
+                        .answers
+                        .iter()
+                        .any(|record| record.rdata == rrset[0].rdata)
+            });
+            if known {
+                continue;
+            }
+            let all_records = message_records(response);
+            let outcome = chain::with_validation_budget(self.classify_rrset(
+                asked,
+                response,
+                &all_records,
+                &rrset,
+                now,
+            ))
+            .await;
+            let verified = outcome.status == ValidationStatus::Secure
+                && outcome.verified_by.is_some_and(|(_, labels)| {
+                    !crate::dnssec::denial::is_wildcard_expansion(&owner, labels)
+                });
+            if !verified {
+                continue;
+            }
+            let answers: Vec<_> = response
+                .answers
+                .iter()
+                .filter(|record| is_dname_or_its_signature(record, &owner))
+                .cloned()
+                .collect();
+            let ttl = answers.iter().map(|record| record.ttl).min().unwrap_or(0);
+            if ttl == 0 {
+                continue;
+            }
+            let signatures_expire_at =
+                crate::cache::entry::earliest_signature_expiration(answers.iter(), now);
+            let mut entry = CacheEntry::new(answers, vec![], vec![], ttl, false, Rcode::NoError);
+            entry.validation_status = Some(ValidationStatus::Secure);
+            entry.signatures_expire_at = signatures_expire_at;
+            entry.trust_anchor_fingerprint = trust_anchor_fingerprint;
+            self.inner
+                .cache
+                .remove(&CacheKey::nxdomain(owner, RecordClass::IN));
+            self.inner.cache.insert_preserving_ttl(key, entry);
+        }
+    }
+
+    /// Send one client question upstream: to the forward zone that holds the
+    /// name, else to the global forwarders, else to the authoritative servers.
+    /// `cached_dname` is the redirection that the cache already gives.
+    async fn query_upstream(
+        &self,
+        question: &CacheKey,
         checking_disabled: bool,
         validation_required: bool,
         dnssec_passthrough: bool,
+        cached_dname: Option<Message>,
     ) -> anyhow::Result<Message> {
+        let (name, rtype, rclass) = (&question.name, question.rtype, question.rclass);
         // Only set CD=1 upstream when local validation will actually run (or client set CD=1),
         // so non-IN classes such as QCLASS=ANY do not disable upstream DNSSEC validation.
-        let ask = async |name: &DnsName| {
+        let ask_upstream = async |name: &DnsName| {
             let forward_cd = checking_disabled
                 || (validation_required && !self.is_validation_exempt(name, name));
             if let Some(forward_zone) = self.match_forward_zone(name) {
@@ -2291,7 +2374,28 @@ impl Resolver {
                     .await
             }
         };
-        let mut response = ask(name).await?;
+        let ask = async |name: &DnsName| {
+            let mut response = ask_upstream(name).await?;
+            complete_dname_answer(&mut response, name);
+            Ok::<_, anyhow::Error>(response)
+        };
+        let mut response = match cached_dname {
+            Some(alias) => match alias_left_open(&alias, name, rtype) {
+                Some(target) => {
+                    let next = ask(&target).await?;
+                    if answers_alias(&next) {
+                        let mut response = alias;
+                        append_alias_answer(&mut response, next);
+                        response
+                    } else {
+                        ask(name).await?
+                    }
+                }
+                // The name is too long after the substitution.
+                None => alias,
+            },
+            None => ask(name).await?,
+        };
         // An authoritative server used as a forwarder follows an alias only
         // inside its own zones. Ask for the rest of the chain here, each name
         // on its own path. If that fails, the answer stays as it was.
@@ -2301,12 +2405,7 @@ impl Resolver {
             };
             tracing::debug!(original = %name, target = %target, "Following an alias that the forwarder left open");
             match ask(&target).await {
-                Ok(next)
-                    if matches!(next.header.rcode, Rcode::NoError | Rcode::NxDomain)
-                        && !(next.answers.is_empty() && next.authority.is_empty()) =>
-                {
-                    append_alias_answer(&mut response, next);
-                }
+                Ok(next) if answers_alias(&next) => append_alias_answer(&mut response, next),
                 _ => break,
             }
         }
@@ -2364,20 +2463,26 @@ impl Resolver {
             refused.header.rcode = Rcode::Refused;
             return refused;
         }
-        let ask = || {
+        // RFC 6672 §3.4.1 step 1: a validated DNAME in the cache redirects the
+        // names below it without asking for them.
+        let cached_dname = (validation_required && current_anchor_fp != 0)
+            .then(|| self.cached_dname_answer(name, rtype, current_anchor_fp))
+            .flatten();
+        let ask = |cached_dname| {
             self.query_upstream(
-                name,
-                rtype,
-                rclass,
+                &key,
                 checking_disabled,
                 validation_required,
                 dnssec_passthrough,
+                cached_dname,
             )
         };
-        let ask_and_validate = async || {
-            let result = ask().await;
+        let ask_and_validate = async |cached_dname| {
+            let result = ask(cached_dname).await;
             let status = match &result {
-                Ok(response) if matches!(response.rcode_value(), 0 | 3) => {
+                Ok(response)
+                    if matches!(response.rcode_value(), 0 | 3) || is_dname_overflow(response) =>
+                {
                     Some(self.validate_response(name, rtype, response).await)
                 }
                 _ => None,
@@ -2386,12 +2491,12 @@ impl Resolver {
         };
         let (result, validated) = if validation_required {
             let first_attempt = super::resend::FirstAttempt::default();
-            let mut outcome = Box::pin(first_attempt.observe(ask_and_validate())).await;
+            let mut outcome = Box::pin(first_attempt.observe(ask_and_validate(cached_dname))).await;
             // RFC 4035 §5.4: a denial proof may be incomplete because of the
             // server or the path, so ask again, once.
             if outcome.1 == Some(ValidationStatus::Bogus) {
                 tracing::debug!(name = %name, rtype = %rtype, "Response did not validate; asking again");
-                let second = Box::pin(first_attempt.resend(ask_and_validate())).await;
+                let second = Box::pin(first_attempt.resend(ask_and_validate(None))).await;
                 if second
                     .1
                     .is_some_and(ValidationStatus::is_servable_after_validation)
@@ -2401,7 +2506,7 @@ impl Resolver {
             }
             outcome
         } else {
-            (ask().await, None)
+            (ask(None).await, None)
         };
 
         match result {
@@ -2417,6 +2522,14 @@ impl Resolver {
                 // (an intercepting path was measured answering SERVFAIL with
                 // AA, RA and AD set) must not reach the client.
                 response.header.ad = false;
+                if let Some(status) = validated
+                    && !status.is_servable_after_validation()
+                {
+                    self.record_dnssec_status(status);
+                    let mut failure = self.build_servfail(name, rtype, rclass);
+                    add_validation_failure_ede(&mut failure, status);
+                    return failure;
+                }
                 // RFC 8767: responses other than NOERROR and NXDOMAIN do
                 // not refresh cached data. SERVFAIL (and other upstream
                 // errors) may therefore fall back to an eligible stale
@@ -2438,6 +2551,19 @@ impl Resolver {
                         "Upstream returned an error; serving stale answer"
                     );
                     return self.build_stale_response(name, rtype, rclass, &stale);
+                }
+                // RFC 6672 §2.2: the name has no data of any type, so there is
+                // nothing for DNS64 to look up either.
+                if is_dname_overflow(&response) {
+                    if let Some(status) = validated {
+                        self.record_dnssec_status(status);
+                        if let Some(now) = unix_time() {
+                            cap_ttls_to_signatures(&mut response, now);
+                        }
+                        self.cache_validated_dnames(name, &response, current_anchor_fp)
+                            .await;
+                    }
+                    return response;
                 }
                 if request_dnssec
                     && !checking_disabled
@@ -2639,6 +2765,7 @@ impl Resolver {
                     && let Some(now) = unix_time()
                 {
                     cap_ttls_to_signatures(&mut response, now);
+                    complete_dname_answer(&mut response, name);
                 }
                 add_validation_ede(&mut response, status);
                 DnssecValidator::set_ad_bit(&mut response, status);
@@ -2663,6 +2790,10 @@ impl Resolver {
                         synthesized_dns64,
                         anchor_fp,
                     );
+                    if validation_required && anchor_fp != 0 && !dns64_a_fallback {
+                        self.cache_validated_dnames(name, &response, anchor_fp)
+                            .await;
+                    }
                 }
                 response
             }
@@ -2819,14 +2950,21 @@ impl Resolver {
             .authority
             .iter()
             .any(|record| matches!(record.rtype, RecordType::NSEC | RecordType::NSEC3));
-        if let Some(terminal) = negative_cname_target(response, qname, qtype)
+        // RFC 6672 §2.2: YXDOMAIN needs no proof of absence. The DNAME, which
+        // is validated below, shows that the name cannot exist.
+        let overflow = is_dname_overflow(response);
+        if overflow && !dname_overflows(&response.answers, qname) {
+            return ValidationStatus::Bogus;
+        }
+        if !overflow
+            && let Some(terminal) = negative_cname_target(response, qname, qtype)
             && (response.header.rcode == Rcode::NxDomain || has_denial_proof)
         {
             return self
                 .validate_denial(qname, &terminal, qtype, response)
                 .await;
         }
-        if response.header.rcode != Rcode::NoError || response.answers.is_empty() {
+        if (response.header.rcode != Rcode::NoError && !overflow) || response.answers.is_empty() {
             return self
                 .validate_negative_response(qname, qtype, response)
                 .await;
@@ -2891,6 +3029,7 @@ impl Resolver {
         // target. If the aliases are Secure, a missing proof is as wrong as
         // it is without aliases (RFC 4035 section 5.4).
         if status == ValidationStatus::Secure
+            && !overflow
             && qtype != RecordType::ANY
             && let Some(terminal) = negative_cname_target(response, qname, qtype)
         {
@@ -3688,6 +3827,9 @@ impl Resolver {
         // and preserve the terminal negative proof and RCODE.
         let mut merged = response;
         for _ in 0..16 {
+            if merged.header.rcode == Rcode::YxDomain {
+                break;
+            }
             let Some(cname_target) = super::iterator::follow_cnames(&merged, name, rtype) else {
                 break;
             };
@@ -4543,6 +4685,29 @@ fn alias_left_open(response: &Message, qname: &DnsName, qtype: RecordType) -> Op
     super::iterator::follow_cnames(response, qname, qtype)
 }
 
+/// Whether a response says something about the target of an alias.
+fn answers_alias(response: &Message) -> bool {
+    matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain)
+        && !(response.answers.is_empty() && response.authority.is_empty())
+        || is_dname_overflow(response)
+}
+
+/// Whether the response is the YXDOMAIN of a DNAME (RFC 6672 section 2.2), as
+/// opposed to an error of the server.
+fn is_dname_overflow(response: &Message) -> bool {
+    response.rcode_value() == 6
+        && response
+            .answers
+            .iter()
+            .any(|record| record.rtype == RecordType::DNAME)
+}
+
+fn is_dname_or_its_signature(record: &ResourceRecord, owner: &DnsName) -> bool {
+    record.name == *owner
+        && (record.rtype == RecordType::DNAME
+            || rrsig_type_covered(record) == Some(u16::from(RecordType::DNAME)))
+}
+
 /// Add the answer for the target of an alias to the answer with the alias.
 fn append_alias_answer(response: &mut Message, next: Message) {
     response.header.rcode = next.header.rcode;
@@ -4885,46 +5050,6 @@ fn synthesize_aaaa_records(
             _ => None,
         })
         .collect()
-}
-
-/// Return the target name produced by applying a DNAME RR to a strict
-/// descendant of its owner. DNAME RDATA is stored as uncompressed type-39
-/// wire data, so require a complete, valid target name before substitution.
-enum DnameTargetError {
-    NameTooLong,
-    Malformed,
-}
-
-fn dname_target(
-    name: &DnsName,
-    record: &ResourceRecord,
-) -> Result<Option<DnsName>, DnameTargetError> {
-    if record.rtype != RecordType::DNAME
-        || record.rclass != RecordClass::IN
-        || name == &record.name
-        || !name.is_subdomain_of(&record.name)
-    {
-        return Ok(None);
-    }
-    let RData::Raw {
-        type_code: 39,
-        data,
-    } = &record.rdata
-    else {
-        return Err(DnameTargetError::Malformed);
-    };
-    let (target, consumed) = DnsName::decode(data, 0).map_err(|_| DnameTargetError::Malformed)?;
-    if consumed != data.len() {
-        return Err(DnameTargetError::Malformed);
-    }
-    match name
-        .replace_suffix(&record.name, &target)
-        .ok_or(DnameTargetError::Malformed)?
-    {
-        Ok(target) => Ok(Some(target)),
-        Err(crate::protocol::name::NameError::NameTooLong(_)) => Err(DnameTargetError::NameTooLong),
-        Err(_) => Err(DnameTargetError::Malformed),
-    }
 }
 
 /// RFC 9824 section 5: a compact answer says NOERROR for a name that does not

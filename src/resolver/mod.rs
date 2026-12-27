@@ -1,4 +1,5 @@
 mod cookies;
+mod dname;
 pub mod dnssec_probe;
 pub mod doh_upstream;
 pub mod doq_upstream;
