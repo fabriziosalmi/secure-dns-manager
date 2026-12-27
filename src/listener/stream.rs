@@ -17,10 +17,6 @@ use tokio::task::JoinSet;
 /// reached, the next ones wait in the socket buffers.
 const MAX_CONCURRENT_QUERIES: usize = 32;
 
-/// How long an idle connection stays open while the listener or the process
-/// has no place for another one (RFC 7766 §6.2.3).
-const IDLE_TIMEOUT_WHEN_FULL: Duration = Duration::from_secs(1);
-
 /// What differs between the transports.
 pub(super) struct StreamProfile {
     pub name: &'static str,
@@ -139,20 +135,8 @@ where
                 *exclusive = is_exclusive(&query);
                 queries.spawn(answer(query, *exclusive, ctx.clone(), peer.clone(), profile));
             }
-            () = tokio::time::sleep(IDLE_TIMEOUT_WHEN_FULL.min(profile.idle_timeout)),
-                if reading && queries.is_empty() =>
-            {
-                let full = super::streams_are_exhausted(
-                    &peer.listener_budget,
-                    &ctx.connection_budget,
-                );
-                let limit = if full {
-                    IDLE_TIMEOUT_WHEN_FULL.min(profile.idle_timeout)
-                } else {
-                    profile.idle_timeout
-                };
-                reading = idle_since.elapsed() < limit;
-            }
+            () = tokio::time::sleep_until(idle_since + profile.idle_timeout),
+                if reading && queries.is_empty() => reading = false,
         }
     }
     Ok(())
@@ -339,17 +323,6 @@ mod tests {
         tokio::task::JoinHandle<anyhow::Result<()>>,
         tokio::net::UdpSocket,
     ) {
-        serve_with(&SHORT, 8).await
-    }
-
-    async fn serve_with(
-        profile: &'static StreamProfile,
-        free_places: usize,
-    ) -> (
-        DuplexStream,
-        tokio::task::JoinHandle<anyhow::Result<()>>,
-        tokio::net::UdpSocket,
-    ) {
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let catalog = ZoneCatalog::new();
         catalog.insert(
@@ -383,11 +356,11 @@ mod tests {
         let peer = StreamPeer {
             src: "127.0.0.1:5353".parse().unwrap(),
             recursion_allowed: true,
-            listener_budget: Arc::new(Semaphore::new(free_places)),
+            listener_budget: Arc::new(Semaphore::new(8)),
             shutdown: watch::channel(false).1,
         };
         let (client, server) = tokio::io::duplex(1 << 17);
-        let task = tokio::spawn(serve_connection(server, Arc::new(ctx), peer, profile));
+        let task = tokio::spawn(serve_connection(server, Arc::new(ctx), peer, &SHORT));
         (client, task, silent)
     }
 
@@ -453,30 +426,6 @@ mod tests {
         assert_eq!(next(&mut client).await, (7, 2));
         assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
         task.await.unwrap().unwrap();
-    }
-
-    /// RFC 7766 §6.2.3: when no further connection would be accepted, an idle
-    /// one makes place, but not before its queries are answered.
-    #[tokio::test]
-    async fn an_idle_connection_closes_early_when_the_listener_is_full() {
-        static PATIENT: StreamProfile = StreamProfile {
-            idle_timeout: Duration::from_secs(60),
-            query_timeout: Duration::from_millis(2500),
-            ..SHORT
-        };
-        for (free_places, closes) in [(0, true), (1, false)] {
-            let (mut client, task, _silent) = serve_with(&PATIENT, free_places).await;
-            client
-                .write_all(&message(1, Opcode::Query, "slow.example.", RecordType::A))
-                .await
-                .unwrap();
-            assert_eq!(next(&mut client).await, (1, 2));
-            let mut octet = [0; 1];
-            let end =
-                tokio::time::timeout(IDLE_TIMEOUT_WHEN_FULL * 5 / 2, client.read(&mut octet)).await;
-            assert_eq!(matches!(end, Ok(Ok(0))), closes);
-            task.abort();
-        }
     }
 
     #[test]

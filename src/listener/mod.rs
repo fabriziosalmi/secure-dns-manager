@@ -936,18 +936,13 @@ pub(crate) fn stream_keepalive_100ms(
     process_budget: &tokio::sync::Semaphore,
     shutdown: &tokio::sync::watch::Receiver<bool>,
 ) -> u16 {
-    if streams_are_exhausted(listener_budget, process_budget) || *shutdown.borrow() {
+    if listener_budget.available_permits() == 0
+        || process_budget.available_permits() == 0
+        || *shutdown.borrow()
+    {
         return 0;
     }
     u16::try_from(idle_timeout.as_millis() / 100).unwrap_or(u16::MAX)
-}
-
-/// Whether the next TCP or DoT connection would be refused.
-fn streams_are_exhausted(
-    listener_budget: &tokio::sync::Semaphore,
-    process_budget: &tokio::sync::Semaphore,
-) -> bool {
-    listener_budget.available_permits() == 0 || process_budget.available_permits() == 0
 }
 
 /// Outcome of validating and preparing client-scoped EDNS0 options

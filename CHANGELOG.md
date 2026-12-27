@@ -29,7 +29,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ### Changed
 - **The steps of a DNSSEC key rollover wait (RFC 6781).** `activate_zsk`, `purge_retired` and `finish_ksk_rollover` ran at once, also when resolvers still needed the key that they removed, so that the zone failed validation. They are now refused with 409 `dnssec_step_too_early` until the TTLs have passed. `finish_ksk_rollover` also needs the new action `ds_published`, which confirms the DS record in the parent zone. Scripts that ran the steps one after the other have to wait, or set `force` for a compromised key.
 - During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
-- **Idle TCP connections close sooner (RFC 7766).** The resolver closes a plain TCP connection to an upstream after 10 seconds without queries; it was 60. When the TCP or DoT listener, or the process, has no place for another connection, a client connection that has been idle for 1 second is closed; it was 10 seconds.
+- **Idle TCP connections to upstreams close sooner (RFC 7766).** The resolver closes a plain TCP connection to an upstream after 10 seconds without queries; it was 60.
 
 ### Fixed
 - **Secondary zones check the question in the answers of the primary (RFC 7766 §7).** An SOA or transfer response for another zone or type was accepted if its ID matched.
