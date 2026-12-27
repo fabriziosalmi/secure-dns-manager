@@ -725,6 +725,7 @@ tests = [
   "resolver::tcp_pool::tests::late_response_after_timeout_cannot_match_reused_original_id",
   "resolver::tcp_pool::tests::partial_response_timeout_at_every_frame_offset_retries_concurrent_siblings",
   "resolver::tcp_pool::tests::partial_upstream_frame_timeout_closes_stream_and_retries_sibling",
+  "resolver::tcp_pool::tests::a_query_on_a_connection_that_went_silent_is_sent_again_on_a_new_one",
   "resolver::tcp_pool::tests::pooled_reader_ignores_responses_with_mismatched_question_or_header",
   "resolver::tcp_pool::tests::query_deadline_includes_wait_for_pending_registry",
   "resolver::tcp_pool::tests::query_deadline_includes_wait_for_pool_registry",

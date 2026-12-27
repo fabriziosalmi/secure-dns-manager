@@ -43,6 +43,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Fixed
 - **Secondary zones check the question in the answers of the primary (RFC 7766 §7).** An SOA or transfer response for another zone or type was accepted if its ID matched.
+- **Truncated answers no longer get lost when a server stops reading a TCP connection.** The resolver waited 5 seconds and answered SERVFAIL. After 1.5 seconds in which nothing arrives it now sends the query again on a new connection. BIND 9.20.30 stops reading now and then under a burst of queries with large answers.
 - Queries that the resolver sends one after the other on a TCP connection no longer wait for the acknowledgement of the one before.
 - With `dnssec = true`, a signed name with one AAAA address that DNS64 excludes and one that it does not got SERVFAIL. It now gets the usable address.
 - A name that has neither AAAA nor A records gets the signed proof for AAAA from DNS64, not the one for A.
