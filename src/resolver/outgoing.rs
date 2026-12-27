@@ -188,7 +188,13 @@ impl Sources {
                 TcpSocket::new_v6()?
             };
             match socket.bind(SocketAddr::new(address, 0)) {
-                Ok(()) => return socket.connect(server).await,
+                Ok(()) => {
+                    let stream = socket.connect(server).await?;
+                    // RFC 7766 §6.2.1.1: a query does not wait for the
+                    // acknowledgement of the one before it.
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(error) => failure = Some(error),
             }
         }

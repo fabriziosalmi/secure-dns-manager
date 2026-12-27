@@ -297,6 +297,10 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/rfc5452-bind-interop.sh
+      - name: RFC 7766 DNS over TCP, pipelining and connection reuse vs BIND 9.20.30 interop
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc7766-bind-interop.sh
       - name: RFC 1035 WKS vs BIND 9.20.30 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

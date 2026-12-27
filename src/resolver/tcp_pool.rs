@@ -22,7 +22,13 @@ use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, onesho
 const MAX_UPSTREAM_CONNECTIONS: usize = 256;
 const MAX_IN_FLIGHT_PER_CONNECTION: usize = 256;
 const MAX_GLOBAL_UPSTREAM_IN_FLIGHT_QUERIES: usize = 1024;
+/// How long a TLS connection without queries stays open, any connection for
+/// which the server announces a longer timeout (RFC 7828), and one on which
+/// queries wait but nothing arrives.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for plain TCP, which mostly carries single large answers:
+/// RFC 7766 §6.2.3 wants the client to keep the idle time short.
+const PLAIN_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a connection that the server asked to close is checked for
 /// queries that ended without an answer.
 const DRAIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -364,18 +370,25 @@ async fn connect(server: SocketAddr, pool: &PoolInner) -> anyhow::Result<Arc<Tcp
         stream,
         MAX_IN_FLIGHT_PER_TLS_CONNECTION,
         Some(ABANDONED_QUERY_TIMEOUT),
+        CONNECTION_IDLE_TIMEOUT,
     ))
 }
 
 impl TcpConnection {
     fn start(stream: TcpStream) -> Arc<Self> {
-        Self::start_with(stream, MAX_IN_FLIGHT_PER_CONNECTION, None)
+        Self::start_with(
+            stream,
+            MAX_IN_FLIGHT_PER_CONNECTION,
+            None,
+            PLAIN_TCP_IDLE_TIMEOUT,
+        )
     }
 
     fn start_with<S>(
         stream: S,
         max_in_flight: usize,
         abandoned_after: Option<Duration>,
+        idle_timeout: Duration,
     ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
@@ -422,6 +435,7 @@ impl TcpConnection {
                 reader_pending.clone(),
                 stop_rx,
                 reader_stop_tx.clone(),
+                idle_timeout,
                 CONNECTION_IDLE_TIMEOUT,
                 reader_closed.clone(),
                 reader_partial_frame,
@@ -599,6 +613,7 @@ async fn read_loop<R>(
     pending: Arc<Mutex<Pending>>,
     mut stop: watch::Receiver<bool>,
     stop_tx: watch::Sender<bool>,
+    mut idle_timeout: Duration,
     max_idle: Duration,
     closed: Arc<AtomicBool>,
     partial_frame: Arc<AtomicBool>,
@@ -607,7 +622,6 @@ async fn read_loop<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut idle_timeout = max_idle;
     loop {
         if *stop.borrow() {
             break;
@@ -1152,6 +1166,36 @@ mod tests {
                 .unwrap();
         }
         upstream.await.unwrap();
+    }
+
+    /// RFC 7766 §6.2.3: the idle time is short, but a query that waits longer
+    /// than that for its answer still gets it on the same connection.
+    #[tokio::test]
+    async fn a_plain_connection_closes_soon_after_its_last_answer() {
+        const IDLE: Duration = Duration::from_millis(200);
+        const { assert!(PLAIN_TCP_IDLE_TIMEOUT.as_secs() <= 10) };
+        let (tcp, server) = bind_upstream().await;
+        let stream = super::super::outgoing::Sources::default()
+            .tcp_stream(server)
+            .await
+            .unwrap();
+        assert!(stream.nodelay().unwrap());
+        let connection = TcpConnection::start_with(stream, 8, None, IDLE);
+        let (mut upstream, _) = tcp.accept().await.unwrap();
+        let peer = tokio::spawn(async move {
+            let request = read_frame(&mut upstream).await;
+            tokio::time::sleep(IDLE * 4).await;
+            write_frame(&mut upstream, &answer(&request, None)).await;
+            assert_closed_within(&mut upstream, IDLE * 10).await;
+        });
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        connection
+            .query(query(1, "slow.example."), deadline, slot)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        assert!(connection.closed.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -2505,6 +2549,7 @@ mod tests {
             stop_rx,
             stop_tx.clone(),
             Duration::from_millis(10),
+            CONNECTION_IDLE_TIMEOUT,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now())),
