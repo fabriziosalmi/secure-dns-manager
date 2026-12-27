@@ -154,6 +154,7 @@ impl ZoneBuild {
             })?;
         }
         zone.validate_for_serving()
+            .and_then(|()| zone.validate_nothing_below_dname())
             .map_err(|error| ParseError::InvalidZoneData(error.to_string()))?;
         Ok(zone)
     }

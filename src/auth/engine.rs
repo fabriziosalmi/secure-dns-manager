@@ -149,7 +149,7 @@ impl AuthEngine {
         if rtype == RecordType::DS
             && name == &zone.origin
             && let Some(parent) = self.catalog.find_parent_zone(name)
-            && parent.lookup(name, RecordType::NS).is_some()
+            && parent.is_delegation_point(name)
         {
             return Some(parent);
         }
@@ -305,7 +305,7 @@ impl AuthEngine {
             && self
                 .catalog
                 .find_parent_zone(name)
-                .is_none_or(|parent| parent.lookup(name, RecordType::NS).is_none())
+                .is_none_or(|parent| !parent.is_delegation_point(name))
             && recursion_available
         {
             return None;
@@ -325,10 +325,7 @@ impl AuthEngine {
         // DS belongs to the parent zone at the delegation owner. Answer it
         // authoritatively before the ordinary delegation path returns a
         // referral; an unsigned delegation is authoritative NODATA instead.
-        if rtype == RecordType::DS
-            && name != &zone.origin
-            && zone.lookup(name, RecordType::NS).is_some()
-        {
+        if rtype == RecordType::DS && name != &zone.origin && zone.is_delegation_point(name) {
             if let Some(ds_rrset) = zone.lookup(name, RecordType::DS) {
                 return Some(Step::exact(self.build_answer(
                     name,
@@ -509,7 +506,8 @@ impl AuthEngine {
                 ),
                 _ => continue,
             };
-            if !zone.contains_name(hostname) {
+            // A host below a DNAME has no addresses of its own.
+            if !zone.contains_name(hostname) || zone.is_below_dname(hostname) {
                 continue;
             }
             for additional_type in types {
@@ -752,7 +750,9 @@ impl AuthEngine {
             .records
             .iter()
             .filter_map(|record| match &record.rdata {
-                RData::NS(server) if zone.contains_name(server) => Some(server),
+                RData::NS(server) if zone.contains_name(server) && !zone.is_below_dname(server) => {
+                    Some(server)
+                }
                 _ => None,
             })
             .partition(|server| server.is_subdomain_of(&ns_rrset.name));

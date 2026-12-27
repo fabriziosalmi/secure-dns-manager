@@ -9528,6 +9528,8 @@ async fn rfc6147_dns64_follows_dname_to_terminal_a_record() {
                 vec![server_overflow_dname.clone()]
             } else if question.name == server_malformed_name {
                 vec![server_malformed_dname.clone()]
+            } else if question.name == server_dname_target && question.qtype != RecordType::A {
+                vec![]
             } else if question.name == server_dname_target {
                 vec![ResourceRecord {
                     name: question.name.clone(),
@@ -9595,7 +9597,8 @@ async fn rfc6147_dns64_follows_dname_to_terminal_a_record() {
             && record.name == DnsName::from_str("host.mapped.example.test").unwrap()
             && record.rdata == RData::AAAA("64:ff9b::c000:24d".parse().unwrap())
     }));
-    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    // AAAA and A, each at the name and at the target of the DNAME.
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
     let overflow_response = resolver
         .resolve(&overflow_name, RecordType::AAAA, RecordClass::IN, false)
         .await;
@@ -10480,6 +10483,283 @@ mod fail_closed {
     }
 
     type QuestionLog = Arc<std::sync::Mutex<Vec<(DnsName, RecordType, &'static str)>>>;
+
+    fn dname(owner: &str, target: &str, ttl: u32) -> ResourceRecord {
+        let mut data = Vec::new();
+        name(target).encode(&mut data);
+        ResourceRecord {
+            name: name(owner),
+            rtype: RecordType::DNAME,
+            rclass: RecordClass::IN,
+            ttl,
+            rdata: RData::Raw {
+                type_code: 39,
+                data,
+            },
+        }
+    }
+
+    /// `old.example. DNAME new.example.` and addresses at its targets; the
+    /// server sends no CNAME, or one with `cname_ttl`.
+    fn dname_hierarchy(cname_ttl: Option<u32>) -> Hierarchy {
+        let hierarchy = Hierarchy::new();
+        let sign = |rrset: &[ResourceRecord]| hierarchy.signed(rrset, &hierarchy.example);
+        for host in ["a", "b", "c"] {
+            let mut answers = sign(&[dname("old.example", "new.example", 60)]);
+            if let Some(ttl) = cname_ttl {
+                answers.push(ResourceRecord {
+                    ttl,
+                    ..cname(
+                        &format!("{host}.old.example"),
+                        &format!("{host}.new.example"),
+                    )
+                });
+            }
+            hierarchy.answer(&format!("{host}.old.example"), RecordType::A, answers);
+            let target = format!("{host}.new.example");
+            hierarchy.answer(&target, RecordType::A, sign(&[a(&target, "192.0.2.7", 60)]));
+        }
+        hierarchy
+    }
+
+    fn questions_for(log: &QuestionLog, qname: &str) -> usize {
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter(|(asked, ..)| *asked == name(qname))
+            .count()
+    }
+
+    fn assert_redirected(response: &Message, host: &str) {
+        assert_eq!(response.header.rcode, Rcode::NoError, "{host}");
+        let alias = name(&format!("{host}.old.example"));
+        let target = name(&format!("{host}.new.example"));
+        let ttl_of = |owner: &DnsName, rtype| {
+            let mut records = response.answers.iter();
+            records
+                .find(|record| record.name == *owner && record.rtype == rtype)
+                .unwrap_or_else(|| panic!("{owner} {rtype}: {response:?}"))
+                .ttl
+        };
+        let synthesized = response
+            .answers
+            .iter()
+            .find(|record| record.name == alias)
+            .unwrap();
+        assert_eq!(synthesized.rdata, RData::CNAME(target.clone()));
+        assert_eq!(
+            synthesized.ttl,
+            ttl_of(&name("old.example"), RecordType::DNAME),
+            "RFC 6672 section 3.1"
+        );
+        ttl_of(&target, RecordType::A);
+    }
+
+    /// RFC 6672 §3.4: the resolver makes the CNAME that a server leaves out,
+    /// and §3.1: a CNAME with TTL 0 gets the TTL of the DNAME, so the answer
+    /// is cached.
+    #[tokio::test]
+    async fn rfc6672_missing_or_zero_ttl_cname_is_synthesized_and_cached() {
+        for (cname_ttl, validate) in [
+            (None, true),
+            (Some(0), true),
+            (None, false),
+            (Some(0), false),
+        ] {
+            let hierarchy = dname_hierarchy(cname_ttl);
+            let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+            let resolver = if validate {
+                hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300))
+            } else {
+                Resolver::new(
+                    CacheStore::new(100, 0, 3600, 300),
+                    vec![server],
+                    16,
+                    DnssecValidator::new(false),
+                    false,
+                    30,
+                )
+            };
+            for _ in 0..2 {
+                let response = resolver
+                    .resolve(
+                        &name("a.old.example"),
+                        RecordType::A,
+                        RecordClass::IN,
+                        false,
+                    )
+                    .await;
+                assert_redirected(&response, "a");
+                assert_eq!(response.header.ad, validate, "{cname_ttl:?}");
+            }
+            assert_eq!(questions_for(&log, "a.old.example"), 1);
+            assert_eq!(questions_for(&log, "a.new.example"), 1);
+
+            // Only a validated DNAME redirects the other names below it.
+            let response = resolver
+                .resolve(
+                    &name("b.old.example"),
+                    RecordType::A,
+                    RecordClass::IN,
+                    false,
+                )
+                .await;
+            assert_redirected(&response, "b");
+            assert_eq!(response.header.ad, validate);
+            assert_eq!(questions_for(&log, "b.old.example"), usize::from(!validate));
+        }
+    }
+
+    /// RFC 6672 §3.4.1 step 1, for the queries that a cached DNAME must not
+    /// answer: with CD, and after a change of the zone that makes the redirect
+    /// fail. §3.4: "drop the longer domain name" is not done, so older data
+    /// below the DNAME lives until its TTL ends.
+    #[tokio::test]
+    async fn rfc6672_cached_dname_is_not_the_last_word() {
+        let hierarchy = dname_hierarchy(Some(60));
+        let sign = |rrset: &[ResourceRecord]| hierarchy.signed(rrset, &hierarchy.example);
+        hierarchy.answer(
+            "older.old.example",
+            RecordType::A,
+            sign(&[a("older.old.example", "192.0.2.8", 60)]),
+        );
+        let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+        let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+        let resolve = async |qname: &str, cd| {
+            resolver
+                .resolve(&name(qname), RecordType::A, RecordClass::IN, cd)
+                .await
+        };
+        assert!(resolve("older.old.example", false).await.header.ad);
+        assert_redirected(&resolve("a.old.example", false).await, "a");
+        let older = resolve("older.old.example", false).await;
+        assert_eq!(older.answers[0].name, name("older.old.example"));
+
+        assert_redirected(&resolve("b.old.example", true).await, "b");
+        assert_eq!(
+            questions_for(&log, "b.old.example"),
+            1,
+            "CD asks the server"
+        );
+
+        // The DNAME went away: its target has no usable answer, the name has.
+        hierarchy.answer(
+            "c.old.example",
+            RecordType::A,
+            sign(&[a("c.old.example", "192.0.2.9", 60)]),
+        );
+        hierarchy.fixtures.lock().unwrap().insert(
+            (name("c.new.example"), RecordType::A),
+            Fixture {
+                rcode: Some(Rcode::Refused),
+                ..Fixture::default()
+            },
+        );
+        let changed = resolve("c.old.example", false).await;
+        assert_eq!(changed.header.rcode, Rcode::NoError);
+        assert!(changed.header.ad);
+        assert_eq!(
+            changed.answers[0].rdata,
+            RData::A("192.0.2.9".parse().unwrap())
+        );
+    }
+
+    /// RFC 6672 §3.4: a DNAME that is not Secure is not used for other names,
+    /// and one that is Secure is, also if its target is in an unsigned zone.
+    #[tokio::test]
+    async fn rfc6672_only_a_secure_dname_is_reused() {
+        let hierarchy = Hierarchy::new();
+        let secure = hierarchy.signed(&[dname("out.example", "unsigned", 60)], &hierarchy.example);
+        let insecure = vec![dname("alias.unsigned", "unsigned", 60)];
+        for (records, owner) in [(secure, "out.example"), (insecure, "alias.unsigned")] {
+            for host in ["x", "y"] {
+                let answers = records.clone();
+                hierarchy.answer(&format!("{host}.{owner}"), RecordType::A, answers);
+            }
+        }
+        let y = vec![a("y.unsigned", "192.0.2.98", 60)];
+        hierarchy.answer("y.unsigned", RecordType::A, y);
+        let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+        let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+        for (owner, asked_again) in [("out.example", 0), ("alias.unsigned", 1)] {
+            for host in ["x", "y"] {
+                let qname = name(&format!("{host}.{owner}"));
+                let response = resolver
+                    .resolve(&qname, RecordType::A, RecordClass::IN, false)
+                    .await;
+                assert_eq!(response.header.rcode, Rcode::NoError, "{qname}");
+                assert!(!response.header.ad, "RFC 6672 section 5.3.3: {qname}");
+                assert!(
+                    response
+                        .answers
+                        .iter()
+                        .any(|record| record.rtype == RecordType::A)
+                );
+            }
+            assert_eq!(questions_for(&log, &format!("y.{owner}")), asked_again);
+        }
+    }
+
+    /// RFC 6672 §2.2: a name that is too long after the substitution is
+    /// YXDOMAIN, from the server or made here, and only with a DNAME that
+    /// validates.
+    #[tokio::test]
+    async fn rfc6672_overflow_is_yxdomain_only_with_a_valid_dname() {
+        let long = format!("{}.{}.{}", "t".repeat(63), "u".repeat(63), "v".repeat(63));
+        let host = format!("{}.old.example", "h".repeat(63));
+        let other = format!("{}.old.example", "i".repeat(63));
+        let record = dname("old.example", &long, 60);
+        let rcodes = [None, Some(Rcode::YxDomain)];
+        for (rcode, signed) in rcodes.into_iter().flat_map(|r| [(r, true), (r, false)]) {
+            let hierarchy = Hierarchy::new();
+            let answers = if signed {
+                hierarchy.signed(std::slice::from_ref(&record), &hierarchy.example)
+            } else {
+                vec![record.clone()]
+            };
+            hierarchy.set(
+                &host,
+                RecordType::A,
+                Fixture {
+                    rcode,
+                    answers,
+                    ..Fixture::default()
+                },
+            );
+            let (server, log) = serve_transports(&hierarchy.fixtures, None, false).await;
+            let resolver = hierarchy.resolver(server, CacheStore::new(100, 0, 3600, 300));
+            let resolve = async |qname: &str| {
+                resolver
+                    .resolve(&name(qname), RecordType::A, RecordClass::IN, false)
+                    .await
+            };
+            let response = resolve(&host).await;
+            assert!(!response.header.ad);
+            if !signed {
+                assert_eq!(response.header.rcode, Rcode::ServFail, "{rcode:?}");
+                assert!(response.answers.is_empty());
+                continue;
+            }
+            assert_eq!(response.header.rcode, Rcode::YxDomain, "{rcode:?}");
+            assert_eq!(response.answers[0], record);
+            assert_eq!(resolve(&other).await.header.rcode, Rcode::YxDomain);
+            assert_eq!(questions_for(&log, &other), 0, "from the cached DNAME");
+        }
+        // A signed DNAME that does not overflow does not excuse YXDOMAIN.
+        let hierarchy = Hierarchy::new();
+        let fits = [dname("old.example", "new.example", 60)];
+        hierarchy.set(
+            "a.old.example",
+            RecordType::A,
+            Fixture {
+                rcode: Some(Rcode::YxDomain),
+                answers: hierarchy.signed(&fits, &hierarchy.example),
+                ..Fixture::default()
+            },
+        );
+        hierarchy
+            .assert_fails_closed("a.old.example", RecordType::A, "false overflow")
+            .await;
+    }
 
     /// Serve one set of fixtures over UDP and another over TCP.
     async fn serve_transports(

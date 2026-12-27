@@ -1085,9 +1085,12 @@ fn validate_complete_zone(zone: &ImportZone, records: &[ImportRecord]) -> Result
             .with_param("owner", owner.clone()));
         }
     }
-    serving.validate_dname_owners().map_err(|error| {
-        ApiError::bad_request_field(ErrorCode::DnameConflict, "records", error.to_string())
-    })?;
+    serving
+        .validate_dname_owners()
+        .and_then(|()| serving.validate_nothing_below_dname())
+        .map_err(|error| {
+            ApiError::bad_request_field(ErrorCode::DnameConflict, "records", error.to_string())
+        })?;
     if let Some(owner) = crate::auth::cds::owner_mixing_delete(&serving) {
         return Err(ApiError::bad_request_field(
             ErrorCode::CdsDeleteConflict,

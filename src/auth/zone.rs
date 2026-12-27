@@ -397,13 +397,17 @@ impl Zone {
 
     /// Check RFC 2782 target constraints that can be proven from this zone.
     /// Targets outside the zone and targets below a delegation are resolved
-    /// by their respective authoritative zones and are not checked here.
+    /// by their respective authoritative zones and are not checked here. An
+    /// SRV record below a DNAME is never served, so it is not checked either.
     pub fn validate_srv_targets(&self) -> Result<(), ZoneRecordError> {
         for rrset in self
             .rrsets
             .values()
             .filter(|rrset| rrset.rtype == RecordType::SRV)
         {
+            if self.is_below_dname(&rrset.name) {
+                continue;
+            }
             for record in &rrset.records {
                 let crate::protocol::rdata::RData::SRV(srv) = &record.rdata else {
                     continue;
@@ -436,7 +440,10 @@ impl Zone {
     /// The rules a zone must meet before it is served, whatever loaded it
     /// (zone file or PostgreSQL snapshot): RFC 6672 §2.4 DNAME owners, RFC
     /// 2181 §10.1 CNAME exclusivity, an apex NS RRset (RFC 2181 §6.1,
-    /// AUTH-009) and RFC 2782 in-zone SRV targets.
+    /// AUTH-009) and RFC 2782 in-zone SRV targets. Data below a DNAME is
+    /// allowed: a dynamic update can add a DNAME above it (RFC 6672 §5.2),
+    /// and `find_cut` hides it from every query. Zone files and imports
+    /// refuse it with `validate_nothing_below_dname`.
     pub fn validate_for_serving(&self) -> Result<(), ZoneRecordError> {
         self.validate_dname_owners()?;
         self.validate_cname_owners()?;
@@ -477,13 +484,9 @@ impl Zone {
     }
 
     /// RFC 6672 §2.3/§2.4/§3.3: no DNAME beside non-apex NS, no wildcard
-    /// DNAME owners, no records below a DNAME owner, and one DNAME per owner;
-    /// RFC 2181 §10.1: no CNAME beside a DNAME. NSEC3 records and the RRSIGs
-    /// over them are exempt from the descendant rule: their hashed owners sit
-    /// below the apex by construction (RFC 5155 §7.1), also when the apex
-    /// holds a DNAME.
+    /// DNAME owners, and one DNAME per owner; RFC 2181 §10.1: no CNAME beside
+    /// a DNAME.
     pub fn validate_dname_owners(&self) -> Result<(), ZoneRecordError> {
-        let mut dname_owners = HashSet::new();
         for rrset in self.rrsets.values().filter(|rrset| rrset.rtype == DNAME) {
             if rrset.records.len() > 1 {
                 return Err(ZoneRecordError::MultipleDname);
@@ -497,8 +500,21 @@ impl Zone {
             if rrset.name != self.origin && self.lookup(&rrset.name, RecordType::NS).is_some() {
                 return Err(ZoneRecordError::NonApexNsAndDname);
             }
-            dname_owners.insert(rrset.name.clone());
         }
+        Ok(())
+    }
+
+    /// RFC 6672 §2.4: "A server MAY refuse to load a zone that has data at a
+    /// subdomain of a domain name owning a DNAME RR." NSEC3 records and the
+    /// RRSIGs over them are exempt: their hashed owners sit below the apex by
+    /// construction (RFC 5155 §7.1), also when the apex holds a DNAME.
+    pub fn validate_nothing_below_dname(&self) -> Result<(), ZoneRecordError> {
+        let dname_owners: HashSet<&DnsName> = self
+            .rrsets
+            .values()
+            .filter(|rrset| rrset.rtype == DNAME)
+            .map(|rrset| &rrset.name)
+            .collect();
         if dname_owners.is_empty() {
             return Ok(());
         }
@@ -568,6 +584,19 @@ impl Zone {
             }
         }
         None
+    }
+
+    /// Whether a DNAME above `name` hides it (RFC 6672 §2.4, RFC 2136 §7.18).
+    /// The data of such a name stays in the zone and in its transfers, but it
+    /// is never in a response, signed, or in a denial chain.
+    pub fn is_below_dname(&self, name: &DnsName) -> bool {
+        matches!(self.find_cut(name), Some(ZoneCut::Dname(_)))
+    }
+
+    /// Whether `name` is a delegation point that is itself visible: not below
+    /// another cut or a DNAME.
+    pub fn is_delegation_point(&self, name: &DnsName) -> bool {
+        matches!(self.find_cut(name), Some(ZoneCut::Delegation(ns)) if ns.name == *name)
     }
 
     /// The source of synthesis for a name that does not exist (RFC 4592
