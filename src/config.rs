@@ -925,6 +925,17 @@ pub struct ResolverConfig {
     #[serde(default = "default_dns64_prefix")]
     pub dns64_prefix: String,
 
+    /// IPv4 ranges that DNS64 gives another prefix than `dns64_prefix`, or
+    /// none (RFC 6147 §5.1.7). The most specific range counts.
+    #[serde(default)]
+    pub dns64_ranges: Vec<Dns64RangeConfig>,
+
+    /// Also use the Well-Known Prefix `64:ff9b::/96` for private addresses
+    /// (RFC 1918 and RFC 6598). RFC 6052 §3.1 forbids it, and a translator
+    /// may drop such packets.
+    #[serde(default)]
+    pub dns64_well_known_prefix_for_private: bool,
+
     /// Additional IPv6 prefix ranges whose AAAA answers DNS64 treats as
     /// excluded. The mandatory `::ffff:0:0/96` exclusion is always active.
     /// Values must use canonical `network/prefix-length` notation.
@@ -1189,6 +1200,16 @@ pub struct ForwardZoneConfig {
     /// other name is unchanged.
     #[serde(default = "default_true")]
     pub dnssec: bool,
+}
+
+/// The DNS64 prefix of one IPv4 range.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns64RangeConfig {
+    /// `network/prefix-length`, e.g. "10.0.0.0/8".
+    pub ipv4: String,
+    /// An RFC 6052 prefix, or "none" for no AAAA records.
+    pub prefix: String,
 }
 
 /// Mutually exclusive validated transport selection for a [`ForwardZoneConfig`].
@@ -2195,6 +2216,8 @@ impl Default for ResolverConfig {
             forward_zones: Vec::new(),
             dns64: false,
             dns64_prefix: default_dns64_prefix(),
+            dns64_ranges: Vec::new(),
+            dns64_well_known_prefix_for_private: false,
             dns64_excluded_ipv6_prefixes: Vec::new(),
             query_timeout_ms: 0,
         }

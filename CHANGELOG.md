@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **DNS64 can use another prefix for some IPv4 ranges (RFC 6147).** `[[resolver.dns64_ranges]]` takes an `ipv4` range and a `prefix`, or `"none"` for no AAAA records.
 - **Zone files can use the whole syntax of RFC 1035.** New are quoted strings that span lines, quoted names, escapes and quotes in `$ORIGIN` and `$INCLUDE`, empty HINFO strings, and the names of all types in the IANA registry, also in NSEC records. A type without a text form here, such as APL, takes its data as `\# length hex`.
 - **The server warns about delegations that do not work.** It logs name servers that need an address in the zone and have none, and records below a delegation, which are never served. Each problem is logged when it appears, not at every change of the zone.
 - **A secondary zone can pass dynamic updates on to its primaries (RFC 2136 §6).** `allow_update_forwarding` in `[[authoritative.secondary_zones]]` names the networks whose updates go on; without it they are refused, as before. The client gets the answer of the primary. An update signed with a TSIG key of this server goes on with the zone's `tsig_key`; one signed with a key that only the primary knows goes on unchanged.
@@ -30,6 +31,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Changed
+- **DNS64 with `64:ff9b::/96` makes no AAAA records for private and other non-public IPv4 addresses, as RFC 6052 requires.** This is the default prefix. If your IPv6-only clients reach hosts on your network this way, give the range a prefix of its own with `[[resolver.dns64_ranges]]`, or set `dns64_well_known_prefix_for_private = true` if your NAT64 translator accepts such addresses. Other prefixes are not affected.
+- With `dnssec = true`, DNS64 also works when a server of an unsigned zone answers AAAA queries with an error or not at all.
 - **A record without a TTL in a zone file takes the last TTL written before it (RFC 1035).** Until now it was always 3600 seconds when the file has no `$TTL`. This is still so before the first TTL of the file. If records of one name and type get different TTLs this way, the file is refused; add `$TTL` or write the TTLs. The import of BIND zone files is unchanged.
 - **A dynamic update can add a DNAME above existing names (RFC 6672).** Such a DNAME was ignored. Now it takes effect as in BIND: the names below it stay in the zone and in zone transfers, but are not served or signed, and come back when the DNAME is removed. The API still refuses to create records below a DNAME; those already there can be edited in place or deleted. An export that contains them has to lose them before it can be imported.
 - **The resolver uses a DNAME that it has validated for other names below it (RFC 6672).** It no longer asks the servers of the zone for each of them. Without DNSSEC validation, a DNAME counts only for the question that it came with.
@@ -38,10 +41,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
 
 ### Fixed
+- With `dnssec = true`, a signed name with one AAAA address that DNS64 excludes and one that it does not got SERVFAIL. It now gets the usable address.
+- A name that has neither AAAA nor A records gets the signed proof for AAAA from DNS64, not the one for A.
+- **The resolver completes DNAME answers (RFC 6672).** When a server sends a DNAME without the CNAME that goes with it, the resolver now makes the CNAME, so that clients that do not know DNAME can follow it. A name that becomes too long gets YXDOMAIN with the DNAME, and YXDOMAIN without such a DNAME is treated as a server failure.
 - **`udp_payload_size` above 4096 works.** The server told other servers and clients that it accepts UDP messages of that size, but cut them at 4096 bytes, so that the answer was lost.
 - A no-break space or another Unicode space in unquoted zone-file text no longer splits it into two strings.
 - Answers with MB, MD and MF records carry the addresses of the host, as RFC 1035 asks.
-- **The resolver completes DNAME answers (RFC 6672).** When a server sends a DNAME without the CNAME that goes with it, the resolver now makes the CNAME, so that clients that do not know DNAME can follow it. A name that becomes too long gets YXDOMAIN with the DNAME, and YXDOMAIN without such a DNAME is treated as a server failure.
 - In dynamic updates, a prerequisite RRset with a repeated record no longer fails, and a WKS record replaces the one with the same address and protocol (RFC 2136 §3.2.3, §3.4.2.2).
 - **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:
   - the waiting time of a new key followed a TTL that is not signed, so someone able to change the traffic could delay the key without end; it now follows the signed one;

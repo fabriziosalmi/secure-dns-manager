@@ -623,6 +623,12 @@ tests = [
   "resolver::recursive::tests::rfc6147_validating_dns64_preserves_signed_dname_and_rejects_forgery",
   "resolver::recursive::tests::validating_dns64_does_not_synthesize_after_aaaa_error_or_timeout",
   "resolver::recursive::tests::rfc6147_dns64_follows_dname_to_terminal_a_record",
+  "resolver::dns64::tests::rfc6052_well_known_prefix_carries_only_global_addresses",
+  "resolver::dns64::tests::rfc6147_ipv4_ranges_select_their_own_prefix",
+  "server::dns64_config_tests::parses_dns64_ranges_from_the_configuration",
+  "resolver::recursive::tests::rfc6052_private_addresses_get_aaaa_records_only_with_their_own_prefix",
+  "resolver::recursive::tests::rfc6147_validating_dns64_serves_reduced_and_empty_signed_answers",
+  "resolver::recursive::tests::rfc6147_validating_dns64_recovers_from_aaaa_errors_in_unsigned_zones",
   "resolver::recursive::tests::dns64_cache_lifetime_is_bounded_by_source_signature_expiration",
   "resolver::recursive::tests::dns64_dname_substitution_rejects_overflow_and_malformed_rdata",
 ]
