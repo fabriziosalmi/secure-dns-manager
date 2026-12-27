@@ -287,6 +287,13 @@ jobs:
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
         run: bash tests/conformance/dns64-bind-interop.sh
+      - name: DNS64 prefixes vs BIND 9.20.30 and the TAYGA NAT64 translator
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: |
+          mkdir "$RUNNER_TEMP/tayga" && cd "$RUNNER_TEMP/tayga"
+          sudo apt-get update -q && apt-get download tayga && dpkg-deb -x tayga_*.deb .
+          TAYGA="$PWD/usr/sbin/tayga" bash "$GITHUB_WORKSPACE/tests/conformance/dns64-nat64-interop.sh"
       - name: RFC 9460 SVCB/HTTPS AliasMode/ServiceMode vs BIND 9.20.30 interop
         run: bash tests/conformance/rfc9460-bind-interop.sh
       - name: RFC 2782 SRV vs BIND 9.20.30 interop

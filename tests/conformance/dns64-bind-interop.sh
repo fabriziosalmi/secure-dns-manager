@@ -7,8 +7,8 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Pinned ISC BIND 9.20.30 test authority and independent DNS64 peer (linux/amd64).
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
-DNS64_PREFIX="${DNS64_PREFIX:-64:ff9b::/96}"
-DNS64_EXPECTED_AAAA="${DNS64_EXPECTED_AAAA:-64:ff9b::c000:222}"
+DNS64_PREFIX="${DNS64_PREFIX:-2001:db8:64::/96}"
+DNS64_EXPECTED_AAAA="${DNS64_EXPECTED_AAAA:-2001:db8:64::c000:222}"
 RDNS_IMAGE="${RDNS_PREBUILT_IMAGE:-rdns-dns64-interop:$$}"
 NETWORK="rdns-dns64-interop-$$"
 AUTH_NAME="rdns-dns64-authority-$$"

@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **DNS64 can use another prefix for some IPv4 ranges (RFC 6147).** `[[resolver.dns64_ranges]]` takes an `ipv4` range and a `prefix`, or `"none"` for no AAAA records.
 - **A signed zone can change its algorithm (RFC 6781).** `start_algorithm_rollover`, then `advance_algorithm_rollover`, move a zone that `rdns` signs from one algorithm to another without a moment in which it does not validate. Until now a zone kept the algorithm of its first keys. See [Changing DNSSEC keys](https://fabriziosalmi.github.io/secure-dns-manager/operations#changing-dnssec-keys).
 - **Key rollovers show the next step and when it is safe.** The UI, the API, `rdns-admin zones dnssec` and MCP list what each rollover waits for, and say for each DS record whether the parent zone should publish it, wait or remove it. The UI can now also complete a KSK rollover.
 - `propagation_delay_secs`, `parent_ds_ttl` and `parent_propagation_delay_secs` in `[authoritative.dnssec]` set the parts of the waits that the server cannot know.
@@ -27,6 +28,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Changed
+- **DNS64 with `64:ff9b::/96` makes no AAAA records for private and other non-public IPv4 addresses, as RFC 6052 requires.** This is the default prefix. If your IPv6-only clients reach hosts on your network this way, give the range a prefix of its own with `[[resolver.dns64_ranges]]`, or set `dns64_well_known_prefix_for_private = true` if your NAT64 translator accepts such addresses. Other prefixes are not affected.
+- With `dnssec = true`, DNS64 also works when a server of an unsigned zone answers AAAA queries with an error or not at all.
 - **A dynamic update can add a DNAME above existing names (RFC 6672).** Such a DNAME was ignored. Now it takes effect as in BIND: the names below it stay in the zone and in zone transfers, but are not served or signed, and come back when the DNAME is removed. The API still refuses to create records below a DNAME; those already there can be edited in place or deleted. An export that contains them has to lose them before it can be imported.
 - **The resolver uses a DNAME that it has validated for other names below it (RFC 6672).** It no longer asks the servers of the zone for each of them. Without DNSSEC validation, a DNAME counts only for the question that it came with.
 - The server logs a warning when it loads a zone that a DNAME in the parent zone hides.
@@ -34,6 +37,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
 
 ### Fixed
+- With `dnssec = true`, a signed name with one AAAA address that DNS64 excludes and one that it does not got SERVFAIL. It now gets the usable address.
+- A name that has neither AAAA nor A records gets the signed proof for AAAA from DNS64, not the one for A.
 - **The resolver completes DNAME answers (RFC 6672).** When a server sends a DNAME without the CNAME that goes with it, the resolver now makes the CNAME, so that clients that do not know DNAME can follow it. A name that becomes too long gets YXDOMAIN with the DNAME, and YXDOMAIN without such a DNAME is treated as a server failure.
 - **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:
   - the waiting time of a new key followed a TTL that is not signed, so someone able to change the traffic could delay the key without end; it now follows the signed one;

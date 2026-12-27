@@ -5,6 +5,7 @@ use crate::dnssec::DnssecValidator;
 use crate::dnssec::anchor_update::PersistentTrustAnchorStore;
 use crate::listener;
 use crate::resolver::Resolver;
+use crate::resolver::dns64::{Dns64Mapping, Dns64Range};
 use crate::resolver::recursive::{Dns64ExclusionPrefix, Dns64Prefix};
 use crate::rpz::RpzEngine;
 use crate::runtime::{ComponentHealth, ReloadCoordinator, RuntimeIdentity, ServiceExit};
@@ -386,11 +387,29 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         (Some(r), true) => match (
             parse_dns64_prefix(&cfg.resolver.dns64_prefix),
             parse_dns64_exclusions(&cfg.resolver.dns64_excluded_ipv6_prefixes),
+            parse_dns64_ranges(&cfg.resolver.dns64_ranges),
         ) {
-            (Some(prefix), Some(exclusions)) => {
-                Some(r.with_dns64(prefix).with_dns64_exclusions(exclusions))
+            (Some(prefix), Some(exclusions), Some(ranges)) => {
+                let private = cfg.resolver.dns64_well_known_prefix_for_private;
+                if !prefix.has_zero_u_octet() {
+                    tracing::warn!(
+                        prefix = %cfg.resolver.dns64_prefix,
+                        "bits 64 to 71 of the DNS64 prefix are not zero (RFC 6052 section 2.2)"
+                    );
+                }
+                if Some(prefix) == crate::resolver::dns64::well_known_prefix() && !private {
+                    tracing::info!(
+                        "DNS64 makes no AAAA records for private IPv4 addresses under 64:ff9b::/96; \
+                         set dns64_ranges to give them a prefix"
+                    );
+                }
+                Some(
+                    r.with_dns64(prefix)
+                        .with_dns64_exclusions(exclusions)
+                        .with_dns64_mapping(Dns64Mapping::new(ranges, private)),
+                )
             }
-            (prefix, exclusions) => {
+            (prefix, exclusions, ranges) => {
                 tracing::error!(
                     prefix = %cfg.resolver.dns64_prefix,
                     invalid_exclusions = ?cfg.resolver.dns64_excluded_ipv6_prefixes
@@ -399,6 +418,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                         .collect::<Vec<_>>(),
                     prefix_valid = prefix.is_some(),
                     exclusions_valid = exclusions.is_some(),
+                    ranges_valid = ranges.is_some(),
                     "invalid DNS64 configuration; DNS64 disabled"
                 );
                 Some(r)
@@ -1542,6 +1562,20 @@ fn parse_dns64_exclusions(values: &[String]) -> Option<Vec<Dns64ExclusionPrefix>
         .collect()
 }
 
+/// `None` when a range is not valid or is there twice.
+fn parse_dns64_ranges(values: &[crate::config::Dns64RangeConfig]) -> Option<Vec<Dns64Range>> {
+    let ranges = values
+        .iter()
+        .map(|value| Dns64Range::parse(&value.ipv4, &value.prefix))
+        .collect::<Option<Vec<_>>>()?;
+    let repeated = ranges.iter().enumerate().any(|(index, range)| {
+        ranges[..index]
+            .iter()
+            .any(|other| other.same_network(range))
+    });
+    (!repeated).then_some(ranges)
+}
+
 /// Build the runtime EDNS configuration from pure config values.
 pub(crate) fn build_edns_runtime(
     cfg: &crate::config::EdnsConfig,
@@ -1671,6 +1705,27 @@ mod dns64_config_tests {
         assert_eq!(parse_dns64_prefix("2001:db8::1/96"), None);
         assert_eq!(parse_dns64_prefix("not-an-ip"), None);
         assert_eq!(parse_dns64_prefix("10.0.0.1/96"), None);
+    }
+
+    #[test]
+    fn parses_dns64_ranges_from_the_configuration() {
+        let ranges = |toml: &str| {
+            let config = toml::from_str::<crate::config::Config>(&format!(
+                "[server]\nmode = \"resolver\"\n{toml}"
+            ))
+            .unwrap();
+            super::parse_dns64_ranges(&config.resolver.dns64_ranges).map(|ranges| ranges.len())
+        };
+        assert_eq!(ranges(""), Some(0));
+        let ten = "[[resolver.dns64_ranges]]\nipv4 = \"10.0.0.0/8\"\nprefix = \"2001:db8::/96\"\n";
+        let lan = "[[resolver.dns64_ranges]]\nipv4 = \"10.1.0.0/16\"\nprefix = \"none\"\n";
+        assert_eq!(ranges(&format!("{ten}{lan}")), Some(2));
+        assert_eq!(
+            ranges(&format!("{ten}{lan}{ten}")),
+            None,
+            "a range is there twice"
+        );
+        assert_eq!(ranges(&ten.replace("/96", "/72")), None);
     }
 
     #[test]
