@@ -298,12 +298,14 @@ impl Zone {
             .then(|| usable_nsec3_params(&rr.rdata))
             .flatten();
         // RFC 5155 §7.2.8: the owner of an NSEC3 record is not a name of the
-        // zone, unless something else is stored there.
-        let names_owner = match rtype {
-            RecordType::NSEC3 => false,
-            RecordType::RRSIG => rrsig_type_covered(&rr.rdata) != Some(RecordType::NSEC3),
-            _ => true,
-        };
+        // zone, unless something else is stored there. The records of a chain
+        // are one label below the apex; elsewhere NSEC3 is ordinary data.
+        let nsec3_owner = owner.labels().len() == self.origin.labels().len() + 1
+            && match rtype {
+                RecordType::NSEC3 => true,
+                RecordType::RRSIG => rrsig_type_covered(&rr.rdata) == Some(RecordType::NSEC3),
+                _ => false,
+            };
         self.rrsets
             .entry(key)
             .or_insert_with(|| RRSet {
@@ -314,7 +316,7 @@ impl Zone {
             })
             .records
             .push(rr);
-        if names_owner {
+        if !nsec3_owner {
             self.insert_owner_and_ancestors(&owner);
             let types = self
                 .names
@@ -465,7 +467,9 @@ impl Zone {
                     )
                 })
             });
-            if other_data || rrset.name == self.origin {
+            // `names` does not hold the owners of NSEC3 records.
+            let nsec3 = self.lookup(&rrset.name, RecordType::NSEC3).is_some();
+            if other_data || nsec3 || rrset.name == self.origin {
                 return Err(ZoneRecordError::CnameAndOtherData);
             }
         }

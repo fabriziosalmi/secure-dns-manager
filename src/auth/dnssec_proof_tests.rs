@@ -995,3 +995,61 @@ fn rfc5155_name_with_the_hash_of_an_nsec3_record_is_servfail() {
     let other = signed.query("gone.example.com.", RecordType::A);
     assert_eq!(other.header.rcode, Rcode::NxDomain);
 }
+
+/// RFC 2181 §10.1: a CNAME cannot be beside an NSEC3 record. A zone that has
+/// one cannot be signed, so the write that adds it is refused.
+#[test]
+fn rfc2181_cname_at_the_owner_of_an_nsec3_record_is_refused() {
+    let signed = SignedZone::new(Denial::Nsec3 { opt_out: false });
+    let mut zone = (*signed.engine.catalog().find_zone(&signed.origin).unwrap()).clone();
+    zone.validate_cname_owners().unwrap();
+    let owner = zone
+        .rrsets
+        .values()
+        .find(|rrset| rrset.rtype == RecordType::NSEC3)
+        .unwrap()
+        .name
+        .clone();
+    zone.add_record(ResourceRecord {
+        name: owner,
+        rtype: RecordType::CNAME,
+        rclass: RecordClass::IN,
+        ttl: 300,
+        rdata: RData::CNAME(name("www.example.com.")),
+    })
+    .unwrap();
+    assert!(matches!(
+        zone.validate_cname_owners(),
+        Err(crate::auth::zone::ZoneRecordError::CnameAndOtherData)
+    ));
+}
+
+/// RFC 5155 §7.2.8 is about the records of the zone's chain, one label below
+/// the apex. An NSEC3 record stored elsewhere is answered like other data.
+#[test]
+fn nsec3_record_outside_the_chain_is_served_as_data() {
+    let origin = name("example.com.");
+    let signed = SignedZone::new(Denial::Nsec3 { opt_out: false });
+    let full = signed.engine.catalog().find_zone(&origin).unwrap();
+    let mut record = full
+        .rrsets
+        .values()
+        .find(|rrset| rrset.rtype == RecordType::NSEC3)
+        .unwrap()
+        .records[0]
+        .clone();
+    let hash = record.name.labels()[0].clone();
+    let mut zone = Zone::new(origin, full.soa.clone(), full.soa_ttl);
+    let stored = name(&format!("{hash}.nsec3.example.com."));
+    record.name = stored.clone();
+    zone.add_record(record.clone()).unwrap();
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    let AuthResult::Answer(response) =
+        AuthEngine::new(catalog).query(&stored, RecordType::NSEC3, RecordClass::IN, false)
+    else {
+        panic!("the name is in the served zone");
+    };
+    assert_eq!(response.header.rcode, Rcode::NoError);
+    assert_eq!(response.answers, vec![record]);
+}

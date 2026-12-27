@@ -148,6 +148,8 @@ tests = [
   "auth::dnssec_proof_tests::rfc5155_opt_out_ds_absence_carries_the_closest_provable_encloser",
   "auth::dnssec_proof_tests::rfc5155_opt_out_empty_non_terminal_carries_the_closest_provable_encloser",
   "auth::dnssec_proof_tests::rfc5155_nsec3_owner_names_do_not_exist",
+  "auth::dnssec_proof_tests::nsec3_record_outside_the_chain_is_served_as_data",
+  "auth::dnssec_proof_tests::rfc2181_cname_at_the_owner_of_an_nsec3_record_is_refused",
   "auth::dnssec_proof_tests::rfc5155_a_zone_with_two_chains_is_served_from_one",
   "auth::dnssec_proof_tests::rfc5155_name_with_the_hash_of_an_nsec3_record_is_servfail",
   "auth::dnssec_proof_tests::dnssec_answer_carries_one_rrsig_per_rrset",
