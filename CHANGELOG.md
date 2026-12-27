@@ -6,6 +6,25 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-27
+
+This release fixes security defects of the validating resolver; upgrade if you use it with `dnssec = true`. It is a major version because some configurations that 4.0.0 accepted no longer start.
+
+### Before you upgrade
+- **The server does not start with one of these in its configuration:**
+  - an address in `[resolver] forwarders` that is not valid;
+  - DNS over TLS or DNS over QUIC on port 53, in the listeners or in `dot_forwarders` and `doq_forwarders`;
+  - an entry for the root zone, `"."` or `""`, in the `zones` of an `[[api.tokens]]` entry.
+- **The database has two new migrations.** Run `rdns --migrate-only` before the new server starts. Docker Compose and the Helm chart do it themselves.
+- **Firewall:** the queries of the resolver leave from any UDP port from 1024 up. Open that range, and list the ports of other services in `outgoing_avoid_ports`.
+- **DNS64 with the default prefix** no longer covers private IPv4 addresses. Set `[[resolver.dns64_ranges]]` or `dns64_well_known_prefix_for_private = true` if clients need them.
+- **Zone files:** a file without `$TTL` can get other TTLs than before, and is refused if the records of one name and type differ. SSHFP, TLSA and SMIMEA records of a wrong length in generic form are refused.
+- **Scripts for DNSSEC key rollovers** have to wait between the steps, and to confirm the DS record with `ds_published`.
+- **Delete any `CDS 0 0 0 0` or `CDNSKEY 0 3 0 0` record that you do not mean** in a zone that the server signs. It is now published, and asks the parent zone to remove the DS records.
+- **Programs that read the AD bit** have to set DO or AD in their queries.
+
+The sections below have the details.
+
 ### Added
 - **DNS64 can use another prefix for some IPv4 ranges (RFC 6147).** `[[resolver.dns64_ranges]]` takes an `ipv4` range and a `prefix`, or `"none"` for no AAAA records.
 - **Zone files can use the whole syntax of RFC 1035.** New are quoted strings that span lines, quoted names, escapes and quotes in `$ORIGIN` and `$INCLUDE`, empty HINFO strings, and the names of all types in the IANA registry, also in NSEC records. A type without a text form here, such as APL, takes its data as `\# length hex`.
