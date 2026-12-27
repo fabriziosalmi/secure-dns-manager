@@ -15,7 +15,6 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-const MAX_UDP_RECV: usize = 4096;
 /// Datagrams to drain per `recvmmsg`/`sendmmsg` syscall on Linux. Matches the
 /// batch module's internal cap; one reactor wakeup amortizes up to this many
 /// packets.
@@ -251,7 +250,7 @@ async fn recv_loop(
     ctx: Arc<QueryContext>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut buf = [0u8; MAX_UDP_RECV];
+    let mut buf = vec![0u8; crate::protocol::edns::runtime().udp_receive_size()];
     let mut queries = JoinSet::new();
 
     loop {

@@ -130,6 +130,9 @@ id = "AUTH-001"
 state = "verified"
 tests = [
   "auth::engine::tests::auth001_nested_zones_ent_refused_and_rfc9471_referral_matrix",
+  "auth::engine::tests::rfc1035_mailbox_records_bring_the_address_of_their_host",
+  "auth::zone::tests::rfc1035_delegations_are_checked_for_glue_and_stray_records",
+  "auth::catalog::tests::delegation_problems_are_reported_once",
   "auth::engine::tests::rfc9471_referral_has_all_glue_with_in_domain_glue_first",
   "auth::dname_tests::rfc6672_dname_loop_ends_with_the_chain_collected_so_far",
   "auth::dname_tests::rfc6672_dname_query_at_the_owner_and_below_it",
@@ -765,6 +768,7 @@ id = "WIRE-002"
 state = "verified"
 tests = [
   "listener::edns_listener_tests::edns_truncation_obeys_exact_and_one_byte_over_boundaries",
+  "protocol::edns::tests::receive_buffers_hold_what_the_server_advertises",
   "listener::edns_listener_tests::wire002_unknown_options_ignored_do_copied_badvers_and_ede27_wire_format",
   "listener::edns_listener_tests::wire002_deterministic_malformed_opt_corpus_never_panics_and_returns_valid_error",
   "listener::edns_listener_tests::duplicate_opt_is_malformed_instead_of_being_treated_as_no_edns",
@@ -853,6 +857,13 @@ tests = [
   "auth::zone_parser::tests::known_types_in_generic_form_are_served_with_their_type_semantics",
   "listener::ra_header_tests::known_types_loaded_in_generic_form_are_chased_and_get_additional_data",
   "auth::zone_parser::presentation_tests::every_typed_sample_formats_to_presentation_that_parses_back_to_it",
+  "auth::zone_parser::tests::every_iana_mnemonic_names_its_type",
+  "auth::zone_parser::tests::rfc1035_omitted_ttl_is_the_last_stated_one",
+  "auth::zone_parser::tests::rfc1035_quoted_strings_can_span_lines",
+  "auth::zone_parser::tests::rfc1035_names_can_be_quoted_and_escaped",
+  "auth::zone_parser::tests::rfc1035_include_takes_a_quoted_file_name",
+  "auth::zone_parser::tests::rfc1035_hinfo_strings_can_be_empty",
+  "auth::zone_parser::tests::only_ascii_whitespace_separates_items",
   "protocol::name::tests::wire_a13_rejects_short_or_out_of_range_decimal_escapes_in_names",
   "auth::zone_parser::presentation_tests::wire_a13_rejects_short_decimal_escapes_in_uri_and_naptr",
   "auth::zone_parser::presentation_tests::wire_a14_resolves_root_origin_and_escaped_trailing_dots",
