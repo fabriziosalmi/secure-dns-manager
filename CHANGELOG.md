@@ -39,8 +39,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - The server logs a warning when it loads a zone that a DNAME in the parent zone hides.
 - **The steps of a DNSSEC key rollover wait (RFC 6781).** `activate_zsk`, `purge_retired` and `finish_ksk_rollover` ran at once, also when resolvers still needed the key that they removed, so that the zone failed validation. They are now refused with 409 `dnssec_step_too_early` until the TTLs have passed. `finish_ksk_rollover` also needs the new action `ds_published`, which confirms the DS record in the parent zone. Scripts that ran the steps one after the other have to wait, or set `force` for a compromised key.
 - During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
+- **Idle TCP connections to upstreams close sooner (RFC 7766).** The resolver closes a plain TCP connection to an upstream after 10 seconds without queries; it was 60.
 
 ### Fixed
+- **Secondary zones check the question in the answers of the primary (RFC 7766 §7).** An SOA or transfer response for another zone or type was accepted if its ID matched.
+- **Truncated answers no longer get lost when a server stops reading a TCP connection.** The resolver waited 5 seconds and answered SERVFAIL. After 1.5 seconds in which nothing arrives it now sends the query again on a new connection. BIND 9.20.30 stops reading now and then under a burst of queries with large answers.
+- Queries that the resolver sends one after the other on a TCP connection no longer wait for the acknowledgement of the one before.
 - With `dnssec = true`, a signed name with one AAAA address that DNS64 excludes and one that it does not got SERVFAIL. It now gets the usable address.
 - A name that has neither AAAA nor A records gets the signed proof for AAAA from DNS64, not the one for A.
 - **The resolver completes DNAME answers (RFC 6672).** When a server sends a DNAME without the CNAME that goes with it, the resolver now makes the CNAME, so that clients that do not know DNAME can follow it. A name that becomes too long gets YXDOMAIN with the DNAME, and YXDOMAIN without such a DNAME is treated as a server failure.
