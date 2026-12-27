@@ -168,13 +168,46 @@ fn failure_cache_suppressed() -> bool {
         .unwrap_or(false)
 }
 
-fn compute_trust_anchor_fingerprint(
-    root: &[TrustAnchor],
-    zones: &[(DnsName, Vec<TrustAnchor>)],
-) -> u64 {
+/// A zone below the root with configured trust anchors.
+struct ZoneTrustPoint {
+    zone: DnsName,
+    configured: Vec<TrustAnchor>,
+    /// The anchors in force: the configured ones, as changed by RFC 5011.
+    /// None are left when every anchor was revoked, and then the zone is
+    /// judged as if it had never had any (RFC 5011 section 5).
+    current: arc_swap::ArcSwap<Vec<TrustAnchor>>,
+    store: Option<Arc<PersistentTrustAnchorStore>>,
+}
+
+impl ZoneTrustPoint {
+    fn new(zone: DnsName, configured: Vec<TrustAnchor>) -> Self {
+        Self {
+            zone,
+            current: arc_swap::ArcSwap::from_pointee(configured.clone()),
+            configured,
+            store: None,
+        }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.current.load().is_empty()
+    }
+}
+
+/// The keys that a DNSKEY response of a trust point authenticates.
+struct TrustPointKeys {
+    keys: Vec<DnskeyData>,
+    original_ttl: u32,
+}
+
+fn compute_trust_anchor_fingerprint(root: &[TrustAnchor], zones: &[ZoneTrustPoint]) -> u64 {
     if root.is_empty() && zones.is_empty() {
         return 0;
     }
+    let zones: Vec<_> = zones
+        .iter()
+        .map(|point| (&point.zone, point.current.load_full()))
+        .collect();
     let mut items: Vec<(String, u16, u8, String)> = root
         .iter()
         .map(|anchor| (String::new(), anchor))
@@ -245,7 +278,7 @@ struct ResolverInner {
     /// The root trust anchors.
     trust_anchors: Vec<TrustAnchor>,
     /// Configured trust anchors of zones below the root.
-    zone_trust_anchors: Vec<(DnsName, Vec<TrustAnchor>)>,
+    zone_trust_points: Vec<ZoneTrustPoint>,
     trust_anchor_store: Option<Arc<PersistentTrustAnchorStore>>,
     /// TTL sent to clients when we return a stale answer (RFC 8767 §5
     /// recommends a small value — default 30 s — so clients re-query
@@ -846,7 +879,7 @@ impl Resolver {
                 dnssec_validator,
                 dnssec_keys: RwLock::new(HashMap::new()),
                 trust_anchors: root_trust_anchors(),
-                zone_trust_anchors: Vec::new(),
+                zone_trust_points: Vec::new(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
                 stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
@@ -902,7 +935,7 @@ impl Resolver {
                 dnssec_validator,
                 dnssec_keys: RwLock::new(HashMap::new()),
                 trust_anchors: root_trust_anchors(),
-                zone_trust_anchors: Vec::new(),
+                zone_trust_points: Vec::new(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
                 stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
@@ -985,7 +1018,7 @@ impl Resolver {
                 dnssec_validator,
                 dnssec_keys: RwLock::new(HashMap::new()),
                 trust_anchors: root_trust_anchors(),
-                zone_trust_anchors: Vec::new(),
+                zone_trust_points: Vec::new(),
                 trust_anchor_store: None,
                 stale_answer_ttl,
                 stale_response_timeout: DEFAULT_STALE_RESPONSE_TIMEOUT,
@@ -1169,6 +1202,29 @@ impl Resolver {
         self
     }
 
+    /// Maintain the configured trust anchors of zones below the root too, each
+    /// with the store that `open` gives. Call after `with_trust_anchors` and
+    /// before the resolver is shared with listeners or query tasks.
+    pub async fn with_zone_trust_anchor_stores<E>(
+        mut self,
+        open: impl Fn(&DnsName) -> Result<PersistentTrustAnchorStore, E>,
+    ) -> Result<Self, E> {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            for point in &mut inner.zone_trust_points {
+                let store = open(&point.zone)?;
+                store
+                    .publish_active_anchors(&point.configured, |anchors| {
+                        point.current.store(Arc::new(anchors));
+                    })
+                    .await;
+                point.store = Some(Arc::new(store));
+            }
+        } else {
+            tracing::error!("with_zone_trust_anchor_stores called after the resolver was shared");
+        }
+        Ok(self)
+    }
+
     /// Use configured trust anchors (RFC 4035 §4.4). Call before the resolver
     /// is shared with listeners or query tasks.
     pub fn with_trust_anchors(mut self, configured: ConfiguredTrustAnchors) -> Self {
@@ -1176,7 +1232,11 @@ impl Resolver {
             if !configured.root.is_empty() {
                 inner.trust_anchors = configured.root;
             }
-            inner.zone_trust_anchors = configured.zones;
+            inner.zone_trust_points = configured
+                .zones
+                .into_iter()
+                .map(|(zone, anchors)| ZoneTrustPoint::new(zone, anchors))
+                .collect();
         } else {
             tracing::error!("with_trust_anchors called after the resolver was shared");
         }
@@ -1186,18 +1246,18 @@ impl Resolver {
     /// The configured trust anchor closest to `name`, at or above it. It
     /// decides alone about the name: neither the root nor a parent zone can
     /// vouch for it or deny it (RFC 6840 Appendix C.1).
-    fn zone_trust_anchor(&self, name: &DnsName) -> Option<&(DnsName, Vec<TrustAnchor>)> {
+    fn zone_trust_point(&self, name: &DnsName) -> Option<&ZoneTrustPoint> {
         self.inner
-            .zone_trust_anchors
+            .zone_trust_points
             .iter()
-            .filter(|(zone, _)| is_subdomain_or_equal(name, zone))
-            .max_by_key(|(zone, _)| zone.labels().len())
+            .filter(|point| is_subdomain_or_equal(name, &point.zone) && !point.is_deleted())
+            .max_by_key(|point| point.zone.labels().len())
     }
 
     /// Whether `name` has a configured trust anchor and `zone` is above it.
     fn is_above_trust_anchor(&self, zone: &DnsName, name: &DnsName) -> bool {
-        self.zone_trust_anchor(name)
-            .is_some_and(|(anchored, _)| !is_subdomain_or_equal(zone, anchored))
+        self.zone_trust_point(name)
+            .is_some_and(|point| !is_subdomain_or_equal(zone, &point.zone))
     }
 
     /// Attach the shared runtime telemetry registry. Call before the resolver
@@ -1229,100 +1289,162 @@ impl Resolver {
         self.inner.telemetry.record_dnssec_outcome(outcome);
     }
 
-    /// Run RFC 5011 active refreshes independently of client traffic.
+    /// Run RFC 5011 active refreshes independently of client traffic, each
+    /// trust point on its own schedule (section 2.3).
     pub(crate) async fn run_trust_anchor_refresh(
         self,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        run_rfc5011_refresh_schedule(shutdown, move || {
+        let mut zones = vec![DnsName::root()];
+        zones.extend(
+            self.inner
+                .zone_trust_points
+                .iter()
+                .filter(|point| point.store.is_some())
+                .map(|point| point.zone.clone()),
+        );
+        let mut schedules = tokio::task::JoinSet::new();
+        for zone in zones {
             let resolver = self.clone();
-            async move { resolver.refresh_root_trust_anchors().await }
-        })
-        .await;
+            let shutdown = shutdown.clone();
+            schedules.spawn(async move {
+                run_rfc5011_refresh_schedule(shutdown, move || {
+                    let resolver = resolver.clone();
+                    let zone = zone.clone();
+                    async move { resolver.refresh_trust_point(&zone).await }
+                })
+                .await;
+            });
+        }
+        while schedules.join_next().await.is_some() {}
     }
 
+    /// Ask for the DNSKEY RRset of a trust point, on the path that queries for
+    /// its zone take, and apply what it says about the trust anchors.
+    async fn refresh_trust_point(
+        &self,
+        zone: &DnsName,
+    ) -> Result<(Duration, Duration), ChainValidationError> {
+        let now = unix_time().ok_or(ChainValidationError::TrustAnchorState)?;
+        self.refresh_trust_point_at(zone, now).await
+    }
+
+    async fn refresh_trust_point_at(
+        &self,
+        zone: &DnsName,
+        now: u32,
+    ) -> Result<(Duration, Duration), ChainValidationError> {
+        let result = async {
+            let response = self
+                .fetch_dnssec_material_from(zone, RecordType::DNSKEY, true)
+                .await?;
+            let records = message_records(&response);
+            match self.apply_trust_point_keys(zone, &records, now).await? {
+                Some(TrustPointKeys { original_ttl, .. }) => {
+                    trust_point_refresh_intervals(zone, &records, now, original_ttl)
+                }
+                // Every anchor is revoked, and nothing can add one again. The
+                // queries go on, to see the revoked keys leave.
+                None => trust_point_refresh_intervals(zone, &records, now, 0),
+            }
+        }
+        .await;
+        if let Err(error) = &result {
+            tracing::warn!(zone = %zone, %error, "RFC 5011 DNSKEY refresh failed");
+        }
+        result
+    }
+
+    #[cfg(test)]
     async fn refresh_root_trust_anchors(
         &self,
     ) -> Result<(Duration, Duration), ChainValidationError> {
-        let now = unix_time().ok_or(ChainValidationError::TrustAnchorState)?;
-        self.refresh_root_trust_anchors_at(now).await
+        self.refresh_trust_point(&DnsName::root()).await
     }
 
+    #[cfg(test)]
     async fn refresh_root_trust_anchors_at(
         &self,
         now: u32,
     ) -> Result<(Duration, Duration), ChainValidationError> {
-        let root = DnsName::root();
-        let mut config = self.iteration_config(true, false);
-        config.answer_cache = None;
-        let root_hints = self.effective_root_hints();
-        let response = super::iterator::iterate_with_tcp_pool(
-            &root,
-            RecordType::DNSKEY,
-            &root_hints,
-            config,
-            &self.inner.tcp_upstream_pool,
-        )
-        .await
-        .map_err(|_| ChainValidationError::MissingRrset)?;
-        let response_rcode = response.rcode_value();
-        if response_rcode != 0 {
-            return Err(ChainValidationError::UpstreamRcode(response_rcode));
-        }
-        let records = message_records(&response);
-        let store = self
+        self.refresh_trust_point_at(&DnsName::root(), now).await
+    }
+
+    /// Authenticate the DNSKEY RRset of a trust point with its current trust
+    /// anchors, record what RFC 5011 makes of it, and cache the keys. `None`
+    /// means that every trust anchor is revoked.
+    async fn apply_trust_point_keys(
+        &self,
+        zone: &DnsName,
+        records: &[ResourceRecord],
+        now_unix: u32,
+    ) -> Result<Option<TrustPointKeys>, ChainValidationError> {
+        let point = self
             .inner
-            .trust_anchor_store
-            .as_ref()
-            .ok_or(ChainValidationError::TrustAnchorState)?;
-        let revocations = chain::verified_root_key_revocations(&records, now)
-            .map_err(|_| ChainValidationError::MalformedRrset)?;
-        let observed_keys = root_dnskeys(&records);
-        let now_secs = u64::from(now);
-        let deleted = store
-            .observe_verified_revocations(
-                now_secs,
-                &observed_keys,
-                &revocations,
-                &self.inner.trust_anchors,
-            )
-            .await
-            .map_err(|_| ChainValidationError::TrustAnchorState)?;
-        let original_ttl = records
+            .zone_trust_points
             .iter()
-            .filter(|record| record.name == root && record.rtype == RecordType::DNSKEY)
-            .map(|record| record.ttl)
-            .min()
-            .ok_or(ChainValidationError::MissingRrset)?;
-        let (next, retry) = root_refresh_intervals(&records, now, original_ttl)?;
-        if deleted {
-            return Ok((next, retry));
+            .find(|point| point.zone == *zone);
+        let (configured, store) = match point {
+            Some(point) => (&point.configured, &point.store),
+            None => (&self.inner.trust_anchors, &self.inner.trust_anchor_store),
+        };
+        let publish = async || {
+            if let (Some(point), Some(store)) = (point, store) {
+                store
+                    .publish_active_anchors(configured, |anchors| {
+                        point.current.store(Arc::new(anchors));
+                    })
+                    .await;
+            }
+        };
+        // A DNSKEY RRset delivered without its RRSIGs fails here as
+        // MissingRrset, which classifies as Bogus.
+        let revocations = chain::verified_key_revocations(zone, records, now_unix)?;
+        let now = u64::from(now_unix);
+        if let Some(store) = store {
+            let deleted = store
+                .observe_verified_revocations(
+                    now,
+                    &zone_dnskeys(zone, records),
+                    &revocations,
+                    configured,
+                )
+                .await
+                .map_err(|_| ChainValidationError::TrustAnchorState)?;
+            publish().await;
+            if deleted {
+                return Ok(None);
+            }
         }
-        let anchors = self.current_trust_anchors().await;
+        let anchors = match point {
+            Some(point) => point.current.load_full(),
+            None => Arc::new(self.current_trust_anchors().await),
+        };
         let authenticated =
-            chain::authenticate_root_dnskey_rrset_with_validators(&records, &anchors, now)?;
-        let keys = authenticated.keys;
-        store
-            .observe_validated_root_rrset(
-                now_secs,
-                original_ttl,
-                &keys,
-                &authenticated.validating_keys,
-                &revocations,
-                &self.inner.trust_anchors,
-            )
-            .await
-            .map_err(|_| ChainValidationError::TrustAnchorState)?;
-        let expires_at = material_expiry(&records, now);
-        if let Some(expires_at) = expires_at {
-            self.cache_zone_keys(
-                root,
-                without_verified_revocations(keys, &revocations),
-                expires_at,
-            )
-            .await;
+            chain::authenticate_anchored_dnskey_rrset(zone, records, &anchors, now_unix)?;
+        if let Some(store) = store {
+            store
+                .observe_validated_root_rrset(
+                    now,
+                    authenticated.original_ttl,
+                    &authenticated.keys,
+                    &authenticated.validating_keys,
+                    &revocations,
+                    configured,
+                )
+                .await
+                .map_err(|_| ChainValidationError::TrustAnchorState)?;
+            publish().await;
         }
-        Ok((next, retry))
+        let keys = without_verified_revocations(authenticated.keys, &revocations);
+        if let Some(expires_at) = material_expiry(records, now_unix) {
+            self.cache_zone_keys(zone.clone(), keys.clone(), expires_at)
+                .await;
+        }
+        Ok(Some(TrustPointKeys {
+            keys,
+            original_ttl: authenticated.original_ttl,
+        }))
     }
 
     async fn current_trust_anchors(&self) -> Vec<TrustAnchor> {
@@ -1336,10 +1458,10 @@ impl Resolver {
         if let Some(store) = &self.inner.trust_anchor_store
             && store.trust_point_deleted(&self.inner.trust_anchors).await
         {
-            return compute_trust_anchor_fingerprint(&[], &self.inner.zone_trust_anchors);
+            return compute_trust_anchor_fingerprint(&[], &self.inner.zone_trust_points);
         }
         let anchors = self.current_trust_anchors().await;
-        compute_trust_anchor_fingerprint(&anchors, &self.inner.zone_trust_anchors)
+        compute_trust_anchor_fingerprint(&anchors, &self.inner.zone_trust_points)
     }
 
     async fn sync_cache_flush_epoch(&self) {
@@ -2681,7 +2803,7 @@ impl Resolver {
             return ValidationStatus::Insecure;
         }
         if let Some(store) = &self.inner.trust_anchor_store
-            && self.inner.zone_trust_anchors.is_empty()
+            && self.inner.zone_trust_points.is_empty()
             && store.trust_point_deleted(&self.inner.trust_anchors).await
         {
             return ValidationStatus::Insecure;
@@ -3019,9 +3141,9 @@ impl Resolver {
             };
             if self
                 .inner
-                .zone_trust_anchors
+                .zone_trust_points
                 .iter()
-                .any(|(zone, _)| *zone == sub)
+                .any(|point| point.zone == sub && !point.is_deleted())
                 || self.inner.delegation_cache.contains_zone(&sub)
                 || self.cached_zone_keys(&sub).await.is_some()
             {
@@ -3154,8 +3276,8 @@ impl Resolver {
         if self.is_above_trust_anchor(&denial_signer, qname)
             && !(qtype == RecordType::DS
                 && self
-                    .zone_trust_anchor(qname)
-                    .is_some_and(|(zone, _)| zone == qname))
+                    .zone_trust_point(qname)
+                    .is_some_and(|point| point.zone == *qname))
         {
             return ValidationStatus::Bogus;
         }
@@ -3328,104 +3450,29 @@ impl Resolver {
         }
     }
 
-    /// The keys of a zone with configured trust anchors, and their expiry.
-    async fn anchored_zone_keys(
+    /// The keys of a trust point, and their expiry. It is an insecure
+    /// delegation when every trust anchor is revoked.
+    async fn trust_point_keys(
         &self,
         zone: &DnsName,
-        anchors: &[TrustAnchor],
         now_unix: u32,
     ) -> Result<(Vec<DnskeyData>, Option<Instant>), ChainValidationError> {
+        if zone.is_root()
+            && let Some(store) = &self.inner.trust_anchor_store
+            && store.trust_point_deleted(&self.inner.trust_anchors).await
+        {
+            return Err(ChainValidationError::InsecureDelegation);
+        }
         if let Some(cached) = self.cached_zone_keys(zone).await {
             return Ok((cached.keys, Some(cached.expires_at)));
         }
         let response = self.fetch_dnssec_material(zone, RecordType::DNSKEY).await?;
         let records = message_records(&response);
-        let keys =
-            chain::authenticate_anchored_dnskey_rrset(zone, &records, anchors, now_unix)?.keys;
-        let expires_at = material_expiry(&records, now_unix);
-        if let Some(expires_at) = expires_at {
-            self.cache_zone_keys(zone.clone(), keys.clone(), expires_at)
-                .await;
-        }
-        Ok((keys, expires_at))
-    }
-
-    /// The keys of the root zone, and their expiry.
-    async fn root_zone_keys(
-        &self,
-        now_unix: u32,
-    ) -> Result<(Vec<DnskeyData>, Option<Instant>), ChainValidationError> {
-        let root = DnsName::root();
-        if let Some(store) = &self.inner.trust_anchor_store
-            && store.trust_point_deleted(&self.inner.trust_anchors).await
-        {
-            return Err(ChainValidationError::InsecureDelegation);
-        }
-        if let Some(cached) = self.cached_zone_keys(&root).await {
-            Ok((cached.keys, Some(cached.expires_at)))
-        } else {
-            let response = self
-                .fetch_dnssec_material(&root, RecordType::DNSKEY)
-                .await?;
-            let records = message_records(&response);
-            // A root DNSKEY RRset delivered without its RRSIGs fails here
-            // as MissingRrset, which classifies as Bogus.
-            let revocations = chain::verified_root_key_revocations(&records, now_unix)?;
-            if let Some(store) = &self.inner.trust_anchor_store {
-                let observed_keys = root_dnskeys(&records);
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if store
-                    .observe_verified_revocations(
-                        now,
-                        &observed_keys,
-                        &revocations,
-                        &self.inner.trust_anchors,
-                    )
-                    .await
-                    .map_err(|_| ChainValidationError::TrustAnchorState)?
-                {
-                    return Err(ChainValidationError::InsecureDelegation);
-                }
-            }
-            let anchors = self.current_trust_anchors().await;
-            let authenticated = chain::authenticate_root_dnskey_rrset_with_validators(
-                &records, &anchors, now_unix,
-            )?;
-            let keys = authenticated.keys;
-            if let Some(store) = &self.inner.trust_anchor_store {
-                let original_ttl = records
-                    .iter()
-                    .filter(|record| record.name == root && record.rtype == RecordType::DNSKEY)
-                    .map(|record| record.ttl)
-                    .min()
-                    .ok_or(ChainValidationError::MissingRrset)?;
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                store
-                    .observe_validated_root_rrset(
-                        now,
-                        original_ttl,
-                        &keys,
-                        &authenticated.validating_keys,
-                        &revocations,
-                        &self.inner.trust_anchors,
-                    )
-                    .await
-                    .map_err(|_| ChainValidationError::TrustAnchorState)?;
-            }
-            let keys = without_verified_revocations(keys, &revocations);
-            let expires_at = material_expiry(&records, now_unix);
-            if let Some(expires_at) = expires_at {
-                self.cache_zone_keys(root.clone(), keys.clone(), expires_at)
-                    .await;
-            }
-            Ok((keys, expires_at))
-        }
+        let authenticated = self
+            .apply_trust_point_keys(zone, &records, now_unix)
+            .await?
+            .ok_or(ChainValidationError::InsecureDelegation)?;
+        Ok((authenticated.keys, material_expiry(&records, now_unix)))
     }
 
     /// Fetch and authenticate DNSKEY sets from the closest trust anchor
@@ -3435,17 +3482,22 @@ impl Resolver {
         zone: &DnsName,
         now_unix: u32,
     ) -> Result<Vec<DnskeyData>, ChainValidationError> {
-        let anchored = self.zone_trust_anchor(zone);
-        let (mut parent_keys, mut parent_expiry) = match anchored {
-            Some((zone, anchors)) => self.anchored_zone_keys(zone, anchors, now_unix).await?,
-            None => self.root_zone_keys(now_unix).await?,
+        let (mut parent, (mut parent_keys, mut parent_expiry)) = loop {
+            let anchored = self.zone_trust_point(zone);
+            let trust_point = anchored.map_or_else(DnsName::root, |point| point.zone.clone());
+            match self.trust_point_keys(&trust_point, now_unix).await {
+                // Its last anchor has just been revoked: the next trust point
+                // above it decides (RFC 5011 section 5).
+                Err(ChainValidationError::InsecureDelegation)
+                    if anchored.is_some_and(ZoneTrustPoint::is_deleted) => {}
+                keys => break (trust_point, keys?),
+            }
         };
 
         // RFC 4035 section 5: the chain runs through the DS RRset at each zone
         // cut, not at each label. `parent` is the closest enclosing zone whose
         // keys are authenticated; a label inside it that is proven not to be
         // a delegation (an existing name or an empty non-terminal) keeps it.
-        let mut parent = anchored.map_or_else(DnsName::root, |(zone, _)| zone.clone());
         let zone_labels = zone.labels().len();
         for suffix_len in parent.labels().len() + 1..=zone_labels {
             let labels = &zone.labels()[zone_labels - suffix_len..];
@@ -3535,6 +3587,16 @@ impl Resolver {
         name: &DnsName,
         rtype: RecordType,
     ) -> Result<Message, ChainValidationError> {
+        self.fetch_dnssec_material_from(name, rtype, false).await
+    }
+
+    /// `fresh` leaves the answers in this resolver's own cache aside.
+    async fn fetch_dnssec_material_from(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        fresh: bool,
+    ) -> Result<Message, ChainValidationError> {
         let response = if let Some(forward_zone) = self.match_forward_zone(name) {
             self.forward_to_zone_target(name, rtype, RecordClass::IN, &forward_zone.target, true)
                 .await
@@ -3543,11 +3605,15 @@ impl Resolver {
                 .await
         } else {
             let root_hints = self.effective_root_hints();
+            let mut config = self.iteration_config(true, false);
+            if fresh {
+                config.answer_cache = None;
+            }
             super::iterator::iterate_with_tcp_pool(
                 name,
                 rtype,
                 &root_hints,
-                self.iteration_config(true, false),
+                config,
                 &self.inner.tcp_upstream_pool,
             )
             .await
@@ -3737,7 +3803,7 @@ impl Resolver {
         let anchor_fp = if self.inner.dnssec_validator.is_enabled() {
             compute_trust_anchor_fingerprint(
                 &self.inner.trust_anchors,
-                &self.inner.zone_trust_anchors,
+                &self.inner.zone_trust_points,
             )
         } else {
             0
@@ -4562,11 +4628,10 @@ fn unix_time() -> Option<u32> {
         .map(|duration| duration.as_secs() as u32)
 }
 
-fn root_dnskeys(records: &[ResourceRecord]) -> Vec<DnskeyData> {
-    let root = DnsName::root();
+fn zone_dnskeys(zone: &DnsName, records: &[ResourceRecord]) -> Vec<DnskeyData> {
     records
         .iter()
-        .filter(|record| record.name == root && record.rtype == RecordType::DNSKEY)
+        .filter(|record| record.name == *zone && record.rtype == RecordType::DNSKEY)
         .filter_map(|record| match &record.rdata {
             RData::Raw { data, .. } => DnskeyData::from_rdata(data),
             _ => None,
@@ -4590,15 +4655,15 @@ fn without_verified_revocations(
         .collect()
 }
 
-fn root_refresh_intervals(
+fn trust_point_refresh_intervals(
+    zone: &DnsName,
     records: &[ResourceRecord],
     now: u32,
     original_ttl: u32,
 ) -> Result<(Duration, Duration), ChainValidationError> {
-    let root = DnsName::root();
     let signature_remaining = records
         .iter()
-        .filter(|record| record.name == root && record.rtype == RecordType::RRSIG)
+        .filter(|record| record.name == *zone && record.rtype == RecordType::RRSIG)
         .filter_map(|record| match &record.rdata {
             RData::Raw { data, .. } => RrsigData::from_rdata(data),
             _ => None,
@@ -4651,7 +4716,7 @@ async fn run_rfc5011_refresh_schedule_observed<F, Fut, H, HFut>(
                 retry_interval = retry;
             }
             Err(error) => {
-                tracing::warn!(%error, "RFC 5011 root DNSKEY refresh failed");
+                tracing::debug!(%error, "RFC 5011 refresh will be retried");
                 // No authenticated lifetime is available before the first
                 // successful refresh, so use RFC 5011's one-hour minimum.
                 interval = retry_interval;

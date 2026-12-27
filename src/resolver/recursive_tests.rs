@@ -2647,7 +2647,7 @@ fn rfc5011_refresh_interval_handles_rrsig_expiration_across_u32_wrap() {
     rdata.push(0); // Root signer name.
     rdata.push(0); // Nonempty signature payload for the RRSIG wire parser.
     let signature = ResourceRecord {
-        name: root,
+        name: root.clone(),
         rtype: RecordType::RRSIG,
         rclass: RecordClass::IN,
         ttl: 30 * 24 * 3600,
@@ -2657,7 +2657,7 @@ fn rfc5011_refresh_interval_handles_rrsig_expiration_across_u32_wrap() {
         },
     };
 
-    let (query, retry) = root_refresh_intervals(&[signature], now, 30 * 24 * 3600)
+    let (query, retry) = trust_point_refresh_intervals(&root, &[signature], now, 30 * 24 * 3600)
         .expect("the wrapped signature expiration is still in the future");
 
     assert_eq!(query, Duration::from_secs(2 * 3600));
@@ -10959,6 +10959,233 @@ mod fail_closed {
             (Rcode::ServFail, false)
         );
         task.abort();
+    }
+
+    /// A new directory for trust-anchor state, removed at the end of a test.
+    struct StateDirectory(std::path::PathBuf);
+
+    impl StateDirectory {
+        fn new(label: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = std::env::temp_dir().join(format!(
+                "rdns-rfc5011-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+
+        async fn maintain(&self, resolver: Resolver) -> Resolver {
+            let path = self.0.join("anchors.json");
+            resolver
+                .with_trust_anchor_store(Arc::new(PersistentTrustAnchorStore::open(&path).unwrap()))
+                .with_zone_trust_anchor_stores(|zone| {
+                    PersistentTrustAnchorStore::open_zone(&path, zone)
+                })
+                .await
+                .unwrap()
+        }
+    }
+
+    impl Drop for StateDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Hierarchy {
+        /// Publish the DNSKEY RRset of a zone, signed at `now` by `signers`.
+        /// `ttl` is the TTL of the records, which no signature covers.
+        fn publish_keys(&self, keys: &[&Zone], signers: &[&Zone], now: u32, ttl: u32) {
+            let origin = &keys[0].name;
+            let rrset: Vec<_> = keys
+                .iter()
+                .map(|zone| test_dnskey_record(origin, &zone.key))
+                .collect();
+            let mut records = rrset.clone();
+            for record in &mut records {
+                record.ttl = ttl;
+            }
+            for signer in signers {
+                records.push(test_sign_rrset(
+                    &rrset,
+                    origin,
+                    &signer.key,
+                    &signer.pair,
+                    now,
+                ));
+            }
+            self.answer(&origin.to_dotted(), RecordType::DNSKEY, records);
+        }
+
+        fn sign_www(&self, owner: &str, signer: &Zone) {
+            let www = [a(owner, "192.0.2.10", 60)];
+            self.answer(owner, RecordType::A, self.signed(&www, signer));
+        }
+    }
+
+    fn revoked(zone: &Zone, seed: u8) -> Zone {
+        let (mut key, pair) = test_dnskey_pair(seed, 257);
+        key.flags |= crate::dnssec::algorithms::DNSKEY_FLAG_REVOKE;
+        Zone {
+            name: zone.name.clone(),
+            key,
+            pair,
+        }
+    }
+
+    const HOLD_DOWN: u32 = 30 * 24 * 3600;
+
+    /// RFC 5011 §2: the trust anchor of a zone below the root follows the
+    /// key changes of the zone, over the forwarders of the resolver.
+    #[tokio::test]
+    async fn rfc5011_trust_point_below_the_root_follows_its_zone() {
+        let (hierarchy, old) = Hierarchy::new().with_private_zone();
+        let new = zone("corp", 110);
+        let now = hierarchy.now;
+        let directory = StateDirectory::new("zone");
+        let (forwarder, task) = hierarchy.serve().await;
+        let resolver = directory
+            .maintain(
+                hierarchy.configured(forwarder, &[ds_text(&hierarchy.root, 2), ds_text(&old, 2)]),
+            )
+            .await;
+        let corp = name("corp");
+        let www = async || outcome(&resolver, "www.corp", RecordType::A).await;
+        assert_eq!(www().await, (Rcode::NoError, true));
+
+        // The new key waits for 30 days. The hold-down does not follow the
+        // TTL of the records: a server on the path could make it endless.
+        hierarchy.publish_keys(&[&old, &new], &[&old], now, i32::MAX as u32);
+        resolver.refresh_trust_point_at(&corp, now).await.unwrap();
+        let later = now + HOLD_DOWN - 1;
+        hierarchy.publish_keys(&[&old, &new], &[&old], later, 120);
+        resolver.refresh_trust_point_at(&corp, later).await.unwrap();
+        hierarchy.publish_keys(&[&new], &[&new], now, 120);
+        hierarchy.sign_www("www.corp", &new);
+        resolver.inner.cache.flush();
+        assert_eq!(www().await, (Rcode::ServFail, false), "still pending");
+
+        let later = now + HOLD_DOWN;
+        hierarchy.publish_keys(&[&old, &new], &[&old], later, 120);
+        resolver.refresh_trust_point_at(&corp, later).await.unwrap();
+        hierarchy.publish_keys(&[&new], &[&new], now, 120);
+        resolver.inner.cache.flush();
+        assert_eq!(www().await, (Rcode::NoError, true), "the new key alone");
+
+        // The old key is trusted until it is revoked, and never after.
+        hierarchy.publish_keys(&[&old], &[&old], now, 120);
+        hierarchy.sign_www("www.corp", &old);
+        resolver.inner.cache.flush();
+        assert_eq!(www().await, (Rcode::NoError, true), "missing, not revoked");
+        let old_revoked = revoked(&old, 103);
+        hierarchy.publish_keys(&[&old_revoked, &new], &[&old_revoked, &new], now, 120);
+        resolver.refresh_trust_point_at(&corp, now).await.unwrap();
+        hierarchy.publish_keys(&[&old], &[&old], now, 120);
+        resolver.inner.cache.flush();
+        assert_eq!(www().await, (Rcode::ServFail, false), "replayed old key");
+        // The other trust points are not touched.
+        assert_eq!(
+            outcome(&resolver, "www.example", RecordType::A).await,
+            (Rcode::NoError, true)
+        );
+        task.abort();
+    }
+
+    /// RFC 5011 §5: a trust point without valid anchors is as if it had never
+    /// been configured, and the trust point above it decides.
+    #[tokio::test]
+    async fn rfc5011_deleted_trust_point_is_judged_from_the_one_above() {
+        for (apex, www, by_refresh, expected) in [
+            // The root has a DS record for it, proves it unsigned, denies it.
+            ("example", "www.example", true, (Rcode::NoError, true)),
+            ("example", "www.example", false, (Rcode::NoError, true)),
+            ("unsigned", "www.unsigned", true, (Rcode::NoError, false)),
+            ("unsigned", "www.unsigned", false, (Rcode::NoError, false)),
+            ("corp", "www.corp", true, (Rcode::ServFail, false)),
+        ] {
+            let (hierarchy, _) = Hierarchy::new().with_private_zone();
+            let anchor = zone(apex, 111);
+            let zone_key = if apex == "example" {
+                zone(apex, 102)
+            } else {
+                zone(apex, 112)
+            };
+            let now = hierarchy.now;
+            hierarchy.publish_keys(&[&anchor, &zone_key], &[&anchor, &zone_key], now, 120);
+            hierarchy.sign_www(www, &zone_key);
+            let directory = StateDirectory::new("deleted");
+            let (forwarder, task) = hierarchy.serve().await;
+            let resolver = directory
+                .maintain(hierarchy.configured(
+                    forwarder,
+                    &[ds_text(&hierarchy.root, 2), ds_text(&anchor, 2)],
+                ))
+                .await;
+            assert_eq!(
+                outcome(&resolver, www, RecordType::A).await,
+                (Rcode::NoError, true),
+                "{apex}"
+            );
+            let gone = revoked(&anchor, 111);
+            hierarchy.publish_keys(&[&gone, &zone_key], &[&gone, &zone_key], now, 120);
+            if by_refresh {
+                resolver.refresh_trust_point(&name(apex)).await.unwrap();
+            } else {
+                resolver.inner.cache.flush();
+            }
+            assert_eq!(
+                outcome(&resolver, www, RecordType::A).await,
+                expected,
+                "{apex}, by refresh: {by_refresh}"
+            );
+            task.abort();
+        }
+    }
+
+    /// The refresh of the root goes to the forwarders, where there are any.
+    #[tokio::test]
+    async fn rfc5011_root_refresh_uses_the_configured_forwarders() {
+        let hierarchy = Hierarchy::new();
+        let (forwarder, task) = hierarchy.serve().await;
+        let directory = StateDirectory::new("forwarder");
+        let mut resolver = hierarchy.configured(forwarder, &[ds_text(&hierarchy.root, 2)]);
+        let inner = Arc::get_mut(&mut resolver.inner).unwrap();
+        inner.root_hints = vec!["127.0.0.1:9".parse().unwrap()];
+        inner.query_timeout = Duration::from_millis(500);
+        let resolver = directory.maintain(resolver).await;
+        resolver.refresh_root_trust_anchors().await.unwrap();
+        let store = resolver.inner.trust_anchor_store.as_ref().unwrap();
+        assert_eq!(
+            store.key_status(&hierarchy.root.key).await,
+            Some(crate::dnssec::anchor_update::AnchorKeyStatus::Valid)
+        );
+        task.abort();
+    }
+
+    /// RFC 4034 §2.1.1: a DNSKEY record without the Zone Key flag is not
+    /// used, and the other keys of the zone are.
+    #[tokio::test]
+    async fn rfc4034_key_without_the_zone_flag_does_not_break_the_zone() {
+        let hierarchy = Hierarchy::new();
+        let mut other = zone("example", 113);
+        other.key.flags = 0;
+        let own = zone("example", 102);
+        hierarchy.publish_keys(&[&own, &other], &[&own], hierarchy.now, 120);
+        assert!(
+            hierarchy
+                .resolve("www.example", RecordType::A, false)
+                .await
+                .header
+                .ad
+        );
     }
 
     /// RFC 8020: the NXDOMAIN of a name above a trust anchor does not cut the

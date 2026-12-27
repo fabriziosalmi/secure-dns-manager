@@ -164,20 +164,24 @@ pub fn authenticate_root_dnskey_rrset(
         .map(|authenticated| authenticated.keys)
 }
 
-/// The authenticated root keys and every currently trusted key whose
+/// The authenticated keys of a trust point and every currently trusted key whose
 /// signature independently validates the DNSKEY RRset. RFC 5011 needs the
 /// signer set to decide whether all keys that authorized an add-pending key
 /// have since been revoked.
-pub struct AuthenticatedRootDnskeyRrset {
+pub struct AuthenticatedDnskeyRrset {
     pub keys: Vec<DnskeyData>,
     pub validating_keys: Vec<DnskeyData>,
+    /// The Original TTL field of a signature that validated. The TTL of the
+    /// records is not signed, and is lower in an answer from a cache.
+    pub original_ttl: u32,
 }
 
+#[cfg(test)]
 pub fn authenticate_root_dnskey_rrset_with_validators(
     records: &[ResourceRecord],
     anchors: &[TrustAnchor],
     now_unix: u32,
-) -> Result<AuthenticatedRootDnskeyRrset, ChainValidationError> {
+) -> Result<AuthenticatedDnskeyRrset, ChainValidationError> {
     authenticate_anchored_dnskey_rrset(&DnsName::root(), records, anchors, now_unix)
 }
 
@@ -187,7 +191,7 @@ pub fn authenticate_anchored_dnskey_rrset(
     records: &[ResourceRecord],
     anchors: &[TrustAnchor],
     now_unix: u32,
-) -> Result<AuthenticatedRootDnskeyRrset, ChainValidationError> {
+) -> Result<AuthenticatedDnskeyRrset, ChainValidationError> {
     let rrset = collect_rrset(records, zone, RecordType::DNSKEY)?;
     let keys = parse_dnskeys(&rrset)?;
     let anchored_keys: Vec<_> = keys
@@ -204,40 +208,41 @@ pub fn authenticate_anchored_dnskey_rrset(
     }
     let signatures = collect_signatures(records, zone, RecordType::DNSKEY)?;
     let mut validating_keys = Vec::new();
+    let mut original_ttl = None;
     for key in &anchored_keys {
-        if verify_signed_rrset(
+        if let Ok(signature) = verify_signed_rrset(
             zone,
             &rrset,
             &signatures,
             std::slice::from_ref(key),
             now_unix,
-        )
-        .is_ok()
-        {
+        ) {
             validating_keys.push(key.clone());
+            original_ttl = Some(signature.original_ttl);
         }
     }
-    if validating_keys.is_empty() {
+    let Some(original_ttl) = original_ttl else {
         verify_signed_rrset(zone, &rrset, &signatures, &anchored_keys, now_unix)?;
         return Err(ChainValidationError::SignatureInvalid);
-    }
-    Ok(AuthenticatedRootDnskeyRrset {
+    };
+    Ok(AuthenticatedDnskeyRrset {
         keys,
         validating_keys,
+        original_ttl,
     })
 }
 
-/// Return root DNSKEYs whose REVOKE bit is accompanied by a valid
+/// Return DNSKEYs of `zone` whose REVOKE bit is accompanied by a valid
 /// self-signature over this exact DNSKEY RRset. Invalid or missing
 /// self-signatures do not constitute RFC 5011 revocations.
-pub fn verified_root_key_revocations(
+pub fn verified_key_revocations(
+    zone: &DnsName,
     records: &[ResourceRecord],
     now_unix: u32,
 ) -> Result<Vec<DnskeyData>, ChainValidationError> {
-    let root = DnsName::root();
-    let rrset = collect_rrset(records, &root, RecordType::DNSKEY)?;
+    let rrset = collect_rrset(records, zone, RecordType::DNSKEY)?;
     let keys = parse_dnskeys(&rrset)?;
-    let signatures = collect_signatures(records, &root, RecordType::DNSKEY)?;
+    let signatures = collect_signatures(records, zone, RecordType::DNSKEY)?;
     let budget = current_budget();
     let mut revoked = Vec::new();
     for key in keys.into_iter().filter(DnskeyData::is_revoked) {
@@ -250,7 +255,7 @@ pub fn verified_root_key_revocations(
             .take(MAX_RRSIGS_PER_RRSET)
         {
             budget.charge_verification()?;
-            if verify_revocation_rrset(&root, &rrset, signature, &key, now_unix).is_ok() {
+            if verify_revocation_rrset(zone, &rrset, signature, &key, now_unix).is_ok() {
                 self_signed = true;
                 break;
             }
@@ -351,6 +356,7 @@ pub fn authenticate_child_dnskey_rrset(
         &matched_keys,
         now_unix,
     )
+    .map(|_| ())
     .map_err(|error| {
         tracing::debug!(
             child = %child_owner,
@@ -375,7 +381,7 @@ pub fn verify_rrset_with_trusted_keys(
 ) -> Result<(), ChainValidationError> {
     let first = rrset.first().ok_or(ChainValidationError::MissingRrset)?;
     let sigs = collect_signatures(signatures, &first.name, first.rtype)?;
-    verify_signed_rrset(signer, rrset, &sigs, keys, now_unix)
+    verify_signed_rrset(signer, rrset, &sigs, keys, now_unix).map(|_| ())
 }
 
 /// Decode the signer name from a wire-format RRSIG record.
@@ -440,16 +446,24 @@ fn collect_signatures(
     Ok(signatures)
 }
 
+/// The zone keys of a DNSKEY RRset. A key without the Zone Key flag or with
+/// another protocol is not used (RFC 4034 sections 2.1.1 and 2.1.2), and does
+/// not take the other keys of the RRset with it.
 fn parse_dnskeys(rrset: &[ResourceRecord]) -> Result<Vec<DnskeyData>, ChainValidationError> {
-    rrset
-        .iter()
-        .map(|rr| match &rr.rdata {
-            RData::Raw { data, .. } => DnskeyData::from_rdata(data)
-                .filter(|key| key.protocol == 3 && key.is_zone_key() && !key.public_key.is_empty())
-                .ok_or(ChainValidationError::MalformedRrset),
-            _ => Err(ChainValidationError::MalformedRrset),
-        })
-        .collect()
+    let mut keys = Vec::with_capacity(rrset.len());
+    for rr in rrset {
+        let RData::Raw { data, .. } = &rr.rdata else {
+            return Err(ChainValidationError::MalformedRrset);
+        };
+        let key = DnskeyData::from_rdata(data).ok_or(ChainValidationError::MalformedRrset)?;
+        if key.protocol == 3 && key.is_zone_key() && !key.public_key.is_empty() {
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        return Err(ChainValidationError::MalformedRrset);
+    }
+    Ok(keys)
 }
 
 fn parse_ds_records(rrset: &[ResourceRecord]) -> Result<Vec<DsData>, ChainValidationError> {
@@ -464,13 +478,14 @@ fn parse_ds_records(rrset: &[ResourceRecord]) -> Result<Vec<DsData>, ChainValida
         .collect()
 }
 
-fn verify_signed_rrset(
+/// Returns the signature that verified the RRset.
+fn verify_signed_rrset<'a>(
     signer: &DnsName,
     rrset: &[ResourceRecord],
-    signatures: &[RrsigData],
+    signatures: &'a [RrsigData],
     keys: &[DnskeyData],
     now_unix: u32,
-) -> Result<(), ChainValidationError> {
+) -> Result<&'a RrsigData, ChainValidationError> {
     let budget = current_budget();
     let mut considered = 0usize;
     for sig in signatures {
@@ -498,7 +513,7 @@ fn verify_signed_rrset(
         {
             budget.charge_verification()?;
             match verify_rrset(signer, rrset, sig, key, now_unix) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(sig),
                 Err(error) => {
                     tracing::debug!(
                         signer = %signer,
@@ -1032,7 +1047,7 @@ mod tests {
         let rrset = vec![dnskey(&root, &revoked)];
         let signature = sign_rrset(&root, &rrset, &root, &revoked, &pair);
         let verified =
-            verified_root_key_revocations(&[rrset[0].clone(), signature.clone()], NOW).unwrap();
+            verified_key_revocations(&root, &[rrset[0].clone(), signature.clone()], NOW).unwrap();
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].to_rdata(), revoked.to_rdata());
 
@@ -1041,7 +1056,7 @@ mod tests {
             *data.last_mut().unwrap() ^= 1;
         }
         assert!(
-            verified_root_key_revocations(&[rrset[0].clone(), forged], NOW)
+            verified_key_revocations(&root, &[rrset[0].clone(), forged], NOW)
                 .unwrap()
                 .is_empty()
         );

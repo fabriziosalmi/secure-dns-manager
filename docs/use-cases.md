@@ -26,7 +26,7 @@ max_bytes = 268_435_456
 serve_stale = true
 ```
 
-Leave `forwarders` empty to resolve iteratively from the root hints. With `dnssec = true`, forwarders must return DNSSEC records (`RRSIG`, `DNSKEY`, `DS`), or recursive answers fail with `SERVFAIL`; at startup `rdns` checks that each forwarder, or two root servers in iterative mode, returns the signed root `DNSKEY` RRset. RFC 5011 trust-anchor refresh is opt-in: set `dnssec_trust_anchor_state_file` under `[resolver]` to a file in a directory that exists and only the service user can write.
+Leave `forwarders` empty to resolve iteratively from the root hints. With `dnssec = true`, forwarders must return DNSSEC records (`RRSIG`, `DNSKEY`, `DS`), or recursive answers fail with `SERVFAIL`; at startup `rdns` checks that each forwarder, or two root servers in iterative mode, returns the signed root `DNSKEY` RRset. RFC 5011 trust-anchor refresh, which follows the key changes of the root and of every zone in `dnssec_trust_anchors`, is opt-in: set `dnssec_trust_anchor_state_file` under `[resolver]` to a file in a directory that exists and only the service user can write.
 
 ## Forward a private zone to its own servers
 
@@ -61,7 +61,12 @@ Each entry is one DS or DNSKEY record, as `dig`, `dnssec-dsfromkey` or the `.key
 
 - For each name, the closest trust anchor at or above it decides alone. A signature or a denial from a parent zone or from the root does not count for the names of `corp.example`.
 - Entries for the root (`.`) replace the packaged root anchors, for a private root. If you also set `dnssec_trust_anchor_state_file`, start with a new file: keys learned from another root stay trusted.
-- Before the zone changes its key-signing key, add the new key next to the old one and restart `rdns`. With an outdated anchor every name of the zone fails with `SERVFAIL`. RFC 5011 refresh works only for the root.
+- With an outdated anchor every name of the zone fails with `SERVFAIL`. There are two ways to follow a change of the key-signing key:
+  - Without `dnssec_trust_anchor_state_file`, add the new key next to the old one and restart `rdns` before the zone uses the new key alone.
+  - With it, `rdns` follows the zone by itself (RFC 5011), if the zone publishes the new key at least 30 days before it uses that key alone, and then revokes the old key with the REVOKE flag. `rdns` must run and reach the zone during that time. Each zone has its own file next to the one you set, such as `trust-anchors.json.zone-corp.example.json`.
+- Keys that `rdns` learned stay trusted when you change the configuration. If a key was stolen, also delete the file of that zone while `rdns` is stopped.
+- `rdns` as the signer of a zone does not set the REVOKE flag on its old keys. For a zone that `rdns` signs, change the anchors by hand.
+- If a zone revokes all its anchors, it counts as a zone without an anchor: the closest anchor above it decides. To start again, put the new key in `dnssec_trust_anchors` and restart `rdns`.
 - `rdns` does not start with an entry that it cannot use: an algorithm with SHA-1 or an unknown one, a digest type other than 2 (SHA-256) or 4 (SHA-384), or a malformed record.
 - `dnssec = false` on a forward zone wins over a trust anchor for the same zone.
 

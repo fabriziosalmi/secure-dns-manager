@@ -80,6 +80,9 @@ forwarders = []
 # Trust anchors (RFC 4035), one DS or DNSKEY record per entry, for a signed
 # private zone. Entries for "." replace the packaged root anchors.
 # dnssec_trust_anchors = ["corp.example. IN DS 12345 13 2 <digest>"]
+# Follow the key changes of the root and of these zones (RFC 5011). Only the
+# service user may write to the directory.
+# dnssec_trust_anchor_state_file = "/var/lib/rdns/trust-anchors.json"
 # RFC 9156 QNAME minimization applies to iterative resolution, not forwarders.
 qname_minimization = true
 max_recursion_depth = 30

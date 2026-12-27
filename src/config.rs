@@ -876,8 +876,10 @@ pub struct ResolverConfig {
     #[serde(default = "default_true")]
     pub dnssec: bool,
 
-    /// Enable persisted RFC 5011 root trust-anchor updates when set. If absent,
-    /// the resolver keeps using the packaged static trust-anchor set.
+    /// Follow the key changes of the root and of every zone that has a trust
+    /// anchor (RFC 5011), with the state in this file. Each zone below the
+    /// root has its own file next to it. If absent, the trust anchors are the
+    /// configured or packaged ones and never change.
     #[serde(default)]
     pub dnssec_trust_anchor_state_file: Option<PathBuf>,
 

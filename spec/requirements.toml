@@ -509,6 +509,12 @@ tests = [
   "dnssec::anchor_update::tests::durable_store_survives_restart_and_commits_before_exposing_new_anchor",
   "dnssec::anchor_update::tests::process_kill_during_partial_state_write_preserves_committed_state",
   "dnssec::anchor_update::tests::state_store_rejects_corrupt_and_symlinked_files",
+  "dnssec::anchor_update::tests::each_zone_has_its_own_state_that_survives_a_restart",
+  "dnssec::anchor_update::tests::key_published_with_and_without_revoke_is_revoked",
+  "dnssec::anchor_update::tests::oldest_removed_key_makes_room_for_a_new_one",
+  "resolver::recursive::tests::fail_closed::rfc5011_trust_point_below_the_root_follows_its_zone",
+  "resolver::recursive::tests::fail_closed::rfc5011_deleted_trust_point_is_judged_from_the_one_above",
+  "resolver::recursive::tests::fail_closed::rfc5011_root_refresh_uses_the_configured_forwarders",
   "dnssec::chain::tests::authenticates_root_anchor_then_child_ds_and_dnskey_rrsets",
   "dnssec::chain::tests::rejects_child_dnskey_when_ds_does_not_match",
   "dnssec::chain::tests::keytrap_colliding_key_tags_and_signatures_are_bounded",
@@ -532,7 +538,7 @@ tests = [
   "resolver::recursive::tests::fail_closed::dnssec_keys_and_stale_entries_invalidate_on_trust_anchor_rotation",
 ]
 gaps = '''
-Verified as written: RFC 5011 trust anchor rollover and durable state persistence (src/dnssec/anchor_update.rs, 27 tests), NSEC/NSEC3/Opt-Out authenticated denial proofs (src/dnssec/denial.rs, 24 tests), adversarial Bogus/Indeterminate fail-closed suite (tampered RDATA, expired/future RRSIG, stripped signatures, broken DS digest, revoked KSK, forged NSEC/NSEC3, KeyTrap bounds, CD=1 bypass discipline), and continuous CI interoperability against pinned BIND 9 and Unbound 1.26.2 (tests/conformance/rfc5011-bind-rollover-interop.sh, tests/conformance/rfc5011-bind-staged-rollover-interop.sh, and tests/conformance/dnssec-authoritative-interop.sh in .github/workflows/ci.yml).'''
+Verified as written: RFC 5011 trust anchor rollover and durable state persistence for the root and for configured zones (src/dnssec/anchor_update.rs), NSEC/NSEC3/Opt-Out authenticated denial proofs (src/dnssec/denial.rs, 24 tests), adversarial Bogus/Indeterminate fail-closed suite (tampered RDATA, expired/future RRSIG, stripped signatures, broken DS digest, revoked KSK, forged NSEC/NSEC3, KeyTrap bounds, CD=1 bypass discipline), and continuous CI interoperability against pinned BIND 9 and Unbound 1.26.2 (tests/conformance/rfc5011-bind-rollover-interop.sh, tests/conformance/rfc5011-bind-staged-rollover-interop.sh, tests/conformance/rfc5011-zone-rollover-interop.sh, and tests/conformance/dnssec-authoritative-interop.sh in .github/workflows/ci.yml).'''
 
 [[requirement]]
 id = "REC-006"

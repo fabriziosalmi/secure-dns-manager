@@ -250,11 +250,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     "[resolver].dnssec_trust_anchor_state_file requires resolver or both server mode"
                 );
             }
-            Some(std::sync::Arc::new(
-                PersistentTrustAnchorStore::open(path).map_err(|error| {
-                    anyhow::anyhow!("could not open RFC 5011 trust-anchor state: {error}")
-                })?,
-            ))
+            let store = PersistentTrustAnchorStore::open(path).map_err(|error| {
+                anyhow::anyhow!("could not open RFC 5011 trust-anchor state: {error}")
+            })?;
+            Some((path, std::sync::Arc::new(store)))
         }
         None => None,
     };
@@ -364,7 +363,18 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     };
 
     let resolver = match (resolver, trust_anchor_store) {
-        (Some(resolver), Some(store)) => Some(resolver.with_trust_anchor_store(store)),
+        (Some(resolver), Some((path, store))) => Some(
+            resolver
+                .with_trust_anchor_store(store)
+                .with_zone_trust_anchor_stores(|zone| {
+                    PersistentTrustAnchorStore::open_zone(path, zone).map_err(|error| {
+                        anyhow::anyhow!(
+                            "could not open RFC 5011 trust-anchor state of {zone}: {error}"
+                        )
+                    })
+                })
+                .await?,
+        ),
         (resolver, None) => resolver,
         (None, Some(_)) => unreachable!("RFC 5011 store rejected in authoritative-only mode"),
     };
