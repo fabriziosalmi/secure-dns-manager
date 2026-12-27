@@ -7,6 +7,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **A secondary zone can pass dynamic updates on to its primaries (RFC 2136 §6).** `allow_update_forwarding` in `[[authoritative.secondary_zones]]` names the networks whose updates go on; without it they are refused, as before. The client gets the answer of the primary. An update signed with a TSIG key of this server goes on with the zone's `tsig_key`; one signed with a key that only the primary knows goes on unchanged.
 - **A signed zone can change its algorithm (RFC 6781).** `start_algorithm_rollover`, then `advance_algorithm_rollover`, move a zone that `rdns` signs from one algorithm to another without a moment in which it does not validate. Until now a zone kept the algorithm of its first keys. See [Changing DNSSEC keys](https://fabriziosalmi.github.io/secure-dns-manager/operations#changing-dnssec-keys).
 - **Key rollovers show the next step and when it is safe.** The UI, the API, `rdns-admin zones dnssec` and MCP list what each rollover waits for, and say for each DS record whether the parent zone should publish it, wait or remove it. The UI can now also complete a KSK rollover.
 - `propagation_delay_secs`, `parent_ds_ttl` and `parent_propagation_delay_secs` in `[authoritative.dnssec]` set the parts of the waits that the server cannot know.
@@ -35,6 +36,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ### Fixed
 - **The resolver completes DNAME answers (RFC 6672).** When a server sends a DNAME without the CNAME that goes with it, the resolver now makes the CNAME, so that clients that do not know DNAME can follow it. A name that becomes too long gets YXDOMAIN with the DNAME, and YXDOMAIN without such a DNAME is treated as a server failure.
+- In dynamic updates, a prerequisite RRset with a repeated record no longer fails, and a WKS record replaces the one with the same address and protocol (RFC 2136 §3.2.3, §3.4.2.2).
 - **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:
   - the waiting time of a new key followed a TTL that is not signed, so someone able to change the traffic could delay the key without end; it now follows the signed one;
   - a configured root key without the SEP flag made the state file unreadable at the next start, and `rdns` did not start;

@@ -18,6 +18,7 @@ use crate::protocol::rdata::{RData, SoaData};
 use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord};
 use crate::protocol::tsig::{TsigKey, TsigResponseVerifier, sign_request};
 use crate::protocol::{Opcode, Rcode};
+use crate::security::acl::RecursionAcl;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +39,8 @@ pub struct SecondaryZoneSpec {
     pub origin: DnsName,
     pub primaries: Vec<SocketAddr>,
     pub tsig_key: Option<TsigKey>,
+    /// Clients whose RFC 2136 updates go on to the primaries.
+    pub allow_update_forwarding: RecursionAcl,
     pub min_refresh_secs: u32,
     pub max_refresh_secs: u32,
 }
@@ -75,7 +78,7 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn next_query_id() -> u16 {
+pub(super) fn next_query_id() -> u16 {
     // RFC 5452 §9.2: unpredictable transaction IDs for outbound SOA probes and transfers.
     let mut bytes = [0u8; 2];
     if getrandom::fill(&mut bytes).is_ok() {
@@ -174,7 +177,7 @@ fn build_transfer_query(
     Ok((txid, wire, req_mac, is_ixfr))
 }
 
-async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<()> {
+pub(super) async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<()> {
     let len = u16::try_from(wire.len())
         .map_err(|_| anyhow::anyhow!("DNS TCP frame exceeds 65535 bytes"))?;
     tokio::time::timeout(TRANSFER_IO_TIMEOUT, async {
@@ -187,7 +190,7 @@ async fn write_tcp_frame(stream: &mut TcpStream, wire: &[u8]) -> anyhow::Result<
     Ok(())
 }
 
-async fn read_tcp_frame(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>>> {
+pub(super) async fn read_tcp_frame(stream: &mut TcpStream) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 2];
     match tokio::time::timeout(TRANSFER_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await {
         Ok(Ok(_)) => {}
@@ -1346,6 +1349,7 @@ mod tests {
             origin: origin.clone(),
             primaries: primaries.clone(),
             tsig_key: None,
+            allow_update_forwarding: RecursionAcl::from_cidrs(&[]),
             min_refresh_secs: 60,
             max_refresh_secs: 3600,
         };
