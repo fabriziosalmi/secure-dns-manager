@@ -7,6 +7,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Added
+- **A signed zone can change its algorithm (RFC 6781).** `start_algorithm_rollover`, then `advance_algorithm_rollover`, move a zone that `rdns` signs from one algorithm to another without a moment in which it does not validate. Until now a zone kept the algorithm of its first keys. See [Changing DNSSEC keys](https://fabriziosalmi.github.io/secure-dns-manager/operations#changing-dnssec-keys).
+- **Key rollovers show the next step and when it is safe.** The UI, the API, `rdns-admin zones dnssec` and MCP list what each rollover waits for, and say for each DS record whether the parent zone should publish it, wait or remove it. The UI can now also complete a KSK rollover.
+- `propagation_delay_secs`, `parent_ds_ttl` and `parent_propagation_delay_secs` in `[authoritative.dnssec]` set the parts of the waits that the server cannot know.
 - **Trust anchors of zones follow their key changes (RFC 5011).** With `dnssec_trust_anchor_state_file` set, `rdns` now follows not only the root but every zone in `dnssec_trust_anchors`: a new key is trusted after 30 days, and a revoked one never again. Each zone has its own file next to the one that is configured. Without the setting nothing changes.
 - **Zones can be signed with RSA/SHA-256 (RFC 5702, RFC 9904).** `algorithm = "rsa-sha256"` in `[authoritative.dnssec]` makes 2048-bit keys. The default stays Ed25519.
 - **DNSSEC trust anchors can be configured (RFC 4035).** `dnssec_trust_anchors` in `[resolver]` takes DS and DNSKEY records, so that a signed private zone validates without the public DNS, or a private root replaces the packaged root keys.
@@ -22,6 +25,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - **HTTPS for the web UI in Docker Compose.** `docker-compose.https.yml`, used on top of the base file, runs Caddy in front of the UI on port 443 with a certificate from its own CA, from a public CA through ACME, or from your files. It binds to loopback unless `RDNS_UI_BIND` is set. The base file is unchanged.
 - **DNS cookies toward upstream servers.** The resolver now sends cookies (RFC 7873, RFC 9018) with its UDP and TCP queries to authoritative servers and plain DNS forwarders, and drops UDP responses with a wrong cookie, which makes forged answers harder. A server that does not support cookies is queried without them. `[edns].cookies_enabled = false` turns cookies off on both sides.
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
+
+### Changed
+- **The steps of a DNSSEC key rollover wait (RFC 6781).** `activate_zsk`, `purge_retired` and `finish_ksk_rollover` ran at once, also when resolvers still needed the key that they removed, so that the zone failed validation. They are now refused with 409 `dnssec_step_too_early` until the TTLs have passed. `finish_ksk_rollover` also needs the new action `ds_published`, which confirms the DS record in the parent zone. Scripts that ran the steps one after the other have to wait, or set `force` for a compromised key.
+- During a KSK rollover, CDS, CDNSKEY and the DS records marked `publish` are those of the old key until every cache knows the new one, and then only those of the new key. They were those of both keys. A second KSK rollover cannot start before the first one ends. An action that does not fit the state of the keys gives `dnssec_step_refused` in place of `setting_read_only`, and leaves no audit event.
 
 ### Fixed
 - **The refresh of the trust anchors works behind forwarders (RFC 5011).** It always asked the root servers directly, so with `forwarders` on a network that blocks them it never ran. It now uses the same servers as other queries. In the same area:

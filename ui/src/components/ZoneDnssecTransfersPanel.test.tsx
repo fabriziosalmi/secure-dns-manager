@@ -68,7 +68,20 @@ describe('ZoneDnssecTransfersPanel', () => {
                 digest_type: 2,
                 digest_hex: 'ABCDEF',
                 presentation: 'example.test. IN DS 12345 15 2 ABCDEF',
+                parent: 'publish',
               },
+              {
+                key_tag: 23456,
+                algorithm: 15,
+                digest_type: 2,
+                digest_hex: '123456',
+                presentation: 'example.test. IN DS 23456 15 2 123456',
+                parent: 'wait',
+              },
+            ],
+            next_steps: [
+              { action: 'purge_retired', key_tag: 34567, not_before_unix: 4000000000 },
+              { action: 'finish_ksk_rollover', key_tag: 23456, not_before_unix: 1700000000 },
             ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -105,6 +118,7 @@ describe('ZoneDnssecTransfersPanel', () => {
             resigned: true,
             keys: [],
             ds_records: [],
+            next_steps: [],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -187,6 +201,20 @@ describe('ZoneDnssecTransfersPanel', () => {
     });
     await flush();
     expect(container!.textContent).toContain('DNSSEC action "resign" completed.');
+
+    // RFC 6781 section 4.1: a step is offered only when its wait is over.
+    expect(container!.textContent).toContain('Not yet: wait before publishing it');
+    const steps = container!.querySelector('[data-dnssec-next-steps]')!;
+    const stepButton = (label: string) =>
+      Array.from(steps.querySelectorAll('button')).find(b => b.textContent?.includes(label))!;
+    expect(stepButton('Purge retired').disabled).toBe(true);
+    expect(stepButton('Remove old KSK').disabled).toBe(false);
+    await act(async () => {
+      stepButton('Remove old KSK').click();
+    });
+    await flush();
+    const actions = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/dnssec/actions'));
+    expect(JSON.parse(String(actions.at(-1)![1]!.body))).toEqual({ action: 'finish_ksk_rollover', keep_key_tag: 23456 });
 
     const notifyBtn = Array.from(container!.querySelectorAll('button')).find(b =>
       b.textContent?.includes('Send NOTIFY'),

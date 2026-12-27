@@ -220,6 +220,10 @@ error_codes! {
     UnknownSetting => "unknown_setting",
     /// 409: the setting is read-only or requires a restart and cannot be modified at runtime.
     SettingReadOnly => "setting_read_only",
+    /// 409: a DNSSEC key rollover step would remove what caches may still need.
+    DnssecStepTooEarly => "dnssec_step_too_early",
+    /// 409: a DNSSEC key rollover step does not fit the state of the keys.
+    DnssecStepRefused => "dnssec_step_refused",
 }
 
 impl Serialize for ErrorCode {

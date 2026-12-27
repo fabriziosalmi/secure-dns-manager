@@ -11,6 +11,9 @@ pub mod engine;
 #[cfg(test)]
 mod engine_scale_tests;
 pub mod notify;
+pub mod rollover;
+#[cfg(test)]
+mod rollover_tests;
 pub mod secondary;
 pub mod signer;
 pub mod transfer;

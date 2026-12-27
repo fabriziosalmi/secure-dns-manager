@@ -13,7 +13,10 @@ use super::error::{ApiError, ErrorCode};
 use super::extract::ApiJson;
 use super::validation::canonical_dns_name;
 use crate::auth::notify::{NotifySchedule, send_notify_udp};
-use crate::auth::signer::{DenialMode, ExportedDsRecord, KeyRole, KeyState, SigningAlgorithm};
+use crate::auth::rollover::{ParentDs, RolloverAction, RolloverOutcome, RolloverRefusal};
+use crate::auth::signer::{
+    DenialMode, ExportedDsRecord, KeyRole, KeyState, SigningAlgorithm, current_unix_secs,
+};
 use crate::protocol::name::DnsName;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
@@ -30,6 +33,8 @@ pub(super) struct DnssecKeyView {
     pub(super) flags: u16,
     pub(super) key_tag: u16,
     pub(super) created_at_unix: u64,
+    pub(super) state_since_unix: u64,
+    pub(super) ds_published_at_unix: Option<u64>,
     pub(super) public_key_b64: String,
 }
 
@@ -40,6 +45,16 @@ pub(super) struct DsRecordView {
     pub(super) digest_type: u8,
     pub(super) digest_hex: String,
     pub(super) presentation: String,
+    /// `publish`, `wait` or `remove`: what the parent zone should do with it.
+    pub(super) parent: &'static str,
+}
+
+/// A step that a key rollover in progress waits for.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct DnssecNextStepView {
+    pub(super) action: &'static str,
+    pub(super) key_tag: u16,
+    pub(super) not_before_unix: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +66,7 @@ pub(super) struct ZoneDnssecResponse {
     pub(super) denial: Option<String>,
     pub(super) keys: Vec<DnssecKeyView>,
     pub(super) ds_records: Vec<DsRecordView>,
+    pub(super) next_steps: Vec<DnssecNextStepView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +75,10 @@ pub(super) struct ZoneDnssecActionRequest {
     pub(super) action: String,
     #[serde(default)]
     pub(super) keep_key_tag: Option<u16>,
+    #[serde(default)]
+    pub(super) algorithm: Option<String>,
+    #[serde(default)]
+    pub(super) force: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +90,7 @@ pub(super) struct ZoneDnssecActionResponse {
     pub(super) resigned: bool,
     pub(super) keys: Vec<DnssecKeyView>,
     pub(super) ds_records: Vec<DsRecordView>,
+    pub(super) next_steps: Vec<DnssecNextStepView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +179,8 @@ fn state_label(state: KeyState) -> &'static str {
         KeyState::Published => "published",
         KeyState::Active => "active",
         KeyState::Retired => "retired",
+        KeyState::Introduced => "introduced",
+        KeyState::Withdrawn => "withdrawn",
     }
 }
 
@@ -175,6 +198,11 @@ fn map_ds_records(ds_list: Vec<ExportedDsRecord>) -> Vec<DsRecordView> {
             },
             digest_hex: ds.digest_hex(),
             presentation: ds.presentation(),
+            parent: match ds.parent {
+                ParentDs::Publish => "publish",
+                ParentDs::Wait => "wait",
+                ParentDs::Remove => "remove",
+            },
         })
         .collect()
 }
@@ -201,10 +229,16 @@ async fn resolve_managed_zone(
     Ok((canonical, dns_name, revision))
 }
 
+type KeyViews = (
+    Vec<DnssecKeyView>,
+    Vec<DsRecordView>,
+    Vec<DnssecNextStepView>,
+);
+
 fn collect_zone_keys_and_ds(
     signer: &crate::auth::signer::OnlineDnssecSigner,
     origin: &DnsName,
-) -> Result<(Vec<DnssecKeyView>, Vec<DsRecordView>), ApiError> {
+) -> Result<KeyViews, ApiError> {
     let bundle = signer
         .ensure_zone_keys(origin)
         .map_err(ApiError::internal)?;
@@ -219,13 +253,25 @@ fn collect_zone_keys_and_ds(
             flags: k.flags,
             key_tag: k.key_tag,
             created_at_unix: k.created_at_unix,
+            state_since_unix: k.state_since_unix(),
+            ds_published_at_unix: k.ds_published_at_unix,
             public_key_b64: k.public_key_b64,
         })
         .collect();
     let ds = signer
-        .export_ds_records(origin)
+        .export_ds_records(origin, current_unix_secs())
         .map_err(ApiError::internal)?;
-    Ok((keys, map_ds_records(ds)))
+    let next_steps = signer
+        .next_steps(origin)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|step| DnssecNextStepView {
+            action: step.action,
+            key_tag: step.key_tag,
+            not_before_unix: step.not_before_unix,
+        })
+        .collect();
+    Ok((keys, map_ds_records(ds), next_steps))
 }
 
 /// `GET /api/v1/zones/{zone}/dnssec`: inspect online DNSSEC signing state,
@@ -246,15 +292,16 @@ pub(super) async fn get_zone_dnssec(
             denial: None,
             keys: Vec::new(),
             ds_records: Vec::new(),
+            next_steps: Vec::new(),
         }));
     };
 
     let policy = signer.policy();
     let zone_signed = signer.should_sign(&origin);
-    let (keys, ds_records) = if zone_signed {
+    let (keys, ds_records, next_steps) = if zone_signed {
         collect_zone_keys_and_ds(&signer, &origin)?
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     Ok(Json(ZoneDnssecResponse {
@@ -265,12 +312,119 @@ pub(super) async fn get_zone_dnssec(
         denial: Some(denial_label(&policy.denial).to_string()),
         keys,
         ds_records,
+        next_steps,
     }))
 }
 
-/// `POST /api/v1/zones/{zone}/dnssec/actions`: run an audited online DNSSEC
-/// operational action (`resign`, `prepublish_zsk`, `activate_zsk`,
-/// `start_ksk_rollover`, `finish_ksk_rollover`, `purge_retired`).
+fn rollover_error(error: anyhow::Error) -> ApiError {
+    match error.downcast::<RolloverRefusal>() {
+        Ok(refusal) => refusal.into(),
+        Err(error) => ApiError::internal(error),
+    }
+}
+
+impl From<RolloverRefusal> for ApiError {
+    fn from(refusal: RolloverRefusal) -> Self {
+        let message = refusal.to_string();
+        match refusal {
+            RolloverRefusal::TooEarly {
+                not_before_unix,
+                now_unix,
+            } => Self::conflict(ErrorCode::DnssecStepTooEarly, message)
+                .with_param("not_before_unix", not_before_unix)
+                .with_param("seconds", not_before_unix.saturating_sub(now_unix)),
+            RolloverRefusal::Conflict(_) => Self::conflict(ErrorCode::DnssecStepRefused, message),
+        }
+    }
+}
+
+/// The audit name of an action, and the rollover step it takes; `resign` takes
+/// none.
+fn parse_action(
+    payload: &ZoneDnssecActionRequest,
+    configured: SigningAlgorithm,
+) -> Result<(&'static str, Option<RolloverAction>), ApiError> {
+    let invalid = |field: &'static str, message: String| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::InvalidFieldValue,
+            message,
+        )
+        .with_field(field)
+    };
+    Ok(match payload.action.trim().to_ascii_lowercase().as_str() {
+        "resign" => ("zone.dnssec.resign", None),
+        "prepublish_zsk" => (
+            "zone.dnssec.prepublish_zsk",
+            Some(RolloverAction::PrepublishZsk),
+        ),
+        "activate_zsk" => (
+            "zone.dnssec.activate_zsk",
+            Some(RolloverAction::ActivateZsk),
+        ),
+        "purge_retired" => (
+            "zone.dnssec.purge_retired",
+            Some(RolloverAction::PurgeRetired),
+        ),
+        "start_ksk_rollover" => (
+            "zone.dnssec.start_ksk_rollover",
+            Some(RolloverAction::StartKsk),
+        ),
+        "ds_published" => (
+            "zone.dnssec.ds_published",
+            Some(RolloverAction::DsPublished),
+        ),
+        "finish_ksk_rollover" => {
+            let keep = payload.keep_key_tag.ok_or_else(|| {
+                invalid(
+                    "keep_key_tag",
+                    "finish_ksk_rollover requires keep_key_tag".into(),
+                )
+            })?;
+            (
+                "zone.dnssec.finish_ksk_rollover",
+                Some(RolloverAction::FinishKsk { keep }),
+            )
+        }
+        "start_algorithm_rollover" => {
+            let to = match payload.algorithm.as_deref() {
+                None => configured,
+                Some(name) => SigningAlgorithm::parse(name).ok_or_else(|| {
+                    invalid(
+                        "algorithm",
+                        format!(
+                            "unsupported algorithm '{name}'; expected ed25519, ecdsa-p256-sha256 or rsa-sha256"
+                        ),
+                    )
+                })?,
+            };
+            (
+                "zone.dnssec.start_algorithm_rollover",
+                Some(RolloverAction::StartAlgorithm { to }),
+            )
+        }
+        "advance_algorithm_rollover" => (
+            "zone.dnssec.advance_algorithm_rollover",
+            Some(RolloverAction::AdvanceAlgorithm),
+        ),
+        "cancel_algorithm_rollover" => (
+            "zone.dnssec.cancel_algorithm_rollover",
+            Some(RolloverAction::CancelAlgorithm),
+        ),
+        _ => {
+            return Err(invalid(
+                "action",
+                format!(
+                    "unsupported DNSSEC action '{}'; expected one of resign, prepublish_zsk, activate_zsk, purge_retired, start_ksk_rollover, ds_published, finish_ksk_rollover, start_algorithm_rollover, advance_algorithm_rollover, cancel_algorithm_rollover",
+                    payload.action
+                ),
+            ));
+        }
+    })
+}
+
+/// `POST /api/v1/zones/{zone}/dnssec/actions`: sign the zone again, after one
+/// audited step of a key or algorithm rollover (RFC 6781 §4.1).
 pub(super) async fn run_zone_dnssec_action(
     State(state): State<ApiState>,
     Extension(ctx): Extension<RequestContext>,
@@ -279,34 +433,11 @@ pub(super) async fn run_zone_dnssec_action(
 ) -> Result<Json<ZoneDnssecActionResponse>, ApiError> {
     let (zone, origin, revision) = resolve_managed_zone(&state, &raw_zone).await?;
     let action = payload.action.trim().to_ascii_lowercase();
-    let audit_action: &'static str = match action.as_str() {
-        "resign" => "zone.dnssec.resign",
-        "prepublish_zsk" => "zone.dnssec.prepublish_zsk",
-        "activate_zsk" => "zone.dnssec.activate_zsk",
-        "start_ksk_rollover" => "zone.dnssec.start_ksk_rollover",
-        "finish_ksk_rollover" => "zone.dnssec.finish_ksk_rollover",
-        "purge_retired" => "zone.dnssec.purge_retired",
-        _ => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ErrorCode::InvalidFieldValue,
-                format!(
-                    "unsupported DNSSEC action '{}'; expected one of resign, prepublish_zsk, activate_zsk, start_ksk_rollover, finish_ksk_rollover, purge_retired",
-                    payload.action
-                ),
-            )
-            .with_field("action"));
-        }
-    };
-
-    if action == "finish_ksk_rollover" && payload.keep_key_tag.is_none() {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::InvalidFieldValue,
-            "finish_ksk_rollover requires keep_key_tag",
-        )
-        .with_field("keep_key_tag"));
-    }
+    let signer = state.auth.as_ref().and_then(|auth| auth.catalog().signer());
+    let configured = signer.as_ref().map_or(SigningAlgorithm::Ed25519, |signer| {
+        signer.policy().algorithm
+    });
+    let (audit_action, step) = parse_action(&payload, configured)?;
 
     let Some(auth) = state.auth.as_ref() else {
         return Err(ApiError::new(
@@ -315,7 +446,7 @@ pub(super) async fn run_zone_dnssec_action(
             "authoritative engine is not enabled on this server",
         ));
     };
-    let Some(signer) = auth.catalog().signer() else {
+    let Some(signer) = signer else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::SettingReadOnly,
@@ -328,6 +459,14 @@ pub(super) async fn run_zone_dnssec_action(
             ErrorCode::SettingReadOnly,
             format!("online DNSSEC signing is not enabled for zone '{zone}'"),
         ));
+    }
+
+    // A refused step leaves no audit event.
+    let now = current_unix_secs();
+    if let Some(step) = step {
+        signer
+            .check_rollover(&origin, step, now, payload.force)
+            .map_err(ApiError::internal)??;
     }
 
     // Commit audit event before mutating key state so DB failures cannot leave unaudited changes.
@@ -344,80 +483,39 @@ pub(super) async fn run_zone_dnssec_action(
             detail: json!({
                 "action": action,
                 "keep_key_tag": payload.keep_key_tag,
+                "algorithm": payload.algorithm,
+                "force": payload.force,
             }),
         },
     )
     .await?;
     tx.commit().await.map_err(ApiError::internal)?;
 
-    let mut new_key_tag = None;
-    let mut purged_count = None;
-
-    match action.as_str() {
-        "resign" => {}
-        "prepublish_zsk" => {
-            new_key_tag = Some(signer.prepublish_zsk(&origin).map_err(|e| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::SettingReadOnly,
-                    e.to_string(),
-                )
-            })?);
-        }
-        "activate_zsk" => {
-            signer.activate_prepublished_zsk(&origin).map_err(|e| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::SettingReadOnly,
-                    e.to_string(),
-                )
-            })?;
-        }
-        "start_ksk_rollover" => {
-            new_key_tag = Some(signer.start_ksk_rollover(&origin).map_err(|e| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::SettingReadOnly,
-                    e.to_string(),
-                )
-            })?);
-        }
-        "finish_ksk_rollover" => {
-            let keep = payload.keep_key_tag.expect("validated above");
-            signer.finish_ksk_rollover(&origin, keep).map_err(|e| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::SettingReadOnly,
-                    e.to_string(),
-                )
-            })?;
-        }
-        "purge_retired" => {
-            purged_count = Some(signer.purge_retired_keys(&origin).map_err(|e| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    ErrorCode::SettingReadOnly,
-                    e.to_string(),
-                )
-            })?);
-        }
-        _ => unreachable!(),
-    }
+    let RolloverOutcome {
+        new_key_tag,
+        purged,
+    } = match step {
+        Some(step) => signer
+            .rollover(&origin, step, now, payload.force)
+            .map_err(rollover_error)?,
+        None => RolloverOutcome::default(),
+    };
 
     let resigned = auth
         .catalog()
         .resign_zone(&origin)
         .map_err(ApiError::internal)?;
-    let (keys, ds_records) = collect_zone_keys_and_ds(&signer, &origin)?;
+    let (keys, ds_records, next_steps) = collect_zone_keys_and_ds(&signer, &origin)?;
 
     Ok(Json(ZoneDnssecActionResponse {
         zone,
         action,
         new_key_tag,
-        purged_count,
+        purged_count: purged,
         resigned,
         keys,
         ds_records,
+        next_steps,
     }))
 }
 

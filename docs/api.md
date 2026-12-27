@@ -47,8 +47,8 @@ On process shutdown, the API, TCP DNS, DNS-over-TLS, metrics, and control listen
 | `POST` | `/api/v1/zones` | Create a zone |
 | `GET` | `/api/v1/zones/{zone}` | Read a zone |
 | `GET` | `/api/v1/zones/{zone}/export` | Export one consistent, versioned JSON zone snapshot |
-| `GET` | `/api/v1/zones/{zone}/dnssec` | Online signing state, public keys (active, published, retired) and exported DS records |
-| `POST` | `/api/v1/zones/{zone}/dnssec/actions` | Run a signing action: `resign`, `prepublish_zsk`, `activate_zsk`, `start_ksk_rollover`, `finish_ksk_rollover` or `purge_retired` |
+| `GET` | `/api/v1/zones/{zone}/dnssec` | Online signing state, public keys with their states, exported DS records and the next steps of key rollovers |
+| `POST` | `/api/v1/zones/{zone}/dnssec/actions` | Sign the zone again (`resign`), or take one step of a key or algorithm rollover ([the actions and their order](operations.md#changing-dnssec-keys)). `keep_key_tag` is for `finish_ksk_rollover`, `algorithm` for `start_algorithm_rollover`; `force: true` skips the waits |
 | `GET` | `/api/v1/zones/{zone}/transfers` | Transfer ACLs, NOTIFY targets, TSIG key names (never secrets) and IXFR journal status |
 | `POST` | `/api/v1/zones/{zone}/transfers/notify` | Send NOTIFY for the zone to its configured secondaries |
 | `GET` | `/api/v1/secondary-zones` | Configured secondary zones and their synchronization status |
@@ -333,6 +333,8 @@ Status is the HTTP status the code is returned with.
 | `idempotency_key_conflict` | 409 | The `Idempotency-Key` was already used with a different request payload. `field` is `Idempotency-Key`. |
 | `unknown_setting` | 400 | The setting key is not defined in the server settings schema. |
 | `setting_read_only` | 409 | The setting is read-only or requires a restart and cannot be modified at runtime. |
+| `dnssec_step_too_early` | 409 | Caches may still need what this step of a key rollover removes. `params.not_before_unix`, `params.seconds`. |
+| `dnssec_step_refused` | 409 | This step of a key rollover does not fit the state of the keys. |
 <!-- error-codes:end -->
 
 The import preview (`POST /api/v1/imports/validate`) is not an error, but its `conflicts` and `warnings` are text: `conflict_codes` and `warning_codes` give one code for each, in the same order. A conflict is `zone_exists` (create mode, the zone exists) or `zone_not_found` (replace mode, the zone does not exist); a warning is `source_serial_informational` (the document's SOA serial is shown but the server applies its own effective serial).
