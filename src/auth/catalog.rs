@@ -1,4 +1,4 @@
-use super::signer::OnlineDnssecSigner;
+use super::signer::{OnlineDnssecSigner, current_unix_secs};
 use super::transfer::{ZoneDelta, ZoneJournal};
 use super::zone::Zone;
 use super::zone_parser;
@@ -67,6 +67,7 @@ impl ZoneCatalog {
         };
         let mut next_input = (*current).clone();
         next_input.soa.serial = next_input.soa.serial.wrapping_add(1);
+        signer.record_zone_ttl(&next_input, current_unix_secs());
         let signed = signer.sign_zone(&next_input)?;
         self.insert_presigned(signed);
         Ok(true)
@@ -102,7 +103,10 @@ impl ZoneCatalog {
             tracing::warn!(zone = %zone.origin, problem, "CDS or CDNSKEY records need attention");
         }
         match signer {
-            Some(signer) => signer.sign_zone(&zone),
+            Some(signer) => {
+                signer.record_zone_ttl(&zone, current_unix_secs());
+                signer.sign_zone(&zone)
+            }
             None => Ok(zone),
         }
     }

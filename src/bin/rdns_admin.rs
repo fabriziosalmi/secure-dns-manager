@@ -279,13 +279,22 @@ enum ZoneCommand {
     Export { name: String },
     /// Show online DNSSEC signing status, public keys, and exported DS records
     Dnssec { name: String },
-    /// Run an audited online DNSSEC action (resign, prepublish_zsk, activate_zsk, start_ksk_rollover, finish_ksk_rollover, purge_retired)
+    /// Run an audited online DNSSEC action (resign, prepublish_zsk, activate_zsk, purge_retired, start_ksk_rollover, ds_published, finish_ksk_rollover, start_algorithm_rollover, advance_algorithm_rollover, cancel_algorithm_rollover)
     DnssecAction {
         name: String,
         #[arg(long)]
         action: String,
+        /// For finish_ksk_rollover: the KSK that stays
         #[arg(long)]
         keep_key_tag: Option<u16>,
+        /// For start_algorithm_rollover: ed25519, ecdsa-p256-sha256 or
+        /// rsa-sha256 (default: the configured algorithm)
+        #[arg(long)]
+        algorithm: Option<String>,
+        /// Do not wait for caches to expire, for a compromised key: resolvers
+        /// that validate can fail for the zone
+        #[arg(long)]
+        force: bool,
     },
     /// Show zone transfer ACLs, NOTIFY targets, DDNS allow_update ACLs, TSIG key names, and IXFR journal status
     Transfers { name: String },
@@ -1350,10 +1359,18 @@ async fn run() -> anyhow::Result<()> {
                 name,
                 action,
                 keep_key_tag,
+                algorithm,
+                force,
             } => {
                 let mut body = serde_json::json!({ "action": action });
                 if let Some(tag) = keep_key_tag {
                     body["keep_key_tag"] = serde_json::json!(tag);
+                }
+                if let Some(algorithm) = algorithm {
+                    body["algorithm"] = serde_json::json!(algorithm);
+                }
+                if force {
+                    body["force"] = serde_json::json!(true);
                 }
                 (
                     Method::POST,

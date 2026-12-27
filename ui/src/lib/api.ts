@@ -250,12 +250,14 @@ export interface Page<T> {
 
 export interface DnssecKeyView {
   role: 'ksk' | 'zsk';
-  state: 'published' | 'active' | 'retired';
+  state: 'published' | 'active' | 'retired' | 'introduced' | 'withdrawn';
   algorithm: string;
   algorithm_code: number;
   flags: number;
   key_tag: number;
   created_at_unix: number;
+  state_since_unix: number;
+  ds_published_at_unix: number | null;
   public_key_b64: string;
 }
 
@@ -265,6 +267,14 @@ export interface DsRecordView {
   digest_type: number;
   digest_hex: string;
   presentation: string;
+  parent: 'publish' | 'wait' | 'remove';
+}
+
+/** A step that a key rollover in progress waits for (RFC 6781 §4.1). */
+export interface DnssecNextStepView {
+  action: 'activate_zsk' | 'purge_retired' | 'ds_published' | 'finish_ksk_rollover' | 'advance_algorithm_rollover';
+  key_tag: number;
+  not_before_unix: number;
 }
 
 export interface ZoneDnssecResponse {
@@ -275,15 +285,20 @@ export interface ZoneDnssecResponse {
   denial: string | null;
   keys: DnssecKeyView[];
   ds_records: DsRecordView[];
+  next_steps: DnssecNextStepView[];
 }
 
 export type ZoneDnssecActionKind =
   | 'resign'
   | 'prepublish_zsk'
   | 'activate_zsk'
+  | 'purge_retired'
   | 'start_ksk_rollover'
+  | 'ds_published'
   | 'finish_ksk_rollover'
-  | 'purge_retired';
+  | 'start_algorithm_rollover'
+  | 'advance_algorithm_rollover'
+  | 'cancel_algorithm_rollover';
 
 export interface ZoneDnssecActionResponse {
   zone: string;
@@ -293,6 +308,7 @@ export interface ZoneDnssecActionResponse {
   resigned: boolean;
   keys: DnssecKeyView[];
   ds_records: DsRecordView[];
+  next_steps: DnssecNextStepView[];
 }
 
 export interface ZoneTransfersResponse {
@@ -516,10 +532,11 @@ export function getZoneDnssec(zone: string): Promise<ZoneDnssecResponse> {
 export function runZoneDnssecAction(
   zone: string,
   action: ZoneDnssecActionKind,
-  keepKeyTag?: number,
+  { keepKeyTag, algorithm }: { keepKeyTag?: number; algorithm?: string } = {},
 ): Promise<ZoneDnssecActionResponse> {
-  const body: { action: ZoneDnssecActionKind; keep_key_tag?: number } = { action };
+  const body: { action: ZoneDnssecActionKind; keep_key_tag?: number; algorithm?: string } = { action };
   if (keepKeyTag !== undefined) body.keep_key_tag = keepKeyTag;
+  if (algorithm !== undefined) body.algorithm = algorithm;
   return api<ZoneDnssecActionResponse>(`${zonePath(zone)}/dnssec/actions`, {
     method: 'POST',
     body: JSON.stringify(body),

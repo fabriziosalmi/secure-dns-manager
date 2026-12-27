@@ -157,7 +157,7 @@ any_hinfo_ttl = 3789
 # enabled = true
 # key_directory = "/var/lib/rdns/keys"
 # algorithm = "ed25519"           # ed25519 (alg 15) | ecdsa-p256-sha256 (alg 13) | rsa-sha256 (alg 8);
-#                                 # for zones without keys: a zone keeps the algorithm it has
+#                                 # for zones without keys: start_algorithm_rollover changes a zone
 # denial = "nsec3"                # nsec3 | nsec
 # nsec3_iterations = 0            # 0..=150; RFC 9276 requires 0, rdns warns about more
 # nsec3_opt_out = false
@@ -167,6 +167,10 @@ any_hinfo_ttl = 3789
 # dnskey_ttl = 3600
 # publish_cds = true              # RFC 7344 CDS + CDNSKEY signed by KSK (a stored RFC 8078
 #                                 # delete signal is published also with false)
+# Key rollovers wait for these times and for the TTLs of the zone (RFC 6781 section 4.1):
+# propagation_delay_secs = 3600   # until every server of the zone has a new version
+# parent_ds_ttl = 86400           # TTL of the DS records in the parent zone
+# parent_propagation_delay_secs = 3600
 # zones = []                      # empty = sign all authoritative zones
 
 # Management API: enable only for PostgreSQL-backed authoritative zones.

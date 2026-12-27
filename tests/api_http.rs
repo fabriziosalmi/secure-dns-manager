@@ -11490,6 +11490,126 @@ async fn a_dynamic_update_whose_zone_cannot_be_signed_answers_servfail_and_chang
 // Forward zones changed at runtime (MGMT-018, MGMT-024, MGMT-028, API-003).
 // ---------------------------------------------------------------------------
 
+/// RFC 6781 §4.1: the API refuses a rollover step that comes before the caches
+/// forgot the previous one, and shows what each rollover waits for.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn rfc6781_rollover_steps_wait_and_an_algorithm_can_change() {
+    let (api, port) = start_with_signed_ddns().await;
+    let zone = ddns_zone(&api, port, "rollover").await;
+    let path = format!("/api/v1/zones/{}/dnssec", zone.trim_end_matches('.'));
+    let run = async |body: Value| {
+        api.call(Method::POST, &format!("{path}/actions"), Some(body), None)
+            .await
+    };
+    let summary = |reply: &Reply| {
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        let states: Vec<String> = reply.body["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| {
+                format!(
+                    "{} {} {}",
+                    key["role"].as_str().unwrap(),
+                    key["algorithm_code"],
+                    key["state"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let steps: Vec<String> = reply.body["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["action"].as_str().unwrap().to_string())
+            .collect();
+        (states.join(", "), steps.join(", "))
+    };
+
+    let refused = run(json!({"action": "activate_zsk"})).await;
+    assert_error(&refused, StatusCode::CONFLICT, "dnssec_step_refused", None);
+    let unknown = run(json!({"action": "start_algorithm_rollover", "algorithm": "dsa"})).await;
+    assert_error(
+        &unknown,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_field_value",
+        Some("algorithm"),
+    );
+
+    let started =
+        run(json!({"action": "start_algorithm_rollover", "algorithm": "ecdsa-p256-sha256"})).await;
+    assert_eq!(
+        summary(&started),
+        (
+            "ksk 15 active, zsk 15 active, zsk 13 introduced".to_string(),
+            "advance_algorithm_rollover".to_string()
+        )
+    );
+    let early = run(json!({"action": "advance_algorithm_rollover"})).await;
+    assert_error(&early, StatusCode::CONFLICT, "dnssec_step_too_early", None);
+    let not_before = started.body["next_steps"][0]["not_before_unix"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(early.body["params"]["not_before_unix"], not_before);
+    // DNSKEY TTL of an hour, and an hour of propagation.
+    let since = started.body["keys"][2]["state_since_unix"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(not_before, since + 7_200);
+
+    let forced = async |action: &str| run(json!({"action": action, "force": true})).await;
+    let published = forced("advance_algorithm_rollover").await;
+    assert_eq!(
+        summary(&published),
+        (
+            "ksk 15 active, zsk 15 active, zsk 13 active, ksk 13 active".to_string(),
+            "ds_published".to_string()
+        )
+    );
+    let parent = |reply: &Reply| -> Vec<String> {
+        let ds = reply.body["ds_records"].as_array().unwrap();
+        ds.iter()
+            .filter(|ds| ds["digest_type"] == 2)
+            .map(|ds| format!("{} {}", ds["algorithm"], ds["parent"].as_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(parent(&published), ["15 publish", "13 wait"]);
+    let confirmed = forced("ds_published").await;
+    assert_eq!(parent(&confirmed), ["15 remove", "13 publish"]);
+    let early = run(json!({"action": "advance_algorithm_rollover"})).await;
+    assert_error(&early, StatusCode::CONFLICT, "dnssec_step_too_early", None);
+    assert_eq!(
+        summary(&forced("advance_algorithm_rollover").await).0,
+        "zsk 15 withdrawn, zsk 13 active, ksk 13 active"
+    );
+    assert_eq!(
+        summary(&forced("advance_algorithm_rollover").await),
+        ("zsk 13 active, ksk 13 active".to_string(), String::new())
+    );
+
+    // Only the steps that were taken are in the audit trail.
+    let actions: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_events WHERE zone_name = $1 AND resource_type = 'zone_dnssec' ORDER BY id",
+    )
+    .bind(&zone)
+    .fetch_all(&admin_pool().await)
+    .await
+    .unwrap();
+    let names: Vec<&str> = actions.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "zone.dnssec.start_algorithm_rollover",
+            "zone.dnssec.advance_algorithm_rollover",
+            "zone.dnssec.ds_published",
+            "zone.dnssec.advance_algorithm_rollover",
+            "zone.dnssec.advance_algorithm_rollover",
+        ]
+    );
+    assert_eq!(actions[0].1["algorithm"], "ecdsa-p256-sha256");
+    assert_eq!(actions[1].1["force"], true);
+}
+
 /// A private DNS server on a loopback port that answers every A query with
 /// 192.0.2.`last`. It runs until the test process ends.
 fn upstream(last: u8) -> String {

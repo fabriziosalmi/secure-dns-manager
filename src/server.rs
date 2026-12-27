@@ -671,10 +671,11 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             if let Some(ref signer) = online_signer {
                 for origin in catalog.zone_names() {
                     if signer.should_sign(&origin)
-                        && let Ok(ds_list) = signer.export_ds_records(&origin)
+                        && let Ok(ds_list) = signer
+                            .export_ds_records(&origin, crate::auth::signer::current_unix_secs())
                     {
                         for ds in ds_list {
-                            info!(zone = %origin, ds = %ds.presentation(), "Active DNSSEC DS record");
+                            info!(zone = %origin, ds = %ds.presentation(), parent = ?ds.parent, "Active DNSSEC DS record");
                         }
                     }
                 }
@@ -1639,6 +1640,11 @@ fn build_dnssec_signer(
             resign_before_expiry_secs: cfg.resign_before_expiry_secs,
             dnskey_ttl: cfg.dnskey_ttl,
             publish_cds: cfg.publish_cds,
+            rollover: crate::auth::rollover::RolloverTiming {
+                propagation_secs: cfg.propagation_delay_secs,
+                parent_ds_ttl: cfg.parent_ds_ttl,
+                parent_propagation_secs: cfg.parent_propagation_delay_secs,
+            },
             zones,
         })?;
     Ok(Some(std::sync::Arc::new(signer)))

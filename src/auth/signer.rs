@@ -4,7 +4,7 @@
 //!
 //! Supports Ed25519 (Algorithm 15) and ECDSA P-256/SHA-256 (Algorithm 13) via
 //! `ring`, RSA/SHA-256 (Algorithm 8, 2048 bits) via `aws-lc-rs`, persistent owner-only (`0600`) atomic key storage, automatic KSK/ZSK
-//! generation, pre-publish ZSK rollover, double-signature KSK rollover, DS
+//! generation, key and algorithm rollovers (`rollover`), DS
 //! export (SHA-256 / SHA-384), and automatic NSEC / NSEC3 / NSEC3 Opt-Out chain
 //! generation with delegation-cut awareness.
 
@@ -24,6 +24,10 @@ use sha2::{Digest, Sha256, Sha384};
 use zeroize::Zeroizing;
 
 use crate::auth::cds::{self, CDNSKEY_TYPE, CDS_TYPE};
+use crate::auth::rollover::{
+    NextStep, ParentDs, RolloverAction, RolloverOutcome, RolloverRefusal, RolloverTiming,
+    TtlHistory,
+};
 use crate::auth::zone::Zone;
 use crate::dnssec::algorithms::{
     Algorithm, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DNSKEY_PROTOCOL, DigestType, DnskeyData,
@@ -105,6 +109,10 @@ pub enum KeyState {
     Active,
     /// Still published in DNSKEY RRset during rollover drain; no new signatures.
     Retired,
+    /// Signs the zone data; its DNSKEY is not published yet (algorithm rollover).
+    Introduced,
+    /// Signs the zone data; its DNSKEY is not published any more (algorithm rollover).
+    Withdrawn,
 }
 
 /// Persisted private + public DNSSEC key entry. Private PKCS#8 bytes are
@@ -117,6 +125,15 @@ pub struct StoredDnssecKey {
     pub flags: u16,
     pub key_tag: u16,
     pub created_at_unix: u64,
+    /// When the key got its state. Files of earlier releases do not have it.
+    #[serde(default)]
+    pub state_since_unix: Option<u64>,
+    /// When caches no longer hold what was published before that.
+    #[serde(default)]
+    pub not_before_unix: Option<u64>,
+    /// When the operator confirmed the DS record of this KSK at the parent.
+    #[serde(default)]
+    pub ds_published_at_unix: Option<u64>,
     pub public_key_b64: String,
     pkcs8_b64: String,
 }
@@ -130,6 +147,9 @@ impl std::fmt::Debug for StoredDnssecKey {
             .field("flags", &self.flags)
             .field("key_tag", &self.key_tag)
             .field("created_at_unix", &self.created_at_unix)
+            .field("state_since_unix", &self.state_since_unix)
+            .field("not_before_unix", &self.not_before_unix)
+            .field("ds_published_at_unix", &self.ds_published_at_unix)
             .field("pkcs8_b64", &"[REDACTED]")
             .finish()
     }
@@ -197,9 +217,21 @@ impl StoredDnssecKey {
             flags,
             key_tag,
             created_at_unix: current_unix_secs(),
+            state_since_unix: None,
+            not_before_unix: None,
+            ds_published_at_unix: None,
             public_key_b64: BASE64_STANDARD.encode(&public_key),
             pkcs8_b64: BASE64_STANDARD.encode(&pkcs8_bytes),
         })
+    }
+
+    pub fn state_since_unix(&self) -> u64 {
+        self.state_since_unix.unwrap_or(self.created_at_unix)
+    }
+
+    /// Whether the DNSKEY RRset has the key.
+    fn is_published(&self) -> bool {
+        !matches!(self.state, KeyState::Introduced | KeyState::Withdrawn)
     }
 
     pub fn dnskey_data(&self) -> anyhow::Result<DnskeyData> {
@@ -303,13 +335,22 @@ pub struct ZoneKeyBundle {
     pub schema_version: u32,
     pub zone: String,
     pub keys: Vec<StoredDnssecKey>,
+    /// The highest TTL in the zone.
+    #[serde(default)]
+    pub zone_ttl: TtlHistory,
+    #[serde(default)]
+    pub dnskey_ttl: TtlHistory,
 }
 
 impl ZoneKeyBundle {
     /// The algorithm for a new key of `role`: the one that the zone already
-    /// uses. A key with another algorithm would need signatures with both
-    /// over the whole zone (RFC 4035 §2.2, RFC 6781 §4.1.4).
-    fn rollover_algorithm(&self, role: KeyRole, configured: SigningAlgorithm) -> SigningAlgorithm {
+    /// uses. Another algorithm needs signatures with both over the whole zone
+    /// (RFC 4035 §2.2), which only the algorithm rollover makes.
+    pub(super) fn rollover_algorithm(
+        &self,
+        role: KeyRole,
+        configured: SigningAlgorithm,
+    ) -> SigningAlgorithm {
         let current = self
             .keys
             .iter()
@@ -333,6 +374,7 @@ pub struct ExportedDsRecord {
     pub zone: DnsName,
     pub key_tag: u16,
     pub algorithm: Algorithm,
+    pub parent: ParentDs,
     pub digest_type: DigestType,
     pub digest: Vec<u8>,
 }
@@ -387,6 +429,7 @@ pub struct SigningPolicy {
     pub dnskey_ttl: u32,
     /// Publish RFC 7344 / RFC 8078 `CDS` and `CDNSKEY` records signed by the KSK.
     pub publish_cds: bool,
+    pub rollover: RolloverTiming,
     /// Lowercase canonical origins to sign. Empty means sign every authoritative zone.
     pub zones: HashSet<String>,
 }
@@ -452,7 +495,19 @@ impl OnlineDnssecSigner {
         }
 
         let path = self.bundle_path(canonical);
-        if let Some(bundle) = read_secure_key_bundle(&path, canonical)? {
+        if let Some(mut bundle) = read_secure_key_bundle(&path, canonical)? {
+            // An earlier release did not store when a key was retired: count
+            // from now, and store it so that a restart does not start again.
+            let mut dated = false;
+            for key in &mut bundle.keys {
+                if key.state == KeyState::Retired && key.state_since_unix.is_none() {
+                    key.state_since_unix = Some(current_unix_secs());
+                    dated = true;
+                }
+            }
+            if dated && let Err(error) = write_secure_key_bundle(&path, &bundle) {
+                tracing::warn!(zone = %canonical, %error, "Failed to store when DNSSEC keys were retired");
+            }
             cache.insert(canonical.to_string(), bundle.clone());
             return Ok(bundle);
         }
@@ -463,6 +518,8 @@ impl OnlineDnssecSigner {
             schema_version: 1,
             zone: canonical.to_string(),
             keys: vec![ksk, zsk],
+            zone_ttl: TtlHistory::default(),
+            dnskey_ttl: TtlHistory::default(),
         };
         write_secure_key_bundle(&path, &bundle)?;
         tracing::info!(
@@ -484,115 +541,89 @@ impl OnlineDnssecSigner {
         self.ensure_zone_keys_locked(&mut cache, &canonical)
     }
 
-    /// RFC 6781 §4.1.1 Stage 1: pre-publish a new ZSK alongside the active ZSK.
-    #[allow(dead_code)]
-    pub fn prepublish_zsk(&self, origin: &DnsName) -> anyhow::Result<u16> {
-        let canonical = origin.to_dotted().to_ascii_lowercase();
+    /// Note the TTLs of a zone that is about to be published: a rollover waits
+    /// until the caches have dropped what they hold (RFC 6781 §4.1).
+    pub fn record_zone_ttl(&self, zone: &Zone, now: u64) {
+        let canonical = zone.origin.to_dotted().to_ascii_lowercase();
+        let highest = zone
+            .rrsets
+            .values()
+            .flat_map(|rrset| &rrset.records)
+            .map(|record| record.ttl)
+            .fold(zone.soa_ttl, u32::max);
         let mut cache = self.bundles.lock();
-        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let mut next_zsk = StoredDnssecKey::generate(
-            KeyRole::Zsk,
-            bundle.rollover_algorithm(KeyRole::Zsk, self.policy.algorithm),
-        )?;
-        next_zsk.state = KeyState::Published;
-        let tag = next_zsk.key_tag;
-        bundle.keys.push(next_zsk);
-        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        cache.insert(canonical, bundle);
-        Ok(tag)
-    }
-
-    /// RFC 6781 §4.1.1 Stage 2: promote Published ZSK(s) to Active and retire previous Active ZSK(s).
-    #[allow(dead_code)]
-    pub fn activate_prepublished_zsk(&self, origin: &DnsName) -> anyhow::Result<()> {
-        let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut cache = self.bundles.lock();
-        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let has_published = bundle
-            .keys
-            .iter()
-            .any(|k| k.role == KeyRole::Zsk && k.state == KeyState::Published);
-        if !has_published {
-            anyhow::bail!("no pre-published ZSK found for zone '{canonical}'");
+        let Ok(mut bundle) = self.ensure_zone_keys_locked(&mut cache, &canonical) else {
+            return; // Signing the zone reports it.
+        };
+        let zone_changed = bundle.zone_ttl.record(highest, now);
+        if zone_changed && highest > self.policy.resign_before_expiry_secs {
+            tracing::warn!(
+                zone = %canonical,
+                ttl = highest,
+                resign_before_expiry_secs = self.policy.resign_before_expiry_secs,
+                "A TTL in the zone is longer than the time left on a signature when it is renewed: caches may drop records early (RFC 6781 section 4.4.2)"
+            );
         }
-        for key in &mut bundle.keys {
-            if key.role == KeyRole::Zsk {
-                match key.state {
-                    KeyState::Active => key.state = KeyState::Retired,
-                    KeyState::Published => key.state = KeyState::Active,
-                    KeyState::Retired => {}
-                }
+        if bundle.dnskey_ttl.record(self.policy.dnskey_ttl, now) || zone_changed {
+            if let Err(error) = write_secure_key_bundle(&self.bundle_path(&canonical), &bundle) {
+                tracing::warn!(zone = %canonical, %error, "Failed to store the TTLs that DNSSEC key rollovers wait for");
             }
+            cache.insert(canonical, bundle);
         }
-        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        cache.insert(canonical, bundle);
-        Ok(())
     }
 
-    /// RFC 6781 §4.1.1 Stage 3: remove Retired ZSKs after TTL/RRSIG drain.
-    #[allow(dead_code)]
-    pub fn purge_retired_keys(&self, origin: &DnsName) -> anyhow::Result<usize> {
-        let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut cache = self.bundles.lock();
-        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let before = bundle.keys.len();
-        bundle.keys.retain(|k| k.state != KeyState::Retired);
-        let removed = before - bundle.keys.len();
-        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        cache.insert(canonical, bundle);
-        Ok(removed)
+    /// Whether [`Self::rollover`] would take this step now.
+    pub fn check_rollover(
+        &self,
+        origin: &DnsName,
+        action: RolloverAction,
+        now: u64,
+        force: bool,
+    ) -> anyhow::Result<Result<(), RolloverRefusal>> {
+        Ok(self
+            .ensure_zone_keys(origin)?
+            .check(action, &self.policy.rollover, now, force))
     }
 
-    /// RFC 6781 §4.1.2 Stage 1: double-signature KSK rollover — add a second Active KSK
-    /// so both old and new KSKs sign the DNSKEY RRset while the parent DS transitions.
-    #[allow(dead_code)]
-    pub fn start_ksk_rollover(&self, origin: &DnsName) -> anyhow::Result<u16> {
+    /// Take one step of a key or algorithm rollover and store the keys. The
+    /// caller signs the zone again. A refused step returns [`RolloverRefusal`].
+    pub fn rollover(
+        &self,
+        origin: &DnsName,
+        action: RolloverAction,
+        now: u64,
+        force: bool,
+    ) -> anyhow::Result<RolloverOutcome> {
         let canonical = origin.to_dotted().to_ascii_lowercase();
+        let timing = &self.policy.rollover;
         let mut cache = self.bundles.lock();
         let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        let next_ksk = StoredDnssecKey::generate(
-            KeyRole::Ksk,
-            bundle.rollover_algorithm(KeyRole::Ksk, self.policy.algorithm),
-        )?;
-        let tag = next_ksk.key_tag;
-        bundle.keys.push(next_ksk);
+        bundle.check(action, timing, now, force)?;
+        bundle.dnskey_ttl.record(self.policy.dnskey_ttl, now);
+        let outcome = bundle.apply(action, self.policy.algorithm, timing, now, force)?;
         write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
+        tracing::info!(zone = %canonical, ?action, force, "DNSSEC rollover step taken");
         cache.insert(canonical, bundle);
-        Ok(tag)
+        Ok(outcome)
     }
 
-    /// RFC 6781 §4.1.2 Stage 2: finish KSK rollover by keeping only `keep_key_tag` as Active KSK.
-    #[allow(dead_code)]
-    pub fn finish_ksk_rollover(&self, origin: &DnsName, keep_key_tag: u16) -> anyhow::Result<()> {
-        let canonical = origin.to_dotted().to_ascii_lowercase();
-        let mut cache = self.bundles.lock();
-        let mut bundle = self.ensure_zone_keys_locked(&mut cache, &canonical)?;
-        if !bundle
-            .keys
-            .iter()
-            .any(|k| k.role == KeyRole::Ksk && k.key_tag == keep_key_tag)
-        {
-            anyhow::bail!("KSK key tag {keep_key_tag} not found for zone '{canonical}'");
-        }
-        bundle
-            .keys
-            .retain(|k| k.role != KeyRole::Ksk || k.key_tag == keep_key_tag);
-        write_secure_key_bundle(&self.bundle_path(&canonical), &bundle)?;
-        cache.insert(canonical, bundle);
-        Ok(())
+    /// The steps that the rollovers of a zone wait for.
+    pub fn next_steps(&self, origin: &DnsName) -> anyhow::Result<Vec<NextStep>> {
+        Ok(self
+            .ensure_zone_keys(origin)?
+            .next_steps(&self.policy.rollover))
     }
 
     /// Export SHA-256 (digest type 2) and SHA-384 (digest type 4) DS records for
-    /// every active KSK of `origin`.
-    #[allow(dead_code)]
-    pub fn export_ds_records(&self, origin: &DnsName) -> anyhow::Result<Vec<ExportedDsRecord>> {
+    /// every active KSK of `origin`, and what the parent should do with each.
+    pub fn export_ds_records(
+        &self,
+        origin: &DnsName,
+        now: u64,
+    ) -> anyhow::Result<Vec<ExportedDsRecord>> {
         let bundle = self.ensure_zone_keys(origin)?;
         let mut out = Vec::with_capacity(bundle.keys.len() * 2);
-        for key in bundle
-            .keys
-            .iter()
-            .filter(|k| k.role == KeyRole::Ksk && k.state == KeyState::Active)
-        {
+        for (key, parent) in bundle.parent_ds(&self.policy.rollover, now) {
             let dnskey = key.dnskey_data()?;
             let mut input = Vec::with_capacity(128);
             origin.encode_canonical(&mut input);
@@ -602,6 +633,7 @@ impl OnlineDnssecSigner {
                 zone: origin.clone(),
                 key_tag: dnskey.key_tag(),
                 algorithm: dnskey.algorithm,
+                parent,
                 digest_type: DigestType::Sha256,
                 digest: Sha256::digest(&input).to_vec(),
             });
@@ -609,6 +641,7 @@ impl OnlineDnssecSigner {
                 zone: origin.clone(),
                 key_tag: dnskey.key_tag(),
                 algorithm: dnskey.algorithm,
+                parent,
                 digest_type: DigestType::Sha384,
                 digest: Sha384::digest(&input).to_vec(),
             });
@@ -624,16 +657,27 @@ impl OnlineDnssecSigner {
     /// Sign `zone` at explicit Unix timestamp `now_unix` (deterministic for tests).
     pub fn sign_zone_at(&self, zone: &Zone, now_unix: u32) -> anyhow::Result<Zone> {
         let bundle = self.ensure_zone_keys(&zone.origin)?;
-        let active = |role| {
+        let load = |role, unpublished: bool| {
             bundle
                 .keys
                 .iter()
-                .filter(move |key| key.role == role && key.state == KeyState::Active)
+                .filter(move |key| {
+                    key.role == role
+                        && if unpublished {
+                            !key.is_published()
+                        } else {
+                            key.state == KeyState::Active
+                        }
+                })
                 .map(StoredDnssecKey::load)
                 .collect::<anyhow::Result<Vec<_>>>()
         };
-        let active_ksks = active(KeyRole::Ksk)?;
-        let active_zsks = active(KeyRole::Zsk)?;
+        let active_ksks = load(KeyRole::Ksk, false)?;
+        let active_zsks = load(KeyRole::Zsk, false)?;
+        // In an algorithm rollover the zone data has signatures of keys that
+        // the DNSKEY RRset does not have yet, or any more.
+        let mut unpublished = load(KeyRole::Zsk, true)?;
+        unpublished.extend(load(KeyRole::Ksk, true)?);
         if active_ksks.is_empty() || active_zsks.is_empty() {
             anyhow::bail!(
                 "zone '{}' must have at least one active KSK and one active ZSK",
@@ -685,7 +729,7 @@ impl OnlineDnssecSigner {
 
         // 2. Emit published DNSKEY records (Active + Published + Retired).
         let mut dnskey_records: Vec<ResourceRecord> = Vec::with_capacity(bundle.keys.len());
-        for key in &bundle.keys {
+        for key in bundle.keys.iter().filter(|key| key.is_published()) {
             let dk = key.dnskey_data()?;
             dnskey_records.push(ResourceRecord {
                 name: origin.clone(),
@@ -699,7 +743,8 @@ impl OnlineDnssecSigner {
             });
         }
 
-        // 2b. Emit RFC 7344 / RFC 8078 CDS (TYPE 59) and CDNSKEY (TYPE 60) for active KSKs,
+        // 2b. Emit RFC 7344 / RFC 8078 CDS (TYPE 59) and CDNSKEY (TYPE 60) for the KSKs
+        //     whose DS records the parent should have now,
         //     or the RFC 8078 §4 delete signal when the zone data asks for it. Either
         //     stored record is enough: both types are published and match (RFC 7344 §4).
         let mut cds_cdnskey_records: Vec<ResourceRecord> = Vec::new();
@@ -720,8 +765,8 @@ impl OnlineDnssecSigner {
                 });
             }
         } else if self.policy.publish_cds {
-            for key in &active_ksks {
-                let dk = key.stored.dnskey_data()?;
+            for key in bundle.wanted_by_parent(&self.policy.rollover, u64::from(now_unix)) {
+                let dk = key.dnskey_data()?;
                 let dk_wire = dk.to_rdata();
                 cds_cdnskey_records.push(ResourceRecord {
                     name: origin.clone(),
@@ -741,8 +786,8 @@ impl OnlineDnssecSigner {
                     (4u8, Sha384::digest(&ds_input).to_vec()),
                 ] {
                     let mut cds_wire = Vec::with_capacity(4 + digest.len());
-                    cds_wire.extend_from_slice(&key.stored.key_tag.to_be_bytes());
-                    cds_wire.push(u8::from(key.stored.algorithm.dnssec_algorithm()));
+                    cds_wire.extend_from_slice(&key.key_tag.to_be_bytes());
+                    cds_wire.push(u8::from(key.algorithm.dnssec_algorithm()));
                     cds_wire.push(dt_byte);
                     cds_wire.extend_from_slice(&digest);
                     cds_cdnskey_records.push(ResourceRecord {
@@ -942,7 +987,8 @@ impl OnlineDnssecSigner {
         }
 
         // 7. Produce RRSIGs: Active KSKs sign DNSKEY, CDS, and CDNSKEY RRsets (RFC 7344 §4.1);
-        //    Active ZSKs sign all other RRsets.
+        //    Active ZSKs sign all other RRsets. Unpublished keys sign everything but the
+        //    DNSKEY RRset (RFC 6781 §4.1.4).
         let ksk_signers = covering_every_algorithm(&active_ksks, &active_zsks);
         let zsk_signers = covering_every_algorithm(&active_zsks, &active_ksks);
         let mut rrsigs: Vec<ResourceRecord> = Vec::with_capacity(rrsets_by_key.len());
@@ -956,7 +1002,10 @@ impl OnlineDnssecSigner {
             } else {
                 &zsk_signers
             };
-            for key in signers {
+            let unpublished = unpublished
+                .iter()
+                .filter(|_| rrset[0].rtype != RecordType::DNSKEY);
+            for key in signers.iter().copied().chain(unpublished) {
                 rrsigs.push(sign_rrset(&origin, rrset, key, inception, expiration)?);
             }
         }
@@ -984,9 +1033,39 @@ impl OnlineDnssecSigner {
         Ok(signed)
     }
 
-    /// Return `true` when `zone` has no RRSIGs or its earliest RRSIG expiration
-    /// lies within `resign_before_expiry_secs` of `now_unix`.
+    /// Whether the signed `zone` offers the parent another KSK than it should
+    /// by now: a rollover wait that ends changes the CDNSKEY RRset (RFC 7344).
+    fn offers_another_ksk(&self, zone: &Zone, now_unix: u32) -> bool {
+        if !self.policy.publish_cds || cds::delete_request_ttl(zone).is_some() {
+            return false;
+        }
+        let Ok(bundle) = self.ensure_zone_keys(&zone.origin) else {
+            return false;
+        };
+        let wanted: HashSet<Vec<u8>> = bundle
+            .wanted_by_parent(&self.policy.rollover, u64::from(now_unix))
+            .filter_map(|key| Some(key.dnskey_data().ok()?.to_rdata()))
+            .collect();
+        let offered: HashSet<Vec<u8>> = zone
+            .lookup(&zone.origin, CDNSKEY_TYPE)
+            .map(|rrset| &rrset.records)
+            .into_iter()
+            .flatten()
+            .filter_map(|record| match &record.rdata {
+                RData::Raw { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        wanted != offered
+    }
+
+    /// Return `true` when `zone` has no RRSIGs, its earliest RRSIG expiration
+    /// lies within `resign_before_expiry_secs` of `now_unix`, or its CDS and
+    /// CDNSKEY records are out of date.
     pub fn needs_resign(&self, zone: &Zone, now_unix: u32) -> bool {
+        if self.offers_another_ksk(zone, now_unix) {
+            return true;
+        }
         let mut earliest_expiry: Option<u32> = None;
         for rrset in zone.rrsets.values() {
             if rrset.rtype != RecordType::RRSIG {
@@ -1015,7 +1094,7 @@ impl OnlineDnssecSigner {
     }
 }
 
-fn current_unix_secs() -> u64 {
+pub fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1466,7 +1545,7 @@ fn write_secure_key_bundle(path: &Path, bundle: &ZoneKeyBundle) -> anyhow::Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::auth::engine::AuthResult;
     use crate::auth::{AuthEngine, ZoneCatalog, zone_parser};
@@ -1478,9 +1557,9 @@ mod tests {
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    struct TempKeyDir(PathBuf);
+    pub(crate) struct TempKeyDir(pub(crate) PathBuf);
     impl TempKeyDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
                 "rdns-dnssec-signer-test-{}-{id}",
@@ -1555,13 +1634,14 @@ mod tests {
                     resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                     dnskey_ttl: DEFAULT_DNSKEY_TTL,
                     publish_cds: true,
+                    rollover: RolloverTiming::default(),
                     zones: HashSet::new(),
                 })
                 .unwrap(),
             );
 
             // Export DS records and prove they match the generated KSK via DsData::matches_key.
-            let ds_records = signer.export_ds_records(&origin).unwrap();
+            let ds_records = signer.export_ds_records(&origin, 0).unwrap();
             assert_eq!(ds_records.len(), 2); // SHA-256 + SHA-384
             let bundle = signer.ensure_zone_keys(&origin).unwrap();
             let ksk = bundle
@@ -1693,7 +1773,7 @@ mod tests {
         }
     }
 
-    fn policy(key_directory: PathBuf, algorithm: SigningAlgorithm) -> SigningPolicy {
+    pub(crate) fn policy(key_directory: PathBuf, algorithm: SigningAlgorithm) -> SigningPolicy {
         SigningPolicy {
             key_directory,
             algorithm,
@@ -1703,6 +1783,7 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: true,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         }
     }
@@ -1750,8 +1831,13 @@ mod tests {
 
         // Another algorithm in the configuration does not mix the two.
         let signer = OnlineDnssecSigner::new(rsa).unwrap();
-        signer.prepublish_zsk(&origin).unwrap();
-        let next = signer.start_ksk_rollover(&origin).unwrap();
+        let step = |action, force| {
+            signer
+                .rollover(&origin, action, current_unix_secs(), force)
+                .unwrap()
+        };
+        step(RolloverAction::PrepublishZsk, false);
+        let next = step(RolloverAction::StartKsk, false).new_key_tag.unwrap();
         let bundle = signer.ensure_zone_keys(&origin).unwrap();
         assert_eq!(bundle.keys.len(), 4);
         assert!(
@@ -1760,7 +1846,7 @@ mod tests {
                 .iter()
                 .all(|key| key.algorithm == SigningAlgorithm::Ed25519)
         );
-        signer.finish_ksk_rollover(&origin, next).unwrap();
+        step(RolloverAction::FinishKsk { keep: next }, true);
 
         // A zone that an earlier release left with two algorithms.
         let mut mixed = signer.ensure_zone_keys(&origin).unwrap();
@@ -1807,10 +1893,16 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: true,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         })
         .unwrap();
 
+        let step = |action| {
+            signer
+                .rollover(&origin, action, u64::from(now), true)
+                .unwrap()
+        };
         let initial = signer.ensure_zone_keys(&origin).unwrap();
         let zsk1_tag = initial
             .keys
@@ -1820,7 +1912,7 @@ mod tests {
             .key_tag;
 
         // ZSK pre-publish stage: 3 DNSKEYs published, still signed by ZSK1.
-        let zsk2_tag = signer.prepublish_zsk(&origin).unwrap();
+        let zsk2_tag = step(RolloverAction::PrepublishZsk).new_key_tag.unwrap();
         let zone_stage1 = signer.sign_zone_at(&unsigned_sample_zone(), now).unwrap();
         assert_eq!(
             zone_stage1
@@ -1844,7 +1936,7 @@ mod tests {
         assert_eq!(RrsigData::from_rdata(&data).unwrap().key_tag, zsk1_tag);
 
         // ZSK activation stage: ZSK2 signs, ZSK1 still published (Retired).
-        signer.activate_prepublished_zsk(&origin).unwrap();
+        step(RolloverAction::ActivateZsk);
         let zone_stage2 = signer.sign_zone_at(&zone_stage1, now).unwrap();
         let a_sig2 = zone_stage2
             .lookup(
@@ -1860,10 +1952,10 @@ mod tests {
         assert_eq!(RrsigData::from_rdata(&data).unwrap().key_tag, zsk2_tag);
 
         // Purge retired ZSK1 -> back to 2 DNSKEYs.
-        assert_eq!(signer.purge_retired_keys(&origin).unwrap(), 1);
+        assert_eq!(step(RolloverAction::PurgeRetired).purged, Some(1));
 
         // KSK double-signature rollover: 2 KSKs both sign DNSKEY RRset.
-        let ksk2_tag = signer.start_ksk_rollover(&origin).unwrap();
+        let ksk2_tag = step(RolloverAction::StartKsk).new_key_tag.unwrap();
         let zone_ksk = signer.sign_zone_at(&zone_stage2, now).unwrap();
         let apex_sigs = zone_ksk.lookup(&origin, RecordType::RRSIG).unwrap();
         let dnskey_sig_count = apex_sigs
@@ -1877,7 +1969,7 @@ mod tests {
             .count();
         assert_eq!(dnskey_sig_count, 2);
 
-        signer.finish_ksk_rollover(&origin, ksk2_tag).unwrap();
+        step(RolloverAction::FinishKsk { keep: ksk2_tag });
         let final_bundle = signer.ensure_zone_keys(&origin).unwrap();
         assert_eq!(final_bundle.keys.len(), 2);
 
@@ -1913,6 +2005,7 @@ mod tests {
                 resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                 dnskey_ttl: DEFAULT_DNSKEY_TTL,
                 publish_cds: false,
+                rollover: RolloverTiming::default(),
                 zones: HashSet::new(),
             })
             .unwrap(),
@@ -1963,6 +2056,7 @@ mod tests {
                 resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                 dnskey_ttl: DEFAULT_DNSKEY_TTL,
                 publish_cds: true,
+                rollover: RolloverTiming::default(),
                 zones: HashSet::new(),
             })
             .unwrap(),
@@ -1998,6 +2092,7 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: true,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         })
         .unwrap();
@@ -2081,6 +2176,7 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: true,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         })
         .unwrap();
@@ -2136,6 +2232,7 @@ mod tests {
                 resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                 dnskey_ttl: DEFAULT_DNSKEY_TTL,
                 publish_cds: false,
+                rollover: RolloverTiming::default(),
                 zones: HashSet::new(),
             })
             .unwrap()
@@ -2186,6 +2283,7 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: true,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         })
         .unwrap();
@@ -2254,6 +2352,7 @@ mod tests {
             resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
             dnskey_ttl: DEFAULT_DNSKEY_TTL,
             publish_cds: false,
+            rollover: RolloverTiming::default(),
             zones: HashSet::new(),
         })
         .unwrap();
@@ -2280,6 +2379,7 @@ mod tests {
                 resign_before_expiry_secs: DEFAULT_RESIGN_BEFORE_EXPIRY_SECS,
                 dnskey_ttl: DEFAULT_DNSKEY_TTL,
                 publish_cds,
+                rollover: RolloverTiming::default(),
                 zones: HashSet::new(),
             })
             .unwrap();
@@ -2368,6 +2468,8 @@ mod tests {
             schema_version: 1,
             zone: "example.com.".to_string(),
             keys: vec![zsk],
+            zone_ttl: TtlHistory::default(),
+            dnskey_ttl: TtlHistory::default(),
         };
         let path = Path::new("example.com.keys.json");
 

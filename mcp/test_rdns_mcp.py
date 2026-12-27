@@ -434,8 +434,12 @@ VALID_CALLS = {
         ("GET", "/api/v1/zones/example.test/dnssec"),
     ),
     "dns_run_zone_dnssec_action": (
-        {"name": "example.test.", "action": "resign"},
-        ("POST", "/api/v1/zones/example.test/dnssec/actions", {"action": "resign"}),
+        {"name": "example.test.", "action": "start_algorithm_rollover", "algorithm": "rsa-sha256", "force": True},
+        (
+            "POST",
+            "/api/v1/zones/example.test/dnssec/actions",
+            {"action": "start_algorithm_rollover", "algorithm": "rsa-sha256", "force": True},
+        ),
     ),
     "dns_get_zone_transfers": (
         {"name": "example.test."},

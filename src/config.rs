@@ -1396,6 +1396,20 @@ pub struct AuthoritativeDnssecConfig {
     #[serde(default = "default_true")]
     pub publish_cds: bool,
 
+    /// Time until every server of a signed zone has a new version of it, in
+    /// seconds (default 3,600 s). Key rollovers wait for it (RFC 6781 §4.1).
+    #[serde(default = "default_dnssec_propagation_delay")]
+    pub propagation_delay_secs: u32,
+
+    /// TTL of the DS records in the parent zone, in seconds (default 86,400 s).
+    #[serde(default = "default_dnssec_parent_ds_ttl")]
+    pub parent_ds_ttl: u32,
+
+    /// Time until every server of the parent zone has a new version of it, in
+    /// seconds (default 3,600 s).
+    #[serde(default = "default_dnssec_parent_propagation_delay")]
+    pub parent_propagation_delay_secs: u32,
+
     /// Optional explicit zone origins to sign. Empty means sign every authoritative zone.
     #[serde(default)]
     pub zones: Vec<String>,
@@ -1423,6 +1437,16 @@ fn default_dnssec_dnskey_ttl() -> u32 {
     crate::auth::signer::DEFAULT_DNSKEY_TTL
 }
 
+fn default_dnssec_propagation_delay() -> u32 {
+    crate::auth::rollover::RolloverTiming::default().propagation_secs
+}
+fn default_dnssec_parent_ds_ttl() -> u32 {
+    crate::auth::rollover::RolloverTiming::default().parent_ds_ttl
+}
+fn default_dnssec_parent_propagation_delay() -> u32 {
+    crate::auth::rollover::RolloverTiming::default().parent_propagation_secs
+}
+
 impl Default for AuthoritativeDnssecConfig {
     fn default() -> Self {
         Self {
@@ -1438,6 +1462,9 @@ impl Default for AuthoritativeDnssecConfig {
             resign_before_expiry_secs: default_dnssec_resign_before(),
             dnskey_ttl: default_dnssec_dnskey_ttl(),
             publish_cds: true,
+            propagation_delay_secs: default_dnssec_propagation_delay(),
+            parent_ds_ttl: default_dnssec_parent_ds_ttl(),
+            parent_propagation_delay_secs: default_dnssec_parent_propagation_delay(),
             zones: Vec::new(),
         }
     }

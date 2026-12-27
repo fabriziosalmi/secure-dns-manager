@@ -183,6 +183,43 @@ Servers that answer on the same address, such as an anycast group, need the same
 2. When all servers have it, swap the two values on every server.
 3. At least one hour after the last restart of step 2, remove `cookie_previous_secret` everywhere.
 
+## Changing DNSSEC keys
+
+For a zone that `rdns` signs, a new key or algorithm comes in several steps (RFC 6781 §4.1), because resolvers keep the earlier records for their TTL. Each step is an action in the zone's DNSSEC panel in the UI, in the API, the CLI or MCP:
+
+```bash
+rdns-admin zones dnssec example.com
+rdns-admin zones dnssec-action example.com --action start_ksk_rollover
+```
+
+The first command, and the answer to every action, has `next_steps`: which action comes next, and from when (`not_before_unix`). An action that comes too early is refused with 409 `dnssec_step_too_early`.
+
+| Change | Actions, in order |
+|---|---|
+| Zone-signing key (ZSK) | `prepublish_zsk`, `activate_zsk`, `purge_retired` |
+| Key-signing key (KSK) | `start_ksk_rollover`, new DS record in the parent zone, `ds_published`, `finish_ksk_rollover --keep-key-tag <new>` |
+| Algorithm | `start_algorithm_rollover --algorithm <new>`, `advance_algorithm_rollover`, new DS record in the parent zone, `ds_published`, `advance_algorithm_rollover`, `advance_algorithm_rollover` |
+
+**The DS record.** The server says for each DS record what the parent zone should do with it: `publish`, `wait` or `remove`. Replace the DS records at the registrar only when the new one says `publish`. A parent that reads CDS or CDNSKEY does it by itself: these records change when the wait is over, within an hour (`resign` does it at once). The server does not look at the parent zone. Run `ds_published` only when every server of the parent zone has the new DS record and no longer the old one:
+
+```bash
+for ns in $(dig +short NS com); do dig +short @"$ns" DS example.com; done
+```
+
+**The waits** follow the TTLs of the zone and three settings of `[authoritative.dnssec]`. Set them before the first rollover:
+
+- `propagation_delay_secs` (3600): the time until every secondary server has a new version of the zone. If NOTIFY does not reach a secondary, that is up to the refresh time of the SOA record.
+- `parent_ds_ttl` (86400): the TTL of the DS records in the parent zone.
+- `parent_propagation_delay_secs` (3600): the same as the first one, for the parent zone.
+
+**Algorithm.** During the change the zone has two signatures for each record set, so answers and zone transfers are larger. `cancel_algorithm_rollover` goes back until the new DS record may be in the parent zone. Also set `algorithm` in the configuration file, for zones that get their first keys later. A release before this one cannot read the key file of a zone in the middle of an algorithm change.
+
+**Compromised key.** `--force` skips the waits and the confirmation of the DS record. Resolvers that validate can then fail for the zone until their caches expire. For a compromised KSK, do not remove the old key before the parent has the DS record of the new one: the attacker's version of the zone would validate, and yours would not (RFC 6781 §4.2.1). For a zone without a DS record in the parent, `--force` in place of `ds_published` is harmless.
+
+**Trust anchors.** Resolvers that have the KSK of the zone as a configured trust anchor need the new key before `finish_ksk_rollover`, or the last two steps of an algorithm change. `rdns` does not set the REVOKE flag (RFC 5011) on the old key.
+
+Keep the TTLs of the zone below `resign_before_expiry_secs` (3 days): a signature that expires in a cache takes its record with it. The server logs a warning otherwise.
+
 ## Turning DNSSEC off for a zone
 
 A zone that stops being signed while the parent still has its DS records fails validation everywhere, so the DS records go first. If the parent or the registrar reads CDS or CDNSKEY (RFC 7344, RFC 8078), the zone can ask for it:

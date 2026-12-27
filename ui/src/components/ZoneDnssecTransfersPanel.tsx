@@ -9,15 +9,32 @@ import {
   refreshSecondaryZone,
   runZoneDnssecAction,
   triggerZoneNotify,
+  type DnssecNextStepView,
   type ZoneDnssecActionKind,
   type ZoneNotifyResponse,
 } from '../lib/api';
-import { useI18n } from '../i18n/I18nProvider';
+import { useI18n, type MessageKey } from '../i18n/I18nProvider';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { Section } from './ui/Section';
 import { useAccess } from '../lib/access';
 import { CopyButton } from './CopyButton';
+
+const SIGNING_ALGORITHMS = ['ed25519', 'ecdsa-p256-sha256', 'rsa-sha256'];
+
+const STEP_LABELS: Record<DnssecNextStepView['action'], MessageKey> = {
+  activate_zsk: 'zoneDnssecActivateZsk',
+  purge_retired: 'zoneDnssecPurgeRetired',
+  ds_published: 'zoneDnssecDsPublished',
+  finish_ksk_rollover: 'zoneDnssecFinishKsk',
+  advance_algorithm_rollover: 'zoneDnssecAdvanceAlgorithm',
+};
+
+const PARENT_LABELS: Record<'publish' | 'wait' | 'remove', MessageKey> = {
+  publish: 'zoneDnssecParentPublish',
+  wait: 'zoneDnssecParentWait',
+  remove: 'zoneDnssecParentRemove',
+};
 
 interface Props {
   zoneName: string;
@@ -25,19 +42,22 @@ interface Props {
 }
 
 export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const queryClient = useQueryClient();
   const access = useAccess();
   const readOnly = !access.canWriteZone(zoneName);
   const [expanded, setExpanded] = useState(false);
   const [lastNotify, setLastNotify] = useState<ZoneNotifyResponse | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [newAlgorithm, setNewAlgorithm] = useState('');
 
   const dnssecQuery = useQuery({
     queryKey: ['zone-dnssec', zoneName],
     queryFn: () => getZoneDnssec(zoneName),
     enabled: expanded && !demo,
     retry: false,
+    // A waiting step becomes possible without any change on the server.
+    refetchInterval: (query) => ((query.state.data?.next_steps?.length ?? 0) > 0 ? 60_000 : false),
   });
 
   const transfersQuery = useQuery({
@@ -56,8 +76,8 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
   });
 
   const dnssecAction = useMutation({
-    mutationFn: ({ action, keepKeyTag }: { action: ZoneDnssecActionKind; keepKeyTag?: number }) =>
-      runZoneDnssecAction(zoneName, action, keepKeyTag),
+    mutationFn: ({ action, ...options }: { action: ZoneDnssecActionKind; keepKeyTag?: number; algorithm?: string }) =>
+      runZoneDnssecAction(zoneName, action, options),
     onSuccess: (res) => {
       const msg = res.new_key_tag !== null
         ? t('zoneDnssecActionDoneTag', { action: res.action, tag: res.new_key_tag })
@@ -124,6 +144,13 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
   );
   const keys = Array.isArray(dnssec?.keys) ? dnssec.keys : [];
   const dsRecords = Array.isArray(dnssec?.ds_records) ? dnssec.ds_records : [];
+  const nextSteps = Array.isArray(dnssec?.next_steps) ? dnssec.next_steps : [];
+  const otherAlgorithms = SIGNING_ALGORITHMS.filter((name) => keys.every((key) => key.algorithm !== name));
+  const changingAlgorithm = new Set(keys.map((key) => key.algorithm)).size > 1;
+  // The parent does not know the new keys yet (RFC 6781 §4.1.4).
+  const canCancelAlgorithm = changingAlgorithm
+    && keys.every((key) => key.state !== 'withdrawn' && key.ds_published_at_unix === null);
+  const nowUnix = dnssecQuery.dataUpdatedAt / 1000;
 
   if ((dnssecQuery.isPending || transfersQuery.isPending) && !dnssec && !transfers) {
     return (
@@ -173,31 +200,84 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                   <Button
                     size="sm"
                     disabled={dnssecAction.isPending}
-                    onClick={() => dnssecAction.mutate({ action: 'activate_zsk' })}
-                  >
-                    {t('zoneDnssecActivateZsk')}
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={dnssecAction.isPending}
                     onClick={() => dnssecAction.mutate({ action: 'start_ksk_rollover' })}
                   >
                     {t('zoneDnssecStartKsk')}
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={dnssecAction.isPending}
-                    onClick={() => dnssecAction.mutate({ action: 'purge_retired' })}
-                  >
-                    {t('zoneDnssecPurgeRetired')}
-                  </Button>
+                  {!changingAlgorithm && nextSteps.length === 0 && (
+                    <span className="flex items-center gap-2">
+                      <select
+                        aria-label={t('zoneDnssecNewAlgorithm')}
+                        value={newAlgorithm}
+                        onChange={(event) => setNewAlgorithm(event.target.value)}
+                        className="h-8 rounded-control border border-line bg-surface px-2 text-xs text-ink"
+                      >
+                        <option value="">{t('zoneDnssecNewAlgorithm')}</option>
+                        {otherAlgorithms.map((name) => <option key={name} value={name}>{name}</option>)}
+                      </select>
+                      <Button
+                        size="sm"
+                        disabled={dnssecAction.isPending || !otherAlgorithms.includes(newAlgorithm)}
+                        onClick={() => dnssecAction.mutate({ action: 'start_algorithm_rollover', algorithm: newAlgorithm })}
+                      >
+                        {t('zoneDnssecStartAlgorithm')}
+                      </Button>
+                    </span>
+                  )}
+                  {canCancelAlgorithm && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={dnssecAction.isPending}
+                      onClick={() => dnssecAction.mutate({ action: 'cancel_algorithm_rollover' })}
+                    >
+                      {t('zoneDnssecCancelAlgorithm')}
+                    </Button>
+                  )}
                 </div>}
 
                 {actionNotice && (
                   <p role="status" className="text-xs text-ink-muted">
                     {actionNotice}
                   </p>
+                )}
+
+                {nextSteps.length > 0 && (
+                  <div className="space-y-2" data-dnssec-next-steps>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                      {t('zoneDnssecNextSteps')}
+                    </h3>
+                    <ul className="divide-y divide-line-subtle rounded-control border border-line text-xs">
+                      {nextSteps.map((step) => {
+                        const possible = step.not_before_unix <= nowUnix;
+                        return (
+                          <li key={`${step.action}-${step.key_tag}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                            <span>
+                              {possible
+                                ? t('zoneDnssecStepPossible', { tag: step.key_tag })
+                                : t('zoneDnssecStepWaits', {
+                                    tag: step.key_tag,
+                                    time: new Date(step.not_before_unix * 1000).toLocaleString(locale),
+                                  })}
+                              {step.action === 'ds_published' && ` ${t('zoneDnssecDsPublishedHint')}`}
+                            </span>
+                            {!readOnly && (
+                              <Button
+                                size="sm"
+                                disabled={dnssecAction.isPending || !possible}
+                                onClick={() => dnssecAction.mutate({
+                                  action: step.action,
+                                  ...(step.action === 'finish_ksk_rollover' ? { keepKeyTag: step.key_tag } : {}),
+                                })}
+                              >
+                                {t(STEP_LABELS[step.action])}
+                              </Button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
                 )}
 
                 {keys.length > 0 && (
@@ -236,7 +316,12 @@ export function ZoneDnssecTransfersPanel({ zoneName, demo }: Props) {
                           key={`${ds.key_tag}-${ds.digest_type}`}
                           className="flex items-start justify-between gap-2 rounded-control border border-line bg-surface-muted px-3 py-2 font-mono text-xs break-all"
                         >
-                          <span>{ds.presentation}</span>
+                          <span>
+                            {ds.presentation}
+                            {dsRecords.some((other) => other.parent !== 'publish') && (
+                              <span className="block font-sans text-ink-muted">{t(PARENT_LABELS[ds.parent])}</span>
+                            )}
+                          </span>
                           <CopyButton
                             value={ds.presentation}
                             what={t('zoneDnssecCopyDs', { tag: ds.key_tag, digest: ds.digest_type })}

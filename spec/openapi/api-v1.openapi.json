@@ -2070,7 +2070,7 @@
       ],
       "post": {
         "operationId": "runZoneDnssecAction",
-        "summary": "Run an audited online DNSSEC operational action (re-sign or RFC 6781 key rollover)",
+        "summary": "Take an audited step of an RFC 6781 key or algorithm rollover, or re-sign the zone",
         "security": [
           {
             "bearerAuth": []
@@ -5006,6 +5006,8 @@
           "flags",
           "key_tag",
           "created_at_unix",
+          "state_since_unix",
+          "ds_published_at_unix",
           "public_key_b64"
         ],
         "properties": {
@@ -5021,7 +5023,9 @@
             "enum": [
               "published",
               "active",
-              "retired"
+              "retired",
+              "introduced",
+              "withdrawn"
             ]
           },
           "algorithm": {
@@ -5046,6 +5050,19 @@
             "type": "integer",
             "minimum": 0
           },
+          "state_since_unix": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "When the key got its state."
+          },
+          "ds_published_at_unix": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "When ds_published confirmed the DS record of this KSK at the parent."
+          },
           "public_key_b64": {
             "type": "string"
           }
@@ -5059,7 +5076,8 @@
           "algorithm",
           "digest_type",
           "digest_hex",
-          "presentation"
+          "presentation",
+          "parent"
         ],
         "properties": {
           "key_tag": {
@@ -5082,6 +5100,46 @@
           },
           "presentation": {
             "type": "string"
+          },
+          "parent": {
+            "type": "string",
+            "enum": [
+              "publish",
+              "wait",
+              "remove"
+            ],
+            "description": "What the parent zone should do with this record now. wait: caches may still have the DNSKEY RRset without this key."
+          }
+        }
+      },
+      "DnssecNextStepView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "key_tag",
+          "not_before_unix"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "activate_zsk",
+              "purge_retired",
+              "ds_published",
+              "finish_ksk_rollover",
+              "advance_algorithm_rollover"
+            ]
+          },
+          "key_tag": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "not_before_unix": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Before this time the action is refused with dnssec_step_too_early, unless force is set."
           }
         }
       },
@@ -5095,7 +5153,8 @@
           "algorithm",
           "denial",
           "keys",
-          "ds_records"
+          "ds_records",
+          "next_steps"
         ],
         "properties": {
           "zone": {
@@ -5130,6 +5189,13 @@
             "items": {
               "$ref": "#/components/schemas/DsRecordView"
             }
+          },
+          "next_steps": {
+            "type": "array",
+            "description": "The steps that the key rollovers in progress wait for.",
+            "items": {
+              "$ref": "#/components/schemas/DnssecNextStepView"
+            }
           }
         }
       },
@@ -5146,9 +5212,13 @@
               "resign",
               "prepublish_zsk",
               "activate_zsk",
+              "purge_retired",
               "start_ksk_rollover",
+              "ds_published",
               "finish_ksk_rollover",
-              "purge_retired"
+              "start_algorithm_rollover",
+              "advance_algorithm_rollover",
+              "cancel_algorithm_rollover"
             ]
           },
           "keep_key_tag": {
@@ -5158,6 +5228,24 @@
             ],
             "minimum": 0,
             "maximum": 65535
+          },
+          "algorithm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "ed25519",
+              "ecdsa-p256-sha256",
+              "rsa-sha256",
+              null
+            ],
+            "description": "For start_algorithm_rollover: the new algorithm. Default: the configured one."
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Skip the waits and the confirmation of the DS record, for a compromised key (RFC 6781 section 4.2). Validating resolvers can fail for the zone until their caches expire."
           }
         }
       },
@@ -5171,7 +5259,8 @@
           "purged_count",
           "resigned",
           "keys",
-          "ds_records"
+          "ds_records",
+          "next_steps"
         ],
         "properties": {
           "zone": {
@@ -5208,6 +5297,13 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/DsRecordView"
+            }
+          },
+          "next_steps": {
+            "type": "array",
+            "description": "The steps that the key rollovers in progress wait for.",
+            "items": {
+              "$ref": "#/components/schemas/DnssecNextStepView"
             }
           }
         }
