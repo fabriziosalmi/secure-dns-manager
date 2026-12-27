@@ -289,6 +289,10 @@ jobs:
         run: bash tests/conformance/dns64-bind-interop.sh
       - name: RFC 9460 SVCB/HTTPS AliasMode/ServiceMode vs BIND 9.20.30 interop
         run: bash tests/conformance/rfc9460-bind-interop.sh
+      - name: RFC 9460 records added to SVCB/HTTPS answers vs BIND 9.20.30, validated by BIND, Unbound 1.26.2 and rDNS
+        env:
+          RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci
+        run: bash tests/conformance/rfc9460-server-interop.sh
       - name: RFC 2782 SRV vs BIND 9.20.30 interop
         env:
           RDNS_PREBUILT_IMAGE: rdns-interop-conformance:ci

@@ -1743,6 +1743,20 @@ async fn rfc9460_do_query_keeps_dnssec_signatures_for_additional_rrsets() {
                     },
                 });
             }
+            // The address comes from a wildcard: this proves that it may.
+            let authority: Vec<ResourceRecord> = (question.qtype == RecordType::A)
+                .then(|| ResourceRecord {
+                    name: DnsName::from_str("a.example.test").unwrap(),
+                    rtype: RecordType::NSEC,
+                    rclass: RecordClass::IN,
+                    ttl: 60,
+                    rdata: RData::Raw {
+                        type_code: u16::from(RecordType::NSEC),
+                        data: vec![0, 0, 1, 0x40],
+                    },
+                })
+                .into_iter()
+                .collect();
             let response = Message {
                 header: Header {
                     id: query.header.id,
@@ -1757,12 +1771,12 @@ async fn rfc9460_do_query_keeps_dnssec_signatures_for_additional_rrsets() {
                     rcode: Rcode::NoError,
                     qd_count: 1,
                     an_count: answers.len() as u16,
-                    ns_count: 0,
+                    ns_count: authority.len() as u16,
                     ar_count: 0,
                 },
                 questions: query.questions,
                 answers,
-                authority: vec![],
+                authority,
                 additional: vec![],
                 edns: None,
             };
@@ -1789,7 +1803,7 @@ async fn rfc9460_do_query_keeps_dnssec_signatures_for_additional_rrsets() {
         .await;
 
     assert_eq!(response.header.rcode, Rcode::NoError);
-    assert_eq!(response.additional.len(), 4, "{:#?}", response.additional);
+    assert_eq!(response.additional.len(), 5, "{:#?}", response.additional);
     assert_eq!(
         response
             .additional
@@ -1798,7 +1812,15 @@ async fn rfc9460_do_query_keeps_dnssec_signatures_for_additional_rrsets() {
             .count(),
         2
     );
-    assert_eq!(response.header.ar_count, 4);
+    assert_eq!(
+        response
+            .additional
+            .iter()
+            .filter(|record| record.rtype == RecordType::NSEC)
+            .count(),
+        1
+    );
+    assert_eq!(response.header.ar_count, 5);
     server.await.unwrap();
 }
 

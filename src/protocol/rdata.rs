@@ -681,7 +681,7 @@ impl RData {
                 }
                 let params_start = offset + 2 + consumed;
                 let params = buf[params_start..rdata_end].to_vec();
-                validate_svc_params(&params)?;
+                validate_svc_params(&params, priority == 0)?;
                 let data = SvcbData {
                     priority,
                     target,
@@ -1147,7 +1147,8 @@ fn downcase_raw_rdata_names(type_code: u16, data: &[u8]) -> Result<Option<Vec<u8
 
 /// Validate the SvcParam framing, ordering, and RFC 9460 self-consistency
 /// rules. Unknown keys remain opaque so newer registrations can round-trip.
-fn validate_svc_params(params: &[u8]) -> Result<(), RDataError> {
+/// In AliasMode the values mean nothing and are not checked (§2.4.2).
+fn validate_svc_params(params: &[u8], is_alias: bool) -> Result<(), RDataError> {
     let mut entries = Vec::new();
     let mut offset = 0;
     let mut previous_key = None;
@@ -1178,6 +1179,7 @@ fn validate_svc_params(params: &[u8]) -> Result<(), RDataError> {
         }
         let value = &params[offset..end];
         match key {
+            _ if is_alias => {}
             0 if value.is_empty() || !value.len().is_multiple_of(2) => {
                 return Err(RDataError::Invalid(
                     "SVCB mandatory must contain a non-empty list of 16-bit keys".into(),
@@ -1271,6 +1273,9 @@ fn validate_svc_params(params: &[u8]) -> Result<(), RDataError> {
         offset = end;
     }
 
+    if is_alias {
+        return Ok(());
+    }
     let keys = entries.iter().map(|(key, _)| *key).collect::<Vec<_>>();
     if keys.binary_search(&2).is_ok() && keys.binary_search(&1).is_err() {
         return Err(RDataError::Invalid(
@@ -1312,10 +1317,10 @@ pub fn validate_rfc9461_dns_svcb(
     let RData::SVCB(data) = rdata else {
         return Ok(());
     };
-    validate_svc_params(&data.params).map_err(|_| "invalid SVCB service parameters")?;
     if data.priority == 0 {
         return Ok(());
     }
+    validate_svc_params(&data.params, false).map_err(|_| "invalid SVCB service parameters")?;
 
     let Some(alpn) = svcb_param_value(&data.params, 1) else {
         return Ok(());
@@ -2084,6 +2089,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// RFC 9460 §2.4.2: recipients ignore the parameters of an AliasMode
+    /// record. Only their framing (§2.2) must be right.
+    #[test]
+    fn alias_mode_ignores_parameter_values_but_not_broken_framing() {
+        let decode = |priority: u8, params: &[u8]| {
+            let mut wire = vec![0, priority, 1, b'a', 0];
+            wire.extend_from_slice(params);
+            RData::decode(RecordType::HTTPS, &wire, 0, wire.len())
+        };
+        // port with one octet, an empty alpn, mandatory without its key
+        for values in [
+            &[0, 3, 0, 1, 9][..],
+            &[0, 1, 0, 0],
+            &[0, 0, 0, 2, 0, 1],
+            &[0, 2, 0, 0],
+        ] {
+            assert!(decode(1, values).is_err());
+            let alias = decode(0, values).unwrap();
+            let mut wire = Vec::new();
+            alias.encode(&mut wire);
+            assert_eq!(&wire[5..], values, "the parameters are passed on");
+        }
+        for framing in [
+            &[0, 3, 0, 2, 9][..],
+            &[0, 3, 0],
+            &[0, 9, 0, 0, 0, 8, 0, 0],
+            &[0, 9, 0, 0, 0, 9, 0, 0],
+        ] {
+            assert!(decode(0, framing).is_err());
+        }
     }
 
     #[test]
