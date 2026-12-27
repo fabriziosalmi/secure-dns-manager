@@ -5,6 +5,7 @@
 //! requested negative response. A shape that proves nothing is `Invalid` or
 //! `Unsupported`; the resolver treats both as Bogus.
 
+use crate::dnssec::algorithms::RrsigData;
 use crate::protocol::{
     name::DnsName,
     rdata::RData,
@@ -1107,6 +1108,24 @@ fn canonical_cmp(a: &DnsName, b: &DnsName) -> std::cmp::Ordering {
             (None, Some(_)) => return std::cmp::Ordering::Less,
             (Some(_), None) => return std::cmp::Ordering::Greater,
         }
+    }
+}
+
+/// NSEC and NSEC3 records and the RRSIGs over them: the denial material a
+/// response carries.
+pub(crate) fn is_denial_record(record: &ResourceRecord) -> bool {
+    match record.rtype {
+        RecordType::NSEC | RecordType::NSEC3 => true,
+        RecordType::RRSIG => matches!(
+            &record.rdata,
+            RData::Raw { data, .. } if RrsigData::from_rdata(data).is_some_and(|signature| {
+                matches!(
+                    RecordType::from(signature.type_covered),
+                    RecordType::NSEC | RecordType::NSEC3
+                )
+            })
+        ),
+        _ => false,
     }
 }
 

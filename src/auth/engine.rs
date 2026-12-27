@@ -3,6 +3,7 @@ use super::secondary::{SecondaryWakeup, SecondaryZoneSpec};
 use super::transfer::TransferPolicy;
 use super::zone::{DNAME, Zone, ZoneCut};
 use crate::dnssec::algorithms::RrsigData;
+use crate::dnssec::denial::is_denial_record;
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -182,18 +183,36 @@ impl AuthEngine {
             Some(z) => z,
             None => return AuthResult::NotAuthoritative,
         };
-        let Some(Step {
-            message: mut response,
-            wildcard,
-        }) = self.answer_from_zone(&zone, name, rtype, rclass, dnssec_ok, recursion_available)
+        let Some(mut response) =
+            self.resolve_in_zone(&zone, name, rtype, rclass, dnssec_ok, recursion_available)
         else {
             return AuthResult::NotAuthoritative;
         };
+        if matches!(rtype, RecordType::SVCB | RecordType::HTTPS) && response.header.aa {
+            self.add_service_targets(&zone, rtype, rclass, dnssec_ok, &mut response);
+        }
+        AuthResult::Answer(response)
+    }
+
+    /// The answer from `zone`, with the DNSSEC records and the CNAME chain.
+    fn resolve_in_zone(
+        &self,
+        zone: &Zone,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+        recursion_available: bool,
+    ) -> Option<Message> {
+        let Step {
+            message: mut response,
+            wildcard,
+        } = self.answer_from_zone(zone, name, rtype, rclass, dnssec_ok, recursion_available)?;
         if dnssec_ok {
-            add_dnssec_records(&zone, name, rtype, &mut response, wildcard.as_ref());
+            add_dnssec_records(zone, name, rtype, &mut response, wildcard.as_ref());
         }
         self.chase_cname_chain(
-            &zone,
+            zone,
             name,
             rtype,
             rclass,
@@ -201,7 +220,75 @@ impl AuthEngine {
             recursion_available,
             &mut response,
         );
-        AuthResult::Answer(response)
+        Some(response)
+    }
+
+    /// Whether `name` is in `zone` and not in a nested zone of this server.
+    fn is_served_from(&self, zone: &Zone, name: &DnsName) -> bool {
+        zone.contains_name(name)
+            && self.catalog.find_zone_origin(name).as_ref() == Some(&zone.origin)
+    }
+
+    /// RFC 9460 §4.1: add what a client looks up next for the targets of SVCB
+    /// and HTTPS records that are in the zone: their addresses, and for
+    /// AliasMode the records of the same type. A target can be an alias or
+    /// come from a wildcard. With DO=1 the signatures come along (§4.3), and
+    /// after everything else the proofs for what does not exist.
+    fn add_service_targets(
+        &self,
+        zone: &Zone,
+        rtype: RecordType,
+        rclass: RecordClass,
+        dnssec_ok: bool,
+        response: &mut Message,
+    ) {
+        let mut asked: std::collections::HashSet<(DnsName, RecordType)> = response
+            .answers
+            .iter()
+            .map(|record| (record.name.clone(), record.rtype))
+            .collect();
+        let mut targets = std::collections::VecDeque::from(service_targets(&response.answers));
+        let mut proofs = Vec::new();
+        for _ in 0..MAX_SERVICE_TARGETS {
+            let Some((target, is_alias)) = targets.pop_front() else {
+                break;
+            };
+            if !self.is_served_from(zone, &target) {
+                continue;
+            }
+            for wanted in [rtype, RecordType::A, RecordType::AAAA] {
+                if (wanted == rtype && !is_alias) || !asked.insert((target.clone(), wanted)) {
+                    continue;
+                }
+                let Some(found) =
+                    self.resolve_in_zone(zone, &target, wanted, rclass, dnssec_ok, false)
+                else {
+                    continue;
+                };
+                if !found.header.aa {
+                    continue;
+                }
+                if response.additional.len() + found.answers.len() > MAX_SERVICE_RECORDS {
+                    break;
+                }
+                if wanted == rtype {
+                    targets.extend(service_targets(&found.answers));
+                }
+                for record in found.answers {
+                    if !response.answers.contains(&record) && !response.additional.contains(&record)
+                    {
+                        response.additional.push(record);
+                    }
+                }
+                for record in found.authority {
+                    if is_denial_record(&record) && !proofs.contains(&record) {
+                        proofs.push(record);
+                    }
+                }
+            }
+        }
+        response.additional.extend(proofs);
+        response.header.ar_count = response.additional.len() as u16;
     }
 
     /// RFC 1034 §4.3.2 step 3a: when the answer at QNAME is a CNAME and
@@ -240,9 +327,8 @@ impl AuthEngine {
             };
             // A CNAME loop ends the chain with what has been collected.
             if !visited.insert(target.clone())
-                || !zone.contains_name(&target)
                 || (rtype == RecordType::DS && target == zone.origin)
-                || self.catalog.find_zone_origin(&target).as_ref() != Some(&zone.origin)
+                || !self.is_served_from(zone, &target)
             {
                 return;
             }
@@ -809,6 +895,13 @@ impl AuthEngine {
     }
 }
 
+/// Targets of SVCB and HTTPS records looked up for one answer, the ones that
+/// AliasMode records lead to included (RFC 9460 §2.4.2 asks for a limit).
+const MAX_SERVICE_TARGETS: usize = 16;
+
+/// Records of those targets in one answer, without the denial proofs.
+const MAX_SERVICE_RECORDS: usize = 256;
+
 /// Upper bound on lookups restarted at a CNAME target (RFC 1034 §4.3.2
 /// step 3a). With the initial lookup, an answer holds at most nine CNAME
 /// RRsets plus the final RRset; a longer chain is returned as far as this
@@ -857,6 +950,35 @@ fn restart_target(
         RData::CNAME(target) => Some(target.clone()),
         _ => None,
     }
+}
+
+/// The names that the SVCB or HTTPS records in `answers` point to, the most
+/// preferred first, and whether they are AliasMode targets. RFC 9460 §2.4.1:
+/// next to an AliasMode record the ServiceMode records do not count.
+/// §2.5: "." is the owner itself in ServiceMode, and no service in AliasMode.
+fn service_targets(answers: &[ResourceRecord]) -> Vec<(DnsName, bool)> {
+    let mut records: Vec<(u16, &DnsName, &DnsName)> = answers
+        .iter()
+        .filter_map(|record| match &record.rdata {
+            RData::SVCB(data) | RData::HTTPS(data) => {
+                Some((data.priority, &data.target, &record.name))
+            }
+            _ => None,
+        })
+        .collect();
+    records.sort_by_key(|(priority, ..)| *priority);
+    let is_alias = records.first().is_some_and(|(priority, ..)| *priority == 0);
+    records
+        .into_iter()
+        .filter(|(priority, ..)| (*priority == 0) == is_alias)
+        .filter_map(|(_, target, owner)| {
+            if *target != DnsName::root() {
+                Some((target.clone(), is_alias))
+            } else {
+                (!is_alias).then(|| (owner.clone(), false))
+            }
+        })
+        .collect()
 }
 
 /// Add the DNSSEC records of one lookup: denial proofs for a negative answer,
@@ -920,24 +1042,6 @@ fn add_dnssec_records(
     append_signatures(zone, &mut response.additional, None);
     cap_denial_ttls(zone, &mut response.answers);
     cap_denial_ttls(zone, &mut response.authority);
-}
-
-/// NSEC and NSEC3 records and the RRSIGs over them: the denial material a
-/// response carries.
-fn is_denial_record(record: &ResourceRecord) -> bool {
-    match record.rtype {
-        RecordType::NSEC | RecordType::NSEC3 => true,
-        RecordType::RRSIG => matches!(
-            &record.rdata,
-            RData::Raw { data, .. } if RrsigData::from_rdata(data).is_some_and(|signature| {
-                matches!(
-                    RecordType::from(signature.type_covered),
-                    RecordType::NSEC | RecordType::NSEC3
-                )
-            })
-        ),
-        _ => false,
-    }
 }
 
 /// RFC 9077 §3: the TTL of a returned NSEC or NSEC3 RR, and of the RRSIG
@@ -1330,6 +1434,114 @@ ns2 IN  A   192.0.2.2
         );
         // A name that exists hides the wildcard, for itself and below it.
         assert_eq!(additional("mail.example.com.", RecordType::MX, false), []);
+    }
+
+    /// RFC 9460 §4.1: what a client looks up next comes with the answer, for
+    /// targets in the zone.
+    #[test]
+    fn rfc9460_answers_bring_the_records_of_their_targets() {
+        let zone = |origin: &str, text: &str| {
+            parse_zone_str(text, &DnsName::from_str(origin).unwrap()).unwrap()
+        };
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone(
+            "example.com.",
+            "$TTL 300\n@ IN SOA ns hostmaster 1 3600 900 604800 300\n@ IN NS ns\nns IN A 192.0.2.53\n\
+             @ IN HTTPS 0 pool\n\
+             pool IN HTTPS 2 second\npool IN HTTPS 1 .\npool IN HTTPS 3 first\npool IN A 192.0.2.1\n\
+             first IN A 192.0.2.2\nsecond IN CNAME real\nreal IN AAAA 2001:db8::3\n\
+             mixed IN HTTPS 0 first\nmixed IN HTTPS 1 pool\n\
+             other IN SVCB 0 pool\n\
+             gone IN HTTPS 0 .\n\
+             *.wild IN HTTPS 1 .\n*.wild IN A 192.0.2.4\n\
+             loop IN HTTPS 0 loop2\nloop2 IN HTTPS 0 loop\n\
+             away IN HTTPS 1 www.example.net.\naway IN HTTPS 1 a.sub\naway IN HTTPS 1 a.nested\n\
+             away IN HTTPS 1 missing\nsub IN NS ns.sub\nns.sub IN A 192.0.2.5\na.sub IN A 192.0.2.6\n\
+             chain IN CNAME @\n",
+        ));
+        catalog.insert(zone(
+            "nested.example.com.",
+            "$TTL 300\n@ IN SOA ns hostmaster 1 3600 900 604800 300\n@ IN NS ns\nns IN A 192.0.2.54\na IN A 192.0.2.7\n",
+        ));
+        let engine = AuthEngine::new(catalog);
+        let pool = [
+            "pool A 192.0.2.1",
+            "second CNAME real.example.com.",
+            "real AAAA 2001:db8::3",
+            "first A 192.0.2.2",
+        ];
+        let through_pool = ["pool HTTPS", "pool HTTPS", "pool HTTPS"]
+            .into_iter()
+            .chain(pool)
+            .collect::<Vec<_>>();
+        for (owner, rtype, expected) in [
+            ("pool", RecordType::HTTPS, pool.to_vec()),
+            ("@", RecordType::HTTPS, through_pool.clone()),
+            ("chain", RecordType::HTTPS, through_pool),
+            ("mixed", RecordType::HTTPS, vec!["first A 192.0.2.2"]),
+            // SVCB leads to SVCB records only.
+            ("other", RecordType::SVCB, vec!["pool A 192.0.2.1"]),
+            ("gone", RecordType::HTTPS, vec![]),
+            ("a.wild", RecordType::HTTPS, vec!["a.wild A 192.0.2.4"]),
+            ("loop", RecordType::HTTPS, vec!["loop2 HTTPS"]),
+            ("away", RecordType::HTTPS, vec![]),
+            ("pool", RecordType::A, vec![]),
+        ] {
+            let name = match owner {
+                "@" => "example.com.".to_string(),
+                owner => format!("{owner}.example.com."),
+            };
+            let name = DnsName::from_str(&name).unwrap();
+            let AuthResult::Answer(response) = engine.query(&name, rtype, RecordClass::IN, false)
+            else {
+                panic!("expected an authoritative answer");
+            };
+            let additional: Vec<String> = response
+                .additional
+                .iter()
+                .map(|rr| {
+                    let owner = rr.name.to_dotted().replace(".example.com.", "");
+                    match &rr.rdata {
+                        RData::A(address) => format!("{owner} A {address}"),
+                        RData::AAAA(address) => format!("{owner} AAAA {address}"),
+                        RData::CNAME(target) => format!("{owner} CNAME {}", target.to_dotted()),
+                        _ => format!("{owner} {}", rr.rtype),
+                    }
+                })
+                .collect();
+            assert_eq!(additional, expected, "{owner} {rtype}");
+            assert_eq!(usize::from(response.header.ar_count), additional.len());
+        }
+    }
+
+    #[test]
+    fn rfc9460_target_records_are_bounded() {
+        let mut text = "$TTL 300\n@ IN SOA ns hostmaster 1 3600 900 604800 300\n@ IN NS ns\nns IN A 192.0.2.53\n".to_string();
+        for i in 1..=40 {
+            text += &format!("@ IN HTTPS {i} t{i}\nt{i} IN A 192.0.2.{i}\n");
+            text += &format!("c{i} IN HTTPS 0 c{}\n", i + 1);
+        }
+        for i in 1..=300 {
+            text += &format!("big IN A 10.0.{}.{}\n", i / 256, i % 256);
+        }
+        text += "large IN HTTPS 1 big\n";
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(parse_zone_str(&text, &origin).unwrap());
+        let engine = AuthEngine::new(catalog);
+        for (owner, count) in [
+            ("", MAX_SERVICE_TARGETS),
+            ("c1.", MAX_SERVICE_TARGETS),
+            ("large.", 0),
+        ] {
+            let name = DnsName::from_str(&format!("{owner}example.com.")).unwrap();
+            let AuthResult::Answer(response) =
+                engine.query(&name, RecordType::HTTPS, RecordClass::IN, false)
+            else {
+                panic!("expected an authoritative answer");
+            };
+            assert_eq!(response.additional.len(), count, "{owner}");
+        }
     }
 
     #[test]

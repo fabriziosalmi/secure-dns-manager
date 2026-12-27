@@ -422,3 +422,27 @@ fn rfc6672_srv_records_are_checked_only_where_they_are_visible() {
         "SRV target is an alias"
     );
 }
+
+/// RFC 9460 §4.1 with RFC 6672 §5.2: a target below a DNAME brings the DNAME
+/// and what it leads to, never the hidden records of the name itself.
+#[test]
+fn rfc9460_targets_below_a_dname_bring_no_hidden_records() {
+    let zone = zone_with_late_dname(
+        "svc HTTPS 1 www.old\nalias HTTPS 0 svc.old\nwww.old A 192.0.2.1\nsvc.old HTTPS 1 www.old\n",
+        "old.example.com",
+    );
+    let catalog = ZoneCatalog::new();
+    catalog.insert(zone);
+    let engine = AuthEngine::new(catalog);
+    for name in ["svc.example.com", "alias.example.com"] {
+        let name = DnsName::from_str(name).unwrap();
+        let AuthResult::Answer(response) =
+            engine.query(&name, RecordType::HTTPS, RecordClass::IN, false)
+        else {
+            panic!("expected an authoritative answer");
+        };
+        assert_eq!(response.answers.len(), 1);
+        let types: Vec<_> = response.additional.iter().map(|rr| rr.rtype).collect();
+        assert_eq!(types, [RecordType::DNAME, RecordType::CNAME], "{name}");
+    }
+}

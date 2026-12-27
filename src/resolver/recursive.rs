@@ -1927,7 +1927,12 @@ impl Resolver {
                     service_targets.push((0, target.clone()));
                     break;
                 }
-                for record in &alias_response.answers {
+                // RFC 9460 §4.3: with DO=1, what proves a record from a
+                // wildcard comes with it.
+                let proofs = alias_response.authority.iter().filter(|record| {
+                    client_dnssec_ok && crate::dnssec::denial::is_denial_record(record)
+                });
+                for record in alias_response.answers.iter().chain(proofs) {
                     if response.additional.len() >= MAX_ADDITIONAL_RECORDS {
                         response.header.ar_count = response.additional.len() as u16;
                         return;
@@ -1987,10 +1992,15 @@ impl Resolver {
                         ),
                     )
                     .await;
-                if address_response.header.rcode != Rcode::NoError {
+                if address_response.header.rcode != Rcode::NoError
+                    || address_response.answers.is_empty()
+                {
                     continue;
                 }
-                for record in address_response.answers {
+                let proofs = address_response.authority.into_iter().filter(|record| {
+                    client_dnssec_ok && crate::dnssec::denial::is_denial_record(record)
+                });
+                for record in address_response.answers.into_iter().chain(proofs) {
                     if response.additional.len() >= MAX_ADDITIONAL_RECORDS {
                         break;
                     }

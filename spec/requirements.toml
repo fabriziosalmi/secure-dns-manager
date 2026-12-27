@@ -1016,6 +1016,9 @@ Verified as written: RFC 1035 §3.3.14 character-string boundaries and octets ar
 id = "RR-012"
 state = "verified"
 tests = [
+  "auth::engine::tests::rfc9460_answers_bring_the_records_of_their_targets",
+  "auth::engine::tests::rfc9460_target_records_are_bounded",
+  "protocol::rdata::tests::alias_mode_ignores_parameter_values_but_not_broken_framing",
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d_presentation_parses_to_the_exact_wire_octets",
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d_wire_octets_format_to_presentation_that_parses_back",
   "auth::zone_parser::presentation_tests::rfc9460_appendix_d3_failure_cases_are_rejected",

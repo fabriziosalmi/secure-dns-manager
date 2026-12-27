@@ -31,6 +31,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 - `rdns_dns_cookie_requests_total` and `rdns_dns_badcookie_responses_total` in the Prometheus metrics.
 
 ### Changed
+- **SVCB and HTTPS answers bring the records of their targets (RFC 9460 §4.1).** An authoritative answer now includes the A and AAAA records of the targets in the same zone, and the SVCB or HTTPS records that an AliasMode record points to, so that clients need fewer queries. Signed zones include the signatures and proofs.
 - **DNS64 with `64:ff9b::/96` makes no AAAA records for private and other non-public IPv4 addresses, as RFC 6052 requires.** This is the default prefix. If your IPv6-only clients reach hosts on your network this way, give the range a prefix of its own with `[[resolver.dns64_ranges]]`, or set `dns64_well_known_prefix_for_private = true` if your NAT64 translator accepts such addresses. Other prefixes are not affected.
 - With `dnssec = true`, DNS64 also works when a server of an unsigned zone answers AAAA queries with an error or not at all.
 - **A record without a TTL in a zone file takes the last TTL written before it (RFC 1035).** Until now it was always 3600 seconds when the file has no `$TTL`. This is still so before the first TTL of the file. If records of one name and type get different TTLs this way, the file is refused; add `$TTL` or write the TTLs. The import of BIND zone files is unchanged.
@@ -42,6 +43,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - **Idle TCP connections to upstreams close sooner (RFC 7766).** The resolver closes a plain TCP connection to an upstream after 10 seconds without queries; it was 60.
 
 ### Fixed
+- An AliasMode SVCB or HTTPS record from another server was not understood if its parameters had wrong values. They have no meaning in this mode and are now ignored (RFC 9460 §2.4.2).
+- The resolver sends the DNSSEC proof along with a target's address that comes from a wildcard (RFC 9460 §4.3).
 - **Secondary zones check the question in the answers of the primary (RFC 7766 §7).** An SOA or transfer response for another zone or type was accepted if its ID matched.
 - **Truncated answers no longer get lost when a server stops reading a TCP connection.** The resolver waited 5 seconds and answered SERVFAIL. After 1.5 seconds in which nothing arrives it now sends the query again on a new connection. BIND 9.20.30 stops reading now and then under a burst of queries with large answers.
 - Queries that the resolver sends one after the other on a TCP connection no longer wait for the acknowledgement of the one before.
