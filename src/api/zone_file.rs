@@ -338,7 +338,7 @@ mod tests {
     fn unsupported_input_is_refused_with_its_line() {
         for (rest, expected_line, expected) in [
             ("$INCLUDE /etc/passwd\n", 2, "$INCLUDE"),
-            ("$GENERATE 1-9 h$ A 192.0.2.$\n", 2, "$GENERATE"),
+            ("$GENERATE 0-70000 h$ A 192.0.2.1\n", 2, "limit"),
             ("\n\nwww A 192.0.2.999\n", 4, "invalid rdata"),
             ("www BOGUS x\n", 2, "unknown record type"),
             ("other.invalid. A 192.0.2.1\n", 2, "zone"),
@@ -360,6 +360,12 @@ mod tests {
 
     #[test]
     fn a_file_without_soa_or_with_too_many_records_is_refused() {
+        let generated = convert(
+            "example.test",
+            &format!("{SOA}$GENERATE 1-3 h$ A 192.0.2.$\n"),
+        )
+        .expect("$GENERATE should import");
+        assert_eq!(generated.records.len(), 3);
         assert_eq!(
             convert("example.test", "$TTL 60\nw A 192.0.2.1\n")
                 .unwrap_err()

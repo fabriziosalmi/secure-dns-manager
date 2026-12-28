@@ -428,6 +428,20 @@ fn parse_zone_content(
             continue;
         }
 
+        if line
+            .split_whitespace()
+            .next()
+            .is_some_and(|directive| directive.eq_ignore_ascii_case("$GENERATE"))
+        {
+            let tokens = split_masterfile_tokens(line);
+            let expanded = expand_generate_directive(&tokens, line_num)?;
+            for row in expanded {
+                let row_refs: Vec<&str> = row.iter().map(String::as_str).collect();
+                parse_rr_line(&row_refs, false, line_num, build)?;
+            }
+            continue;
+        }
+
         if line.starts_with('$') {
             return Err(ParseError::Syntax {
                 line: line_num,
@@ -443,86 +457,244 @@ fn parse_zone_content(
         if tokens.is_empty() {
             continue;
         }
+        parse_rr_line(&tokens, owner_omitted, line_num, build)?;
+    }
+    Ok(())
+}
 
-        let (name, ttl, rclass, rtype, rdata_tokens) = parse_rr_tokens(
-            &tokens,
-            &build.last_name,
-            &build.current_origin,
-            line_num,
-            owner_omitted,
-        )
-        .map_err(|error| error.at_line(line_num))?;
+/// Hard safety cap on records produced by a single `$GENERATE` directive.
+const MAX_GENERATE_RECORDS: usize = 65_536;
 
-        build.last_name = name.clone();
-        let rdata_tokens =
-            unquote_names(rtype, rdata_tokens).map_err(|message| ParseError::Syntax {
-                line: line_num,
-                message,
-            })?;
-        let rdata_tokens: Vec<&str> = rdata_tokens.iter().map(AsRef::as_ref).collect();
+/// Parse and expand a BIND `$GENERATE range lhs [ttl] [class] type rhs` directive.
+fn expand_generate_directive(
+    tokens: &[&str],
+    line_num: usize,
+) -> Result<Vec<Vec<String>>, ParseError> {
+    if tokens.len() < 5 {
+        return Err(ParseError::Syntax {
+            line: line_num,
+            message: "$GENERATE requires at least: range lhs type rhs".into(),
+        });
+    }
+    let (start, stop, step) =
+        parse_generate_range(tokens[1]).map_err(|msg| ParseError::Syntax {
+            line: line_num,
+            message: format!("invalid $GENERATE range: {msg}"),
+        })?;
+    let count = ((stop - start) / step) + 1;
+    if count as usize > MAX_GENERATE_RECORDS {
+        return Err(ParseError::Syntax {
+            line: line_num,
+            message: format!(
+                "$GENERATE produces {count} records, exceeding limit of {MAX_GENERATE_RECORDS}"
+            ),
+        });
+    }
 
-        let rdata = parse_rdata(rtype, &rdata_tokens, &build.current_origin)
-            .and_then(|rdata| validate_new_rdata(rtype, &rdata).map(|()| rdata))
-            .map_err(|e| ParseError::Syntax {
-                line: line_num,
-                message: format!("invalid rdata for {}: {}", rtype, e),
-            })?;
+    let mut out = Vec::with_capacity(count as usize);
+    let mut current = start;
+    while current <= stop {
+        let mut row = Vec::with_capacity(tokens.len() - 2);
+        // LHS is tokens[2]; TTL/class/type are tokens[3..]; expand `$` in LHS and RHS.
+        // We safely expand every token after the range so `$` works in lhs and rhs alike.
+        for tok in &tokens[2..] {
+            row.push(expand_generate_token(tok, current, line_num)?);
+        }
+        out.push(row);
+        match current.checked_add(step) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    Ok(out)
+}
 
-        let ttl = match (ttl, build.default_ttl, build.omitted_ttl) {
-            (Some(ttl), _, _) => {
-                build.last_ttl = Some(ttl);
-                ttl
-            }
-            (None, Some(ttl), _) => ttl,
-            (None, None, OmittedTtl::LastOr3600) => build.last_ttl.unwrap_or(3600),
-            (None, None, OmittedTtl::LikeBind) => match (build.last_ttl, &rdata) {
-                (Some(ttl), _) => ttl,
-                (None, RData::SOA(soa)) => {
-                    build.default_ttl = Some(soa.minimum);
-                    soa.minimum
-                }
-                (None, _) => {
-                    return Err(ParseError::Syntax {
-                        line: line_num,
-                        message: "no TTL: add $TTL or a TTL on this record".into(),
-                    });
-                }
-            },
-        };
-        let rr = ResourceRecord {
-            name,
-            rtype,
-            rclass,
-            ttl,
-            rdata,
-        };
+fn parse_generate_range(range: &str) -> Result<(u64, u64, u64), &'static str> {
+    let (bounds, step_str) = match range.split_once('/') {
+        Some((b, s)) => (b, Some(s)),
+        None => (range, None),
+    };
+    let (start_str, stop_str) = bounds.split_once('-').ok_or("expected start-stop[/step]")?;
+    let start: u64 = start_str.parse().map_err(|_| "invalid start value")?;
+    let stop: u64 = stop_str.parse().map_err(|_| "invalid stop value")?;
+    let step: u64 = match step_str {
+        Some(s) => s.parse().map_err(|_| "invalid step value")?,
+        None => 1,
+    };
+    if step == 0 {
+        return Err("step must be >= 1");
+    }
+    if start > stop {
+        return Err("start must be <= stop");
+    }
+    Ok((start, stop, step))
+}
 
-        if rtype == RecordType::SOA {
-            if rr.name != build.zone_origin {
+fn expand_generate_token(tok: &str, value: u64, line_num: usize) -> Result<String, ParseError> {
+    if !tok.contains('$') {
+        return Ok(tok.to_string());
+    }
+    let mut out = String::with_capacity(tok.len() + 8);
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' {
+            let ch = tok[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'$' {
+            out.push('$');
+            i += 1;
+            continue;
+        }
+        if i < bytes.len() && bytes[i] == b'{' {
+            let Some(rel_end) = tok[i + 1..].find('}') else {
                 return Err(ParseError::Syntax {
                     line: line_num,
-                    message: "SOA must be at the zone apex".into(),
-                });
-            }
-            if rr.rclass != RecordClass::IN {
-                return Err(ParseError::Syntax {
-                    line: line_num,
-                    message: "B0 authoritative zones support class IN only".into(),
-                });
-            }
-            let RData::SOA(soa_data) = &rr.rdata else {
-                return Err(ParseError::Syntax {
-                    line: line_num,
-                    message: "SOA RDATA did not decode to an SOA record".into(),
+                    message: "unclosed ${...} in $GENERATE template".into(),
                 });
             };
-            if build.soa.replace((soa_data.clone(), ttl)).is_some() {
+            let spec = &tok[i + 1..i + 1 + rel_end];
+            i += rel_end + 2;
+            let formatted =
+                format_generate_modifier(value, spec).map_err(|msg| ParseError::Syntax {
+                    line: line_num,
+                    message: format!("invalid $GENERATE modifier '${{{spec}}}': {msg}"),
+                })?;
+            out.push_str(&formatted);
+        } else {
+            out.push_str(&value.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn format_generate_modifier(value: u64, spec: &str) -> Result<String, &'static str> {
+    let mut parts = spec.split(',');
+    let offset_str = parts.next().unwrap_or("0").trim();
+    let width_str = parts.next().map(str::trim);
+    let base_str = parts.next().map(str::trim);
+    if parts.next().is_some() {
+        return Err("too many modifier fields");
+    }
+    let offset: i128 = if offset_str.is_empty() {
+        0
+    } else {
+        offset_str.parse().map_err(|_| "invalid offset")?
+    };
+    let width: usize = match width_str {
+        None | Some("") => 0,
+        Some(w) => w.parse().map_err(|_| "invalid width")?,
+    };
+    if width > 64 {
+        return Err("width exceeds 64");
+    }
+    let base = match base_str {
+        None | Some("") | Some("d") => 'd',
+        Some("o") => 'o',
+        Some("x") => 'x',
+        Some("X") => 'X',
+        Some("n") => 'n',
+        Some("N") => 'N',
+        Some(_) => return Err("unsupported base (use d, o, x, X, n, or N)"),
+    };
+    let adjusted = i128::from(value)
+        .checked_add(offset)
+        .ok_or("offset overflow")?;
+    if adjusted < 0 {
+        return Err("adjusted value is negative");
+    }
+    let v = adjusted as u128;
+    let raw = match base {
+        'd' => format!("{v:0width$}"),
+        'o' => format!("{v:0width$o}"),
+        'x' => format!("{v:0width$x}"),
+        'X' => format!("{v:0width$X}"),
+        'n' | 'N' => {
+            let hex = if base == 'n' {
+                format!("{v:0width$x}")
+            } else {
+                format!("{v:0width$X}")
+            };
+            hex.chars()
+                .rev()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+        _ => unreachable!(),
+    };
+    Ok(raw)
+}
+
+fn parse_rr_line(
+    tokens: &[&str],
+    owner_omitted: bool,
+    line_num: usize,
+    build: &mut ZoneBuild,
+) -> Result<(), ParseError> {
+    let (name, ttl, rclass, rtype, rdata_tokens) = parse_rr_tokens(
+        tokens,
+        &build.last_name,
+        &build.current_origin,
+        line_num,
+        owner_omitted,
+    )
+    .map_err(|error| error.at_line(line_num))?;
+
+    build.last_name = name.clone();
+    let rdata_tokens =
+        unquote_names(rtype, rdata_tokens).map_err(|message| ParseError::Syntax {
+            line: line_num,
+            message,
+        })?;
+    let rdata_tokens: Vec<&str> = rdata_tokens.iter().map(AsRef::as_ref).collect();
+
+    let rdata = parse_rdata(rtype, &rdata_tokens, &build.current_origin)
+        .and_then(|rdata| validate_new_rdata(rtype, &rdata).map(|()| rdata))
+        .map_err(|e| ParseError::Syntax {
+            line: line_num,
+            message: format!("invalid rdata for {}: {}", rtype, e),
+        })?;
+
+    let ttl = match (ttl, build.default_ttl, build.omitted_ttl) {
+        (Some(ttl), _, _) => {
+            build.last_ttl = Some(ttl);
+            ttl
+        }
+        (None, Some(ttl), _) => ttl,
+        (None, None, OmittedTtl::LastOr3600) => build.last_ttl.unwrap_or(3600),
+        (None, None, OmittedTtl::LikeBind) => match (build.last_ttl, &rdata) {
+            (Some(ttl), _) => ttl,
+            (None, RData::SOA(soa)) => {
+                build.default_ttl = Some(soa.minimum);
+                soa.minimum
+            }
+            (None, _) => {
                 return Err(ParseError::Syntax {
                     line: line_num,
-                    message: "zone must contain exactly one SOA record".into(),
+                    message: "no TTL: add $TTL or a TTL on this record".into(),
                 });
             }
-            continue;
+        },
+    };
+    let rr = ResourceRecord {
+        name,
+        rtype,
+        rclass,
+        ttl,
+        rdata,
+    };
+
+    if rtype == RecordType::SOA {
+        if rr.name != build.zone_origin {
+            return Err(ParseError::Syntax {
+                line: line_num,
+                message: "SOA must be at the zone apex".into(),
+            });
         }
         if rr.rclass != RecordClass::IN {
             return Err(ParseError::Syntax {
@@ -530,12 +702,31 @@ fn parse_zone_content(
                 message: "B0 authoritative zones support class IN only".into(),
             });
         }
-
-        if let Some(texts) = &mut build.rdata_text {
-            texts.push(rdata_tokens.join(" "));
+        let RData::SOA(soa_data) = &rr.rdata else {
+            return Err(ParseError::Syntax {
+                line: line_num,
+                message: "SOA RDATA did not decode to an SOA record".into(),
+            });
+        };
+        if build.soa.replace((soa_data.clone(), ttl)).is_some() {
+            return Err(ParseError::Syntax {
+                line: line_num,
+                message: "zone must contain exactly one SOA record".into(),
+            });
         }
-        build.records.push((line_num, rr));
+        return Ok(());
     }
+    if rr.rclass != RecordClass::IN {
+        return Err(ParseError::Syntax {
+            line: line_num,
+            message: "B0 authoritative zones support class IN only".into(),
+        });
+    }
+
+    if let Some(texts) = &mut build.rdata_text {
+        texts.push(rdata_tokens.join(" "));
+    }
+    build.records.push((line_num, rr));
     Ok(())
 }
 
@@ -5660,6 +5851,99 @@ mod presentation_tests {
             assert!(
                 parse_zone_str(&zone_text, &origin).is_err(),
                 "zone parser must reject query/meta/reserved RRTYPE: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_generate_expands_ranges_modifiers_and_enforces_limits() {
+        let origin = DnsName::from_str("gen.example.").unwrap();
+        let text = "\
+$TTL 300
+@ IN SOA ns.gen.example. hostmaster.gen.example. 1 3600 900 604800 300
+@ IN NS ns.gen.example.
+ns IN A 192.0.2.1
+$GENERATE 1-3 h$ IN A 192.0.2.$
+$GENERATE 0-4/2 pool-${10,3,d} 60 IN A 198.51.100.${10}
+$GENERATE 1-2 hex-${0,2,x} IN TXT \"lit-$$-${0,2,X}-${0,2,o}\"
+$GENERATE 10-10 nib-${0,4,n} IN PTR host.gen.example.
+";
+        let zone = parse_zone_str(text, &origin).expect("$GENERATE should parse");
+        let a_of = |name: &str| {
+            let owner = DnsName::from_str(name).unwrap();
+            zone.lookup(&owner, RecordType::A)
+                .map(|rs| {
+                    rs.records
+                        .iter()
+                        .map(|r| r.rdata.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            a_of("h1.gen.example."),
+            vec![RData::A("192.0.2.1".parse().unwrap())]
+        );
+        assert_eq!(
+            a_of("h2.gen.example."),
+            vec![RData::A("192.0.2.2".parse().unwrap())]
+        );
+        assert_eq!(
+            a_of("h3.gen.example."),
+            vec![RData::A("192.0.2.3".parse().unwrap())]
+        );
+        assert_eq!(
+            a_of("pool-010.gen.example."),
+            vec![RData::A("198.51.100.10".parse().unwrap())]
+        );
+        assert_eq!(
+            a_of("pool-012.gen.example."),
+            vec![RData::A("198.51.100.12".parse().unwrap())]
+        );
+        assert_eq!(
+            a_of("pool-014.gen.example."),
+            vec![RData::A("198.51.100.14".parse().unwrap())]
+        );
+        assert!(
+            zone.lookup(
+                &DnsName::from_str("pool-011.gen.example.").unwrap(),
+                RecordType::A
+            )
+            .is_none()
+        );
+        let txt = zone
+            .lookup(
+                &DnsName::from_str("hex-01.gen.example.").unwrap(),
+                RecordType::TXT,
+            )
+            .unwrap();
+        assert_eq!(
+            txt.records[0].rdata,
+            RData::TXT(vec![b"lit-$-01-01".to_vec()])
+        );
+        assert!(
+            zone.lookup(
+                &DnsName::from_str("nib-a.0.0.0.gen.example.").unwrap(),
+                RecordType::PTR
+            )
+            .is_some()
+        );
+
+        // Rejects oversized ranges, bad steps, reversed bounds, negative offsets, and unclosed modifiers.
+        for bad in [
+            "$GENERATE 0-70000 h$ A 192.0.2.1\n",
+            "$GENERATE 1-5/0 h$ A 192.0.2.$\n",
+            "$GENERATE 5-1 h$ A 192.0.2.$\n",
+            "$GENERATE 1-2 h${-5} A 192.0.2.$\n",
+            "$GENERATE 1-2 h${0,2 A 192.0.2.$\n",
+            "$GENERATE 1-2 h$ A 192.0.2.999\n",
+        ] {
+            let zone_text = format!(
+                "$TTL 300\n@ IN SOA ns.gen.example. hostmaster.gen.example. 1 3600 900 604800 300\n@ IN NS ns.gen.example.\n{bad}"
+            );
+            assert!(
+                parse_zone_str(&zone_text, &origin).is_err(),
+                "expected $GENERATE rejection for: {bad}"
             );
         }
     }
