@@ -40,7 +40,7 @@ anyhow = "1"
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pki-types = { version = "1.15", features = ["std"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 libc = "0.2"
 idna = "1.1.0"
 percent-encoding = "2.3"
@@ -65,7 +65,7 @@ zeroize = "1.9"
 sha2 = "0.11"
 ring = "0.17.14"
 # Already in the build through rustls; named here because ring cannot generate RSA keys.
-aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 sha1 = "0.11"
 num-bigint-dig = { version = "0.9.1", default-features = false, features = ["u64_digit"] }
 ed448-goldilocks-plus = { version = "0.18.1", default-features = false, features = ["std", "signing"] }
@@ -89,5 +89,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dependencies.sqlx]
 version = "0.9"
-features = ["runtime-tokio", "tls-rustls-ring", "postgres"]
+features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"]
 optional = true

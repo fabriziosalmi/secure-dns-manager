@@ -324,13 +324,13 @@ mod dot {
         )
         .unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()));
-        let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&key).unwrap();
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&key).unwrap();
         let certified = CertifiedKey::new(
             vec![CertificateDer::from(b"rdns test DoT placeholder".to_vec())],
             signing_key,
         );
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -378,7 +378,7 @@ mod dot {
     }
 
     pub(super) fn connector() -> tokio_rustls::TlsConnector {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()

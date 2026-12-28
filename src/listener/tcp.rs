@@ -816,7 +816,7 @@ mod shutdown_tests {
         let addr_two = listener_two.local_addr().unwrap();
         let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let tls_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
