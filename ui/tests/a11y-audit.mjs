@@ -449,6 +449,7 @@ const STATES = [
     mock.caller = { role: null, zones: [{ zone: 'small.example.test.', role: 'admin' }] };
     await open(page, '/');
     await page.locator('tr[data-zone-name]').first().waitFor();
+    await page.locator('#primary-navigation a[href="/audit"]').waitFor({ state: 'detached' });
     assert.equal(await page.locator('#primary-navigation a[href="/audit"]').count(), 0, 'a person limited to zones is offered no server page');
   } },
   { id: 'dialog-end-session', label: 'end session confirmation', async run(page, { t }) {
