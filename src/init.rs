@@ -70,7 +70,7 @@ sandbox = true
 
 [metrics]
 enabled = true
-listen = "127.0.0.1:9153"
+address = "127.0.0.1:9153"
 "#
             }
             Self::Resolver => {
@@ -116,7 +116,7 @@ sandbox = true
 
 [metrics]
 enabled = true
-listen = "127.0.0.1:9153"
+address = "127.0.0.1:9153"
 "#
             }
             Self::Authoritative => {
@@ -148,7 +148,7 @@ sandbox = true
 
 [metrics]
 enabled = true
-listen = "127.0.0.1:9153"
+address = "127.0.0.1:9153"
 "#
             }
             Self::Enterprise => {
@@ -210,7 +210,7 @@ sandbox = true
 
 [metrics]
 enabled = true
-listen = "127.0.0.1:9153"
+address = "127.0.0.1:9153"
 "#
             }
         }
