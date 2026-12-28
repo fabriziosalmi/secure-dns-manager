@@ -57,7 +57,7 @@ Helm, release archives, systemd, FreeBSD and source builds are in the [installat
 - Automatic rollover of DNSSEC trust anchors (RFC 5011) is off until `dnssec_trust_anchor_state_file` is set. See [RFC conformance](https://fabriziosalmi.github.io/secure-dns-manager/RFC_COMPLIANCE).
 - Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.
 - Two roles, `admin` and `readonly`, with optional per-zone token scope. Import accepts the JSON export format and BIND zone files without `$INCLUDE` or `$GENERATE`.
-- Linux confinement is Landlock (kernel 5.13 and later) with no seccomp filter; FreeBSD uses Capsicum; macOS has no sandbox.
+- Linux confinement is Landlock (kernel 5.13 and later) plus a `seccomp-bpf` denylist on x86_64/aarch64; FreeBSD uses Capsicum; macOS has no sandbox.
 
 ## Documentation
 

@@ -46,7 +46,7 @@ const limits = [
   'Automatic rollover of DNSSEC trust anchors (RFC 5011) is off until dnssec_trust_anchor_state_file is set.',
   'Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.',
   'Two roles, admin and readonly. Import accepts the JSON export format and BIND zone files without $INCLUDE or $GENERATE.',
-  'No seccomp filter on Linux, and no sandbox on macOS.'
+  'Linux confinement is Landlock (kernel 5.13+) plus a seccomp-bpf denylist on x86_64/aarch64; FreeBSD uses Capsicum; macOS has no sandbox.'
 ]
 
 const bench = [

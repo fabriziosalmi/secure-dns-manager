@@ -1,7 +1,8 @@
 //! Platform-specific sandboxing after initialization.
 //! - FreeBSD: Capsicum capability mode
-//! - Linux: `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, and Landlock ABI v1+
-//!   execution/write confinement (when supported by the kernel)
+//! - Linux: `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, Landlock ABI v1+
+//!   execution/write confinement (when supported by the kernel), and a
+//!   `seccomp-bpf` filter blocking high-risk syscalls on x86_64/aarch64
 //! - macOS and others: no sandbox mechanism implemented
 
 use std::path::PathBuf;
@@ -89,6 +90,18 @@ fn apply_linux_hardening(writable_paths: &[PathBuf]) -> anyhow::Result<()> {
         }
         Err(e) => {
             tracing::warn!(error = %e, "Linux Landlock confinement could not be applied; keeping NO_NEW_PRIVS + non-dumpable");
+        }
+    }
+
+    match apply_linux_seccomp() {
+        Ok(true) => {
+            tracing::info!("Linux security: seccomp-bpf syscall filter enabled");
+        }
+        Ok(false) => {
+            tracing::info!("Linux security: seccomp-bpf filter skipped on this architecture");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "Linux seccomp-bpf filter could not be applied; keeping NO_NEW_PRIVS + non-dumpable + Landlock");
         }
     }
     Ok(())
@@ -226,6 +239,133 @@ fn apply_linux_landlock(writable_paths: &[PathBuf]) -> anyhow::Result<Option<i64
     unsafe { libc::close(ruleset_fd) };
     result?;
     Ok(Some(abi))
+}
+
+/// Apply a zero-dependency `seccomp-bpf` denylist blocking high-risk syscalls
+/// (`execve`, `ptrace`, module loading, mounts, `bpf`, namespace escape, etc.)
+/// after initialization and privilege drop. Returns `Ok(true)` when installed,
+/// `Ok(false)` on unsupported architectures.
+#[cfg(target_os = "linux")]
+fn apply_linux_seccomp() -> anyhow::Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xC000_003E; // AUDIT_ARCH_X86_64
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        return Ok(false);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const EPERM: u32 = libc::EPERM as u32;
+
+        // BPF opcodes (linux/bpf_common.h)
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+
+        // Offsets into struct seccomp_data
+        const OFFSET_NR: u32 = 0;
+        const OFFSET_ARCH: u32 = 4;
+
+        #[repr(C)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        let stmt = |code: u16, k: u32| SockFilter {
+            code,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let jump = |code: u16, k: u32, jt: u8, jf: u8| SockFilter { code, jt, jf, k };
+
+        let denied_syscalls: &[libc::c_long] = &[
+            libc::SYS_execve,
+            libc::SYS_execveat,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_kexec_load,
+            libc::SYS_kexec_file_load,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_chroot,
+            libc::SYS_reboot,
+            libc::SYS_swapon,
+            libc::SYS_swapoff,
+            libc::SYS_bpf,
+            libc::SYS_userfaultfd,
+            libc::SYS_perf_event_open,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_personality,
+        ];
+
+        // Program layout:
+        //   0: ld [arch]
+        //   1: jeq AUDIT_ARCH, +1, +0
+        //   2: ret ALLOW (foreign arch should not crash via ABI mismatch)
+        //   3: ld [nr]
+        //   4..4+N: jeq syscall_nr, +(N - i), +0
+        //   4+N: ret ALLOW
+        //   5+N: ret ERRNO(EPERM)
+        let n = denied_syscalls.len();
+        let mut filter = Vec::with_capacity(6 + n);
+        filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH));
+        filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
+        filter.push(stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR));
+        for (i, &nr) in denied_syscalls.iter().enumerate() {
+            let jump_to_deny = (n - i) as u8;
+            filter.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, jump_to_deny, 0));
+        }
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        filter.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM));
+
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        let ret = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+                0,
+                0,
+            )
+        };
+        if ret != 0 {
+            anyhow::bail!(
+                "prctl(PR_SET_SECCOMP) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
