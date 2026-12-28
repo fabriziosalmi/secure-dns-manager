@@ -141,7 +141,8 @@ The supported grammar:
 | Omitted owner, class or TTL | Supported. Without `$TTL`, a record takes the last TTL written before it. If the SOA record comes before any TTL, its minimum is the default for the file. BIND does the same. |
 | TTL units (`1h30m`), parentheses, comments, quoted strings, `\.` and `\DDD` escapes | Supported, also in record names. A quoted string can span lines. Comments are not kept. |
 | RFC 3597 `TYPEnnn`, `CLASS1` and `\# length hex` | Supported. Types without a text form here, such as APL, need `\# length hex`; their IANA names are known, also in NSEC records. |
-| `$INCLUDE`, `$GENERATE` and other directives | Refused. Expand them first with `named-compilezone -o flat.zone example.com db.example.com`. |
+| `$GENERATE` | Supported with a hard cap of 65,536 generated records per directive (`start-stop[/step]`, `$$`, `${offset[,width[,base]]}` with `d`, `o`, `x`, `X`, `n`, `N`). |
+| `$INCLUDE` and other directives | Refused. Expand them first with `named-compilezone -o flat.zone example.com db.example.com`. |
 | Classes other than `IN`, types the server cannot store, names outside the zone | Refused |
 | Two identical records, or different TTLs in one RRset | Refused. BIND accepts both, and `named-compilezone` writes them out merged. |
 
