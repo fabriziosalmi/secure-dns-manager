@@ -377,7 +377,7 @@ The following values are deliberately **TBD**. They block a production profile b
 | TBD-005 | Resolved: BIND master-file import supports `$GENERATE` (cap `65,536` records per directive) and refuses `$INCLUDE` on API upload for filesystem confinement (`src/auth/zone_parser.rs`, `src/api/zone_file.rs`) | Verified by `bind_generate` and `zone_file::tests::` |
 | TBD-006 | Resolved: IDNA profile enforces RFC 5891 / UTS #46 STD3 checks on `xn--` labels, stores lowercase ASCII in PostgreSQL, and preserves case/raw octets in zone files and wire (`src/protocol/idna_profile.rs`, `src/protocol/name.rs`) | Verified by `idna_profile` and RFC 4343 interop suites |
 | TBD-007 | Resolved: multi-user access through an identity provider, with roles on the server or on zones (`SEC-015`) | Authorization matrix in `docs/api.md`; negative suite in `tests/api_http.rs` |
-| TBD-008 | Partially resolved: import limits (`10,000` records, `8 MiB` preview, `1 MiB` export HTTP 413) and job retention (`7` days) are fixed; explicit `1 MiB` MCP inline response cap pending | `src/api/imports.rs`, `src/api/jobs.rs`, `mcp/rdns_mcp.py` |
+| TBD-008 | Resolved: import limits (`10,000` records, `8 MiB` preview, `1 MiB` export HTTP 413), job retention (`7` days), and explicit `1 MiB` MCP inline tool result cap | `src/api/imports.rs`, `src/api/jobs.rs`, `mcp/rdns_mcp.py` (`73/73` unit tests) |
 | TBD-009 | Usability acceptance target: `0` critical errors across 5 core operator tasks (create zone, add record, import preview/apply, DNSSEC rollover, backup/restore) | Product owner walkthrough and recorded task outcomes |
 
 Until TBD-001 through TBD-004 have measured production-profile evidence, rDNS MUST NOT claim capacity-certified or recovery-certified status for that profile.

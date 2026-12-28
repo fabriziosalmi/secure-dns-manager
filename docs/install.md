@@ -45,13 +45,13 @@ helm upgrade --install secure-dns-manager ./deploy/helm/rdns \
 # https://github.com/fabriziosalmi/secure-dns-manager/releases
 
 # Or pull the multi-arch OCI images from GHCR:
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.2.0
-docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:5.2.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.3.0
+docker pull ghcr.io/fabriziosalmi/secure-dns-manager/ui:5.3.0
 
 # Each archive, SHA256SUMS and image has a SLSA build provenance attestation:
 sha256sum --ignore-missing -c SHA256SUMS
 gh attestation verify SHA256SUMS --owner fabriziosalmi
-gh attestation verify oci://ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.2.0 --owner fabriziosalmi
+gh attestation verify oci://ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.3.0 --owner fabriziosalmi
 ```
 
 ```sh [Linux (systemd)]
@@ -152,7 +152,18 @@ FreeBSD builds enter Capsicum capability mode automatically when `security.sandb
 
 ## Minimal configuration
 
-Copy `rdns.toml.example` and adjust for your deployment profile. Example forwarder configuration:
+Generate a validated starter config with `rdns init` (or `rdns init --interactive`), or copy `rdns.toml.example`. Profiles: `homelab`, `resolver`, `authoritative`, `enterprise`. Verify readiness anytime with `rdns doctor -c rdns.toml`.
+
+## Ecosystem templates
+
+Ready-to-deploy hardened manifests (`read_only`, `cap_drop: ALL`, `no-new-privileges`, pinned image tags):
+
+- **Portainer**: [`deploy/portainer/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/portainer/docker-compose.yml)
+- **CasaOS**: [`deploy/casaos/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/casaos/docker-compose.yml)
+- **Coolify**: [`deploy/coolify/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/coolify/docker-compose.yml)
+- **cloud-init** (Ubuntu/Debian VM with SHA-256 verification): [`deploy/cloud-init/rdns.yaml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/cloud-init/rdns.yaml)
+
+Example forwarder configuration:
 
 ```toml
 [server]

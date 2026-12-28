@@ -5,7 +5,9 @@ mod cache;
 mod config;
 mod control;
 mod dnssec;
+mod doctor;
 mod fasthash;
+mod init;
 mod listener;
 mod metrics;
 mod protocol;
@@ -18,13 +20,44 @@ mod server;
 mod single_instance;
 mod telemetry;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tracing::info;
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Generate a starter, validated rdns.toml configuration
+    Init {
+        /// Starter profile to generate
+        #[arg(long, value_enum, default_value_t = init::InitProfile::Homelab)]
+        profile: init::InitProfile,
+        /// Output path for the generated configuration file
+        #[arg(short, long, default_value = "rdns.toml")]
+        out: PathBuf,
+        /// Overwrite an existing configuration file
+        #[arg(long)]
+        force: bool,
+        /// Run the interactive setup wizard
+        #[arg(long)]
+        interactive: bool,
+    },
+    /// Run one-shot self-diagnostics against a configuration file
+    Doctor {
+        /// Path to configuration file
+        #[arg(short, long, default_value = "/etc/rdns/rdns.toml")]
+        config: PathBuf,
+        /// Output diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "rdns", version, about = "High-performance DNS server")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to configuration file
     #[arg(short, long, default_value = "/etc/rdns/rdns.toml")]
     config: PathBuf,
@@ -45,6 +78,23 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    match args.command {
+        Some(Command::Init {
+            profile,
+            out,
+            force,
+            interactive,
+        }) => return init::run(profile, &out, force, interactive),
+        Some(Command::Doctor { config, json }) => {
+            let code = doctor::run(&config, json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        None => {}
+    }
 
     if args.migrate_only {
         #[cfg(feature = "postgres")]
