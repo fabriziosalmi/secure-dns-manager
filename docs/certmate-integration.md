@@ -9,7 +9,7 @@ Use [CertMate](https://github.com/fabriziosalmi/certmate) to issue, renew, and d
 ## How reloads work
 
 - `rdns` supports per-hostname TLS SNI certificate selection (`sni_certs`) on `[listeners.tls]`, `[listeners.doh]`, and `[listeners.doq]` with exact hostnames and single-label wildcards (`*.example.com`, RFC 6125).
-- On `SIGHUP` (or `rdns-control reload-tls`), the server re-reads the default certificate and every configured `sni_certs` entry, validates `notBefore` and `notAfter` on every leaf certificate, and swaps atomically. If any renewed certificate is missing, corrupt, or expired, reload fails closed and keeps serving the last-known-good certificates.
+- On `SIGHUP` (or `rdns-control reload-tls`), each listener (DoT, DoH, DoQ) independently re-reads its default certificate and every configured `sni_certs` entry, validates `notBefore` and `notAfter` on every leaf certificate, and swaps atomically per listener. If any renewed certificate for a listener is missing, corrupt, or expired, that listener fails closed and keeps serving its last-known-good certificates.
 - Reads remain permitted under Linux Landlock confinement (`[security].sandbox = true`), so `SIGHUP` certificate reloads keep working without restarting `rdns`.
 
 ## 1. Multi-cert SNI configuration
@@ -88,7 +88,7 @@ Confirm the expected leaf certificate is served per SNI hostname without droppin
 openssl s_client -connect 127.0.0.1:853 -servername dns.example.com -alpn dot </dev/null 2>/dev/null \
   | openssl x509 -noout -subject -dates
 
-# Prometheus earliest-expiry metric across default and all sni_certs (needs [metrics] enabled = true)
+# Prometheus earliest-expiry metric for the DoT listener (default and DoT sni_certs; needs [metrics] enabled = true)
 curl -fsS http://127.0.0.1:9153/metrics | grep rdns_dot_cert_not_after_timestamp_seconds
 ```
 
