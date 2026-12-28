@@ -739,8 +739,8 @@ fn try_handle_sync_inner(
         ));
     }
 
-    // RPZ
-    if let Some(action) = ctx.rpz.check(&name) {
+    // RPZ (client-ip + QNAME triggers)
+    if let Some(action) = ctx.rpz.check_client_ip(&name, meta.client_ip) {
         ctx.telemetry.record_query_path(QueryPath::Rpz);
         // Drop action: return empty vec (caller must not send anything)
         if action == crate::rpz::policy::PolicyAction::Drop {

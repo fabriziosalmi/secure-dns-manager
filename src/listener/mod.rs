@@ -2294,8 +2294,8 @@ async fn handle_query_with_meta_inner(
             );
         }
 
-        // RPZ check
-        if let Some(action) = rpz.check(&name) {
+        // RPZ check (client-ip + QNAME triggers)
+        if let Some(action) = rpz.check_client_ip(&name, meta.client_ip) {
             record_path(QueryPath::Rpz);
             // Drop action: return empty response (caller must not send anything)
             if action == crate::rpz::policy::PolicyAction::Drop {
@@ -2405,6 +2405,25 @@ async fn handle_query_with_meta_inner(
                         .map(|u| u.scope_prefix_len)
                         .unwrap_or(0);
                     set_response_ecs_option(&mut response_options, Some(&ce.with_scope(scope)));
+                }
+                // RPZ response-IP check (`rpz-ip` trigger)
+                if let Some(action) = rpz.check_response_ip(&name, &response) {
+                    if action == crate::rpz::policy::PolicyAction::Drop {
+                        return Vec::new();
+                    }
+                    if action != crate::rpz::policy::PolicyAction::Passthru
+                        && let Ok(query) = Message::decode(buf)
+                        && let Some(mut rpz_resp) = rpz.apply_action(&action, &query)
+                    {
+                        rpz_resp.header.ra = recursion_allowed;
+                        set_client_response_edns_with_options(
+                            &mut rpz_resp,
+                            client_edns_ref,
+                            &response_options,
+                            rpz_ede_for_action(&action),
+                        );
+                        return encode_response_safe(&mut rpz_resp);
+                    }
                 }
                 response.header.id = id;
                 response.header.rd = rd;
