@@ -32,6 +32,11 @@ impl ZoneCatalog {
         }
     }
 
+    /// Access the bounded IXFR delta journal.
+    pub fn journal(&self) -> &Arc<ZoneJournal> {
+        &self.journal
+    }
+
     /// Declare a zone as pulled from a primary: only its refresh and expire
     /// timers may remove it.
     pub fn mark_secondary(&self, origin: DnsName) {
