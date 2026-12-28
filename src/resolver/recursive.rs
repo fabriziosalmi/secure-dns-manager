@@ -2314,8 +2314,9 @@ impl Resolver {
             let resolver = self.clone();
             let refresh_name = name.clone();
             let refresh_cache_key = refresh_key.clone();
-            let mut refresh =
-                tokio::spawn(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
+            let mut refresh = tokio::spawn(inherit_query_ecs(QUERY_FORWARD_ZONES.scope(
+                self.forward_zones(),
+                async move {
                     super::iterator::with_shared_outbound_query_budget(
                         Arc::new(AtomicUsize::new(0)),
                         async {
@@ -2346,7 +2347,8 @@ impl Resolver {
                         },
                     )
                     .await
-                }));
+                },
+            )));
             match tokio::time::timeout(self.inner.stale_response_timeout, &mut refresh).await {
                 // An error is a failure to refresh, also when it is this
                 // resolver's own because the new data failed validation: the
