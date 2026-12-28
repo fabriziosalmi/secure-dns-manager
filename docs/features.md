@@ -59,7 +59,7 @@ connection = "env:RDNS_DATABASE_URL"
 
 ## Encrypted transports
 
-Listeners for DNS over TLS (RFC 7858), DNS over HTTPS (RFC 8484, HTTP/1.1 and HTTP/2, `GET` and `POST`) and DNS over QUIC (RFC 9250), built on `rustls` with no OpenSSL dependency. Each listener can select a certificate per server name (`sni_certs`) and reloads its certificates on `SIGHUP` or `rdns-control reload-tls`. The resolver can forward over DoT, DoH or DoQ (`dot_forwarders`, `doh_forwarders`, `doq_forwarders`) with certificate and name verification; one encrypted forwarder transport can be configured at a time.
+Listeners for DNS over TLS (RFC 7858), DNS over HTTPS (RFC 8484, HTTP/1.1 and HTTP/2, `GET` and `POST`) and DNS over QUIC (RFC 9250), built on `rustls` with no OpenSSL dependency. Each listener can select a certificate per server name (`sni_certs`) and reloads its certificates on `SIGHUP` or `rdns-control reload-tls`. The resolver can forward over DoT, DoH or DoQ (`dot_forwarders`, `doh_forwarders`, `doq_forwarders`) with certificate and name verification; multiple encrypted global transports fail over in order (`DoQ -> DoH -> DoT`) without falling back to plain DNS.
 
 ```toml
 [listeners.tls]
@@ -116,7 +116,7 @@ stale_response_timeout_ms = 1800
 
 - Sharded Response Rate Limiting (RRL) with configurable slip ratio, IPv4 `/24` and IPv6 `/56` aggregation, and trusted-source exemptions.
 - Per-source concurrent TCP/DoT stream cap (`tcp_max_connections_per_ip`, aggregated by IPv4 host and IPv6 `/64` prefix) inside a shared 768-connection process budget.
-- Privilege dropping after socket bind, symlink-safe `O_NOFOLLOW` PID file creation, post-drop background task startup, and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0` and, on kernels 5.13 and later, a Landlock ruleset that denies `execve` and filesystem writes outside the configured runtime paths (there is no seccomp filter); no OS sandbox on macOS.
+- Privilege dropping after socket bind, symlink-safe `O_NOFOLLOW` PID file creation, post-drop background task startup, and platform sandboxing: FreeBSD Capsicum capability mode; Linux `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0` and, on kernels 5.13 and later, a Landlock ruleset that denies `execve` and filesystem writes outside the configured runtime paths, plus a `seccomp-bpf` denylist blocking high-risk syscalls on x86_64/aarch64; no OS sandbox on macOS.
 - Fail-closed startup validation for API tokens (minimum 32 bytes), non-loopback metrics opt-in, and single-instance filesystem lock.
 
 ```toml

@@ -1,5 +1,5 @@
 use super::events::{BlockEvent, BlockEvents};
-use super::policy::{PolicyAction, RpzPrecedence, RpzTrigger, action_from_rdata};
+use super::policy::{IpPrefix, PolicyAction, RpzPrecedence, RpzTrigger, action_from_rdata};
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -115,6 +115,36 @@ struct RpzState {
     exact_rules: HashMap<DnsName, RuleEntry>,
     /// Wildcard rules stored as (base domain -> entry) for suffix matching.
     wildcard_rules: Vec<(DnsName, RuleEntry)>,
+    /// Client IP triggers (`rpz-client-ip`).
+    client_ip_rules: Vec<(IpPrefix, RuleEntry)>,
+    /// Response IP triggers (`rpz-ip`).
+    ip_rules: Vec<(IpPrefix, RuleEntry)>,
+    /// NS domain name triggers (`rpz-nsdname`).
+    nsdname_rules: Vec<(DnsName, RuleEntry)>,
+    /// NS IP triggers (`rpz-nsip`).
+    nsip_rules: Vec<(IpPrefix, RuleEntry)>,
+}
+
+impl RpzState {
+    fn total_rules(&self) -> usize {
+        self.exact_rules.len()
+            + self.wildcard_rules.len()
+            + self.client_ip_rules.len()
+            + self.ip_rules.len()
+            + self.nsdname_rules.len()
+            + self.nsip_rules.len()
+    }
+
+    fn merge(&mut self, parsed: ParsedRules) {
+        for (name, entry) in parsed.exact {
+            self.exact_rules.entry(name).or_insert(entry);
+        }
+        self.wildcard_rules.extend(parsed.wild);
+        self.client_ip_rules.extend(parsed.client_ip);
+        self.ip_rules.extend(parsed.ip);
+        self.nsdname_rules.extend(parsed.nsdname);
+        self.nsip_rules.extend(parsed.nsip);
+    }
 }
 
 impl Default for RpzEngine {
@@ -224,7 +254,7 @@ impl RpzEngine {
         let zone_arc: Arc<str> = Arc::from(zone_name_str.as_str());
         // Parse and validate before registering the zone or mutating live state.
         let placeholder_counter = Arc::new(AtomicU64::new(0));
-        let (mut new_exact, mut new_wildcards) = parse_rpz(
+        let mut parsed = parse_rpz(
             content,
             zone_name,
             &placeholder_counter,
@@ -233,23 +263,13 @@ impl RpzEngine {
             action_override.as_ref(),
         )?;
         let (counter, order) = self.zone_counter_and_order(&zone_name_str);
-        for (_, entry) in &mut new_exact {
-            entry.counter = counter.clone();
-            entry.zone_order = order;
-        }
-        for (_, entry) in &mut new_wildcards {
-            entry.counter = counter.clone();
-            entry.zone_order = order;
-        }
-        let count = new_exact.len() + new_wildcards.len();
+        parsed.assign_zone(counter, order);
+        let count = parsed.len();
 
         // Serialize writers; copy-on-write the state and atomic-swap.
         let _g = self.write_lock.lock();
         let mut next: RpzState = (**self.inner.load()).clone();
-        for (name, entry) in new_exact {
-            next.exact_rules.entry(name).or_insert(entry);
-        }
-        next.wildcard_rules.extend(new_wildcards);
+        next.merge(parsed);
         self.inner.store(Arc::new(next));
 
         self.set_zone_meta(&zone_name_str, count as u64, source_path, action_override);
@@ -295,7 +315,7 @@ impl RpzEngine {
             let zone_name = DnsName::from_str(zone_name_str.trim_end_matches('.'))
                 .map_err(|e| anyhow::anyhow!("RPZ zone name {zone_name_str} is invalid: {e}"))?;
             let zone_arc: Arc<str> = Arc::from(zone_name_str.as_str());
-            let (exact, wild) = parse_rpz(
+            let parsed = parse_rpz(
                 &content,
                 &zone_name,
                 &counter,
@@ -303,15 +323,12 @@ impl RpzEngine {
                 order,
                 action_override.as_ref(),
             )?;
-            let z_total = (exact.len() + wild.len()) as u64;
-            for (k, v) in exact {
-                next.exact_rules.entry(k).or_insert(v);
-            }
-            next.wildcard_rules.extend(wild);
+            let z_total = parsed.len() as u64;
+            next.merge(parsed);
             totals.push((zone_name_str, z_total));
         }
 
-        let total: usize = next.exact_rules.len() + next.wildcard_rules.len();
+        let total: usize = next.total_rules();
 
         let _g = self.write_lock.lock();
         self.inner.store(Arc::new(next));
@@ -335,8 +352,32 @@ impl RpzEngine {
 
     /// Check a query name against all RPZ rules.
     /// On match: bump zone counter, record event, return cloned action.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn check(&self, qname: &DnsName) -> Option<PolicyAction> {
+        self.check_client_ip(qname, None)
+    }
+
+    /// Check `rpz-client-ip` triggers (if `client_ip` is present) and then
+    /// QNAME / wildcard triggers.
+    pub fn check_client_ip(
+        &self,
+        qname: &DnsName,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<PolicyAction> {
         let state = self.inner.load();
+        if let Some(ip) = client_ip
+            && let Some((_, entry)) = state
+                .client_ip_rules
+                .iter()
+                .filter(|(prefix, _)| prefix.matches(ip))
+                .max_by_key(|(prefix, _)| prefix.prefix_len)
+        {
+            entry.counter.fetch_add(1, Ordering::Relaxed);
+            self.action_counters.record(&entry.action);
+            self.notify(qname, &entry.action, &entry.zone_name);
+            return Some(entry.action.clone());
+        }
+
         let exact_match = state.exact_rules.get(qname);
         let wildcard_match = state
             .wildcard_rules
@@ -367,6 +408,83 @@ impl RpzEngine {
             return Some(entry.action.clone());
         }
 
+        None
+    }
+
+    /// Check `rpz-ip` triggers against every A/AAAA record in a DNS response.
+    pub fn check_response_ip(&self, qname: &DnsName, response: &Message) -> Option<PolicyAction> {
+        let state = self.inner.load();
+        if state.ip_rules.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u8, &RuleEntry)> = None;
+        for rr in &response.answers {
+            let ip = match rr.rdata {
+                RData::A(v4) => std::net::IpAddr::V4(v4),
+                RData::AAAA(v6) => std::net::IpAddr::V6(v6),
+                _ => continue,
+            };
+            if let Some((prefix, entry)) = state
+                .ip_rules
+                .iter()
+                .filter(|(p, _)| p.matches(ip))
+                .max_by_key(|(p, _)| p.prefix_len)
+                && best.is_none_or(|(bp, _)| prefix.prefix_len > bp)
+            {
+                best = Some((prefix.prefix_len, entry));
+            }
+        }
+        if let Some((_, entry)) = best {
+            entry.counter.fetch_add(1, Ordering::Relaxed);
+            self.action_counters.record(&entry.action);
+            self.notify(qname, &entry.action, &entry.zone_name);
+            return Some(entry.action.clone());
+        }
+        None
+    }
+
+    /// Check `rpz-nsdname` triggers against authoritative nameserver hostnames.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn check_nsdname(&self, qname: &DnsName, ns_names: &[DnsName]) -> Option<PolicyAction> {
+        let state = self.inner.load();
+        if state.nsdname_rules.is_empty() {
+            return None;
+        }
+        for ns in ns_names {
+            if let Some((_, entry)) = state
+                .nsdname_rules
+                .iter()
+                .find(|(domain, _)| ns == domain || ns.is_subdomain_of(domain))
+            {
+                entry.counter.fetch_add(1, Ordering::Relaxed);
+                self.action_counters.record(&entry.action);
+                self.notify(qname, &entry.action, &entry.zone_name);
+                return Some(entry.action.clone());
+            }
+        }
+        None
+    }
+
+    /// Check `rpz-nsip` triggers against authoritative nameserver IP addresses.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn check_nsip(&self, qname: &DnsName, ns_ips: &[std::net::IpAddr]) -> Option<PolicyAction> {
+        let state = self.inner.load();
+        if state.nsip_rules.is_empty() {
+            return None;
+        }
+        for &ip in ns_ips {
+            if let Some((_, entry)) = state
+                .nsip_rules
+                .iter()
+                .filter(|(prefix, _)| prefix.matches(ip))
+                .max_by_key(|(prefix, _)| prefix.prefix_len)
+            {
+                entry.counter.fetch_add(1, Ordering::Relaxed);
+                self.action_counters.record(&entry.action);
+                self.notify(qname, &entry.action, &entry.zone_name);
+                return Some(entry.action.clone());
+            }
+        }
         None
     }
 
@@ -533,8 +651,54 @@ fn redirect_response(query: &Message, answer: ResourceRecord) -> Message {
     }
 }
 
-/// Parsed RPZ rules as (exact, wildcard) lists.
-type ParsedRules = (Vec<(DnsName, RuleEntry)>, Vec<(DnsName, RuleEntry)>);
+/// Parsed RPZ rules grouped by trigger kind.
+#[derive(Default)]
+struct ParsedRules {
+    exact: Vec<(DnsName, RuleEntry)>,
+    wild: Vec<(DnsName, RuleEntry)>,
+    client_ip: Vec<(IpPrefix, RuleEntry)>,
+    ip: Vec<(IpPrefix, RuleEntry)>,
+    nsdname: Vec<(DnsName, RuleEntry)>,
+    nsip: Vec<(IpPrefix, RuleEntry)>,
+}
+
+impl ParsedRules {
+    fn len(&self) -> usize {
+        self.exact.len()
+            + self.wild.len()
+            + self.client_ip.len()
+            + self.ip.len()
+            + self.nsdname.len()
+            + self.nsip.len()
+    }
+
+    fn assign_zone(&mut self, counter: ZoneCounter, order: usize) {
+        for (_, e) in &mut self.exact {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+        for (_, e) in &mut self.wild {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+        for (_, e) in &mut self.client_ip {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+        for (_, e) in &mut self.ip {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+        for (_, e) in &mut self.nsdname {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+        for (_, e) in &mut self.nsip {
+            e.counter = counter.clone();
+            e.zone_order = order;
+        }
+    }
+}
 
 fn parse_rpz(
     content: &str,
@@ -545,8 +709,7 @@ fn parse_rpz(
     action_override: Option<&PolicyAction>,
 ) -> anyhow::Result<ParsedRules> {
     let zone_suffix = format!(".{}", zone_name.to_dotted().trim_end_matches('.'));
-    let mut exact = Vec::new();
-    let mut wild = Vec::new();
+    let mut parsed = ParsedRules::default();
 
     for (index, raw_line) in content.lines().enumerate() {
         let line_no = index + 1;
@@ -599,7 +762,40 @@ fn parse_rpz(
             owner
         };
 
-        let trigger = if let Some(stripped) = trigger_name.strip_prefix("*.") {
+        let trigger_clean = trigger_name.trim_end_matches('.');
+        let trigger = if let Some(rest) = trigger_clean
+            .strip_suffix(".rpz-client-ip")
+            .or_else(|| trigger_clean.strip_suffix(".RPZ-CLIENT-IP"))
+        {
+            let prefix = IpPrefix::parse_rpz_labels(rest)
+                .map_err(|e| anyhow::anyhow!("RPZ zone {zone_name} line {line_no}: {e}"))?;
+            RpzTrigger::ClientIp(prefix)
+        } else if let Some(rest) = trigger_clean
+            .strip_suffix(".rpz-ip")
+            .or_else(|| trigger_clean.strip_suffix(".RPZ-IP"))
+        {
+            let prefix = IpPrefix::parse_rpz_labels(rest)
+                .map_err(|e| anyhow::anyhow!("RPZ zone {zone_name} line {line_no}: {e}"))?;
+            RpzTrigger::ResponseIp(prefix)
+        } else if let Some(rest) = trigger_clean
+            .strip_suffix(".rpz-nsip")
+            .or_else(|| trigger_clean.strip_suffix(".RPZ-NSIP"))
+        {
+            let prefix = IpPrefix::parse_rpz_labels(rest)
+                .map_err(|e| anyhow::anyhow!("RPZ zone {zone_name} line {line_no}: {e}"))?;
+            RpzTrigger::NsIp(prefix)
+        } else if let Some(rest) = trigger_clean
+            .strip_suffix(".rpz-nsdname")
+            .or_else(|| trigger_clean.strip_suffix(".RPZ-NSDNAME"))
+        {
+            let rest = rest.strip_prefix("*.").unwrap_or(rest);
+            let name = DnsName::from_str(rest).map_err(|e| {
+                anyhow::anyhow!(
+                    "RPZ zone {zone_name} line {line_no}: invalid rpz-nsdname {owner:?}: {e}"
+                )
+            })?;
+            RpzTrigger::NsDname(name)
+        } else if let Some(stripped) = trigger_name.strip_prefix("*.") {
             let name = DnsName::from_str(stripped).map_err(|e| {
                 anyhow::anyhow!(
                     "RPZ zone {zone_name} line {line_no}: invalid wildcard owner {owner:?}: {e}"
@@ -667,12 +863,16 @@ fn parse_rpz(
         };
 
         match trigger {
-            RpzTrigger::QName(name) => exact.push((name, entry)),
-            RpzTrigger::QNameWildcard(name) => wild.push((name, entry)),
+            RpzTrigger::QName(name) => parsed.exact.push((name, entry)),
+            RpzTrigger::QNameWildcard(name) => parsed.wild.push((name, entry)),
+            RpzTrigger::ClientIp(prefix) => parsed.client_ip.push((prefix, entry)),
+            RpzTrigger::ResponseIp(prefix) => parsed.ip.push((prefix, entry)),
+            RpzTrigger::NsDname(name) => parsed.nsdname.push((name, entry)),
+            RpzTrigger::NsIp(prefix) => parsed.nsip.push((prefix, entry)),
         }
     }
 
-    Ok((exact, wild))
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1125,5 +1325,103 @@ safe.tracking.com CNAME rpz-passthru.
             "per-zone action_override must remain active after reload_all"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_rpz_additional_triggers_client_ip_response_ip_nsdname_nsip() {
+        let engine = RpzEngine::new();
+        let zone = DnsName::from_str("rpz.local").unwrap();
+        let rpz = r#"
+$TTL 300
+@ SOA localhost. admin.localhost. 1 3600 900 604800 300
+@ NS localhost.
+24.0.100.51.198.rpz-client-ip CNAME .
+32.42.100.51.198.rpz-client-ip CNAME rpz-passthru.
+32.zz.db8.2001.rpz-ip CNAME rpz-drop.
+24.0.113.0.203.rpz-ip CNAME .
+*.badns.example.rpz-nsdname CNAME .
+24.0.2.0.192.rpz-nsip CNAME rpz-drop.
+"#;
+        let count = engine.load_zone_str(rpz, &zone).unwrap();
+        assert_eq!(count, 6);
+
+        let q = DnsName::from_str("app.example.").unwrap();
+        // client-ip longest-prefix: /32 passthru beats /24 nxdomain.
+        assert_eq!(
+            engine.check_client_ip(&q, Some("198.51.100.1".parse().unwrap())),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check_client_ip(&q, Some("198.51.100.42".parse().unwrap())),
+            Some(PolicyAction::Passthru)
+        );
+        assert_eq!(
+            engine.check_client_ip(&q, Some("192.0.2.5".parse().unwrap())),
+            None
+        );
+
+        // response-ip (IPv4 + IPv6 zz).
+        let msg_v4 = Message {
+            header: Header {
+                id: 1,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: true,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qd_count: 1,
+                an_count: 1,
+                ns_count: 0,
+                ar_count: 0,
+            },
+            questions: vec![Question {
+                name: q.clone(),
+                qtype: RecordType::A,
+                qclass: RecordClass::IN,
+            }],
+            answers: vec![ResourceRecord {
+                name: q.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A("203.0.113.9".parse().unwrap()),
+            }],
+            authority: vec![],
+            additional: vec![],
+            edns: None,
+        };
+        assert_eq!(
+            engine.check_response_ip(&q, &msg_v4),
+            Some(PolicyAction::NxDomain)
+        );
+        let mut msg_v6 = msg_v4;
+        msg_v6.answers[0].rtype = RecordType::AAAA;
+        msg_v6.answers[0].rdata = RData::AAAA("2001:db8::42".parse().unwrap());
+        assert_eq!(
+            engine.check_response_ip(&q, &msg_v6),
+            Some(PolicyAction::Drop)
+        );
+
+        // nsdname + nsip.
+        assert_eq!(
+            engine.check_nsdname(&q, &[DnsName::from_str("ns1.badns.example.").unwrap()]),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check_nsdname(&q, &[DnsName::from_str("ns1.good.example.").unwrap()]),
+            None
+        );
+        assert_eq!(
+            engine.check_nsip(&q, &["192.0.2.88".parse().unwrap()]),
+            Some(PolicyAction::Drop)
+        );
+        assert_eq!(
+            engine.check_nsip(&q, &["198.51.100.1".parse().unwrap()]),
+            None
+        );
     }
 }

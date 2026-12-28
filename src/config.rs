@@ -1134,14 +1134,8 @@ impl ResolverConfig {
         for target in &self.doq_forwarders {
             target.validate()?;
         }
-        let encrypted_kinds = usize::from(!self.dot_forwarders.is_empty())
-            + usize::from(!self.doh_forwarders.is_empty())
-            + usize::from(!self.doq_forwarders.is_empty());
-        if encrypted_kinds > 1 {
-            anyhow::bail!(
-                "configure at most one encrypted global forwarder transport (dot_forwarders, doh_forwarders, or doq_forwarders)"
-            );
-        }
+        // Multiple encrypted global forwarder transports (DoQ, DoH, DoT) may be
+        // configured together for encrypted-only failover (DoQ -> DoH -> DoT).
         for zone in &self.forward_zones {
             zone.validate()?;
         }
@@ -3949,8 +3943,9 @@ server_name = ""
                 .is_err()
         );
 
-        // Break-test: configuring two encrypted global forwarder transports at once must fail closed.
-        let conflicting = r#"
+        // Configuring multiple encrypted global forwarder transports enables
+        // encrypted-only failover (DoQ -> DoH -> DoT) without plain-DNS fallback.
+        let multi_encrypted = r#"
 [server]
 mode = "resolver"
 [[resolver.doh_forwarders]]
@@ -3959,12 +3954,15 @@ server_name = "cloudflare-dns.com"
 [[resolver.doq_forwarders]]
 address = "9.9.9.9:853"
 server_name = "dns.quad9.net"
+[[resolver.dot_forwarders]]
+address = "8.8.8.8:853"
+server_name = "dns.google"
 "#;
         assert!(
-            toml::from_str::<super::Config>(conflicting)
+            toml::from_str::<super::Config>(multi_encrypted)
                 .unwrap()
                 .validate()
-                .is_err()
+                .is_ok()
         );
     }
 

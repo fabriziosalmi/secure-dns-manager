@@ -44,9 +44,9 @@ const limits = [
   'Transfers, NOTIFY and RFC 2136 updates answer NOTIMP until [authoritative.transfer] is enabled.',
   'Signing supports Ed25519 (algorithm 15), ECDSA P-256 (algorithm 13) and RSA/SHA-256 (algorithm 8); there is no HSM or PKCS#11 support.',
   'Automatic rollover of DNSSEC trust anchors (RFC 5011) is off until dnssec_trust_anchor_state_file is set.',
-  'Class IN only. RPZ matches QNAME triggers only. One encrypted forwarder transport at a time.',
+  'Class IN only. RPZ parses qname, client-ip, ip, nsdname and nsip triggers (listeners enforce qname, client-ip and ip; nsdname/nsip are engine-level). Global encrypted forwarders fail over across configured transports (DoQ -> DoH -> DoT) without plain-DNS fallback.',
   'Two roles, admin and readonly. Import accepts the JSON export format and BIND zone files with $GENERATE (up to 65,536 records per directive) and without $INCLUDE.',
-  'No seccomp filter on Linux, and no sandbox on macOS.'
+  'Linux confinement is Landlock (kernel 5.13+) plus a seccomp-bpf denylist on x86_64/aarch64; FreeBSD uses Capsicum; macOS has no sandbox.'
 ]
 
 const bench = [
