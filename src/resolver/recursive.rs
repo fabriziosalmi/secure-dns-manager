@@ -4057,41 +4057,93 @@ impl Resolver {
         rclass: RecordClass,
         checking_disabled: bool,
     ) -> anyhow::Result<Message> {
-        if !self.inner.doq_forwarders.is_empty() {
-            return super::doq_upstream::forward_doq(
-                name,
-                rtype,
-                rclass,
-                &self.inner.doq_forwarders,
-                self.inner.query_timeout,
-                true,
-                checking_disabled,
-            )
-            .await;
-        }
-        if !self.inner.doh_forwarders.is_empty() {
-            return super::doh_upstream::forward_doh(
-                name,
-                rtype,
-                rclass,
-                &self.inner.doh_forwarders,
-                self.inner.query_timeout,
-                true,
-                checking_disabled,
-            )
-            .await;
-        }
-        if !self.inner.dot_forwarders.is_empty() {
-            return super::dot_upstream::forward_dot(
-                name,
-                rtype,
-                rclass,
-                &self.inner.dot_forwarders,
-                self.inner.query_timeout,
-                true,
-                checking_disabled,
-            )
-            .await;
+        let has_encrypted = !self.inner.doq_forwarders.is_empty()
+            || !self.inner.doh_forwarders.is_empty()
+            || !self.inner.dot_forwarders.is_empty();
+        if has_encrypted {
+            let deadline = tokio::time::Instant::now() + self.inner.query_timeout;
+            let mut last_err = None;
+            let mut error_response = None;
+            if !self.inner.doq_forwarders.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    match super::doq_upstream::forward_doq(
+                        name,
+                        rtype,
+                        rclass,
+                        &self.inner.doq_forwarders,
+                        remaining,
+                        true,
+                        checking_disabled,
+                    )
+                    .await
+                    {
+                        Ok(resp) if matches!(resp.rcode_value(), 0 | 3) => return Ok(resp),
+                        Ok(resp) => {
+                            error_response.get_or_insert(resp);
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "DoQ forwarders failed; failing over to next encrypted transport");
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !self.inner.doh_forwarders.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    match super::doh_upstream::forward_doh(
+                        name,
+                        rtype,
+                        rclass,
+                        &self.inner.doh_forwarders,
+                        remaining,
+                        true,
+                        checking_disabled,
+                    )
+                    .await
+                    {
+                        Ok(resp) if matches!(resp.rcode_value(), 0 | 3) => return Ok(resp),
+                        Ok(resp) => {
+                            error_response.get_or_insert(resp);
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "DoH forwarders failed; failing over to next encrypted transport");
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if !self.inner.dot_forwarders.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    match super::dot_upstream::forward_dot(
+                        name,
+                        rtype,
+                        rclass,
+                        &self.inner.dot_forwarders,
+                        remaining,
+                        true,
+                        checking_disabled,
+                    )
+                    .await
+                    {
+                        Ok(resp) if matches!(resp.rcode_value(), 0 | 3) => return Ok(resp),
+                        Ok(resp) => {
+                            error_response.get_or_insert(resp);
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Some(resp) = error_response {
+                return Ok(resp);
+            }
+            return Err(
+                last_err.unwrap_or_else(|| anyhow::anyhow!("encrypted forwarder query timed out"))
+            );
         }
         super::forwarder::forward_with_tcp_pool(
             name,
