@@ -370,14 +370,14 @@ The following values are deliberately **TBD**. They block a production profile b
 
 | Decision ID | Required decision | Owner / evidence needed |
 |---|---|---|
-| TBD-001 | Supported deployment profiles and expected maximum zones/RRs | Operator workload inventory and approved capacity test |
-| TBD-002 | Availability, RPO, RTO, and recovery objectives | Deployment owner approval and restore/drill evidence |
-| TBD-003 | Propagation bound for committed zone changes | Measured DB-notification-to-wire test under load |
-| TBD-004 | Throughput/latency/resource targets and regression budgets | Dedicated-runner baseline distribution and workload definition |
-| TBD-005 | Master-file import beyond the declared profile, which refuses `$INCLUDE` and `$GENERATE` | Security review and parser compatibility suite |
-| TBD-006 | IDNA profile, Unicode display, and raw-label policy | RFC-based design decision and round-trip test vectors |
-| TBD-007 | Resolved: multi-user access through an identity provider, with roles on the server or on zones (SEC-015) | Authorization matrix in docs/api.md; negative suite in tests/api_http.rs |
-| TBD-008 | MCP result-size limit, export delivery (inline vs resource/link), and job-result retention | MCP client interoperability and secret/access-control review |
-| TBD-009 | Operator usability acceptance scenarios and any time-on-task/error-rate thresholds | Product owner walkthrough and recorded task outcomes |
+| TBD-001 | Deployment profiles (target, not capacity-certified): Small (`<= 1k` zones / `<= 100k` RRs), Medium (`<= 10k` / `<= 1M`), Large (`<= 100k` / `<= 5M`) | Dedicated capacity test required before certifying a profile |
+| TBD-002 | Recovery objectives (target, not recovery-certified): Single-node PostgreSQL RPO `<= 24h` / RTO `<= 30m` (`deploy/scripts/backup-postgres.sh`); HA RPO `<= 5m` / RTO `<= 5m` | Deployment owner approval and recorded restore drill |
+| TBD-003 | Propagation bound target: p99 `<= 2s` committed DB transaction to authoritative wire on local `NOTIFY` | Measured DB-notification-to-wire test under load |
+| TBD-004 | Throughput/latency/resource budgets: `bench/reproducible` baselines remain non-SLO until a dedicated runner is pinned | Dedicated-runner baseline distribution and workload definition |
+| TBD-005 | Resolved: BIND master-file import supports `$GENERATE` (cap `65,536` records per directive) and refuses `$INCLUDE` on API upload for filesystem confinement (`src/auth/zone_parser.rs`, `src/api/zone_file.rs`) | Verified by `bind_generate` and `zone_file::tests::` |
+| TBD-006 | Resolved: IDNA profile enforces RFC 5891 / UTS #46 STD3 checks on `xn--` labels, stores lowercase ASCII in PostgreSQL, and preserves case/raw octets in zone files and wire (`src/protocol/idna_profile.rs`, `src/protocol/name.rs`) | Verified by `idna_profile` and RFC 4343 interop suites |
+| TBD-007 | Resolved: multi-user access through an identity provider, with roles on the server or on zones (`SEC-015`) | Authorization matrix in `docs/api.md`; negative suite in `tests/api_http.rs` |
+| TBD-008 | Partially resolved: import limits (`10,000` records, `8 MiB` preview, `1 MiB` export HTTP 413) and job retention (`7` days) are fixed; explicit `1 MiB` MCP inline response cap pending | `src/api/imports.rs`, `src/api/jobs.rs`, `mcp/rdns_mcp.py` |
+| TBD-009 | Usability acceptance target: `0` critical errors across 5 core operator tasks (create zone, add record, import preview/apply, DNSSEC rollover, backup/restore) | Product owner walkthrough and recorded task outcomes |
 
-Until TBD-001 through TBD-006 have approved values for a deployment profile, rDNS MUST NOT claim capacity-certified, recovery-certified, complete IDNA, or full master-file compatibility for that profile.
+Until TBD-001 through TBD-004 have measured production-profile evidence, rDNS MUST NOT claim capacity-certified or recovery-certified status for that profile.
