@@ -455,6 +455,21 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let auth_engine = match cfg.server.mode {
         ServerMode::Authoritative | ServerMode::Both => {
             let catalog = ZoneCatalog::new();
+            if let Some(ref journal_path) = cfg.authoritative.transfer.ixfr_journal_file {
+                match catalog.journal().load_from_file(journal_path) {
+                    Ok(count) => info!(
+                        path = %journal_path.display(),
+                        deltas = count,
+                        "Loaded persistent IXFR journal"
+                    ),
+                    Err(e) => tracing::warn!(
+                        path = %journal_path.display(),
+                        error = %e,
+                        "Failed to load persistent IXFR journal; starting empty"
+                    ),
+                }
+                catalog.journal().set_persistence_path(journal_path.clone());
+            }
             let online_signer = build_dnssec_signer(&cfg.authoritative.dnssec)?;
             if let Some(ref signer) = online_signer {
                 catalog.set_signer(signer.clone());

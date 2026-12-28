@@ -1008,6 +1008,20 @@ fn iterate_in_context<'a>(
             {
                 ZoneOutcome::Answer(response) => response,
                 ZoneOutcome::Referral(referral) => {
+                    let ns_names: Vec<DnsName> = referral
+                        .response
+                        .authority
+                        .iter()
+                        .filter_map(|rr| match &rr.rdata {
+                            RData::NS(target) => Some(target.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let ns_ips: Vec<std::net::IpAddr> =
+                        referral.addresses.iter().map(SocketAddr::ip).collect();
+                    if super::recursive::check_ns_rpz(question_name, &ns_names, &ns_ips) {
+                        return Err(anyhow::anyhow!("blocked by RPZ NS policy trigger"));
+                    }
                     tracing::debug!(
                         depth,
                         zone = %referral.zone,

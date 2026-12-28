@@ -1726,6 +1726,10 @@ pub struct TransferConfig {
     /// Named RFC 8945 TSIG shared keys.
     #[serde(default)]
     pub tsig_keys: Vec<TsigKeyConfig>,
+    /// Optional file path for persisting the bounded IXFR delta journal across
+    /// restarts (atomic JSON write with mode `0600`).
+    #[serde(default)]
+    pub ixfr_journal_file: Option<PathBuf>,
     /// Per-zone ACL / TSIG / also-notify overrides.
     #[serde(default)]
     pub zones: Vec<ZoneTransferConfig>,

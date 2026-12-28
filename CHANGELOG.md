@@ -6,6 +6,16 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-28
+
+### Added
+- **Granular RFC 8914 DNSSEC Extended DNS Error codes**: validation failures now emit `9` (`DnskeyMissing`), `10` (`RrsigsMissing`), and `12` (`NsecMissing`) when known, alongside `27` (`UnsupportedNsec3Iterations`), falling back to `6` (`DnssecBogus`) or `5` (`DnssecIndeterminate`) (#185).
+- **End-to-end `rpz-nsdname` and `rpz-nsip` enforcement**: iterative referrals now check `rpz-nsdname` and `rpz-nsip` policy triggers before following delegations, completing full enforcement across all 5 standard RPZ trigger types (`qname`, `client-ip`, `ip`, `nsdname`, `nsip`).
+- **Optional persistent IXFR delta journal**: set `authoritative.transfer.ixfr_journal_file` to persist bounded IXFR history atomically across restarts (mode `0600` on Unix, zero new dependencies).
+
+### Fixed
+- **Documentation page-by-page audit fixes**: corrected `docs/RFC_COMPLIANCE.md` (RFC 9250 global failover, RFC 8914 granular EDE, RFC 1995/5936 journal persistence), `docs/operations.md` (CLI import/stats flags, Prometheus `transport`/`scope` labels, missing metric families), `docs/use-cases.md` (RPZ triggers), `docs/backup-restore.md` (`--single-transaction` and dump filename pattern), `docs/certmate-integration.md` (per-listener TLS reload and DoT-only expiry metric), `docs/benchmarks.md` (`TCP_NODELAY` path), `README.md`, and `docs/.vitepress/theme/HomeLanding.vue`.
+
 ## [5.1.0] - 2026-12-28
 
 ### Added

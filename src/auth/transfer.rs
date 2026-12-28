@@ -65,15 +65,148 @@ pub struct ZoneDelta {
     pub added: Vec<ResourceRecord>,
 }
 
-/// Bounded in-memory IXFR delta journal shared by [`crate::auth::ZoneCatalog`].
+/// Bounded IXFR delta journal shared by [`crate::auth::ZoneCatalog`].
+/// Optionally persisted to disk so IXFR history survives restarts.
 #[derive(Debug, Default)]
 pub struct ZoneJournal {
     zones: Mutex<HashMap<String, VecDeque<ZoneDelta>>>,
+    persist_path: Mutex<Option<std::path::PathBuf>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedJournal {
+    version: u32,
+    zones: HashMap<String, Vec<PersistedDelta>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedDelta {
+    from_serial: u32,
+    to_serial: u32,
+    old_soa_b64: String,
+    new_soa_b64: String,
+    deleted_b64: Vec<String>,
+    added_b64: Vec<String>,
+}
+
+fn encode_rr_b64(rr: &ResourceRecord) -> String {
+    use base64::Engine;
+    let mut wire = Vec::with_capacity(64);
+    rr.name.encode(&mut wire);
+    wire.extend_from_slice(&u16::from(rr.rtype).to_be_bytes());
+    wire.extend_from_slice(&u16::from(rr.rclass).to_be_bytes());
+    wire.extend_from_slice(&rr.ttl.to_be_bytes());
+    let mut rdata = Vec::new();
+    rr.rdata.encode(&mut rdata);
+    wire.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&rdata);
+    base64::engine::general_purpose::STANDARD.encode(wire)
+}
+
+fn decode_rr_b64(s: &str) -> anyhow::Result<ResourceRecord> {
+    use base64::Engine;
+    let wire = base64::engine::general_purpose::STANDARD.decode(s)?;
+    let (rr, _) = ResourceRecord::decode(&wire, 0)?;
+    Ok(rr)
 }
 
 impl ZoneJournal {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable atomic on-disk persistence of IXFR deltas at `path`.
+    pub fn set_persistence_path(&self, path: std::path::PathBuf) {
+        *self.persist_path.lock() = Some(path);
+    }
+
+    /// Load persisted IXFR deltas from `path` if the file exists.
+    pub fn load_from_file(&self, path: &std::path::Path) -> anyhow::Result<usize> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let persisted: PersistedJournal = serde_json::from_str(&raw)?;
+        if persisted.version != 1 {
+            anyhow::bail!("unsupported IXFR journal version {}", persisted.version);
+        }
+        let mut guard = self.zones.lock();
+        let mut loaded = 0usize;
+        for (zone, deltas) in persisted.zones {
+            if guard.len() >= MAX_JOURNALED_ZONES && !guard.contains_key(&zone) {
+                break;
+            }
+            let queue = guard.entry(zone).or_default();
+            for pd in deltas.into_iter().take(MAX_DELTAS_PER_ZONE) {
+                let delta = ZoneDelta {
+                    from_serial: pd.from_serial,
+                    to_serial: pd.to_serial,
+                    old_soa: decode_rr_b64(&pd.old_soa_b64)?,
+                    new_soa: decode_rr_b64(&pd.new_soa_b64)?,
+                    deleted: pd
+                        .deleted_b64
+                        .iter()
+                        .map(|s| decode_rr_b64(s))
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                    added: pd
+                        .added_b64
+                        .iter()
+                        .map(|s| decode_rr_b64(s))
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                };
+                if queue.len() >= MAX_DELTAS_PER_ZONE {
+                    queue.pop_front();
+                }
+                queue.push_back(delta);
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Atomically persist all journaled IXFR deltas to `path` (mode `0600`).
+    pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let persisted = {
+            let guard = self.zones.lock();
+            let mut zones = HashMap::with_capacity(guard.len());
+            for (zone, queue) in guard.iter() {
+                let deltas = queue
+                    .iter()
+                    .map(|d| PersistedDelta {
+                        from_serial: d.from_serial,
+                        to_serial: d.to_serial,
+                        old_soa_b64: encode_rr_b64(&d.old_soa),
+                        new_soa_b64: encode_rr_b64(&d.new_soa),
+                        deleted_b64: d.deleted.iter().map(encode_rr_b64).collect(),
+                        added_b64: d.added.iter().map(encode_rr_b64).collect(),
+                    })
+                    .collect();
+                zones.insert(zone.clone(), deltas);
+            }
+            PersistedJournal { version: 1, zones }
+        };
+        let json = serde_json::to_vec(&persisted)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     /// Record a serial transition from `old` to `new` when `new.soa.serial > old.soa.serial`
@@ -127,6 +260,12 @@ impl ZoneJournal {
             queue.pop_front();
         }
         queue.push_back(delta);
+        drop(guard);
+        if let Some(path) = self.persist_path.lock().clone()
+            && let Err(e) = self.save_to_file(&path)
+        {
+            tracing::warn!(path = %path.display(), error = %e, "Failed to persist IXFR journal");
+        }
     }
 
     /// Return the contiguous sequence of deltas bridging `from_serial` to `to_serial`,
@@ -1668,5 +1807,44 @@ require_tsig = true
                 .rcode,
             Rcode::NoError
         );
+    }
+
+    #[test]
+    fn persistent_ixfr_journal_roundtrips_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdns-ixfr-journal-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ixfr-journal.json");
+
+        let origin = DnsName::from_str("ixfr.example.").unwrap();
+        let z1 = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns hostmaster 1 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.10\n",
+            &origin,
+        )
+        .unwrap();
+        let z2 = crate::auth::zone_parser::parse_zone_str(
+            "$TTL 300\n@ SOA ns hostmaster 2 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.20\n",
+            &origin,
+        )
+        .unwrap();
+
+        let journal = ZoneJournal::new();
+        journal.set_persistence_path(path.clone());
+        journal.record_transition(&z1, &z2);
+        assert!(path.exists());
+
+        let reloaded = ZoneJournal::new();
+        let loaded = reloaded.load_from_file(&path).unwrap();
+        assert_eq!(loaded, 1);
+        let deltas = reloaded.deltas_since(&origin, 1, 2).expect("delta 1->2");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].deleted.len(), 1);
+        assert_eq!(deltas[0].added.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
