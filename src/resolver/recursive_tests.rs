@@ -15232,4 +15232,47 @@ mod forward_zone_updates {
         assert!(ask(&resolver).await.contains("192.0.2.2"));
         task.abort();
     }
+
+    #[tokio::test]
+    async fn rfc8914_granular_dnssec_ede_codes() {
+        use crate::protocol::edns::EdeCode;
+        LAST_DNSSEC_EDE
+            .scope(std::cell::Cell::new(None), async {
+                let _ = validation_status_for_chain_error(&ChainValidationError::MissingRrset);
+                let mut msg = Message::formerr(1);
+                add_validation_failure_ede(&mut msg, ValidationStatus::Bogus);
+                assert_eq!(
+                    msg.edns.unwrap().ede_codes(),
+                    vec![EdeCode::RrsigsMissing.as_u16()]
+                );
+
+                let _ =
+                    validation_status_for_chain_error(&ChainValidationError::TrustAnchorMismatch);
+                let mut msg = Message::formerr(2);
+                add_validation_failure_ede(&mut msg, ValidationStatus::Bogus);
+                assert_eq!(
+                    msg.edns.unwrap().ede_codes(),
+                    vec![EdeCode::DnskeyMissing.as_u16()]
+                );
+
+                let _ = validation_status_for_chain_error(
+                    &ChainValidationError::UnsupportedDenialProof,
+                );
+                let mut msg = Message::formerr(3);
+                add_validation_failure_ede(&mut msg, ValidationStatus::Bogus);
+                assert_eq!(
+                    msg.edns.unwrap().ede_codes(),
+                    vec![EdeCode::NsecMissing.as_u16()]
+                );
+
+                let _ = validation_status_for_chain_error(&ChainValidationError::SignatureInvalid);
+                let mut msg = Message::formerr(4);
+                add_validation_failure_ede(&mut msg, ValidationStatus::Bogus);
+                assert_eq!(
+                    msg.edns.unwrap().ede_codes(),
+                    vec![EdeCode::DnssecBogus.as_u16()]
+                );
+            })
+            .await;
+    }
 }

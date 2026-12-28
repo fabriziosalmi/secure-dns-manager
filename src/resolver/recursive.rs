@@ -479,6 +479,23 @@ tokio::task_local! {
     static CACHE_ONLY: ();
     /// Privacy-clamped RFC 7871 EDNS Client Subnet for the current query.
     static QUERY_ECS: Option<crate::protocol::edns::ClientSubnet>;
+    /// Granular RFC 8914 DNSSEC failure EDE recorded during validation.
+    static LAST_DNSSEC_EDE: std::cell::Cell<Option<crate::protocol::edns::EdeCode>>;
+}
+
+fn record_dnssec_ede(code: crate::protocol::edns::EdeCode) {
+    let _ = LAST_DNSSEC_EDE.try_with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(code));
+        }
+    });
+}
+
+fn take_dnssec_ede() -> Option<crate::protocol::edns::EdeCode> {
+    LAST_DNSSEC_EDE
+        .try_with(std::cell::Cell::take)
+        .ok()
+        .flatten()
 }
 
 /// Returns the active outbound RFC 7871 ECS option for the current task, if any.
@@ -1843,69 +1860,72 @@ impl Resolver {
         checking_disabled: bool,
         client_dnssec_ok: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + '_>> {
-        Box::pin(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
-            let for_client = !super::iterator::has_shared_outbound_query_budget();
-            let resolve = async {
-                let mut response = self
-                    .resolve_with_shared_budget(
-                        name,
-                        rtype,
-                        rclass,
-                        checking_disabled,
-                        client_dnssec_ok,
-                    )
-                    .await;
-                if rclass == RecordClass::IN
-                    && matches!(rtype, RecordType::SVCB | RecordType::HTTPS)
-                    && response.header.rcode == Rcode::NoError
-                {
-                    self.add_svcb_service_addresses(
-                        &mut response,
-                        rtype,
-                        checking_disabled,
-                        client_dnssec_ok,
-                    )
-                    .await;
+        Box::pin(LAST_DNSSEC_EDE.scope(
+            std::cell::Cell::new(None),
+            QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
+                let for_client = !super::iterator::has_shared_outbound_query_budget();
+                let resolve = async {
+                    let mut response = self
+                        .resolve_with_shared_budget(
+                            name,
+                            rtype,
+                            rclass,
+                            checking_disabled,
+                            client_dnssec_ok,
+                        )
+                        .await;
+                    if rclass == RecordClass::IN
+                        && matches!(rtype, RecordType::SVCB | RecordType::HTTPS)
+                        && response.header.rcode == Rcode::NoError
+                    {
+                        self.add_svcb_service_addresses(
+                            &mut response,
+                            rtype,
+                            checking_disabled,
+                            client_dnssec_ok,
+                        )
+                        .await;
+                    }
+                    // AA identifies this responding server as authoritative for
+                    // the queried name (RFC 1035 §4.1.1). An upstream's AA bit
+                    // must not cross the recursive service boundary.
+                    response.header.aa = false;
+                    // RA describes this server's capability, not the upstream's
+                    // capability. Forwarded authoritative responses commonly
+                    // have RA=0; this resolver must advertise recursion to the
+                    // clients it serves regardless of that upstream bit.
+                    response.header.ra = true;
+                    // Without DO the client cannot see NXNAME in the denial.
+                    if for_client && !client_dnssec_ok && response.header.ad {
+                        set_compact_denial_rcode(&mut response, true);
+                    }
+                    // RFC 6147 §5.5 case 1: a validating DNS64 resolver must not
+                    // set AD in any response when the client sends DO=0 and CD=0.
+                    // DNS64 can synthesize a locally validated AAAA from a signed
+                    // AAAA denial and A RRset, so its AD bit must be cleared here,
+                    // after both cache hits and uncached recursive resolution.
+                    if self.inner.dns64_prefix.is_some()
+                        && self.inner.dnssec_validator.is_enabled()
+                        && !checking_disabled
+                        && !client_dnssec_ok
+                    {
+                        response.header.ad = false;
+                    }
+                    response
+                };
+                if !for_client {
+                    resolve.await
+                } else {
+                    let budget = Arc::new(AtomicUsize::new(0));
+                    let mut response =
+                        super::iterator::with_shared_outbound_query_budget(budget, resolve).await;
+                    if !client_dnssec_ok {
+                        strip_authenticating_dnssec_rrs(&mut response, rtype);
+                    }
+                    response
                 }
-                // AA identifies this responding server as authoritative for
-                // the queried name (RFC 1035 §4.1.1). An upstream's AA bit
-                // must not cross the recursive service boundary.
-                response.header.aa = false;
-                // RA describes this server's capability, not the upstream's
-                // capability. Forwarded authoritative responses commonly
-                // have RA=0; this resolver must advertise recursion to the
-                // clients it serves regardless of that upstream bit.
-                response.header.ra = true;
-                // Without DO the client cannot see NXNAME in the denial.
-                if for_client && !client_dnssec_ok && response.header.ad {
-                    set_compact_denial_rcode(&mut response, true);
-                }
-                // RFC 6147 §5.5 case 1: a validating DNS64 resolver must not
-                // set AD in any response when the client sends DO=0 and CD=0.
-                // DNS64 can synthesize a locally validated AAAA from a signed
-                // AAAA denial and A RRset, so its AD bit must be cleared here,
-                // after both cache hits and uncached recursive resolution.
-                if self.inner.dns64_prefix.is_some()
-                    && self.inner.dnssec_validator.is_enabled()
-                    && !checking_disabled
-                    && !client_dnssec_ok
-                {
-                    response.header.ad = false;
-                }
-                response
-            };
-            if !for_client {
-                resolve.await
-            } else {
-                let budget = Arc::new(AtomicUsize::new(0));
-                let mut response =
-                    super::iterator::with_shared_outbound_query_budget(budget, resolve).await;
-                if !client_dnssec_ok {
-                    strip_authenticating_dnssec_rrs(&mut response, rtype);
-                }
-                response
-            }
-        }))
+            }),
+        ))
     }
 
     /// RFC 9460 §4.2: attach address RRsets for ServiceMode targets to the
@@ -4897,7 +4917,9 @@ fn add_validation_ede_inner(response: &mut Message, status: ValidationStatus, is
         ValidationStatus::ValidationLimitExceeded => {
             (EdeCode::DnssecBogus, VALIDATION_LIMIT_EDE_TEXT)
         }
-        ValidationStatus::Bogus if is_failure => (EdeCode::DnssecBogus, ""),
+        ValidationStatus::Bogus if is_failure => {
+            (take_dnssec_ede().unwrap_or(EdeCode::DnssecBogus), "")
+        }
         ValidationStatus::Indeterminate if is_failure => (EdeCode::DnssecIndeterminate, ""),
         _ => return,
     };
@@ -5198,16 +5220,30 @@ fn validation_status_for_chain_error(error: &ChainValidationError) -> Validation
         // without their RRSIGs), a signer that is not a zone apex
         // (NotDelegation), a denial that proves nothing, and RFC 5011 state
         // that could not be stored.
-        ChainValidationError::NotDelegation
-        | ChainValidationError::UnsupportedDenialProof
-        | ChainValidationError::TrustAnchorState
-        | ChainValidationError::MissingRrset
+        ChainValidationError::NotDelegation => {
+            record_dnssec_ede(crate::protocol::edns::EdeCode::DnssecBogus);
+            ValidationStatus::Bogus
+        }
+        ChainValidationError::UnsupportedDenialProof => {
+            record_dnssec_ede(crate::protocol::edns::EdeCode::NsecMissing);
+            ValidationStatus::Bogus
+        }
+        ChainValidationError::MissingRrset => {
+            record_dnssec_ede(crate::protocol::edns::EdeCode::RrsigsMissing);
+            ValidationStatus::Bogus
+        }
+        ChainValidationError::TrustAnchorMismatch | ChainValidationError::DsMismatch => {
+            record_dnssec_ede(crate::protocol::edns::EdeCode::DnskeyMissing);
+            ValidationStatus::Bogus
+        }
+        ChainValidationError::TrustAnchorState
         | ChainValidationError::UpstreamRcode(_)
         | ChainValidationError::UpstreamUnavailable
         | ChainValidationError::MalformedRrset
-        | ChainValidationError::TrustAnchorMismatch
-        | ChainValidationError::DsMismatch
-        | ChainValidationError::SignatureInvalid => ValidationStatus::Bogus,
+        | ChainValidationError::SignatureInvalid => {
+            record_dnssec_ede(crate::protocol::edns::EdeCode::DnssecBogus);
+            ValidationStatus::Bogus
+        }
     }
 }
 
