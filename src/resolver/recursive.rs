@@ -479,6 +479,51 @@ tokio::task_local! {
     static CACHE_ONLY: ();
     /// Privacy-clamped RFC 7871 EDNS Client Subnet for the current query.
     static QUERY_ECS: Option<crate::protocol::edns::ClientSubnet>;
+    /// Optional RPZ engine + recorded hit for `rpz-nsdname` / `rpz-nsip` triggers during iteration.
+    static QUERY_NS_RPZ: (
+        crate::rpz::RpzEngine,
+        std::cell::RefCell<Option<crate::rpz::policy::PolicyAction>>,
+    );
+}
+
+/// Scope an RPZ engine across iterative resolution to enforce `rpz-nsdname` and `rpz-nsip`.
+pub(crate) async fn with_ns_rpz<F, T>(
+    rpz: crate::rpz::RpzEngine,
+    fut: F,
+) -> (T, Option<crate::rpz::policy::PolicyAction>)
+where
+    F: std::future::Future<Output = T>,
+{
+    QUERY_NS_RPZ
+        .scope((rpz, std::cell::RefCell::new(None)), async move {
+            let out = fut.await;
+            let hit = QUERY_NS_RPZ.with(|(_, slot)| slot.borrow_mut().take());
+            (out, hit)
+        })
+        .await
+}
+
+/// Check `rpz-nsdname` and `rpz-nsip` triggers against a referral's NS records and IPs.
+/// Returns `true` if resolution must stop due to a blocking policy action.
+pub(crate) fn check_ns_rpz(
+    qname: &DnsName,
+    ns_names: &[DnsName],
+    ns_ips: &[std::net::IpAddr],
+) -> bool {
+    QUERY_NS_RPZ
+        .try_with(|(rpz, slot)| {
+            let hit = rpz
+                .check_nsdname(qname, ns_names)
+                .or_else(|| rpz.check_nsip(qname, ns_ips));
+            if let Some(action) = hit
+                && action != crate::rpz::policy::PolicyAction::Passthru
+            {
+                slot.replace(Some(action));
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false)
 }
 
 /// Returns the active outbound RFC 7871 ECS option for the current task, if any.

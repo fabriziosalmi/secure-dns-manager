@@ -2377,29 +2377,50 @@ async fn handle_query_with_meta_inner(
                 let outbound_ecs = effective_outbound_ecs(client_ecs.as_ref(), meta.client_ip);
                 // RFC 1034 §4.3.1: RD=0 never starts recursion; the resolver
                 // answers from its cache or REFUSED.
-                let mut response = if rd {
-                    resolver
-                        .resolve_with_ecs(
-                            &name,
-                            qtype,
-                            qclass,
-                            checking_disabled,
-                            client_dnssec_ok,
-                            outbound_ecs,
-                        )
-                        .await
-                } else {
-                    resolver
-                        .resolve_without_recursion_with_ecs(
-                            &name,
-                            qtype,
-                            qclass,
-                            checking_disabled,
-                            client_dnssec_ok,
-                            outbound_ecs,
-                        )
-                        .await
-                };
+                let (mut response, ns_rpz_action) =
+                    crate::resolver::recursive::with_ns_rpz(rpz.clone(), async {
+                        if rd {
+                            resolver
+                                .resolve_with_ecs(
+                                    &name,
+                                    qtype,
+                                    qclass,
+                                    checking_disabled,
+                                    client_dnssec_ok,
+                                    outbound_ecs,
+                                )
+                                .await
+                        } else {
+                            resolver
+                                .resolve_without_recursion_with_ecs(
+                                    &name,
+                                    qtype,
+                                    qclass,
+                                    checking_disabled,
+                                    client_dnssec_ok,
+                                    outbound_ecs,
+                                )
+                                .await
+                        }
+                    })
+                    .await;
+                if let Some(action) = ns_rpz_action {
+                    if action == crate::rpz::policy::PolicyAction::Drop {
+                        return Vec::new();
+                    }
+                    if let Ok(query) = Message::decode(buf)
+                        && let Some(mut rpz_resp) = rpz.apply_action(&action, &query)
+                    {
+                        rpz_resp.header.ra = recursion_allowed;
+                        set_client_response_edns_with_options(
+                            &mut rpz_resp,
+                            client_edns_ref,
+                            &response_options,
+                            rpz_ede_for_action(&action),
+                        );
+                        return encode_response_safe(&mut rpz_resp);
+                    }
+                }
                 if let Some(ref ce) = client_ecs {
                     let scope = crate::resolver::recursive::extract_response_ecs(&response)
                         .map(|u| u.scope_prefix_len)
