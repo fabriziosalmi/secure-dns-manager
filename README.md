@@ -12,6 +12,7 @@
 
   <p>
     <a href="https://fabriziosalmi.github.io/secure-dns-manager/">Documentation</a> &middot;
+    <a href="https://fabriziosalmi.github.io/secure-dns-manager/it/">Italiano</a> &middot;
     <a href="#quick-start">Quick start</a> &middot;
     <a href="#limits">Limits</a> &middot;
     <a href="SECURITY.md">Security policy</a>
@@ -24,7 +25,7 @@
 
 `rdns` serves zones from RFC 1035 files or PostgreSQL and resolves iteratively or through forwarders over UDP, TCP, DoT, DoH and DoQ, with DNSSEC validation and opt-in online signing. The `rdns-admin` CLI, the MCP adapter and the React web UI all use the same authenticated REST API, and every committed change writes a row to a SHA-256 hash-chained audit log in the same PostgreSQL transaction.
 
-The documentation site is the reference: [fabriziosalmi.github.io/secure-dns-manager](https://fabriziosalmi.github.io/secure-dns-manager/).
+The documentation site is the reference: [fabriziosalmi.github.io/secure-dns-manager](https://fabriziosalmi.github.io/secure-dns-manager/) ([Italiano](https://fabriziosalmi.github.io/secure-dns-manager/it/)).
 
 ## Quick start
 
@@ -48,7 +49,7 @@ Open [http://127.0.0.1:8081](http://127.0.0.1:8081) and sign in with `RDNS_API_T
 
 The Compose file binds DNS to `127.0.0.1:53` and the UI to `127.0.0.1:8081`, and does not publish the API port. Docker forwards host traffic through the Compose gateway address, which [`deploy/rdns.toml`](deploy/rdns.toml) allows to recurse. Publishing port 53 on other interfaces without narrowing that ACL, or without `server.mode = "authoritative"`, makes an open resolver.
 
-Helm, release archives, systemd, FreeBSD and source builds are in the [installation guide](https://fabriziosalmi.github.io/secure-dns-manager/install).
+For local or bare-metal setup, `rdns init` generates a starter configuration (with `--profile homelab|resolver|authoritative|enterprise` or `--interactive`) and `rdns doctor` validates the configuration and environment. Ready-to-use manifests for Portainer, CasaOS, Coolify and cloud-init live under `deploy/`. Helm, release archives, systemd, FreeBSD and source builds are in the [installation guide](https://fabriziosalmi.github.io/secure-dns-manager/install).
 
 ## Limits
 
