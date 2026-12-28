@@ -89,7 +89,7 @@ impl OidcProvider {
     pub fn new(config: OidcConfig, client_secret: Option<String>) -> anyhow::Result<Self> {
         let roots = crate::resolver::dot_upstream::load_root_cert_store(config.ca_file.as_deref())?;
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)

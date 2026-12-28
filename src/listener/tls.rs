@@ -255,7 +255,7 @@ pub(crate) fn build_rustls_server_config_with_sni(
     // Both ring and aws-lc may be enabled transitively. Select the provider
     // explicitly instead of relying on a process-global default (which can
     // panic when more than one provider is compiled in).
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let (default_cert, mut earliest_not_after) =
         load_certified_key_with_metadata(cert_path, key_path, &provider)?;
 
@@ -597,12 +597,13 @@ mod shutdown_tests {
             super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NoCertificates));
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(NoCertificates));
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let ctx = StreamContext {
             cache: CacheStore::new(32, 60, 86400, 60),
@@ -658,12 +659,13 @@ mod shutdown_tests {
             super::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NoCertificates));
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(NoCertificates));
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let ctx = StreamContext {
             cache: CacheStore::new(32, 60, 86400, 60),
@@ -744,12 +746,13 @@ mod shutdown_tests {
 
     #[test]
     fn reloadable_tls_acceptor_keeps_last_good_on_invalid_reload() {
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(NoCertificates));
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(NoCertificates));
         let static_acceptor =
             super::ReloadableTlsAcceptor::from_static(TlsAcceptor::from(Arc::new(config)));
         let before = static_acceptor.current();
@@ -923,7 +926,7 @@ mod shutdown_tests {
                 .add(rustls::pki_types::CertificateDer::from(der.to_vec()))
                 .unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1016,7 +1019,7 @@ mod shutdown_tests {
             roots
                 .add(rustls::pki_types::CertificateDer::from(ca.clone()))
                 .unwrap();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[version])
                 .unwrap()
