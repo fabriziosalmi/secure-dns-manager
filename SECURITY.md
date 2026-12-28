@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are provided for the latest `1.x` minor release:
+Security fixes are provided for the latest `5.x` minor release:
 
 | Version | Supported |
 |---|---|
-| `1.20.x` | Yes |
-| `< 1.20.0` | No |
+| `5.0.x` | Yes |
+| `< 5.0.0` | No |
 
 ## Reporting a Vulnerability
 
