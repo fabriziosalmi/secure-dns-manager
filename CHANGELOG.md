@@ -6,7 +6,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
-## [5.0.0] - 2026-12-27
+## [5.0.0] - 2026-12-28
 
 This release fixes security defects of the validating resolver; upgrade if you use it with `dnssec = true`. It is a major version because some configurations that 4.0.0 accepted no longer start.
 
