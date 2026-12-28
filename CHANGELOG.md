@@ -6,6 +6,20 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-28
+
+### Added
+- **Full RFC 7871 EDNS Client Subnet (ECS) support** (opt-in, `[edns].ecs_enabled = false` by default): strict query validation rejecting non-zero trailing host bits with `FORMERR`, outbound privacy-clamped ECS forwarding (`ecs_ipv4_prefix_len`, `ecs_ipv6_prefix_len`, preserving `0/0` opt-out) across UDP/TCP/DoT/DoH/DoQ, ECS-partitioned cache with upstream `SCOPE PREFIX-LENGTH` reuse (`SCOPE = 0` shared globally), and optional `[[authoritative.ecs_views]]` longest-prefix `A`/`AAAA` steering (#178).
+- **Bounded BIND `$GENERATE` directive** in zone files and API BIND zone-file imports (`start-stop[/step]`, `$$`, `${offset[,width[,base]]}` for `d`, `o`, `x`, `X`, `n`, `N`, capped at 65,536 records per directive) (#179).
+- **Multi-transport encrypted global forwarder failover**: `doq_forwarders`, `doh_forwarders`, and `dot_forwarders` can now be configured together and fail over in order (`DoQ -> DoH -> DoT`) without falling back to plain DNS (#183).
+- **Additional RPZ triggers**: `rpz-client-ip`, `rpz-ip`, `rpz-nsdname`, and `rpz-nsip` parsing and matching (listeners enforce `qname`, `client-ip`, and `ip`; `nsdname` and `nsip` are implemented at the engine level) (#183).
+- **Zero-dependency Linux `seccomp-bpf` syscall denylist** on `x86_64` and `aarch64` blocking 23 high-risk syscalls with `EPERM` alongside `PR_SET_NO_NEW_PRIVS`, `PR_SET_DUMPABLE=0`, and Landlock (#183).
+
+### Fixed
+- **ECS propagation across `JoinSet` spawns and serve-stale refreshes** (`inherit_query_ecs`), and ECS-aware `OutstandingQueries::Question` coalescing so concurrent queries for different client subnets never share an upstream exchange (#178).
+- **RFC 2136 DDNS record validation**: `prescan_updates` now enforces `validate_new_rdata` so SSHFP, TLSA, and SMIMEA updates cannot store empty or invalid digest lengths (#178).
+- **RFC conformance documentation**: brought `docs/RFC_COMPLIANCE.md` to 39/39 `Implemented` and corrected RFC 9905 (SHA-1 DS validation), RFC 7828 (DoT keepalive request), RFC 9460 §4.4, RFC 1035, RFC 2181, RFC 3225, and RFC 7766 notes; aligned `README.md`, `docs/.vitepress/theme/HomeLanding.vue`, `docs/api.md`, and `docs/features.md` (#178, #179, #183).
+
 ## [5.0.0] - 2026-12-28
 
 This release fixes security defects of the validating resolver; upgrade if you use it with `dnssec = true`. It is a major version because some configurations that 4.0.0 accepted no longer start.
