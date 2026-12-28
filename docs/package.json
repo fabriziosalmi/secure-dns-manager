@@ -5,7 +5,8 @@
   "scripts": {
     "docs:dev": "vitepress dev .",
     "docs:build": "vitepress build .",
-    "docs:preview": "vitepress preview ."
+    "docs:preview": "vitepress preview .",
+    "docs:check-i18n": "python3 ../scripts/check_docs_i18n.py"
   },
   "devDependencies": {
     "vitepress": "2.0.0-alpha.21"
