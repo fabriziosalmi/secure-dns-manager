@@ -402,18 +402,17 @@ pub struct EdnsConfig {
     #[serde(default = "default_true")]
     pub extended_dns_errors: bool,
 
-    /// Opt-in RFC 7871 EDNS Client Subnet (ECS) validation and global-scope
-    /// (`SCOPE = 0`) echoing. Disabled by default for client privacy.
+    /// Opt-in RFC 7871 EDNS Client Subnet (ECS) support: strict query validation,
+    /// outbound ECS forwarding (privacy-clamped), cache splitting with scope
+    /// tracking, and subnet-aware authoritative views. Disabled by default.
     #[serde(default)]
     pub ecs_enabled: bool,
 
-    /// Maximum IPv4 prefix length for outbound ECS (0..=32, default 24). Not used yet:
-    /// no ECS is sent upstream.
+    /// Maximum IPv4 prefix length sent in outbound ECS queries (0..=32, default 24).
     #[serde(default = "default_ecs_ipv4_prefix_len")]
     pub ecs_ipv4_prefix_len: u8,
 
-    /// Maximum IPv6 prefix length for outbound ECS (0..=128, default 56). Not used yet:
-    /// no ECS is sent upstream.
+    /// Maximum IPv6 prefix length sent in outbound ECS queries (0..=128, default 56).
     #[serde(default = "default_ecs_ipv6_prefix_len")]
     pub ecs_ipv6_prefix_len: u8,
 }
@@ -1329,6 +1328,88 @@ pub struct AuthoritativeConfig {
     /// expire timers and RFC 1996 inbound NOTIFY wakeups.
     #[serde(default)]
     pub secondary_zones: Vec<SecondaryZoneConfig>,
+
+    /// Opt-in RFC 7871 subnet-aware authoritative answer overrides
+    /// (`[[authoritative.ecs_views]]`). Evaluated only when
+    /// `[edns].ecs_enabled = true`.
+    #[serde(default)]
+    pub ecs_views: Vec<EcsViewConfig>,
+}
+
+/// Subnet-aware authoritative answer rule (`[[authoritative.ecs_views]]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EcsViewConfig {
+    /// Owner DNS name to match (e.g. `"www.example.com."`).
+    pub name: String,
+    /// Record type: `"A"` or `"AAAA"`.
+    pub rtype: String,
+    /// Client subnet in CIDR notation (e.g. `"198.51.100.0/24"` or `"2001:db8::/32"`).
+    pub subnet: String,
+    /// Replacement IPv4 (for `A`) or IPv6 (for `AAAA`) addresses.
+    pub values: Vec<String>,
+    /// TTL in seconds for the synthesized RRset (default 300).
+    #[serde(default = "default_ecs_view_ttl")]
+    pub ttl: u32,
+    /// Optional RFC 7871 `SCOPE PREFIX-LENGTH` returned in responses; defaults to
+    /// the rule's subnet prefix length and must not exceed the family maximum.
+    #[serde(default)]
+    pub scope_prefix_len: Option<u8>,
+}
+
+fn default_ecs_view_ttl() -> u32 {
+    300
+}
+
+impl EcsViewConfig {
+    pub fn validate(&self, index: usize) -> anyhow::Result<()> {
+        crate::protocol::name::DnsName::from_str(&self.name)
+            .map_err(|e| anyhow::anyhow!("authoritative.ecs_views[{index}].name: {e}"))?;
+        let subnet = crate::protocol::edns::ClientSubnet::from_cidr(&self.subnet)
+            .map_err(|e| anyhow::anyhow!("authoritative.ecs_views[{index}].subnet: {e}"))?;
+        if self.values.is_empty() {
+            anyhow::bail!("authoritative.ecs_views[{index}].values must not be empty");
+        }
+        match self.rtype.to_ascii_uppercase().as_str() {
+            "A" => {
+                for v in &self.values {
+                    v.parse::<std::net::Ipv4Addr>().map_err(|e| {
+                        anyhow::anyhow!("authoritative.ecs_views[{index}].values ({v:?}): {e}")
+                    })?;
+                }
+            }
+            "AAAA" => {
+                for v in &self.values {
+                    v.parse::<std::net::Ipv6Addr>().map_err(|e| {
+                        anyhow::anyhow!("authoritative.ecs_views[{index}].values ({v:?}): {e}")
+                    })?;
+                }
+            }
+            other => {
+                anyhow::bail!(
+                    "authoritative.ecs_views[{index}].rtype ({other:?}) must be 'A' or 'AAAA'"
+                );
+            }
+        }
+        let max_bits = match subnet.family {
+            crate::protocol::edns::ClientSubnet::FAMILY_IPV4 => 32u8,
+            _ => 128u8,
+        };
+        if let Some(scope) = self.scope_prefix_len
+            && scope > max_bits
+        {
+            anyhow::bail!(
+                "authoritative.ecs_views[{index}].scope_prefix_len ({scope}) exceeds {max_bits}"
+            );
+        }
+        if self.ttl > 0x7fff_ffff {
+            anyhow::bail!(
+                "authoritative.ecs_views[{index}].ttl ({}) exceeds RFC 2181 max",
+                self.ttl
+            );
+        }
+        Ok(())
+    }
 }
 
 fn default_any_hinfo_ttl() -> u32 {
@@ -2234,6 +2315,7 @@ impl Default for AuthoritativeConfig {
             transfer: TransferConfig::default(),
             dnssec: AuthoritativeDnssecConfig::default(),
             secondary_zones: Vec::new(),
+            ecs_views: Vec::new(),
         }
     }
 }
@@ -2511,6 +2593,9 @@ impl AuthoritativeConfig {
             );
         }
         self.dnssec.validate()?;
+        for (i, rule) in self.ecs_views.iter().enumerate() {
+            rule.validate(i)?;
+        }
         let mut seen_secondary = std::collections::HashSet::new();
         let configured_tsig_names: std::collections::HashSet<String> = self
             .transfer

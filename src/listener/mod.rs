@@ -976,6 +976,48 @@ pub(super) enum ClientEdnsAction {
 /// `edns-tcp-keepalive` options present on a client query.
 ///
 /// Also says what the query's COOKIE option held, if DNS cookies are enabled.
+/// Extract the validated RFC 7871 client ECS option when `ecs_enabled = true`.
+pub(super) fn extract_client_ecs(client_edns: Option<&EdnsOpt>) -> Option<edns::ClientSubnet> {
+    if !edns::runtime().ecs_enabled {
+        return None;
+    }
+    client_edns?
+        .options
+        .iter()
+        .find(|opt| opt.code == edns::opt_code::CLIENT_SUBNET)
+        .and_then(|opt| edns::ClientSubnet::decode_query(&opt.data).ok())
+}
+
+/// Build the privacy-clamped outbound RFC 7871 ECS option for upstream queries.
+/// Returns `None` when `[edns].ecs_enabled = false`.
+pub(super) fn effective_outbound_ecs(
+    client_ecs: Option<&edns::ClientSubnet>,
+    client_ip: Option<std::net::IpAddr>,
+) -> Option<edns::ClientSubnet> {
+    let rt = edns::runtime();
+    if !rt.ecs_enabled {
+        return None;
+    }
+    if let Some(ecs) = client_ecs {
+        Some(ecs.truncate_for_privacy(rt.ecs_ipv4_prefix_len, rt.ecs_ipv6_prefix_len))
+    } else {
+        client_ip.map(|ip| {
+            edns::ClientSubnet::from_client_ip(ip, rt.ecs_ipv4_prefix_len, rt.ecs_ipv6_prefix_len)
+        })
+    }
+}
+
+/// Replace any `CLIENT_SUBNET` entry in `response_options` with `ecs`.
+pub(super) fn set_response_ecs_option(
+    response_options: &mut Vec<EdnsOption>,
+    ecs: Option<&edns::ClientSubnet>,
+) {
+    response_options.retain(|opt| opt.code != edns::opt_code::CLIENT_SUBNET);
+    if let Some(ecs) = ecs {
+        response_options.push(EdnsOption::client_subnet(ecs));
+    }
+}
+
 pub(super) fn evaluate_client_edns(
     client_edns: Option<&EdnsOpt>,
     meta: ClientRequestMeta,
@@ -2166,7 +2208,7 @@ async fn handle_query_with_meta_inner(
         response.edns = Some(opt);
         return response.encode();
     }
-    let response_options = match action {
+    let mut response_options = match action {
         ClientEdnsAction::FormErr => {
             record_path(QueryPath::Malformed);
             if let Some((name, qtype, qclass, parsed_id, _)) = parse_query_fast(buf)
@@ -2298,6 +2340,18 @@ async fn handle_query_with_meta_inner(
                     if let Some(reg) = telemetry {
                         record_authoritative_zone_query(reg, auth_engine, &name, &response);
                     }
+                    if edns::runtime().ecs_enabled {
+                        let client_ecs = extract_client_ecs(client_edns_ref);
+                        let resp_ecs = auth_engine.apply_ecs_views(
+                            &name,
+                            qtype,
+                            qclass,
+                            client_ecs.as_ref(),
+                            meta.client_ip,
+                            &mut response,
+                        );
+                        set_response_ecs_option(&mut response_options, resp_ecs.as_ref());
+                    }
                     response.header.id = id;
                     response.header.rd = rd;
                     response.header.ra = recursion_allowed && resolver.is_some();
@@ -2319,29 +2373,39 @@ async fn handle_query_with_meta_inner(
                 record_path(QueryPath::Recursive);
                 let checking_disabled = buf.get(3).is_some_and(|flags| flags & 0x10 != 0);
                 let client_dnssec_ok = client_edns_ref.is_some_and(|edns| edns.dnssec_ok);
+                let client_ecs = extract_client_ecs(client_edns_ref);
+                let outbound_ecs = effective_outbound_ecs(client_ecs.as_ref(), meta.client_ip);
                 // RFC 1034 §4.3.1: RD=0 never starts recursion; the resolver
                 // answers from its cache or REFUSED.
                 let mut response = if rd {
                     resolver
-                        .resolve_with_dnssec_ok(
+                        .resolve_with_ecs(
                             &name,
                             qtype,
                             qclass,
                             checking_disabled,
                             client_dnssec_ok,
+                            outbound_ecs,
                         )
                         .await
                 } else {
                     resolver
-                        .resolve_without_recursion(
+                        .resolve_without_recursion_with_ecs(
                             &name,
                             qtype,
                             qclass,
                             checking_disabled,
                             client_dnssec_ok,
+                            outbound_ecs,
                         )
                         .await
                 };
+                if let Some(ref ce) = client_ecs {
+                    let scope = crate::resolver::recursive::extract_response_ecs(&response)
+                        .map(|u| u.scope_prefix_len)
+                        .unwrap_or(0);
+                    set_response_ecs_option(&mut response_options, Some(&ce.with_scope(scope)));
+                }
                 response.header.id = id;
                 response.header.rd = rd;
                 response.header.cd = checking_disabled;

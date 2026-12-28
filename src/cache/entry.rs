@@ -62,6 +62,8 @@ pub struct CacheEntry {
     /// mismatch invalidates cached validation state immediately without
     /// waiting for TTL expiry (REC-004).
     pub trust_anchor_fingerprint: u64,
+    /// Optional RFC 7871 EDNS Client Subnet scope returned by upstream.
+    pub ecs_scope: Option<crate::protocol::edns::ClientSubnet>,
     /// Original TTL in seconds (as received)
     pub original_ttl: u32,
     /// When this entry was inserted
@@ -252,13 +254,16 @@ pub fn earliest_signature_expiration<'a>(
         .min_by_key(|expiration| expiration.wrapping_sub(now))
 }
 
-/// Cache lookup key: (name, type, class)
+/// Cache lookup key: (name, type, class, optional ECS prefix)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub name: DnsName,
     pub rtype: RecordType,
     pub rclass: RecordClass,
     scope: CacheKeyScope,
+    /// Optional RFC 7871 `(family, prefix_len, masked_address)` cache partition.
+    /// `None` denotes global (non-ECS or `SCOPE=0`) cache entries.
+    pub ecs_prefix: Option<(u16, u8, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -274,6 +279,7 @@ impl CacheKey {
             rtype,
             rclass,
             scope: CacheKeyScope::QueryType,
+            ecs_prefix: None,
         }
     }
 
@@ -285,7 +291,14 @@ impl CacheKey {
             rtype: RecordType::ANY,
             rclass,
             scope: CacheKeyScope::NameError,
+            ecs_prefix: None,
         }
+    }
+
+    /// Scope this cache key to an RFC 7871 ECS prefix partition.
+    pub fn with_ecs_prefix(mut self, ecs_prefix: Option<(u16, u8, Vec<u8>)>) -> Self {
+        self.ecs_prefix = ecs_prefix;
+        self
     }
 }
 
@@ -308,6 +321,7 @@ impl CacheEntry {
             dns64_synthesized: false,
             signatures_expire_at: None,
             trust_anchor_fingerprint: 0,
+            ecs_scope: None,
             original_ttl: ttl,
             inserted_at: Instant::now(),
             wire: OnceLock::new(),

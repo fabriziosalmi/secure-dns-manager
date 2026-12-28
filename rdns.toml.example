@@ -272,10 +272,10 @@ cookies_require_valid = false
 tcp_keepalive_enabled = true
 # RFC 8914 Extended DNS Errors (EDE) on EDNS responses.
 extended_dns_errors = true
-# Opt-in RFC 7871 EDNS Client Subnet (ECS) validation and global-scope (SCOPE=0)
-# replies. Disabled by default for client privacy.
+# Opt-in RFC 7871 EDNS Client Subnet (ECS): strict query validation,
+# outbound privacy-clamped ECS forwarding, cache splitting with scope tracking,
+# and optional [[authoritative.ecs_views]] steering. Disabled by default.
 ecs_enabled = false
-# Accepted and range-checked, but not used yet: rdns sends no ECS upstream, so
-# there is no outbound prefix to shorten.
+# Maximum prefix lengths sent in outbound ECS queries (preserving 0/0 opt-out).
 ecs_ipv4_prefix_len = 24
 ecs_ipv6_prefix_len = 56

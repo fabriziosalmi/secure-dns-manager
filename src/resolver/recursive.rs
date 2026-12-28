@@ -477,6 +477,31 @@ const STALE_REFRESH_RECHECK_CAPACITY: usize = 4096;
 tokio::task_local! {
     /// Set while answering a query whose RD bit is clear.
     static CACHE_ONLY: ();
+    /// Privacy-clamped RFC 7871 EDNS Client Subnet for the current query.
+    static QUERY_ECS: Option<crate::protocol::edns::ClientSubnet>;
+}
+
+/// Returns the active outbound RFC 7871 ECS option for the current task, if any.
+pub(crate) fn current_query_ecs() -> Option<crate::protocol::edns::ClientSubnet> {
+    QUERY_ECS.try_with(Clone::clone).ok().flatten()
+}
+
+/// Propagate the current task's RFC 7871 `QUERY_ECS` across `tokio::spawn`.
+pub(crate) fn inherit_query_ecs<F>(fut: F) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    let ecs = current_query_ecs();
+    QUERY_ECS.scope(ecs, fut)
+}
+
+/// Extract an RFC 7871 ECS option from an upstream DNS response, if present.
+pub(crate) fn extract_response_ecs(msg: &Message) -> Option<crate::protocol::edns::ClientSubnet> {
+    let opt = msg.edns.as_ref()?;
+    opt.options
+        .iter()
+        .find(|o| o.code == crate::protocol::edns::opt_code::CLIENT_SUBNET)
+        .and_then(|o| crate::protocol::edns::ClientSubnet::decode(&o.data).ok())
 }
 
 /// RFC 1034 §4.3.1: "the name server should never perform recursive service
@@ -1746,6 +1771,7 @@ impl Resolver {
     /// fresh cached data only. A cache miss is answered REFUSED, as for a
     /// client the recursion ACL does not admit; no upstream query is sent,
     /// no stale refresh starts.
+    #[cfg(test)]
     pub fn resolve_without_recursion<'a>(
         &'a self,
         name: &'a DnsName,
@@ -1754,8 +1780,55 @@ impl Resolver {
         checking_disabled: bool,
         client_dnssec_ok: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + 'a>> {
-        Box::pin(CACHE_ONLY.scope(
-            (),
+        self.resolve_without_recursion_with_ecs(
+            name,
+            rtype,
+            rclass,
+            checking_disabled,
+            client_dnssec_ok,
+            None,
+        )
+    }
+
+    /// Same as [`Self::resolve_without_recursion`], scoped to an optional
+    /// privacy-clamped RFC 7871 ECS prefix.
+    pub fn resolve_without_recursion_with_ecs<'a>(
+        &'a self,
+        name: &'a DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        checking_disabled: bool,
+        client_dnssec_ok: bool,
+        client_ecs: Option<crate::protocol::edns::ClientSubnet>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + 'a>> {
+        Box::pin(QUERY_ECS.scope(
+            client_ecs,
+            CACHE_ONLY.scope(
+                (),
+                self.resolve_with_dnssec_ok(
+                    name,
+                    rtype,
+                    rclass,
+                    checking_disabled,
+                    client_dnssec_ok,
+                ),
+            ),
+        ))
+    }
+
+    /// Resolve a client query while preserving its EDNS DO state and optional
+    /// privacy-clamped RFC 7871 ECS option.
+    pub fn resolve_with_ecs<'a>(
+        &'a self,
+        name: &'a DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        checking_disabled: bool,
+        client_dnssec_ok: bool,
+        client_ecs: Option<crate::protocol::edns::ClientSubnet>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Message> + Send + '_>> {
+        Box::pin(QUERY_ECS.scope(
+            client_ecs,
             self.resolve_with_dnssec_ok(name, rtype, rclass, checking_disabled, client_dnssec_ok),
         ))
     }
@@ -2097,10 +2170,40 @@ impl Resolver {
         let cached_entry = if dnssec_passthrough {
             None
         } else {
-            self.inner
-                .cache
-                .lookup(&key)
-                .or_else(|| self.inner.cache.lookup(&nxdomain_key))
+            let query_ecs = current_query_ecs();
+            let ecs_scoped = query_ecs.as_ref().and_then(|q| {
+                for prefix in (1..=q.source_prefix_len).rev() {
+                    let pk = Some(q.prefix_key(prefix));
+                    let hit = self
+                        .inner
+                        .cache
+                        .lookup(&key.clone().with_ecs_prefix(pk.clone()))
+                        .or_else(|| {
+                            self.inner
+                                .cache
+                                .lookup(&nxdomain_key.clone().with_ecs_prefix(pk))
+                        })
+                        .filter(|entry| {
+                            entry.ecs_scope.as_ref().is_none_or(|scope| scope.covers(q))
+                        });
+                    if hit.is_some() {
+                        return hit;
+                    }
+                }
+                None
+            });
+            ecs_scoped
+                .or_else(|| {
+                    self.inner
+                        .cache
+                        .lookup(&key)
+                        .or_else(|| self.inner.cache.lookup(&nxdomain_key))
+                        .filter(|entry| match (&query_ecs, &entry.ecs_scope) {
+                            (Some(q), Some(scope)) => scope.covers(q),
+                            (None, Some(scope)) => scope.scope_prefix_len == 0,
+                            _ => true,
+                        })
+                })
                 .or_else(|| {
                     self.cached_nxdomain_cut(name, rclass, validation_required, current_anchor_fp)
                 })
@@ -2211,8 +2314,9 @@ impl Resolver {
             let resolver = self.clone();
             let refresh_name = name.clone();
             let refresh_cache_key = refresh_key.clone();
-            let mut refresh =
-                tokio::spawn(QUERY_FORWARD_ZONES.scope(self.forward_zones(), async move {
+            let mut refresh = tokio::spawn(inherit_query_ecs(QUERY_FORWARD_ZONES.scope(
+                self.forward_zones(),
+                async move {
                     super::iterator::with_shared_outbound_query_budget(
                         Arc::new(AtomicUsize::new(0)),
                         async {
@@ -2243,7 +2347,8 @@ impl Resolver {
                         },
                     )
                     .await
-                }));
+                },
+            )));
             match tokio::time::timeout(self.inner.stale_response_timeout, &mut refresh).await {
                 // An error is a failure to refresh, also when it is this
                 // resolver's own because the new data failed validation: the
@@ -4267,6 +4372,14 @@ impl Resolver {
             .cloned()
             .collect();
 
+        let upstream_ecs = extract_response_ecs(response);
+        let query_ecs = current_query_ecs();
+        let storage_ecs_prefix = match (&query_ecs, &upstream_ecs) {
+            (_, Some(u)) if u.scope_prefix_len == 0 => None,
+            (_, Some(u)) => Some(u.scope_prefix_key()),
+            (Some(q), None) => Some(q.source_prefix_key()),
+            (None, None) => None,
+        };
         let mut entry = CacheEntry::new(
             answers,
             authority.clone(),
@@ -4275,6 +4388,7 @@ impl Resolver {
             negative,
             negative_rcode,
         );
+        entry.ecs_scope = upstream_ecs;
         entry.validation_status = self
             .inner
             .dnssec_validator
@@ -4341,7 +4455,8 @@ impl Resolver {
             CacheKey::nxdomain(key.name.clone(), key.rclass)
         } else {
             key.clone()
-        };
+        }
+        .with_ecs_prefix(storage_ecs_prefix);
         // RFC 4035 section 5.3.3: the TTL of authenticated data was capped to
         // its signatures; the configured TTL floor must not extend it.
         let authenticated = self.inner.dnssec_validator.is_enabled()
@@ -4426,7 +4541,13 @@ impl Resolver {
                 entry.denial_proof_with_adjusted_ttl()
             },
             additional: Vec::new(),
-            edns: None,
+            edns: entry
+                .ecs_scope
+                .as_ref()
+                .map(|ecs| crate::protocol::edns::EdnsOpt {
+                    options: vec![crate::protocol::edns::EdnsOption::client_subnet(ecs)],
+                    ..crate::protocol::edns::EdnsOpt::default()
+                }),
         };
         message.header.ns_count = message.authority.len() as u16;
         message

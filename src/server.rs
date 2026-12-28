@@ -734,9 +734,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 std::sync::Arc::new(crate::api::PgUpdateStore::new(backend, catalog.clone()))
                     as std::sync::Arc<dyn crate::auth::ddns::UpdateStore>
             });
+            let ecs_views: Vec<crate::auth::engine::EcsViewRule> = cfg
+                .authoritative
+                .ecs_views
+                .iter()
+                .map(crate::auth::engine::EcsViewRule::from_config)
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let mut engine = AuthEngine::new(catalog)
                 .with_transfer_policy(transfer_policy)
-                .with_any_hinfo_ttl(cfg.authoritative.any_hinfo_ttl);
+                .with_any_hinfo_ttl(cfg.authoritative.any_hinfo_ttl)
+                .with_ecs_views(ecs_views);
             #[cfg(feature = "postgres")]
             if let Some(store) = update_store {
                 engine = engine.with_update_store(store);

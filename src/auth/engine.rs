@@ -16,6 +16,51 @@ use std::sync::Arc;
 /// Default TTL in seconds of the HINFO record that answers QTYPE=ANY.
 pub const DEFAULT_ANY_HINFO_TTL: u32 = 3789;
 
+/// Compiled RFC 7871 subnet-aware authoritative answer rule.
+#[derive(Debug, Clone)]
+pub struct EcsViewRule {
+    pub name: DnsName,
+    pub rtype: RecordType,
+    pub subnet: crate::protocol::edns::ClientSubnet,
+    pub values: Vec<RData>,
+    pub ttl: u32,
+    pub scope_prefix_len: u8,
+}
+
+impl EcsViewRule {
+    pub fn from_config(cfg: &crate::config::EcsViewConfig) -> anyhow::Result<Self> {
+        let name = DnsName::from_str(&cfg.name)?;
+        let subnet = crate::protocol::edns::ClientSubnet::from_cidr(&cfg.subnet)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (rtype, values) = match cfg.rtype.to_ascii_uppercase().as_str() {
+            "A" => {
+                let mut vals = Vec::with_capacity(cfg.values.len());
+                for v in &cfg.values {
+                    vals.push(RData::A(v.parse::<std::net::Ipv4Addr>()?));
+                }
+                (RecordType::A, vals)
+            }
+            "AAAA" => {
+                let mut vals = Vec::with_capacity(cfg.values.len());
+                for v in &cfg.values {
+                    vals.push(RData::AAAA(v.parse::<std::net::Ipv6Addr>()?));
+                }
+                (RecordType::AAAA, vals)
+            }
+            other => anyhow::bail!("unsupported ECS view rtype: {other}"),
+        };
+        let scope_prefix_len = cfg.scope_prefix_len.unwrap_or(subnet.source_prefix_len);
+        Ok(Self {
+            name,
+            rtype,
+            subnet,
+            values,
+            ttl: cfg.ttl,
+            scope_prefix_len,
+        })
+    }
+}
+
 /// The authoritative DNS engine. Answers queries from loaded zones.
 #[derive(Clone)]
 pub struct AuthEngine {
@@ -25,6 +70,7 @@ pub struct AuthEngine {
     secondary_notify_tx: Option<tokio::sync::mpsc::Sender<SecondaryWakeup>>,
     update_store: Option<Arc<dyn super::ddns::UpdateStore>>,
     any_hinfo_ttl: u32,
+    ecs_views: Arc<Vec<EcsViewRule>>,
 }
 
 /// Result of an authoritative query.
@@ -77,7 +123,100 @@ impl AuthEngine {
             secondary_notify_tx: None,
             update_store: None,
             any_hinfo_ttl: DEFAULT_ANY_HINFO_TTL,
+            ecs_views: Arc::new(Vec::new()),
         }
+    }
+
+    /// Configure RFC 7871 subnet-aware authoritative answer overrides.
+    pub fn with_ecs_views(mut self, rules: Vec<EcsViewRule>) -> Self {
+        self.ecs_views = Arc::new(rules);
+        self
+    }
+
+    /// Apply RFC 7871 subnet-aware answer overrides to an authoritative response
+    /// when `[edns].ecs_enabled = true`. Returns the ECS option to echo back to
+    /// the client (only when the client sent an ECS option).
+    pub fn apply_ecs_views(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        client_ecs: Option<&crate::protocol::edns::ClientSubnet>,
+        client_ip: Option<std::net::IpAddr>,
+        response: &mut Message,
+    ) -> Option<crate::protocol::edns::ClientSubnet> {
+        if self.ecs_views.is_empty()
+            || rclass != RecordClass::IN
+            || !response.header.aa
+            || response.header.rcode != Rcode::NoError
+            || !matches!(rtype, RecordType::A | RecordType::AAAA)
+        {
+            return client_ecs.map(crate::protocol::edns::ClientSubnet::to_global_scope_response);
+        }
+
+        let candidates: Vec<&EcsViewRule> = self
+            .ecs_views
+            .iter()
+            .filter(|rule| rule.rtype == rtype && &rule.name == name)
+            .collect();
+        if candidates.is_empty() {
+            return client_ecs.map(crate::protocol::edns::ClientSubnet::to_global_scope_response);
+        }
+
+        // RFC 7871 §7.1.2: source_prefix_len == 0 is an explicit privacy opt-out;
+        // serve the default answer with global scope 0.
+        if let Some(ecs) = client_ecs
+            && ecs.source_prefix_len == 0
+        {
+            return Some(ecs.to_global_scope_response());
+        }
+
+        // Find the longest-prefix matching rule.
+        let matched = if let Some(ecs) = client_ecs {
+            candidates
+                .iter()
+                .filter(|rule| rule.subnet.matches_subnet(ecs))
+                .max_by_key(|rule| rule.subnet.source_prefix_len)
+                .copied()
+        } else if let Some(ip) = client_ip {
+            candidates
+                .iter()
+                .filter(|rule| rule.subnet.matches_ip(ip))
+                .max_by_key(|rule| rule.subnet.source_prefix_len)
+                .copied()
+        } else {
+            None
+        };
+
+        if let Some(rule) = matched {
+            response
+                .answers
+                .retain(|rr| !(rr.rtype == rtype && &rr.name == name));
+            for rdata in &rule.values {
+                response.answers.push(ResourceRecord {
+                    name: name.clone(),
+                    rtype,
+                    rclass: RecordClass::IN,
+                    ttl: rule.ttl,
+                    rdata: rdata.clone(),
+                });
+            }
+            response.header.an_count = response.answers.len() as u16;
+            return client_ecs.map(|ecs| ecs.with_scope(rule.scope_prefix_len));
+        }
+
+        // No rule matched, but subnet-specific rules exist for this (name, rtype):
+        // set SCOPE PREFIX-LENGTH to the longest rule prefix for this family so
+        // downstream caches do not serve the default answer to matching subnets.
+        client_ecs.map(|ecs| {
+            let max_rule_prefix = candidates
+                .iter()
+                .filter(|rule| rule.subnet.family == ecs.family)
+                .map(|rule| rule.subnet.source_prefix_len)
+                .max()
+                .unwrap_or(0);
+            ecs.with_scope(max_rule_prefix)
+        })
     }
 
     /// Set the TTL of the HINFO record that answers QTYPE=ANY.
@@ -3554,5 +3693,179 @@ app A 192.0.2.31
             ),
             AuthResult::NotAuthoritative
         ));
+    }
+
+    #[test]
+    fn rfc7871_authoritative_ecs_views_longest_prefix_scope_and_opt_out() {
+        let origin = DnsName::from_str("example.com.").unwrap();
+        let zone = parse_zone_str(
+            r#"
+$TTL 300
+@   IN SOA ns1.example.com. hostmaster.example.com. 1 3600 600 86400 300
+@   IN NS  ns1.example.com.
+ns1 IN A   192.0.2.1
+www IN A   192.0.2.10
+other IN A 192.0.2.20
+"#,
+            &origin,
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let rule_wide = EcsViewRule::from_config(&crate::config::EcsViewConfig {
+            name: "www.example.com.".into(),
+            rtype: "A".into(),
+            subnet: "198.51.0.0/16".into(),
+            values: vec!["203.0.113.16".into()],
+            ttl: 120,
+            scope_prefix_len: None,
+        })
+        .unwrap();
+        let rule_narrow = EcsViewRule::from_config(&crate::config::EcsViewConfig {
+            name: "www.example.com.".into(),
+            rtype: "A".into(),
+            subnet: "198.51.100.0/24".into(),
+            values: vec!["203.0.113.24".into()],
+            ttl: 60,
+            scope_prefix_len: Some(24),
+        })
+        .unwrap();
+        let engine = AuthEngine::new(catalog).with_ecs_views(vec![rule_wide, rule_narrow]);
+        let www = DnsName::from_str("www.example.com.").unwrap();
+
+        // 1. Longest-prefix match via ECS option (/24 beats /16).
+        let AuthResult::Answer(mut resp) =
+            engine.query(&www, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let ecs_24 = crate::protocol::edns::ClientSubnet::from_cidr("198.51.100.0/24").unwrap();
+        let out_ecs = engine
+            .apply_ecs_views(
+                &www,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&ecs_24),
+                None,
+                &mut resp,
+            )
+            .expect("should echo ECS");
+        assert_eq!(out_ecs.scope_prefix_len, 24);
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(resp.answers[0].ttl, 60);
+        assert_eq!(
+            resp.answers[0].rdata,
+            RData::A("203.0.113.24".parse().unwrap())
+        );
+
+        // 2. Broader ECS matching /16 gets the /16 rule and scope 16.
+        let AuthResult::Answer(mut resp) =
+            engine.query(&www, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let ecs_16 = crate::protocol::edns::ClientSubnet::from_cidr("198.51.200.0/24").unwrap();
+        let out_ecs = engine
+            .apply_ecs_views(
+                &www,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&ecs_16),
+                None,
+                &mut resp,
+            )
+            .unwrap();
+        assert_eq!(out_ecs.scope_prefix_len, 16);
+        assert_eq!(
+            resp.answers[0].rdata,
+            RData::A("203.0.113.16".parse().unwrap())
+        );
+
+        // 3. Non-matching ECS keeps default answer but sets scope to max rule prefix (24)
+        //    so downstream caches do not poison matching subnets.
+        let AuthResult::Answer(mut resp) =
+            engine.query(&www, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let ecs_miss = crate::protocol::edns::ClientSubnet::from_cidr("192.0.2.0/24").unwrap();
+        let out_ecs = engine
+            .apply_ecs_views(
+                &www,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&ecs_miss),
+                None,
+                &mut resp,
+            )
+            .unwrap();
+        assert_eq!(out_ecs.scope_prefix_len, 24);
+        assert_eq!(
+            resp.answers[0].rdata,
+            RData::A("192.0.2.10".parse().unwrap())
+        );
+
+        // 4. Privacy opt-out 0.0.0.0/0 gets default answer with global scope 0.
+        let AuthResult::Answer(mut resp) =
+            engine.query(&www, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let ecs_zero = crate::protocol::edns::ClientSubnet::from_cidr("0.0.0.0/0").unwrap();
+        let out_ecs = engine
+            .apply_ecs_views(
+                &www,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&ecs_zero),
+                None,
+                &mut resp,
+            )
+            .unwrap();
+        assert_eq!(out_ecs.scope_prefix_len, 0);
+        assert_eq!(
+            resp.answers[0].rdata,
+            RData::A("192.0.2.10".parse().unwrap())
+        );
+
+        // 5. Client without ECS option matched by source IP gets tailored answer
+        //    and NO unsolicited ECS option.
+        let AuthResult::Answer(mut resp) =
+            engine.query(&www, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let out_ecs = engine.apply_ecs_views(
+            &www,
+            RecordType::A,
+            RecordClass::IN,
+            None,
+            Some("198.51.100.77".parse().unwrap()),
+            &mut resp,
+        );
+        assert!(out_ecs.is_none());
+        assert_eq!(
+            resp.answers[0].rdata,
+            RData::A("203.0.113.24".parse().unwrap())
+        );
+
+        // 6. Name with no rules returns default answer and global scope 0.
+        let other = DnsName::from_str("other.example.com.").unwrap();
+        let AuthResult::Answer(mut resp) =
+            engine.query(&other, RecordType::A, RecordClass::IN, false)
+        else {
+            panic!("expected answer");
+        };
+        let out_ecs = engine
+            .apply_ecs_views(
+                &other,
+                RecordType::A,
+                RecordClass::IN,
+                Some(&ecs_24),
+                None,
+                &mut resp,
+            )
+            .unwrap();
+        assert_eq!(out_ecs.scope_prefix_len, 0);
     }
 }

@@ -214,6 +214,9 @@ struct Question {
     checking_disabled: bool,
     /// The DO bit, or none without EDNS.
     dnssec_ok: Option<bool>,
+    /// Optional RFC 7871 ECS `(family, prefix_len, masked_address)` so
+    /// concurrent queries for different client subnets do not coalesce.
+    ecs: Option<(u16, u8, Vec<u8>)>,
 }
 
 struct Waiting {
@@ -309,6 +312,8 @@ impl OutstandingQueries {
             recursion_desired: query.header.rd,
             checking_disabled: query.header.cd,
             dnssec_ok: query.edns.as_ref().map(|edns| edns.dnssec_ok),
+            ecs: crate::resolver::recursive::extract_response_ecs(&query)
+                .map(|ecs| ecs.source_prefix_key()),
         });
         let questions = query.questions.clone();
         let shared = &*user.shared;

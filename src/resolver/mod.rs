@@ -82,7 +82,9 @@ where
             next += 1;
             next_start = now + attempt;
             let remaining = deadline.saturating_duration_since(now);
-            exchanges.spawn(resend::inherit(exchange(target, remaining)));
+            exchanges.spawn(recursive::inherit_query_ecs(resend::inherit(exchange(
+                target, remaining,
+            ))));
         }
         if exchanges.is_empty() {
             break;
@@ -129,13 +131,17 @@ where
 /// shapes remain Indeterminate. DNS cookies are added by
 /// `cookies::exchange_udp`, where the server is known.
 pub(crate) fn outbound_query_edns(dnssec_ok: bool) -> EdnsOpt {
+    let mut options = Vec::new();
+    if let Some(ecs) = recursive::current_query_ecs() {
+        options.push(edns::EdnsOption::client_subnet(&ecs));
+    }
     EdnsOpt {
         udp_payload_size: edns::runtime().udp_payload_size,
         extended_rcode: 0,
         version: 0,
         dnssec_ok,
         z: 0,
-        options: Vec::new(),
+        options,
     }
 }
 
@@ -286,5 +292,192 @@ mod tests {
         .await
         .expect("should fall back to recorded error response");
         assert_eq!(resp.rcode_value(), 2);
+    }
+
+    #[tokio::test]
+    async fn rfc7871_resolver_sends_ecs_splits_cache_and_reuses_scope() {
+        use crate::cache::fast_store::FastCacheStore;
+        use crate::protocol::edns::ClientSubnet;
+        use crate::protocol::rdata::RData;
+        use crate::protocol::record::{RecordClass, ResourceRecord};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((len, peer)) = upstream.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = Message::decode(&buf[..len]).unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let q = &query.questions[0];
+                let ecs = recursive::extract_response_ecs(&query);
+                let (ip, scope_opt) = if q.name.to_dotted() == "global.example." {
+                    ("203.0.113.1".parse().unwrap(), ecs.map(|e| e.with_scope(0)))
+                } else {
+                    match ecs.as_ref().map(|e| e.address.as_slice()) {
+                        Some([198, 51, 100]) => (
+                            "203.0.113.10".parse().unwrap(),
+                            ecs.map(|e| e.with_scope(24)),
+                        ),
+                        Some([198, 51, 200]) => (
+                            "203.0.113.20".parse().unwrap(),
+                            ecs.map(|e| e.with_scope(24)),
+                        ),
+                        _ => (
+                            "203.0.113.99".parse().unwrap(),
+                            ecs.map(|e| e.with_scope(0)),
+                        ),
+                    }
+                };
+                let mut resp = Message {
+                    header: crate::protocol::header::Header {
+                        id: query.header.id,
+                        qr: true,
+                        opcode: crate::protocol::opcode::Opcode::Query,
+                        aa: true,
+                        tc: false,
+                        rd: query.header.rd,
+                        ra: true,
+                        ad: false,
+                        cd: false,
+                        rcode: crate::protocol::rcode::Rcode::NoError,
+                        qd_count: 1,
+                        an_count: 1,
+                        ns_count: 0,
+                        ar_count: 0,
+                    },
+                    questions: vec![q.clone()],
+                    answers: vec![ResourceRecord {
+                        name: q.name.clone(),
+                        rtype: RecordType::A,
+                        rclass: RecordClass::IN,
+                        ttl: 300,
+                        rdata: RData::A(ip),
+                    }],
+                    authority: Vec::new(),
+                    additional: Vec::new(),
+                    edns: scope_opt.map(|s| EdnsOpt {
+                        options: vec![edns::EdnsOption::client_subnet(&s)],
+                        ..EdnsOpt::default()
+                    }),
+                };
+                let wire = resp.encode();
+                let _ = upstream.send_to(&wire, peer).await;
+                resp.header.id = 0;
+            }
+        });
+
+        let cache = FastCacheStore::new(1000, 0, 3600, 60);
+        let resolver = Resolver::new(
+            cache,
+            vec![upstream_addr],
+            16,
+            crate::dnssec::DnssecValidator::new(false),
+            true,
+            30,
+        );
+        let name = DnsName::from_str("geo.example.").unwrap();
+        let ecs_a = ClientSubnet::from_cidr("198.51.100.0/24").unwrap();
+        let ecs_a_narrow = ClientSubnet::from_cidr("198.51.100.128/25").unwrap();
+        let ecs_b = ClientSubnet::from_cidr("198.51.200.0/24").unwrap();
+
+        // Subnet A misses cache -> upstream #1 -> returns .10 with scope 24.
+        let r1 = resolver
+            .resolve_with_ecs(
+                &name,
+                RecordType::A,
+                RecordClass::IN,
+                false,
+                false,
+                Some(ecs_a.clone()),
+            )
+            .await;
+        assert_eq!(
+            r1.answers[0].rdata,
+            RData::A("203.0.113.10".parse().unwrap())
+        );
+        assert_eq!(
+            recursive::extract_response_ecs(&r1)
+                .unwrap()
+                .scope_prefix_len,
+            24
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Narrower subnet inside A's scope /24 hits cache -> no upstream query!
+        let r2 = resolver
+            .resolve_with_ecs(
+                &name,
+                RecordType::A,
+                RecordClass::IN,
+                false,
+                false,
+                Some(ecs_a_narrow),
+            )
+            .await;
+        assert_eq!(
+            r2.answers[0].rdata,
+            RData::A("203.0.113.10".parse().unwrap())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Subnet B misses cache (split!) -> upstream #2 -> returns .20 with scope 24.
+        let r3 = resolver
+            .resolve_with_ecs(
+                &name,
+                RecordType::A,
+                RecordClass::IN,
+                false,
+                false,
+                Some(ecs_b.clone()),
+            )
+            .await;
+        assert_eq!(
+            r3.answers[0].rdata,
+            RData::A("203.0.113.20".parse().unwrap())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Global scope=0 answer is shared across all subnets (1 upstream query total).
+        let global_name = DnsName::from_str("global.example.").unwrap();
+        let g1 = resolver
+            .resolve_with_ecs(
+                &global_name,
+                RecordType::A,
+                RecordClass::IN,
+                false,
+                false,
+                Some(ecs_a),
+            )
+            .await;
+        let g2 = resolver
+            .resolve_with_ecs(
+                &global_name,
+                RecordType::A,
+                RecordClass::IN,
+                false,
+                false,
+                Some(ecs_b),
+            )
+            .await;
+        assert_eq!(
+            g1.answers[0].rdata,
+            RData::A("203.0.113.1".parse().unwrap())
+        );
+        assert_eq!(
+            g2.answers[0].rdata,
+            RData::A("203.0.113.1".parse().unwrap())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        server.abort();
     }
 }

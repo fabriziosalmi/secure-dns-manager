@@ -293,7 +293,12 @@ fn prescan_updates(zone: &Zone, updates: &[UpdateRr]) -> Result<(), Rcode> {
         let rtype_raw = u16::from(up.rtype);
         let well_formed = if up.rclass_raw == zclass_raw {
             // RFC 2136 §3.4.1.2 & RFC 6895: reject ANY, meta/query, and reserved RRTYPEs on add.
-            rtype_raw != TYPE_ANY && up.rtype.is_zone_data_type() && up.rdlength != 0
+            rtype_raw != TYPE_ANY
+                && up.rtype.is_zone_data_type()
+                && up.rdlength != 0
+                && up.rdata.as_ref().is_none_or(|rdata| {
+                    crate::auth::zone_parser::validate_new_rdata(up.rtype, rdata).is_ok()
+                })
         } else if up.rclass_raw == CLASS_ANY {
             up.ttl == 0
                 && up.rdlength == 0
