@@ -152,7 +152,18 @@ FreeBSD builds enter Capsicum capability mode automatically when `security.sandb
 
 ## Minimal configuration
 
-Copy `rdns.toml.example` and adjust for your deployment profile. Example forwarder configuration:
+Generate a validated starter config with `rdns init` (or `rdns init --interactive`), or copy `rdns.toml.example`. Profiles: `homelab`, `resolver`, `authoritative`, `enterprise`. Verify readiness anytime with `rdns doctor -c rdns.toml`.
+
+## Ecosystem templates
+
+Ready-to-deploy hardened manifests (`read_only`, `cap_drop: ALL`, `no-new-privileges`, pinned image tags):
+
+- **Portainer**: [`deploy/portainer/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/portainer/docker-compose.yml)
+- **CasaOS**: [`deploy/casaos/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/casaos/docker-compose.yml)
+- **Coolify**: [`deploy/coolify/docker-compose.yml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/coolify/docker-compose.yml)
+- **cloud-init** (Ubuntu/Debian VM with SHA-256 verification): [`deploy/cloud-init/rdns.yaml`](https://github.com/fabriziosalmi/secure-dns-manager/blob/main/deploy/cloud-init/rdns.yaml)
+
+Example forwarder configuration:
 
 ```toml
 [server]

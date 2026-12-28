@@ -1,0 +1,28 @@
+# Coolify Compose template for Secure DNS Manager (rDNS)
+# Add as a Docker Compose resource in Coolify and supply RDNS_COOKIE_SECRET.
+
+services:
+  rdns:
+    image: ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.2.0
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+      - /var/run/rdns:size=16m,noexec,nosuid
+    ports:
+      - "${RDNS_DNS_PORT:-53}:53/udp"
+      - "${RDNS_DNS_PORT:-53}:53/tcp"
+    volumes:
+      - rdns-config:/etc/rdns:ro
+    command: ["-c", "/etc/rdns/rdns.toml"]
+    environment:
+      RDNS_COOKIE_SECRET: ${RDNS_COOKIE_SECRET:?Set a 64-hex-char random secret}
+
+volumes:
+  rdns-config:

@@ -1,0 +1,76 @@
+#cloud-config
+# cloud-init bootstrap for Secure DNS Manager (rDNS) on Ubuntu/Debian VMs.
+# Modeled after certmate/deploy/cloud-init/certmate.yaml.
+# Generate secrets before launching; replace __RDNS_RELEASE_VERSION__ if pinning another tag.
+
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+  - jq
+
+users:
+  - name: rdns
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/rdns
+
+write_files:
+  - path: /etc/rdns/rdns.toml
+    owner: root:rdns
+    permissions: "0640"
+    content: |
+      [server]
+      mode = "resolver"
+      pidfile = "/var/run/rdns/rdns.pid"
+
+      [listeners]
+      udp = ["0.0.0.0:53", "[::]:53"]
+      tcp = ["0.0.0.0:53", "[::]:53"]
+
+      [resolver]
+      dnssec = true
+      qname_minimization = true
+
+      [[resolver.doq_forwarders]]
+      address = "9.9.9.9:853"
+      server_name = "dns.quad9.net"
+
+      [[resolver.doh_forwarders]]
+      address = "1.1.1.1:443"
+      server_name = "cloudflare-dns.com"
+      path = "/dns-query"
+
+      [edns]
+      udp_payload_size = 1232
+      cookies_enabled = true
+      extended_dns_errors = true
+      ecs_enabled = false
+
+      [cache]
+      max_entries = 250000
+      serve_stale = true
+
+      [security]
+      allow_recursion = ["127.0.0.0/8", "::1/128"]
+      rate_limit = 500
+      sandbox = true
+
+      [metrics]
+      enabled = true
+      address = "127.0.0.1:9153"
+
+runcmd:
+  - |
+    set -euo pipefail
+    ARCH="$(uname -m)"
+    VER="5.2.0"
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    curl -fsSL "https://github.com/fabriziosalmi/secure-dns-manager/releases/download/v${VER}/rdns-v${VER}-linux-${ARCH}.tar.gz" -o "$TMP/rdns.tar.gz"
+    curl -fsSL "https://github.com/fabriziosalmi/secure-dns-manager/releases/download/v${VER}/SHA256SUMS" -o "$TMP/SHA256SUMS"
+    (cd "$TMP" && grep "rdns-v${VER}-linux-${ARCH}.tar.gz" SHA256SUMS | sed "s/rdns-v${VER}-linux-${ARCH}.tar.gz/rdns.tar.gz/" | sha256sum -c -)
+    tar -xzf "$TMP/rdns.tar.gz" -C /usr/local/bin --strip-components=1
+    mkdir -p /var/lib/rdns /var/run/rdns /etc/rdns/zones
+    chown rdns:rdns /var/lib/rdns /var/run/rdns
+    /usr/local/bin/rdns --check-config -c /etc/rdns/rdns.toml

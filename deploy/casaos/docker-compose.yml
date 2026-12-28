@@ -1,0 +1,67 @@
+# CasaOS App Compose manifest for Secure DNS Manager (rDNS)
+name: rdns
+
+services:
+  rdns:
+    image: ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.2.0
+    container_name: rdns
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+      - /var/run/rdns:size=16m,noexec,nosuid
+    ports:
+      - target: 53
+        published: "53"
+        protocol: udp
+      - target: 53
+        published: "53"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: /DATA/AppData/rdns/rdns.toml
+        target: /etc/rdns/rdns.toml
+        read_only: true
+      - type: bind
+        source: /DATA/AppData/rdns/zones
+        target: /etc/rdns/zones
+        read_only: true
+    command: ["-c", "/etc/rdns/rdns.toml"]
+    x-casaos:
+      ports:
+        - container: "53"
+          description:
+            en_us: DNS (UDP/TCP)
+      volumes:
+        - container: /etc/rdns/rdns.toml
+          description:
+            en_us: rDNS configuration file (generate with rdns init --profile homelab)
+        - container: /etc/rdns/zones
+          description:
+            en_us: Authoritative zone files directory
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: rdns
+  category: Network
+  title:
+    en_us: Secure DNS Manager (rDNS)
+  tagline:
+    en_us: Hardened Rust authoritative and validating recursive DNS server
+  developer: fabriziosalmi
+  author: fabriziosalmi
+  project_url: https://github.com/fabriziosalmi/secure-dns-manager
+  thumbnail: ""
+  icon: ""
+  description:
+    en_us: >-
+      High-performance, memory-safe DNS server in Rust with DNSSEC validation,
+      DoT/DoH/DoQ, RPZ filtering, EDNS cookies, ECS, and Landlock/seccomp sandboxing.
