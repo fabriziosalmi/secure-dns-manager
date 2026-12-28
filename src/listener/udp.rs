@@ -658,7 +658,7 @@ fn try_handle_sync_inner(
         let refused = matches!(action, super::ClientEdnsAction::BadCookie { .. });
         (cookie, refused)
     });
-    let response_options = match action {
+    let mut response_options = match action {
         super::ClientEdnsAction::FormErr => {
             ctx.telemetry.record_query_path(QueryPath::Malformed);
             let query_header = crate::protocol::header::Header::decode(buf).ok()?;
@@ -787,6 +787,18 @@ fn try_handle_sync_inner(
                     &name,
                     &response,
                 );
+                if crate::protocol::edns::runtime().ecs_enabled {
+                    let client_ecs = super::extract_client_ecs(client_edns);
+                    let resp_ecs = auth_engine.apply_ecs_views(
+                        &name,
+                        qtype,
+                        qclass,
+                        client_ecs.as_ref(),
+                        meta.client_ip,
+                        &mut response,
+                    );
+                    super::set_response_ecs_option(&mut response_options, resp_ecs.as_ref());
+                }
                 response.header.id = id;
                 response.header.rd = rd;
                 response.header.ra = recursion_allowed && ctx.resolver.is_some();
@@ -825,7 +837,8 @@ fn try_handle_sync_inner(
         .resolver
         .as_ref()
         .is_some_and(Resolver::dnssec_validation_enabled);
-    if !dnssec_validation {
+    let ecs_enabled = crate::protocol::edns::runtime().ecs_enabled;
+    if !dnssec_validation && !ecs_enabled {
         let key = CacheKey::new(name.clone(), qtype, qclass);
         if let Some(entry) = ctx.cache.lookup(&key) {
             ctx.telemetry.record_query_path(QueryPath::CacheHit);

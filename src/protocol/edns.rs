@@ -281,7 +281,17 @@ impl ClientSubnet {
         }
     }
 
-    /// Decode and strictly validate an RFC 7871 §6 ECS option from wire bytes.
+    fn has_nonzero_trailing_bits(bytes: &[u8], prefix_len: u8) -> bool {
+        let rem = prefix_len % 8;
+        if rem != 0
+            && let Some(last) = bytes.last()
+        {
+            return (*last & !(0xFFu8 << (8 - rem))) != 0;
+        }
+        false
+    }
+
+    /// Decode an RFC 7871 §6 ECS option from wire bytes (lenient: masks trailing host bits).
     pub fn decode(data: &[u8]) -> Result<Self, &'static str> {
         if data.len() < 4 {
             return Err("ECS option shorter than 4-byte header");
@@ -310,14 +320,155 @@ impl ClientSubnet {
         })
     }
 
-    /// Decode an RFC 7871 §6 ECS option from a client query, rejecting non-zero
-    /// `SCOPE PREFIX-LENGTH` with an error (mapped to `FORMERR`).
+    /// Decode and strictly validate an RFC 7871 §6 ECS option from a client query,
+    /// rejecting non-zero `SCOPE PREFIX-LENGTH` and non-zero trailing host bits
+    /// (mapped to `FORMERR`).
     pub fn decode_query(data: &[u8]) -> Result<Self, &'static str> {
-        let ecs = Self::decode(data)?;
-        if ecs.scope_prefix_len != 0 {
+        if data.len() < 4 {
+            return Err("ECS option shorter than 4-byte header");
+        }
+        let family = u16::from_be_bytes([data[0], data[1]]);
+        let max_bits = Self::max_bits_for_family(family)?;
+        let source_prefix_len = data[2];
+        let scope_prefix_len = data[3];
+        if source_prefix_len > max_bits {
+            return Err("ECS source prefix length exceeds address family size");
+        }
+        if scope_prefix_len != 0 {
             return Err("RFC 7871 §6 requires scope prefix length 0 in queries");
         }
-        Ok(ecs)
+        let expected_addr_len = usize::from(source_prefix_len).div_ceil(8);
+        if data.len() != 4 + expected_addr_len {
+            return Err("ECS address length does not match source prefix length");
+        }
+        let address = data[4..].to_vec();
+        if Self::has_nonzero_trailing_bits(&address, source_prefix_len) {
+            return Err("RFC 7871 §6 requires trailing host bits in ECS query address to be 0");
+        }
+        Ok(Self {
+            family,
+            source_prefix_len,
+            scope_prefix_len: 0,
+            address,
+        })
+    }
+
+    /// Parse a CIDR string (e.g. `198.51.100.0/24` or `2001:db8::/32`) into a
+    /// canonical `ClientSubnet` with `scope_prefix_len = 0`.
+    pub fn from_cidr(cidr: &str) -> Result<Self, &'static str> {
+        let (addr_str, prefix_str) = cidr
+            .split_once('/')
+            .ok_or("ECS CIDR must be in address/prefix form")?;
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| "invalid ECS CIDR prefix length")?;
+        let ip: std::net::IpAddr = addr_str
+            .parse()
+            .map_err(|_| "invalid ECS CIDR IP address")?;
+        let (family, full_bytes, max_bits) = match ip {
+            std::net::IpAddr::V4(v4) => (Self::FAMILY_IPV4, v4.octets().to_vec(), 32u8),
+            std::net::IpAddr::V6(v6) => (Self::FAMILY_IPV6, v6.octets().to_vec(), 128u8),
+        };
+        if prefix_len > max_bits {
+            return Err("ECS CIDR prefix length exceeds address family size");
+        }
+        let byte_len = usize::from(prefix_len).div_ceil(8);
+        let mut address = full_bytes[..byte_len].to_vec();
+        Self::mask_trailing_bits(&mut address, prefix_len);
+        Ok(Self {
+            family,
+            source_prefix_len: prefix_len,
+            scope_prefix_len: 0,
+            address,
+        })
+    }
+
+    /// Normalized `(family, prefix_len, masked_address)` cache key tuple.
+    pub fn prefix_key(&self, prefix_len: u8) -> (u16, u8, Vec<u8>) {
+        let max_bits = match self.family {
+            Self::FAMILY_IPV4 => 32,
+            Self::FAMILY_IPV6 => 128,
+            _ => 0,
+        };
+        let clamped = prefix_len.min(self.source_prefix_len).min(max_bits);
+        let byte_len = usize::from(clamped).div_ceil(8);
+        let mut addr = self
+            .address
+            .iter()
+            .copied()
+            .take(byte_len)
+            .collect::<Vec<_>>();
+        Self::mask_trailing_bits(&mut addr, clamped);
+        (self.family, clamped, addr)
+    }
+
+    /// Normalized cache key using this option's `source_prefix_len`.
+    pub fn source_prefix_key(&self) -> (u16, u8, Vec<u8>) {
+        self.prefix_key(self.source_prefix_len)
+    }
+
+    /// Normalized cache key using this option's `scope_prefix_len`.
+    pub fn scope_prefix_key(&self) -> (u16, u8, Vec<u8>) {
+        self.prefix_key(self.scope_prefix_len)
+    }
+
+    /// Returns `true` if `a` and `b` match on their first `bits` bits.
+    fn prefixes_match(a: &[u8], b: &[u8], bits: u8) -> bool {
+        if bits == 0 {
+            return true;
+        }
+        let full_bytes = usize::from(bits / 8);
+        let rem_bits = bits % 8;
+        if a.len() < full_bytes || b.len() < full_bytes {
+            return false;
+        }
+        if a[..full_bytes] != b[..full_bytes] {
+            return false;
+        }
+        if rem_bits != 0 {
+            let mask = 0xFFu8 << (8 - rem_bits);
+            match (a.get(full_bytes), b.get(full_bytes)) {
+                (Some(ab), Some(bb)) => (ab & mask) == (bb & mask),
+                _ => false,
+            }
+        } else {
+            true
+        }
+    }
+
+    /// Returns `true` if `ip` falls inside this subnet's `(family, source_prefix_len, address)`.
+    pub fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
+        match (self.family, ip) {
+            (Self::FAMILY_IPV4, std::net::IpAddr::V4(v4)) => {
+                Self::prefixes_match(&self.address, &v4.octets(), self.source_prefix_len)
+            }
+            (Self::FAMILY_IPV6, std::net::IpAddr::V6(v6)) => {
+                Self::prefixes_match(&self.address, &v6.octets(), self.source_prefix_len)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `self` (a rule subnet) matches a query `ClientSubnet`.
+    /// A query with a shorter prefix than the rule cannot be guaranteed to lie
+    /// inside the rule subnet and returns `false`.
+    pub fn matches_subnet(&self, query: &ClientSubnet) -> bool {
+        if self.family != query.family || query.source_prefix_len < self.source_prefix_len {
+            return false;
+        }
+        Self::prefixes_match(&self.address, &query.address, self.source_prefix_len)
+    }
+
+    /// RFC 7871 §7.3.1: returns `true` if a cached response carrying `self`
+    /// (with `scope_prefix_len`) is valid for a query carrying `query`.
+    pub fn covers(&self, query: &ClientSubnet) -> bool {
+        if self.scope_prefix_len == 0 {
+            return true;
+        }
+        if self.family != query.family || query.source_prefix_len < self.scope_prefix_len {
+            return false;
+        }
+        Self::prefixes_match(&self.address, &query.address, self.scope_prefix_len)
     }
 
     /// Encode this ECS option to wire RDATA bytes.
@@ -342,9 +493,24 @@ impl ClientSubnet {
         }
     }
 
+    /// Build a response ECS option echoing this query's address/prefix with
+    /// the given `scope_prefix_len`.
+    pub fn with_scope(&self, scope_prefix_len: u8) -> Self {
+        let max_bits = match self.family {
+            Self::FAMILY_IPV4 => 32,
+            Self::FAMILY_IPV6 => 128,
+            _ => 0,
+        };
+        Self {
+            family: self.family,
+            source_prefix_len: self.source_prefix_len,
+            scope_prefix_len: scope_prefix_len.min(max_bits),
+            address: self.address.clone(),
+        }
+    }
+
     /// Clamp this ECS prefix to the configured IPv4/IPv6 privacy caps (RFC 7871 §7.1.2).
     /// Preserves `source_prefix_len == 0` (explicit client privacy opt-out).
-    #[allow(dead_code)]
     pub fn truncate_for_privacy(&self, max_v4: u8, max_v6: u8) -> Self {
         let cap = match self.family {
             Self::FAMILY_IPV4 => max_v4.min(32),
@@ -369,7 +535,6 @@ impl ClientSubnet {
     }
 
     /// Construct a privacy-capped ECS option from a client IP address.
-    #[allow(dead_code)]
     pub fn from_client_ip(ip: std::net::IpAddr, max_v4: u8, max_v6: u8) -> Self {
         match ip {
             std::net::IpAddr::V4(v4) => {
@@ -868,10 +1033,27 @@ mod tests {
         assert_eq!(ecs_v4.address, vec![198, 51, 100]);
         assert_eq!(ecs_v4.to_global_scope_response().encode(), raw_v4);
 
-        // 2. Non-zero trailing host bits in query address are zeroed cleanly.
+        // 2. Non-zero trailing host bits in query address are rejected strictly (FORMERR),
+        //    while lenient response decoding masks them cleanly.
         let raw_unmasked = [0x00, 0x01, 20, 0, 198, 51, 0xFF];
-        let masked = ClientSubnet::decode_query(&raw_unmasked).unwrap();
+        assert!(ClientSubnet::decode_query(&raw_unmasked).is_err());
+        let masked = ClientSubnet::decode(&raw_unmasked).unwrap();
         assert_eq!(masked.address, vec![198, 51, 0xF0]);
+
+        // 2b. CIDR parsing, IP/subnet matching, and response scope coverage.
+        let rule = ClientSubnet::from_cidr("198.51.100.42/24").unwrap();
+        assert_eq!(rule.address, vec![198, 51, 100]);
+        assert!(rule.matches_ip("198.51.100.99".parse().unwrap()));
+        assert!(!rule.matches_ip("198.51.101.1".parse().unwrap()));
+        assert!(rule.matches_subnet(&ecs_v4));
+        assert!(!rule.matches_subnet(&ClientSubnet::from_cidr("198.51.0.0/16").unwrap()));
+        let scoped = rule.with_scope(24);
+        assert!(scoped.covers(&ClientSubnet::from_cidr("198.51.100.128/25").unwrap()));
+        assert!(!scoped.covers(&ClientSubnet::from_cidr("198.51.101.0/24").unwrap()));
+        assert!(
+            rule.to_global_scope_response()
+                .covers(&ClientSubnet::from_cidr("203.0.113.0/24").unwrap())
+        );
 
         // 3. Privacy clamping: IPv4 /32 -> /24, IPv6 /128 -> /56, and /0 opt-out preserved.
         let v4_host = ClientSubnet::from_client_ip("198.51.100.42".parse().unwrap(), 32, 128);
