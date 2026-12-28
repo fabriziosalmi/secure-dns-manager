@@ -681,6 +681,19 @@ class McpTransportRuleTests(unittest.TestCase):
         # test_rdns_mcp_http checks that an HTTP proxy from the environment
         # never receives a plain-HTTP request.
 
+    def test_tool_result_over_1mib_is_rejected_without_truncation(self):
+        replies = []
+        oversized = {"blob": "x" * (rdns_mcp.MAX_TOOL_RESULT_BYTES + 16)}
+        with unittest.mock.patch.object(rdns_mcp, "call_tool", return_value=oversized), unittest.mock.patch.object(
+            rdns_mcp, "reply", side_effect=lambda req_id, result=None, error=None: replies.append((req_id, result, error))
+        ):
+            rdns_mcp.handle({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "dns_list_zones"}})
+        self.assertEqual(len(replies), 1)
+        _, result, error = replies[0]
+        self.assertIsNone(error)
+        self.assertTrue(result["isError"])
+        self.assertIn("inline limit", result["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
