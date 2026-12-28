@@ -519,6 +519,12 @@ def handle(message: dict):
         try:
             payload = call_tool(params.get("name", ""), params.get("arguments") or {})
             text = "Request completed" if payload is None else json.dumps(payload, indent=2)
+            encoded_len = len(text.encode("utf-8"))
+            if encoded_len > MAX_TOOL_RESULT_BYTES:
+                raise ValueError(
+                    f"MCP tool result exceeds the {MAX_TOOL_RESULT_BYTES} byte inline limit "
+                    f"(got {encoded_len} bytes); narrow the query or use pagination"
+                )
             structured = payload if isinstance(payload, dict) else {"ok": True, "data": payload}
             result = {
                 "content": [{"type": "text", "text": text}],
@@ -535,6 +541,9 @@ def handle(message: dict):
             reply(request_id, result)
     elif request_id is not None:
         reply(request_id, error={"code": -32601, "message": f"Method not found: {method}"})
+
+
+MAX_TOOL_RESULT_BYTES = 1024 * 1024  # 1 MiB inline MCP result cap (TBD-008)
 
 
 def main():
