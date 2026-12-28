@@ -6,6 +6,18 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-28
+
+### Added
+- **`rdns init` and `rdns init --interactive` setup wizard**: generates validated starter configurations for `homelab`, `resolver`, `authoritative`, and `enterprise` profiles using env-var secret placeholders and atomic writes (`0640` on Unix).
+- **`rdns doctor [-c rdns.toml] [--json]`**: one-shot self-diagnostic command checking config validity, zone directory, TLS cert/key files and permissions, encrypted upstream posture, `RDNS_DNSSEC_KEY_ENCRYPTION_KEY`, sandbox/metrics posture, IXFR journal directory, and ECS mode.
+- **Ecosystem deployment templates**: hardened Portainer, CasaOS (`x-casaos`), Coolify, and Ubuntu/Debian `cloud-init` (with `SHA256SUMS` verification) manifests in `deploy/`, linked from `docs/install.md`.
+- **Explicit `1 MiB` MCP inline tool result cap** (`TBD-008`, `mcp/rdns_mcp.py`, #191).
+
+### Fixed
+- **`ui/tests/a11y-audit.mjs` `zones-limited` race condition**: waits for session-gated navigation to settle before asserting `/audit` is absent (#190).
+- **`SPECS.md` `TBD-001` through `TBD-009`**: updated with concrete enterprise target profiles and marked `TBD-005`, `TBD-006`, and `TBD-008` as `Resolved` (#190).
+
 ## [5.2.0] - 2026-12-28
 
 ### Added

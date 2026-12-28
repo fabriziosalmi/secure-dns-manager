@@ -1,0 +1,28 @@
+# Portainer Stack for Secure DNS Manager (rDNS)
+# Deploy via Portainer -> Stacks -> Add stack -> Web editor.
+# Set required environment variables in Portainer before deploying.
+
+services:
+  rdns:
+    image: ghcr.io/fabriziosalmi/secure-dns-manager/rdns:5.3.0
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+      - /var/run/rdns:size=16m,noexec,nosuid
+    ports:
+      - "${RDNS_DNS_PORT:-53}:53/udp"
+      - "${RDNS_DNS_PORT:-53}:53/tcp"
+    volumes:
+      - ./rdns.toml:/etc/rdns/rdns.toml:ro
+      - ./zones:/etc/rdns/zones:ro
+    command: ["-c", "/etc/rdns/rdns.toml"]
+    environment:
+      RDNS_COOKIE_SECRET: ${RDNS_COOKIE_SECRET:?Set a 64-hex-char random secret}
+      RDNS_LOG_LEVEL: ${RDNS_LOG_LEVEL:-info}
