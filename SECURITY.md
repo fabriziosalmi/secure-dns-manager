@@ -6,8 +6,8 @@ Security fixes are provided for the latest `5.x` minor release:
 
 | Version | Supported |
 |---|---|
-| `5.1.x` | Yes |
-| `< 5.1.0` | No |
+| `5.2.x` | Yes |
+| `< 5.2.0` | No |
 
 ## Reporting a Vulnerability
 

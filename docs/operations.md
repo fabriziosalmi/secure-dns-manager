@@ -23,9 +23,9 @@ This matrix describes the implemented management contract. It separates operatio
 | Update record | `PUT /api/v1/zones/{zone}/records/{record_id}` | Edit form | `records update` | `dns_update_record` | Admin role and current ETag required |
 | Delete record | `DELETE /api/v1/zones/{zone}/records/{record_id}` | Exact record named in confirmation | `records delete`; explicit confirmation | `dns_delete_record`; ID confirmation | Admin role and current ETag required |
 | Zone export (JSON v1) | `GET /api/v1/zones/{zone}/export` | Download canonical JSON v1 export | `zones export` | `dns_export_zone` | Snapshot read under `REPEATABLE READ, READ ONLY`; 1 MiB response cap |
-| Zone import preview/apply (JSON v1) | `POST /api/v1/imports/validate`, `POST /api/v1/imports` | Import review/apply flow | `zones import --validate`, `zones import` | `dns_validate_import`, `dns_start_import` | Preview is read-only (`readonly` or `admin`); apply requires `admin`, `X-Import-Plan`, and `If-Match`/`If-None-Match` (max 1 MiB, 10,000 records) |
+| Zone import preview/apply (JSON v1) | `POST /api/v1/imports/validate`, `POST /api/v1/imports` | Import review/apply flow | `zones import validate`, `zones import apply --preview-id` | `dns_validate_import`, `dns_start_import` | Preview is read-only (`readonly` or `admin`); apply requires `admin`, `X-Import-Plan`, and `If-Match`/`If-None-Match` (max 1 MiB, 10,000 records) |
 | BIND zone file conversion | `POST /api/v1/imports/convert` | Import page, by choosing a zone file | `zones import convert` | `dns_convert_zone_file` | Read-only (`readonly` or `admin`); returns the JSON v1 document for import preview/apply ([grammar](api.md#bind-zone-file-import)) |
-| Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters. Server-wide and per-zone inventory and query counters: `GET /api/v1/stats` and `GET /api/v1/zones/{zone}/stats` (`rdns-admin stats`, `stats --zone`) |
+| Runtime statistics | `GET /api/v1/runtime/stats` | Status/runtime telemetry view | `stats --runtime` | `dns_runtime_stats` | Versioned snapshot with `boot_id`, `started_at_unix_ms`, cache and UDP counters. Server-wide and per-zone inventory and query counters: `GET /api/v1/stats` and `GET /api/v1/zones/{zone}/stats` (`rdns-admin stats`, `stats --zone`) |
 | Audit events | `GET /api/v1/audit` | Audit log page with zone/actor/action filters and cursor paging | `audit list` (`--zone`, `--actor`, `--action`, `--limit`, `--cursor`, `--all`) | `dns_list_audit_events` | Append-only PostgreSQL `audit_events` written transactionally on mutations; read-only across all four surfaces |
 | Caller and sign-in sessions | `GET` and `DELETE /api/v1/auth/session`, `GET /api/v1/auth/sessions`, `DELETE /api/v1/auth/sessions/{session_id}` | Name in the sidebar, sign out, open sessions in Settings | `auth whoami`, `auth sessions`, `auth revoke` | `dns_whoami`, `dns_list_sessions`, `dns_revoke_session` | Ending another person's session needs the admin role on the server ([rules](api.md#sign-in-with-an-identity-provider-sec-015)) |
 | Sign-in with an identity provider | `GET /api/v1/auth/methods`, `POST /api/v1/auth/oidc/start`, `POST /api/v1/auth/oidc/complete` | Sign-in page and expired-session notice | Not applicable | Not applicable | Needs a browser and a person; the CLI and MCP use configured tokens |
@@ -50,7 +50,7 @@ When `[metrics].enabled = true`, the server serves Prometheus text format (`0.0.
 
 | Metric family | Type | Unit | Bounded labels |
 |---|---|---|---|
-| `rdns_queries_total` | counter | queries | `transport` (`udp`,`tcp`,`dot`), `rcode` (`NOERROR`,`FORMERR`,`SERVFAIL`,`NXDOMAIN`,`NOTIMP`,`REFUSED`,`BADVERS`,`OTHER`) |
+| `rdns_queries_total` | counter | queries | `transport` (`udp`,`tcp`,`dot`,`doh`,`doq`), `rcode` (`NOERROR`,`FORMERR`,`SERVFAIL`,`NXDOMAIN`,`NOTIMP`,`REFUSED`,`BADVERS`,`OTHER`) |
 | `rdns_query_path_total` | counter | queries | `path` (`authoritative`,`cache_hit`,`recursive`,`rpz`,`refused_acl`,`rate_limited`,`rrl_slipped`,`rrl_dropped`,`malformed`) |
 | `rdns_query_duration_seconds` | histogram | seconds | `transport`, `le` (10 fixed buckets + `+Inf`) |
 | `rdns_cache_{entries,max_entries,estimated_bytes,max_estimated_bytes}` | gauge | entries / bytes | none |
@@ -58,7 +58,12 @@ When `[metrics].enabled = true`, the server serves Prometheus text format (`0.0.
 | `rdns_udp_{inflight_rejections,resolution_timeouts}_total` | counter | queries | none |
 | `rdns_dnssec_validations_total` | counter | validations | `outcome` (`secure`,`insecure`,`bogus`,`indeterminate`) |
 | `rdns_upstream_errors_total` | counter | errors | `kind` (`timeout`,`io_error`,`servfail`) |
-| `rdns_stream_connections_active` / `rdns_stream_rejections_total` | gauge / counter | connections | `transport` (`tcp`,`dot`), `scope` (`listener`,`process`) |
+| `rdns_stream_connections_active` / `rdns_stream_rejections_total` | gauge / counter | connections | `transport` (`tcp`,`dot`,`doh`,`doq`), `scope` (`listener`,`process`,`per_source`) |
+| `rdns_dot_tls_handshakes_total` | counter | handshakes | `result` |
+| `rdns_dot_cert_not_after_timestamp_seconds` | gauge | unix seconds | none (earliest DoT leaf expiry across default and `sni_certs`) |
+| `rdns_rpz_action_hits_total` | counter | hits | `action` |
+| `rdns_notify_dropped_total` | counter | notifications | none |
+| `rdns_info` | gauge | constant `1` | `version` |
 | `rdns_reloads_total` / `rdns_last_reload_timestamp_seconds` | counter / gauge | reloads / unix seconds | `component` (`rpz`,`tls`,`zones`), `result` (`ok`,`error`) |
 | `rdns_rpz_zone_rules` / `rdns_rpz_zone_hits_total` | gauge / counter | rules / hits | `zone` (configured RPZ zone names only) |
 | `rdns_dns_cookie_requests_total` | counter | queries | `result` (`malformed`,`client_only`,`invalid`,`valid`); queries with a DNS cookie, without dynamic updates and TCP zone transfers |

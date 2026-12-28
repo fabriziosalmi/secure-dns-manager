@@ -48,7 +48,7 @@ Or run the equivalent manual sequence in a protected directory with restricted f
 ```sh
 umask 077
 backup_dir=/secure/backup/path
-backup_file="$backup_dir/rdns-$(date -u +%Y%m%dT%H%M%SZ).dump"
+backup_file="$backup_dir/rdns-rdns-$(date -u +%Y%m%dT%H%M%SZ).dump"
 
 pg_dump --format=custom --no-owner --no-acl --file="$backup_file" rdns
 sha256sum "$backup_file" > "$backup_file.sha256"
@@ -78,7 +78,7 @@ Or run the equivalent manual commands. Supply connection credentials through pro
 ```sh
 sha256sum --check "$backup_file.sha256"
 createdb rdns_restore
-pg_restore --exit-on-error --no-owner --no-acl --dbname=rdns_restore "$backup_file"
+pg_restore --single-transaction --exit-on-error --no-owner --no-acl --dbname=rdns_restore "$backup_file"
 ```
 
 After restore, run `deploy/db-init.sql` against the restored database and then

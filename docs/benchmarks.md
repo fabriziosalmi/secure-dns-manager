@@ -34,7 +34,7 @@ Measured with `bench/reproducible/run.py` on an isolated Docker network (`author
 | p99 latency | 12.799 ms | 2.367 ms (rep2) |
 | Completed QPS median | 2,988.07 QPS | 2,999.88 QPS (`qps_stdev = 0.040`) |
 
-Root cause: `src/listener/tcp.rs` and `src/listener/tls.rs` previously left `TCP_NODELAY` disabled and issued two separate writes per RFC 7766 DNS message (2-byte length prefix, then payload), triggering Nagle + Delayed ACK stalls (~10 ms/query). Coalescing prefix and payload into one write and enabling `TCP_NODELAY` eliminated the stall.
+Root cause: `src/listener/mod.rs` (shared stream helper) previously left `TCP_NODELAY` disabled and issued two separate writes per RFC 7766 DNS message (2-byte length prefix, then payload), triggering Nagle + Delayed ACK stalls (~10 ms/query). Coalescing prefix and payload into one write and enabling `TCP_NODELAY` eliminated the stall.
 
 Note: developer-machine runs are not release SLOs; see `PERF-004` and `PERF-005` in `SPECS.md`.
 

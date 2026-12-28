@@ -95,7 +95,7 @@ directory = "/etc/rdns/zones"
 
 ## Network-wide ad and tracker blocking
 
-Block or rewrite names with Response Policy Zones. QNAME triggers, exact and wildcard, are supported; IP and name-server triggers are not.
+Block or rewrite names with Response Policy Zones. `qname` (exact and wildcard), `client-ip`, `ip`, `nsdname`, and `nsip` triggers are all enforced end-to-end.
 
 ```toml
 [[rpz.zones]]
