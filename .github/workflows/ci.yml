@@ -47,6 +47,26 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --all-features --locked
+      - name: Ignored tests that need no external service (RSA serial wrap via OpenSSL, process-wide TCP admission)
+        # `--exact` exits 0 when the name matches nothing, so each run must
+        # report exactly one passed test.
+        run: |
+          for test in \
+            dnssec::rrsig::tests::verifies_rsa_rrsets_across_rrsig_serial_time_wrap \
+            resolver::tcp_pool::tests::enforces_process_wide_in_flight_limit_across_pools; do
+            out="$(cargo test --all-features --locked --bin rdns -- --ignored --exact "$test" 2>&1)" || { echo "$out"; exit 1; }
+            grep -E '^test |^test result' <<<"$out"
+            if ! grep -qF 'test result: ok. 1 passed;' <<<"$out"; then
+              echo "ERROR: $test did not run exactly once"
+              exit 1
+            fi
+          done
+      - name: Conformance scripts are run by CI or listed with a reason, and name existing ignored tests
+        run: |
+          cargo test --all-features --locked --bin rdns -- --list --ignored > "$RUNNER_TEMP/rdns-ignored-tests.txt"
+          python3 scripts/check_conformance_wiring.py --test-list "$RUNNER_TEMP/rdns-ignored-tests.txt"
+      - name: Interop timeout preflight tests
+        run: bash tests/conformance/test_interop_timeout_validation.sh
       - name: Fuzz target compilation check (dns_message, zone_file, zone_file_include)
         run: RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --locked
       - name: Requirement ledger matches SPECS.md and names existing tests
@@ -63,7 +83,7 @@ jobs:
             python3 "$check"
           done
       - name: Release and gate script tests
-        run: python3 -m unittest tests/release/test_requirements_gate.py tests/release/test_check_release_evidence.py tests/release/test_check_iana_dns_types.py tests/release/test_check_architecture_boundaries.py
+        run: python3 -m unittest tests/release/test_requirements_gate.py tests/release/test_check_release_evidence.py tests/release/test_check_iana_dns_types.py tests/release/test_check_architecture_boundaries.py tests/release/test_check_conformance_wiring.py
       - name: MCP adapter tests
         run: python3 -m unittest discover -s mcp -p 'test_rdns_mcp*.py'
       - name: Reproducible benchmark harness tests
@@ -443,6 +463,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       RUST_TOOLCHAIN: "1.98"
+      CARGO_DENY_VERSION: "0.22.3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -452,6 +473,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.cargo/bin/cargo-deny
           key: cargo-supply-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-supply-${{ runner.os }}-
       - name: Verify container images are pinned by SHA-256 digest
@@ -472,16 +494,17 @@ jobs:
                   assert digest_re.search(stripped), f"docker-compose.yml:{lineno} is not pinned by @sha256 digest: {stripped}"
           print("PASS container image digest pinning check")
           PY
-      - name: Verify inactive SQLite dependency is never compiled
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} and cargo-deny ${{ env.CARGO_DENY_VERSION }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
-          out=$(cargo tree --all-features -i libsqlite3-sys 2>/dev/null || true)
-          if [ -n "$out" ]; then
-            echo "ERROR: libsqlite3-sys entered active dependency graph:"
-            echo "$out"
-            exit 1
+          if ! command -v cargo-deny >/dev/null 2>&1 || [ "$(cargo deny --version | awk '{print $2}')" != "$CARGO_DENY_VERSION" ]; then
+            cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
           fi
+      - name: Dependency licenses, sources, bans and advisories (cargo-deny)
+        # deny.toml bans libsqlite3-sys, so the inactive SQLite backend cannot
+        # enter the graph whichever features are enabled.
+        run: cargo deny --all-features --locked check
       - name: RustSec advisory audit
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:

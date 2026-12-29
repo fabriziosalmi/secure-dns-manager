@@ -22,3 +22,7 @@ allow = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[bans]
+# The SQLite backend is inactive: no feature may pull its native library in.
+deny = [{ crate = "libsqlite3-sys", reason = "the SQLite backend is not built; PostgreSQL is the only store" }]

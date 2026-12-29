@@ -6,6 +6,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+- **CI runs `cargo-deny` 0.22.3 against `deny.toml`** in the `supply-chain` job, as a blocking gate on licenses, sources, bans and advisories. `deny.toml` now bans `libsqlite3-sys`, which replaces the earlier `cargo tree` check that passed whenever `cargo tree` itself failed.
+- **CI runs two ignored unit tests that need no external service**: the RSA RRSIG serial-wrap test (OpenSSL generates the key) and the process-wide TCP admission stress test, each alone with `--exact` and required to report exactly one passed test.
+- **`scripts/check_conformance_wiring.py`** fails CI when a `tests/conformance/*.sh` is neither named by a workflow nor listed in `tests/conformance/not-in-ci.toml` with a reason, and when a script or workflow runs `--ignored --exact` with a name that is not an ignored test of the `rdns` binary (such a run exits 0 with "0 passed"). 50 of 98 scripts run in CI; the other 48 are listed. `tests/conformance/test_interop_timeout_validation.sh` now runs in CI.
+
 ### Fixed
 - **Secondary zones no longer wait for each other**: every secondary zone is checked in its own task, at most 16 at a time, so a primary that is slow rather than down holds back only its own zone. Before, one transfer could stall the refresh of every other secondary zone until their SOA EXPIRE removed them. A transfer from one primary is now abandoned after 2 hours (the BIND `max-transfer-time-in` default) even when each message arrives within the 10 second I/O timeout, and NOTIFY messages that arrive during a check become one more check of that zone. Checks still running at shutdown are cancelled.
 
