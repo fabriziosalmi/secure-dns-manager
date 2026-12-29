@@ -3,66 +3,16 @@
 # scripts/check_conformance_wiring.py fails when a tests/conformance/*.sh is
 # neither named by a workflow nor listed here, and when a script listed here
 # is named by a workflow. Remove an entry in the same change that wires the
-# script into CI. Each reason states what the script needs, as read from it;
-# "not wired yet" means no such constraint was found.
+# script into CI. Each reason states what the script needs, as read from it.
+#
+# ci.yml runs the required conformance scripts; conformance-extended.yml runs
+# the rest weekly, on demand, and on pull requests that change them.
 
 [scripts]
-# Build the rDNS image for linux/arm64 (written for an Apple Silicon host).
-# GitHub's ubuntu runners are x86_64, so these need QEMU or a platform switch.
-"both-mode-bind-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"dnssec-recursive-ed448-mixed-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"qname-minimization-dnssec-delegation-bind-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"qname-minimization-dnssec-optout-delegation-bind-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"qname-minimization-referral-bind-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"recursive-tcp-listener-iterative-persistent-tc.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"recursive-tcp-listener-max-frame.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-"recursive-tcp-powerdns-stable-interop.sh" = "builds rDNS for linux/arm64 next to linux/amd64 peers"
-
 # Use public DNS.
 "dnssec-forwarded-public-interop.sh" = "live and opt-in: needs RDNS_DNSSEC_FORWARDER, a reachable recursive resolver, and public signed zones"
-"qname-minimization-production-anchor-bind-interop.sh" = "captures live data over public DNS, and builds rDNS for linux/arm64"
-"qname-minimization-production-anchor-secure-negative-bind-interop.sh" = "captures live data over public DNS, and builds rDNS for linux/arm64"
+"qname-minimization-production-anchor-bind-interop.sh" = "captures live data over public DNS"
+"qname-minimization-production-anchor-secure-negative-bind-interop.sh" = "captures live data over public DNS"
 
-# Fault and offset profiles: each runs one of the arm64 harnesses above.
-"run-both-mode-coredns-offset-action-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-coredns-qname-fault-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-knot-offset-action-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-knot-qname-fault-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-powerdns-offset-action-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-powerdns-qname-fault-profile.sh" = "profile of both-mode-bind-interop.sh (linux/arm64)"
-"run-both-mode-unbound-udp-max-frame-offset-action-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-bind-dual-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-bind-qname-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-coredns-qname-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-knot-concurrent-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-knot-max-frame-offset-action-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-knot-offset-action-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-knot-qname-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-knot-sequential-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-powerdns-offset-action-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-powerdns-qname-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-unbound-offset-action-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-"run-resolver-only-unbound-qname-fault-profile.sh" = "profile of recursive-tcp-listener-max-frame.sh (linux/arm64)"
-
-# Wrappers and helpers.
-"dns64-bind-prefix-matrix.sh" = "runs dns64-bind-interop.sh once per RFC 6052 prefix length; CI runs it with the default prefix"
-"dnssec-unbound-modern-interop.sh" = "runs dnssec-authoritative-interop.sh with algorithms 8 10 13 14 15 16 and Unbound validating 13 14; CI runs it with 8 13 15"
-"recursive-tcp-coredns-stable-interop.sh" = "runs recursive-tcp-coredns-interop.sh against the pinned CoreDNS 1.15.0 release"
+# Helpers.
 "interop-timeout-validation.sh" = "helper sourced by the recursive-tcp-* scripts; CI tests it through test_interop_timeout_validation.sh"
-
-# Docker interop and characterization runs with no arm64 build and no public
-# DNS found in the script.
-"dnssec-dname-bind-interop.sh" = "not wired yet: pinned BIND on linux/amd64, loopback only"
-"dnssec-knot-interop.sh" = "not wired yet: Knot Resolver validation behind pinned BIND, linux/amd64"
-"dnssec-knot-retained-fixture.sh" = "not wired yet: Knot Resolver revalidates a retained failure fixture, linux/amd64"
-"dnssec-referral-authoritative-bind-interop.sh" = "not wired yet: BIND on linux/amd64"
-"dnssec-unbound-mixed-signature-limit.sh" = "not wired yet: characterizes Unbound with several signatures per DNSKEY RRset, linux/amd64"
-"dnssec-unbound-retained-anchor-matrix.sh" = "diagnostic replay of retained fixtures against Unbound, by its own header not a pass criterion"
-"dnssec-unbound-same-fixture-cap-matrix.sh" = "not wired yet: compares Unbound's RRSIG scrub cap on one fixture, linux/amd64"
-"recursive-tcp-bind-interop.sh" = "not wired yet: BIND on linux/amd64, cargo test on the host"
-"recursive-tcp-coredns-authoritative-interop.sh" = "not wired yet: CoreDNS file-plugin authority, cargo test on the host"
-"recursive-tcp-coredns-interop.sh" = "not wired yet: CoreDNS on linux/amd64, cargo test on the host"
-"recursive-tcp-knot-interop.sh" = "not wired yet: Knot on linux/amd64, cargo test on the host"
-"recursive-tcp-listener-bind-persistent-tc.sh" = "not wired yet: BIND on linux/amd64"
-"recursive-tcp-powerdns-interop.sh" = "not wired yet: PowerDNS on linux/amd64, cargo test on the host"
-"recursive-tcp-unbound-interop.sh" = "not wired yet: Unbound on linux/amd64, cargo test on the host"

@@ -1,0 +1,110 @@
+# Runs the Docker conformance scripts that do not fit in the required
+# interop-conformance job (ci.yml), one matrix job per script. Not a required
+# check: it runs weekly, on demand, and on pull requests that change the
+# conformance scripts or this workflow. Scripts that need public DNS stay in
+# tests/conformance/not-in-ci.toml.
+name: Conformance (extended)
+
+on:
+  schedule:
+    - cron: "0 4 * * 2"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tests/conformance/**"
+      - ".github/workflows/conformance-extended.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-extended-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  script:
+    name: ${{ matrix.script }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        script:
+          # Docker interop and characterization runs.
+          - dnssec-dname-bind-interop.sh
+          - dnssec-knot-interop.sh
+          - dnssec-knot-retained-fixture.sh
+          - dnssec-referral-authoritative-bind-interop.sh
+          - dnssec-unbound-mixed-signature-limit.sh
+          - dnssec-unbound-retained-anchor-matrix.sh
+          - dnssec-unbound-same-fixture-cap-matrix.sh
+          - recursive-tcp-bind-interop.sh
+          - recursive-tcp-coredns-authoritative-interop.sh
+          - recursive-tcp-coredns-interop.sh
+          - recursive-tcp-knot-interop.sh
+          - recursive-tcp-listener-bind-persistent-tc.sh
+          - recursive-tcp-powerdns-interop.sh
+          - recursive-tcp-unbound-interop.sh
+          # Harnesses that build rDNS for the host platform.
+          - both-mode-bind-interop.sh
+          - dnssec-recursive-ed448-mixed-interop.sh
+          - qname-minimization-dnssec-delegation-bind-interop.sh
+          - qname-minimization-dnssec-optout-delegation-bind-interop.sh
+          - qname-minimization-referral-bind-interop.sh
+          - recursive-tcp-listener-iterative-persistent-tc.sh
+          - recursive-tcp-listener-max-frame.sh
+          - recursive-tcp-powerdns-stable-interop.sh
+          # Fault and offset profiles of the harnesses above.
+          - run-both-mode-coredns-offset-action-profile.sh
+          - run-both-mode-coredns-qname-fault-profile.sh
+          - run-both-mode-knot-offset-action-profile.sh
+          - run-both-mode-knot-qname-fault-profile.sh
+          - run-both-mode-powerdns-offset-action-profile.sh
+          - run-both-mode-powerdns-qname-fault-profile.sh
+          - run-both-mode-unbound-udp-max-frame-offset-action-profile.sh
+          - run-resolver-only-bind-dual-fault-profile.sh
+          - run-resolver-only-bind-qname-fault-profile.sh
+          - run-resolver-only-coredns-qname-fault-profile.sh
+          - run-resolver-only-knot-concurrent-fault-profile.sh
+          - run-resolver-only-knot-max-frame-offset-action-profile.sh
+          - run-resolver-only-knot-offset-action-profile.sh
+          - run-resolver-only-knot-qname-fault-profile.sh
+          - run-resolver-only-knot-sequential-fault-profile.sh
+          - run-resolver-only-powerdns-offset-action-profile.sh
+          - run-resolver-only-powerdns-qname-fault-profile.sh
+          - run-resolver-only-unbound-offset-action-profile.sh
+          - run-resolver-only-unbound-qname-fault-profile.sh
+          # Wrappers that widen a script the required job runs once.
+          - dns64-bind-prefix-matrix.sh
+          - dnssec-unbound-modern-interop.sh
+          - recursive-tcp-coredns-stable-interop.sh
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install BIND dig utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bind9-dnsutils
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      # Restore only: the required interop-conformance job saves this cache,
+      # and 44 jobs saving the same key would race for nothing.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-interop-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-interop-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Run the conformance script
+        env:
+          SCRIPT: ${{ matrix.script }}
+        run: bash "tests/conformance/$SCRIPT"

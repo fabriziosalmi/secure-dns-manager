@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Exercise the recursive resolver and both client-facing listeners with the
 # largest legal DNS message returned over upstream TCP.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-listener-max-frame-$$"
 NETWORK="$NAME-net"
@@ -425,7 +426,7 @@ else
     "${bind_mounts[@]}" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 fi
 if [[ "$LISTENER_PEER" == powerdns-5.4.9 ]]; then
-  docker build --platform linux/arm64 \
+  docker build --platform "$HOST_PLATFORM" \
     -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" \
     -t "$POWERDNS_IMAGE" "$ROOT_DIR"
   POWERDNS_AUTHORITY_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME")"
@@ -448,7 +449,7 @@ recursor:
       forwarders:
         - ${POWERDNS_AUTHORITY_IP}
 EOF
-  docker run --platform linux/arm64 -d --name "$POWERDNS_NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --name "$POWERDNS_NAME" --network "$NETWORK" \
     -p "127.0.0.1:${UNBOUND_PORT}:5053/udp" -p "127.0.0.1:${UNBOUND_PORT}:5053/tcp" \
     -v "$WORK_DIR/recursor.conf:/etc/powerdns/recursor.conf:ro" "$POWERDNS_IMAGE" >/dev/null
   UPSTREAM_PORT="$UNBOUND_PORT"

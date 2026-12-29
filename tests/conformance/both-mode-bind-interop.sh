@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Verify that `both` mode serves its own authoritative zone and resolves a
 # separate forwarded zone over both client-facing UDP and TCP.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UPSTREAM_PEER="${RDNS_BOTH_UPSTREAM_PEER:-bind}"
 ANSWER_COUNT="${RDNS_BOTH_RR_COUNT:-245}"
@@ -327,7 +328,7 @@ sandbox = false
 EOF
 
 if [[ "$UPSTREAM_KIND" == powerdns ]]; then
-  docker build --platform linux/arm64 \
+  docker build --platform "$HOST_PLATFORM" \
     -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" \
     -t "$UPSTREAM_IMAGE" "$ROOT_DIR"
 else
@@ -413,7 +414,7 @@ elif [[ "$UPSTREAM_KIND" == powerdns ]]; then
     sleep 0.2
   done
   [[ "$bind_ready" == 1 ]] || { docker logs "$AUTH_NAME" >&2; printf '%s\n' "$response" >&2; echo "BIND authority did not load the local forward zone" >&2; exit 1; }
-  docker run --platform linux/arm64 -d --rm --name "$NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --rm --name "$NAME" --network "$NETWORK" \
     -p "127.0.0.1:$PEER_PORT:5053/udp" -p "127.0.0.1:$PEER_PORT:5053/tcp" \
     -v "$WORK_DIR/recursor.conf:/etc/powerdns/recursor.conf:ro" \
     "$UPSTREAM_IMAGE" >/dev/null

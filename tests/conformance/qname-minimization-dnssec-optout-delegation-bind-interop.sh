@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Exercise an authenticated NSEC3 Opt-Out DS-absence proof across a real
 # root -> signed .com -> unsigned example.com hierarchy.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 RUN_ID="rdns-qname-optout-$$"
 NETWORK="$RUN_ID-net"
@@ -103,7 +104,7 @@ docker run --platform linux/amd64 -d --rm --name "$COM_CONTAINER" --network "$NE
 docker run --platform linux/amd64 -d --rm --name "$EXAMPLE_CONTAINER" --network "$NETWORK" --ip 198.18.0.55 \
   -v "$WORK_DIR/example:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/tests/conformance/qname-minimization-dnssec-test.Dockerfile" \
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/tests/conformance/qname-minimization-dnssec-test.Dockerfile" \
   -t "$TEST_IMAGE" "$ROOT_DIR"
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
