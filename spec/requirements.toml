@@ -287,6 +287,8 @@ tests = [
   "auth::notify::tests::signed_notify_accepts_only_a_signed_reply",
   "auth::secondary::tests::transfers_accept_one_record_per_message_and_ignore_duplicates",
   "auth::secondary::tests::a_notify_asks_the_primary_that_sent_it_first",
+  "auth::secondary::tests::a_slow_primary_does_not_hold_back_the_other_zones",
+  "auth::secondary::tests::a_transfer_that_never_finishes_is_abandoned_at_the_deadline",
   "auth::transfer::tests::axfr_ixfr_notify_and_tsig_end_to_end_with_break_tests",
   "auth::transfer::tests::live_tcp_axfr_multimessage_tsig_and_udp_notify_roundtrip",
 ]

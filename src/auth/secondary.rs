@@ -19,19 +19,25 @@ use crate::protocol::record::{Question, RecordClass, RecordType, ResourceRecord}
 use crate::protocol::tsig::{TsigKey, TsigResponseVerifier, sign_request};
 use crate::protocol::{Opcode, Rcode};
 use crate::security::acl::RecursionAcl;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 const TRANSFER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SOA_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TRANSFER_MESSAGES: usize = 65_536;
 const MAX_TRANSFER_WIRE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest one zone transfer from one primary may take, however steadily its
+/// messages arrive (BIND's `max-transfer-time-in` default).
+const TRANSFER_TOTAL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Secondary zones checked at the same time.
+const MAX_CONCURRENT_SYNCS: usize = 16;
 
 /// Runtime specification for a single secondary authoritative zone.
 #[derive(Clone)]
@@ -705,12 +711,33 @@ struct SecondaryZoneRuntime {
     expires_at: Option<Instant>,
 }
 
+/// What one check of a zone decided about its timers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTimers {
+    /// The zone is current: check again after `refresh_secs`, and it expires
+    /// `expire_secs` from now unless a later check succeeds.
+    Synced { refresh_secs: u32, expire_secs: u32 },
+    /// No primary answered usefully: try again after `retry_secs`.
+    Failed { retry_secs: u32 },
+}
+
 /// Background coordinator managing SOA refresh/retry/expire timers and
 /// inbound NOTIFY-triggered transfers for all configured secondary zones.
+///
+/// Every zone is checked in its own task, at most `MAX_CONCURRENT_SYNCS` at a
+/// time, so a primary that is slow rather than down holds back only its own
+/// zone, and a transfer never lasts longer than `transfer_timeout`.
 pub struct SecondaryManager {
     catalog: ZoneCatalog,
     zones: HashMap<String, SecondaryZoneRuntime>,
     notify_rx: mpsc::Receiver<SecondaryWakeup>,
+    /// Zones whose check is running now.
+    in_flight: HashSet<String>,
+    /// Zones to check as soon as they are not in flight, with the hosts whose
+    /// NOTIFY asked for it (RFC 1996 §4.4: copies that arrive during a
+    /// transfer are one more check, not many).
+    requested: HashMap<String, Vec<IpAddr>>,
+    transfer_timeout: Duration,
 }
 
 impl SecondaryManager {
@@ -739,6 +766,9 @@ impl SecondaryManager {
                 catalog,
                 zones,
                 notify_rx: rx,
+                in_flight: HashSet::new(),
+                requested: HashMap::new(),
+                transfer_timeout: TRANSFER_TOTAL_TIMEOUT,
             },
             tx,
         )
@@ -746,44 +776,14 @@ impl SecondaryManager {
 
     pub fn spawn(mut self, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            // Dropping the set at shutdown aborts the checks still running.
+            let mut running: JoinSet<SyncTimers> = JoinSet::new();
+            let mut running_keys: HashMap<tokio::task::Id, String> = HashMap::new();
             loop {
-                // Evict any expired zones (RFC 1035 §4.2.2) and compute next wakeup.
-                let now = Instant::now();
-                let mut due_keys = Vec::new();
-                let mut next_wake = now + Duration::from_secs(30);
+                self.expire_zones();
+                self.start_due_checks(&mut running, &mut running_keys);
 
-                for (key, rt) in &mut self.zones {
-                    if let Some(exp) = rt.expires_at
-                        && now >= exp
-                    {
-                        tracing::error!(
-                            zone = %rt.spec.origin,
-                            "Secondary zone SOA EXPIRE elapsed without successful refresh; removing expired zone"
-                        );
-                        self.catalog.remove_missing(&rt.spec.origin);
-                        rt.expires_at = None;
-                        rt.last_sync = None;
-                    }
-                    if now >= rt.next_attempt {
-                        due_keys.push(key.clone());
-                    } else if rt.next_attempt < next_wake {
-                        next_wake = rt.next_attempt;
-                    }
-                }
-
-                for key in due_keys {
-                    self.sync_zone_key(&key, &[]).await;
-                }
-
-                // Recompute next wakeup after sync attempts.
-                let sleep_until = self
-                    .zones
-                    .values()
-                    .map(|rt| rt.next_attempt)
-                    .min()
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
-                let sleep_dur = sleep_until.saturating_duration_since(Instant::now());
-
+                let sleep_dur = self.next_wakeup().saturating_duration_since(Instant::now());
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => {
@@ -791,9 +791,21 @@ impl SecondaryManager {
                             break;
                         }
                     }
+                    Some(done) = running.join_next_with_id(), if !running.is_empty() => {
+                        let (id, timers) = match done {
+                            Ok((id, timers)) => (id, Some(timers)),
+                            Err(error) => {
+                                tracing::error!(%error, "Secondary zone check ended without a result");
+                                (error.id(), None)
+                            }
+                        };
+                        if let Some(key) = running_keys.remove(&id) {
+                            self.in_flight.remove(&key);
+                            let timers = timers.unwrap_or_else(|| self.failed_timers(&key));
+                            self.apply_timers(&key, timers);
+                        }
+                    }
                     Some(first) = self.notify_rx.recv() => {
-                        // RFC 1996 §4.4: every copy that arrived during a
-                        // transfer is one more check of the zone, not many.
                         let mut queued = vec![first];
                         while let Ok(next) = self.notify_rx.try_recv() {
                             queued.push(next);
@@ -805,7 +817,12 @@ impl SecondaryManager {
                                     ?sources,
                                     "Inbound NOTIFY received for secondary zone; triggering immediate sync"
                                 );
-                                self.sync_zone_key(&key, &sources).await;
+                                let requested = self.requested.entry(key).or_default();
+                                for source in sources {
+                                    if !requested.contains(&source) {
+                                        requested.push(source);
+                                    }
+                                }
                             }
                         }
                     }
@@ -815,114 +832,237 @@ impl SecondaryManager {
         })
     }
 
-    /// Check the zone with its primaries and transfer it when it changed. The
-    /// ones that sent a NOTIFY (`notified_by`) come first and are all asked:
-    /// the others may not have the change yet (RFC 1996 §3.11).
-    async fn sync_zone_key(&mut self, key: &str, notified_by: &[IpAddr]) {
+    /// Evict the zones whose SOA EXPIRE elapsed (RFC 1035 §4.2.2).
+    fn expire_zones(&mut self) {
+        let now = Instant::now();
+        for rt in self.zones.values_mut() {
+            if let Some(exp) = rt.expires_at
+                && now >= exp
+            {
+                tracing::error!(
+                    zone = %rt.spec.origin,
+                    "Secondary zone SOA EXPIRE elapsed without successful refresh; removing expired zone"
+                );
+                self.catalog.remove_missing(&rt.spec.origin);
+                rt.expires_at = None;
+                rt.last_sync = None;
+            }
+        }
+    }
+
+    /// Zones that are due or were asked for, and are not being checked now.
+    fn waiting_keys(&self, now: Instant) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .zones
+            .iter()
+            .filter(|(key, rt)| {
+                !self.in_flight.contains(*key)
+                    && (now >= rt.next_attempt || self.requested.contains_key(*key))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        // The longest-waiting zones get the free slots first.
+        keys.sort_by_key(|key| self.zones[key].next_attempt);
+        keys
+    }
+
+    fn start_due_checks(
+        &mut self,
+        running: &mut JoinSet<SyncTimers>,
+        running_keys: &mut HashMap<tokio::task::Id, String>,
+    ) {
+        for key in self.waiting_keys(Instant::now()) {
+            if running.len() >= MAX_CONCURRENT_SYNCS {
+                break;
+            }
+            let notified_by = self.requested.remove(&key).unwrap_or_default();
+            let spec = self.zones[&key].spec.clone();
+            let catalog = self.catalog.clone();
+            let transfer_timeout = self.transfer_timeout;
+            let handle = running.spawn(async move {
+                sync_zone(&catalog, &spec, &notified_by, transfer_timeout).await
+            });
+            running_keys.insert(handle.id(), key.clone());
+            self.in_flight.insert(key);
+        }
+    }
+
+    /// When the loop must look at the timers again. A completed check or a
+    /// NOTIFY wakes it earlier.
+    fn next_wakeup(&self) -> Instant {
+        let now = Instant::now();
+        let fallback = now + Duration::from_secs(30);
+        if !self.waiting_keys(now).is_empty() {
+            // Zones wait for a free slot, which only a completed check frees.
+            return fallback;
+        }
+        self.zones
+            .iter()
+            .filter(|(key, _)| !self.in_flight.contains(*key))
+            .map(|(_, rt)| rt.next_attempt)
+            .min()
+            .map_or(fallback, |next| next.min(fallback))
+    }
+
+    fn failed_timers(&self, key: &str) -> SyncTimers {
+        let Some(rt) = self.zones.get(key) else {
+            return SyncTimers::Failed { retry_secs: 0 };
+        };
+        SyncTimers::Failed {
+            retry_secs: retry_secs(&self.catalog, &rt.spec),
+        }
+    }
+
+    fn apply_timers(&mut self, key: &str, timers: SyncTimers) {
         let Some(rt) = self.zones.get_mut(key) else {
             return;
         };
-        let origin = rt.spec.origin.clone();
-        let notified = |primary: &SocketAddr| notified_by.contains(&primary.ip().to_canonical());
-        let mut primaries = rt.spec.primaries.clone();
-        primaries.sort_by_key(|primary| !notified(primary));
-        let tsig_key = rt.spec.tsig_key.clone();
-        let min_r = rt.spec.min_refresh_secs;
-        let max_r = rt.spec.max_refresh_secs;
-        let current_arc: Option<Arc<Zone>> = self
-            .catalog
-            .find_zone(&origin)
-            .filter(|z| z.origin == origin);
-
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut unchanged: Option<SoaData> = None;
-        for primary in primaries.iter().copied() {
-            if unchanged.is_some() && !notified(&primary) {
-                break;
+        let now = Instant::now();
+        match timers {
+            SyncTimers::Synced {
+                refresh_secs,
+                expire_secs,
+            } => {
+                rt.last_sync = Some(now);
+                rt.next_attempt = now + Duration::from_secs(u64::from(refresh_secs));
+                rt.expires_at = Some(now + Duration::from_secs(u64::from(expire_secs)));
             }
-            // When we already have a local zone, probe the primary SOA first to
-            // avoid unnecessary TCP transfer connections.
-            if let Some(ref cur) = current_arc {
-                match query_primary_soa(&origin, primary, tsig_key.as_ref()).await {
-                    Ok(remote_soa) if !serial_gt(remote_soa.serial, cur.soa.serial) => {
-                        tracing::debug!(
-                            zone = %origin,
-                            %primary,
-                            serial = cur.soa.serial,
-                            "Secondary zone is up to date"
-                        );
-                        unchanged = Some(remote_soa);
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                }
+            SyncTimers::Failed { retry_secs } => {
+                rt.next_attempt = now + Duration::from_secs(u64::from(retry_secs));
             }
+        }
+    }
 
-            match pull_zone_from_primary(
-                &origin,
-                primary,
-                current_arc.as_deref(),
-                tsig_key.as_ref(),
-            )
-            .await
-            {
-                Ok((maybe_zone, outcome)) => {
-                    let now = Instant::now();
-                    let active_soa = if let Some(new_zone) = maybe_zone {
-                        let soa = new_zone.soa.clone();
-                        self.catalog.insert(new_zone);
-                        soa
-                    } else if let Some(ref cur) = current_arc {
-                        cur.soa.clone()
-                    } else {
-                        continue;
-                    };
-                    let refresh = active_soa.refresh.clamp(min_r, max_r);
-                    rt.last_sync = Some(now);
-                    rt.next_attempt = now + Duration::from_secs(u64::from(refresh));
-                    rt.expires_at =
-                        Some(now + Duration::from_secs(u64::from(active_soa.expire.max(60))));
-                    tracing::info!(
+    /// Check one zone in place, as the background loop would.
+    #[cfg(test)]
+    async fn sync_zone_key(&mut self, key: &str, notified_by: &[IpAddr]) {
+        let Some(rt) = self.zones.get(key) else {
+            return;
+        };
+        let spec = rt.spec.clone();
+        let timers = sync_zone(&self.catalog, &spec, notified_by, self.transfer_timeout).await;
+        self.apply_timers(key, timers);
+    }
+}
+
+/// SOA RETRY of the zone being served, clamped to the configured bounds, or
+/// `min_refresh_secs` while nothing is served yet.
+fn retry_secs(catalog: &ZoneCatalog, spec: &SecondaryZoneSpec) -> u32 {
+    catalog
+        .find_zone(&spec.origin)
+        .filter(|zone| zone.origin == spec.origin)
+        .map(|zone| {
+            zone.soa
+                .retry
+                .clamp(spec.min_refresh_secs, spec.max_refresh_secs)
+        })
+        .unwrap_or(spec.min_refresh_secs)
+}
+
+/// Check the zone with its primaries and transfer it when it changed. The
+/// ones that sent a NOTIFY (`notified_by`) come first and are all asked:
+/// the others may not have the change yet (RFC 1996 §3.11). Each transfer
+/// from one primary is abandoned after `transfer_timeout`.
+async fn sync_zone(
+    catalog: &ZoneCatalog,
+    spec: &SecondaryZoneSpec,
+    notified_by: &[IpAddr],
+    transfer_timeout: Duration,
+) -> SyncTimers {
+    let origin = &spec.origin;
+    let notified = |primary: &SocketAddr| notified_by.contains(&primary.ip().to_canonical());
+    let mut primaries = spec.primaries.clone();
+    primaries.sort_by_key(|primary| !notified(primary));
+    let tsig_key = spec.tsig_key.as_ref();
+    let min_r = spec.min_refresh_secs;
+    let max_r = spec.max_refresh_secs;
+    let current_arc: Option<Arc<Zone>> = catalog.find_zone(origin).filter(|z| z.origin == *origin);
+
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut unchanged: Option<SoaData> = None;
+    for primary in primaries.iter().copied() {
+        if unchanged.is_some() && !notified(&primary) {
+            break;
+        }
+        // When we already have a local zone, probe the primary SOA first to
+        // avoid unnecessary TCP transfer connections.
+        if let Some(ref cur) = current_arc {
+            match query_primary_soa(origin, primary, tsig_key).await {
+                Ok(remote_soa) if !serial_gt(remote_soa.serial, cur.soa.serial) => {
+                    tracing::debug!(
                         zone = %origin,
                         %primary,
-                        ?outcome,
-                        next_refresh_secs = refresh,
-                        "Synchronized secondary zone from primary"
+                        serial = cur.soa.serial,
+                        "Secondary zone is up to date"
                     );
-                    return;
+                    unchanged = Some(remote_soa);
+                    continue;
                 }
+                Ok(_) => {}
                 Err(e) => {
                     last_err = Some(e);
+                    continue;
                 }
             }
         }
 
-        if let Some(soa) = unchanged {
-            let now = Instant::now();
-            let refresh = soa.refresh.clamp(min_r, max_r);
-            rt.last_sync = Some(now);
-            rt.next_attempt = now + Duration::from_secs(u64::from(refresh));
-            rt.expires_at = Some(now + Duration::from_secs(u64::from(soa.expire.max(60))));
-            return;
+        let pulled = tokio::time::timeout(
+            transfer_timeout,
+            pull_zone_from_primary(origin, primary, current_arc.as_deref(), tsig_key),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "transfer of {origin} from {primary} did not finish within {}s",
+                transfer_timeout.as_secs()
+            ))
+        });
+        match pulled {
+            Ok((maybe_zone, outcome)) => {
+                let active_soa = if let Some(new_zone) = maybe_zone {
+                    let soa = new_zone.soa.clone();
+                    catalog.insert(new_zone);
+                    soa
+                } else if let Some(ref cur) = current_arc {
+                    cur.soa.clone()
+                } else {
+                    continue;
+                };
+                let refresh = active_soa.refresh.clamp(min_r, max_r);
+                tracing::info!(
+                    zone = %origin,
+                    %primary,
+                    ?outcome,
+                    next_refresh_secs = refresh,
+                    "Synchronized secondary zone from primary"
+                );
+                return SyncTimers::Synced {
+                    refresh_secs: refresh,
+                    expire_secs: active_soa.expire.max(60),
+                };
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
         }
-
-        // All primaries failed: schedule retry using SOA retry (clamped) or min_refresh_secs.
-        let retry_secs = current_arc
-            .as_ref()
-            .map(|z| z.soa.retry.clamp(min_r, max_r))
-            .unwrap_or(min_r);
-        rt.next_attempt = Instant::now() + Duration::from_secs(u64::from(retry_secs));
-        tracing::warn!(
-            zone = %origin,
-            retry_secs,
-            error = ?last_err,
-            "Secondary zone sync failed across all primaries; will retry"
-        );
     }
+
+    if let Some(soa) = unchanged {
+        return SyncTimers::Synced {
+            refresh_secs: soa.refresh.clamp(min_r, max_r),
+            expire_secs: soa.expire.max(60),
+        };
+    }
+
+    // All primaries failed: schedule retry using SOA retry (clamped) or min_refresh_secs.
+    let retry_secs = retry_secs(catalog, spec);
+    tracing::warn!(
+        zone = %origin,
+        retry_secs,
+        error = ?last_err,
+        "Secondary zone sync failed across all primaries; will retry"
+    );
+    SyncTimers::Failed { retry_secs }
 }
 
 #[cfg(test)]
@@ -1516,5 +1656,160 @@ mod tests {
             "expected TXID header mismatch rejection, got: {err}"
         );
         server.await.unwrap();
+    }
+
+    fn soa_data(origin: &str, serial: u32) -> SoaData {
+        SoaData {
+            mname: DnsName::from_str(&format!("ns1.{origin}")).unwrap(),
+            rname: DnsName::from_str(&format!("admin.{origin}")).unwrap(),
+            serial,
+            refresh: 3600,
+            retry: 600,
+            expire: 86400,
+            minimum: 300,
+        }
+    }
+
+    /// Answer every SOA query on `socket` with `serial` for `origin`, counting them.
+    fn answer_soa(
+        socket: UdpSocket,
+        origin: &'static str,
+        serial: u32,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reply = Message::decode(&buf[..len]).unwrap();
+                reply.header.qr = true;
+                reply.answers = vec![ResourceRecord {
+                    name: DnsName::from_str(origin).unwrap(),
+                    rtype: RecordType::SOA,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::SOA(soa_data(origin, serial)),
+                }];
+                let _ = socket.send_to(&reply.encode(), peer).await;
+            }
+        });
+        count
+    }
+
+    fn spec_for(origin: &str, primary: SocketAddr, refresh_secs: u32) -> SecondaryZoneSpec {
+        SecondaryZoneSpec {
+            origin: DnsName::from_str(origin).unwrap(),
+            primaries: vec![primary],
+            tsig_key: None,
+            allow_update_forwarding: RecursionAcl::from_cidrs(&[]),
+            min_refresh_secs: refresh_secs,
+            max_refresh_secs: refresh_secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_primary_does_not_hold_back_the_other_zones() {
+        // The primary of slow.test. announces a newer serial, then accepts the
+        // transfer and never answers it: each read waits for the I/O timeout.
+        let slow_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_udp.local_addr().unwrap();
+        let slow_tcp = TcpListener::bind(slow_addr).await.unwrap();
+        let _slow_soa = answer_soa(slow_udp, "slow.test.", 2);
+        let (accepted_tx, mut accepted_rx) = mpsc::channel::<()>(4);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = slow_tcp.accept().await {
+                held.push(stream);
+                let _ = accepted_tx.try_send(());
+            }
+        });
+        // fast.test. is current and is checked every second.
+        let fast_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_udp.local_addr().unwrap();
+        let fast_checks = answer_soa(fast_udp, "fast.test.", 1);
+
+        let catalog = ZoneCatalog::new();
+        for origin in ["slow.test.", "fast.test."] {
+            catalog.insert(Zone::new(
+                DnsName::from_str(origin).unwrap(),
+                soa_data(origin, 1),
+                300,
+            ));
+        }
+        let (manager, _tx) = SecondaryManager::new(
+            catalog,
+            vec![
+                spec_for("slow.test.", slow_addr, 3600),
+                spec_for("fast.test.", fast_addr, 1),
+            ],
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = manager.spawn(shutdown_rx);
+
+        tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+            .await
+            .expect("the slow primary receives the transfer request")
+            .unwrap();
+        // While that transfer waits, the other zone keeps its schedule.
+        fast_checks.store(0, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let checks = fast_checks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            checks >= 2,
+            "fast.test. was checked {checks} times while slow.test. was transferring"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the manager stops at shutdown without waiting for the transfer")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_never_finishes_is_abandoned_at_the_deadline() {
+        // Every message arrives well within the per-message I/O timeout, but
+        // the transfer never sends its closing SOA.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let request = read_tcp_frame(&mut stream).await.unwrap().unwrap();
+                    let mut opening = Message::decode(&request).unwrap();
+                    opening.header.qr = true;
+                    opening.authority.clear();
+                    opening.answers = vec![soa(2)];
+                    if write_tcp_frame(&mut stream, &opening.encode())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    for host in 0u8.. {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let mut reply = Message::decode(&request).unwrap();
+                        reply.header.qr = true;
+                        reply.authority.clear();
+                        reply.answers = vec![a(&format!("h{host}"), host)];
+                        if write_tcp_frame(&mut stream, &reply.encode()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let catalog = ZoneCatalog::new();
+        let spec = spec_for("xfr-in.test.", primary, 60);
+
+        let timers = tokio::time::timeout(
+            Duration::from_secs(10),
+            sync_zone(&catalog, &spec, &[], Duration::from_secs(1)),
+        )
+        .await
+        .expect("the transfer is abandoned at its deadline");
+        assert_eq!(timers, SyncTimers::Failed { retry_secs: 60 });
+        assert!(catalog.find_zone(&spec.origin).is_none());
     }
 }

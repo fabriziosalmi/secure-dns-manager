@@ -6,6 +6,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- **Secondary zones no longer wait for each other**: every secondary zone is checked in its own task, at most 16 at a time, so a primary that is slow rather than down holds back only its own zone. Before, one transfer could stall the refresh of every other secondary zone until their SOA EXPIRE removed them. A transfer from one primary is now abandoned after 2 hours (the BIND `max-transfer-time-in` default) even when each message arrives within the 10 second I/O timeout, and NOTIFY messages that arrive during a check become one more check of that zone. Checks still running at shutdown are cancelled.
+
 ## [5.3.0] - 2026-12-28
 
 ### Added
