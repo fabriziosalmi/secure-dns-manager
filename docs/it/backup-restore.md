@@ -90,6 +90,34 @@ le risposte con owner, tipo, classe, TTL e RDATA attesi. Confermare che i log no
 errori di migrazione, caricamento del catalogo o listener prima di instradare il traffico. Mantenere il
 database precedente intatto finché il servizio ripristinato non ha superato questi controlli.
 
+## Chiavi DNSSEC e stato delle trust anchor
+
+PostgreSQL contiene zone e record, non il materiale DNSSEC. Con
+`[authoritative.dnssec] enabled = true`, le chiavi di firma di ogni zona sono file
+in `key_directory` (predefinita `/var/lib/rdns/keys`, un `*.keys.json` per zona).
+Un server che non trova chiavi per una zona genera un nuovo KSK e un nuovo ZSK e
+firma con quelli. Dopo un ripristino senza quella directory, la zona viene servita
+firmata da chiavi che il record DS nella zona padre non riconosce, e i resolver
+che validano ne rifiutano le risposte finché la zona padre non pubblica un nuovo DS.
+
+- Eseguire il backup di `key_directory` insieme al dump del database, con la
+  stessa protezione: contiene chiavi private.
+- Se `RDNS_DNSSEC_KEY_ENCRYPTION_KEY` è impostata, i file sono cifrati
+  (`rdns-encrypted-key-bundle-v1`) e non si leggono senza quella chiave. Tenere la
+  chiave nel secret manager, mai nello stesso backup dei file.
+- Ripristinare la directory prima del primo avvio. Il server rifiuta una
+  directory delle chiavi che non appartiene al suo utente effettivo o è
+  scrivibile da gruppo o da altri, e un file di chiave che è un symlink o non ha
+  modo `0600`: ripristinare conservando i permessi (ad esempio
+  `tar --preserve-permissions`) ed eseguire `chown -R` verso l'utente del servizio.
+
+Con `dnssec_trust_anchor_state_file` impostato, il resolver conserva lo stato
+RFC 5011 delle trust anchor in quel file, più un file accanto per ogni zona
+tracciata sotto la radice. Eseguire il backup anche di questi file. Se mancano
+all'avvio, il tracciamento riparte dalle trust anchor configurate o incluse nel
+pacchetto; un file che non si decodifica viene rifiutato, non sostituito con
+quelle trust anchor.
+
 ## Regressione automatica
 
 `tests/parity/run.sh` verifica questo percorso di ripristino a ogni esecuzione completa di parità.

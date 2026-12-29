@@ -15,6 +15,8 @@ pidfile = "/var/run/rdns/rdns.pid"
 # Valid range: 1..8192. Increasing this can increase memory use under load.
 udp_max_inflight = 4096
 # Per-listener concurrent connection ceilings (valid range: 1..65535).
+# All TCP and DoT listeners together also accept at most 768 connections, and
+# each DoT listener at most 256; both are fixed at build time.
 # tcp_max_connections = 512
 # doh_max_connections = 256
 # doq_max_connections = 256
