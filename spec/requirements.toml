@@ -437,6 +437,10 @@ tests = [
   "cache::fast_store::tests::configured_cache_byte_budget_is_a_hard_aggregate_limit_and_flush_releases_it",
   "cache::fast_store::tests::concurrent_cache_misses_cannot_exceed_the_aggregate_byte_budget",
   "cache::fast_store::tests::evictions_and_flushes_are_observable_under_capacity_and_flush",
+  "cache::fast_store::tests::a_full_cache_admits_a_new_name_by_evicting_the_oldest_one",
+  "cache::fast_store::tests::a_larger_replacement_at_capacity_keeps_byte_accounting_exact",
+  "cache::fast_store::tests::a_shard_evicts_in_insertion_order_and_skips_replaced_or_removed_keys",
+  "cache::fast_store::tests::a_shard_order_stays_bounded_when_one_key_is_replaced_many_times",
 ]
 gaps = '''
 Verified as written: positive and negative cache entries cap TTLs without raising received TTLs (RFC 2181 §8, RFC 2308 §§3-5), delegation cache TTLs are capped at configured max_ttl, RFC 8020 NXDOMAIN subtrees and RFC 2308 §7 bounded SERVFAIL failure caching are enforced and cleared on flush, and aggregate memory/capacity bounds plus eviction and flush counters are observable via CacheStats.'''

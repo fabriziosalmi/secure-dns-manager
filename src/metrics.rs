@@ -215,7 +215,7 @@ pub(crate) fn build_metrics(
          # TYPE rdns_cache_insertions_total counter\n\
          rdns_cache_insertions_total {}\n\
          \n\
-         # HELP rdns_cache_admission_rejections_total Cache entries not admitted at resource capacity\n\
+         # HELP rdns_cache_admission_rejections_total Cache entries not admitted (larger than the byte budget, or the cache is disabled)\n\
          # TYPE rdns_cache_admission_rejections_total counter\n\
          rdns_cache_admission_rejections_total {}\n\
          \n\

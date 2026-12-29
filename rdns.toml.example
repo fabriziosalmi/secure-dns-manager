@@ -47,6 +47,8 @@ tcp = ["0.0.0.0:53", "[::]:53"]
 # idle_timeout_secs = 30
 
 [cache]
+# A full cache evicts its oldest entries to admit new ones. The byte budget
+# (max_bytes, default 256 MiB) usually binds first: about 1.5 KB per answer.
 max_entries = 1_000_000
 max_ttl = 86400
 negative_ttl = 300

@@ -102,6 +102,8 @@ DNS cookie (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) e TCP keepalive 
 
 Cache concorrente a 256 shard basata su `parking_lot::RwLock`. Gli hit di cache acquisiscono solo lock in lettura. Supporta negative caching (RFC 2308), limitazione superiore del TTL (i TTL ricevuti non vengono mai aumentati) e serve-stale RFC 8767.
 
+Quando si raggiunge `max_entries` o `max_bytes`, una nuova risposta rimuove la voce più vecchia di uno shard, in tempo costante, così una cache piena continua ad accettare nomi nuovi. Con i valori predefiniti si raggiunge prima il budget di byte: una risposta con un solo record di indirizzo vale circa 1,5 KB, quindi 256 MiB ne contengono circa 180.000.
+
 ```toml
 [cache]
 max_entries = 1_000_000

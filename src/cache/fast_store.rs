@@ -1,7 +1,7 @@
 use super::entry::{CacheEntry, CacheKey};
 use crate::fasthash::{FxBuildHasher, fx_hash};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,6 +23,112 @@ pub struct CacheStats {
     pub flushes: u64,
 }
 
+/// One cached entry and its position in the shard's insertion order.
+struct Slot {
+    entry: Arc<CacheEntry>,
+    seq: u64,
+}
+
+/// One shard: the entries, plus their insertion order for eviction.
+///
+/// Every insert or replacement appends `(key, seq)` to `order` and stamps the
+/// slot with the same `seq`. An element of `order` whose `seq` no longer
+/// matches its key's slot belongs to a key that was replaced or removed since;
+/// eviction skips it. `compact_if_needed` keeps such elements fewer than the
+/// live entries plus a small constant, so `order` stays `O(len)` and taking
+/// the oldest entry is `O(1)` amortized.
+struct Shard {
+    map: HashMap<Arc<CacheKey>, Slot, FxBuildHasher>,
+    order: VecDeque<(Arc<CacheKey>, u64)>,
+    next_seq: u64,
+}
+
+impl Shard {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity_and_hasher(capacity, FxBuildHasher::default()),
+            order: VecDeque::with_capacity(capacity),
+            next_seq: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &CacheKey) -> Option<&Arc<CacheEntry>> {
+        self.map.get(key).map(|slot| &slot.entry)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Arc<CacheEntry>> {
+        self.map.values().map(|slot| &slot.entry)
+    }
+
+    /// Insert or replace `key`, which becomes the newest entry of the shard.
+    /// Returns the entry it replaced.
+    fn upsert(&mut self, key: CacheKey, entry: Arc<CacheEntry>) -> Option<Arc<CacheEntry>> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let existing = self
+            .map
+            .get_key_value(&key)
+            .map(|(shared, _)| shared.clone());
+        let (shared, replaced) = match existing {
+            Some(shared) => {
+                let slot = self.map.get_mut(&key).expect("key was just found");
+                slot.seq = seq;
+                (shared, Some(std::mem::replace(&mut slot.entry, entry)))
+            }
+            None => {
+                let shared = Arc::new(key);
+                self.map.insert(shared.clone(), Slot { entry, seq });
+                (shared, None)
+            }
+        };
+        self.order.push_back((shared, seq));
+        self.compact_if_needed();
+        replaced
+    }
+
+    fn remove(&mut self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
+        let removed = self.map.remove(key).map(|slot| slot.entry);
+        if removed.is_some() {
+            self.compact_if_needed();
+        }
+        removed
+    }
+
+    /// Remove and return the entry inserted or replaced longest ago.
+    fn pop_oldest(&mut self) -> Option<Arc<CacheEntry>> {
+        while let Some((key, seq)) = self.order.pop_front() {
+            if self.map.get(&*key).is_some_and(|slot| slot.seq == seq) {
+                return self.map.remove(&*key).map(|slot| slot.entry);
+            }
+        }
+        None
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&CacheKey, &CacheEntry) -> bool) {
+        self.map.retain(|key, slot| keep(key, &slot.entry));
+        self.compact_if_needed();
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > 2 * self.map.len() + 32 {
+            let map = &self.map;
+            self.order
+                .retain(|(key, seq)| map.get(&**key).is_some_and(|slot| slot.seq == *seq));
+        }
+    }
+}
+
 /// High-performance sharded DNS cache using parking_lot RwLock.
 /// Optimized for read-heavy workloads (cache hits are ~99% of queries).
 #[derive(Clone)]
@@ -31,7 +137,7 @@ pub struct FastCacheStore {
 }
 
 struct FastCacheInner {
-    shards: Vec<RwLock<HashMap<CacheKey, Arc<CacheEntry>, FxBuildHasher>>>,
+    shards: Vec<RwLock<Shard>>,
     max_entries: usize,
     max_estimated_bytes: usize,
     entry_count: AtomicUsize,
@@ -74,12 +180,7 @@ impl FastCacheStore {
     ) -> Self {
         let per_shard = max_entries / NUM_SHARDS + 1;
         let shards = (0..NUM_SHARDS)
-            .map(|_| {
-                RwLock::new(HashMap::with_capacity_and_hasher(
-                    per_shard / 4,
-                    FxBuildHasher::default(),
-                ))
-            })
+            .map(|_| RwLock::new(Shard::with_capacity(per_shard / 4)))
             .collect();
 
         Self {
@@ -302,85 +403,53 @@ impl FastCacheStore {
             return;
         }
         entry.accounted_bytes = estimated_bytes;
+        let entry = Arc::new(entry);
         let idx = Self::shard_idx(&key);
         if self.try_reserve_capacity(estimated_bytes) {
-            let mut shard = self.inner.shards[idx].write();
-            if let Some(existing) = shard.get_mut(&key) {
+            let replaced = self.inner.shards[idx].write().upsert(key, entry);
+            if let Some(old) = replaced {
                 self.inner.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.inner
                     .estimated_bytes
-                    .fetch_sub(existing.accounted_bytes, Ordering::Relaxed);
-                *existing = Arc::new(entry);
-            } else {
-                shard.insert(key, Arc::new(entry));
+                    .fetch_sub(old.accounted_bytes, Ordering::Relaxed);
             }
             self.inner.insertions.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
-        // Admission at capacity is serialized. Read lookups and ordinary
-        // insertions do not take this coordinator lock.
+        // At capacity, by entry count or by bytes: evict the oldest entries
+        // until the new one fits, so a full cache keeps admitting new names.
+        // This path is serialized; lookups and ordinary insertions do not
+        // take the coordinator lock, and each eviction is O(1) amortized.
         let _eviction_guard = self.inner.eviction_lock.lock();
         loop {
-            let mut shard = self.inner.shards[idx].write();
-            if let Some(existing) = shard.get_mut(&key) {
-                let old_bytes = existing.accounted_bytes;
-                if estimated_bytes <= old_bytes {
-                    *existing = Arc::new(entry);
-                    self.inner
-                        .estimated_bytes
-                        .fetch_sub(old_bytes - estimated_bytes, Ordering::Relaxed);
-                    self.inner.insertions.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                if self.try_reserve_bytes(estimated_bytes - old_bytes) {
-                    *existing = Arc::new(entry);
-                    self.inner
-                        .estimated_bytes
-                        .fetch_sub(old_bytes, Ordering::Relaxed);
-                    self.inner.insertions.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                // Keep the current value when a larger replacement cannot fit.
-                // Evicting unrelated entries here would churn the entire cache
-                // under a stream of unique miss traffic.
-                self.inner
-                    .rejected_admissions
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            drop(shard);
-
-            if !self.has_byte_capacity(estimated_bytes) {
-                // Byte pressure uses reject-on-full admission. Keeping existing
-                // entries avoids allocator churn and preserves the hot set.
-                self.inner
-                    .rejected_admissions
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-
-            if self.try_reserve_capacity(estimated_bytes) {
+            {
                 let mut shard = self.inner.shards[idx].write();
-                if let Some(existing) = shard.get_mut(&key) {
-                    self.inner.entry_count.fetch_sub(1, Ordering::Relaxed);
-                    self.inner
-                        .estimated_bytes
-                        .fetch_sub(existing.accounted_bytes, Ordering::Relaxed);
-                    *existing = Arc::new(entry);
-                } else {
-                    shard.insert(key, Arc::new(entry));
+                match shard.get(&key).map(|existing| existing.accounted_bytes) {
+                    Some(old_bytes) => {
+                        if estimated_bytes <= old_bytes
+                            || self.try_reserve_bytes(estimated_bytes - old_bytes)
+                        {
+                            if estimated_bytes < old_bytes {
+                                self.inner
+                                    .estimated_bytes
+                                    .fetch_sub(old_bytes - estimated_bytes, Ordering::Relaxed);
+                            }
+                            shard.upsert(key, entry);
+                            self.inner.insertions.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    None => {
+                        if self.try_reserve_capacity(estimated_bytes) {
+                            shard.upsert(key, entry);
+                            self.inner.insertions.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
                 }
-                self.inner.insertions.fetch_add(1, Ordering::Relaxed);
-                return;
             }
-            if !self.has_byte_capacity(estimated_bytes) {
-                self.inner
-                    .rejected_admissions
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            if !self.evict_round_robin_oldest() {
+            if !self.evict_oldest() {
                 self.inner
                     .rejected_admissions
                     .fetch_add(1, Ordering::Relaxed);
@@ -430,29 +499,14 @@ impl FastCacheStore {
         false
     }
 
-    #[inline]
-    fn has_byte_capacity(&self, bytes: usize) -> bool {
-        bytes <= self.inner.max_estimated_bytes
-            && self.inner.estimated_bytes.load(Ordering::Relaxed)
-                <= self.inner.max_estimated_bytes - bytes
-    }
-
-    /// Evict from a round-robin shard; the aggregate count enforces the hard cap.
-    fn evict_round_robin_oldest(&self) -> bool {
+    /// Evict the oldest entry of the next non-empty shard in round-robin
+    /// order; the aggregate count and byte budget enforce the hard limits.
+    fn evict_oldest(&self) -> bool {
         let start = self.inner.evict_cursor.fetch_add(1, Ordering::Relaxed) % NUM_SHARDS;
         for offset in 0..NUM_SHARDS {
             let shard_index = (start + offset) % NUM_SHARDS;
-            let mut shard = self.inner.shards[shard_index].write();
-            let stale_window = self.stale_window();
-            let oldest = shard
-                .iter()
-                .filter(|(_, entry)| entry.is_past_stale_window(stale_window))
-                .min_by_key(|(_, entry)| entry.inserted_at)
-                .or_else(|| shard.iter().min_by_key(|(_, entry)| entry.inserted_at))
-                .map(|(key, _)| key.clone());
-            if let Some(key) = oldest
-                && let Some(entry) = shard.remove(&key)
-            {
+            let evicted = self.inner.shards[shard_index].write().pop_oldest();
+            if let Some(entry) = evicted {
                 self.inner.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.inner
                     .estimated_bytes
@@ -901,11 +955,14 @@ mod tests {
             );
             assert!(store.stats().estimated_bytes <= budget);
         }
-        assert!(store.stats().entries <= 4);
-        assert_eq!(store.stats().entries, 4);
-        assert_eq!(store.stats().evictions, 0);
-        assert_eq!(store.stats().rejected_admissions, 60);
-        assert!(store.lookup(&first_key).is_some());
+        // A full byte budget evicts the oldest entries instead of refusing
+        // new names. Names from budget-10 on are one byte longer, so only
+        // three of the last ones fit in the budget of four short ones.
+        assert_eq!(store.stats().entries, 3);
+        assert_eq!(store.stats().evictions, 61);
+        assert_eq!(store.stats().rejected_admissions, 0);
+        assert!(store.lookup(&first_key).is_none());
+        assert!(store.lookup(&make_key("budget-63.example.")).is_some());
 
         store.flush();
         assert_eq!(store.stats().entries, 0);
@@ -933,6 +990,94 @@ mod tests {
         assert!(store.remove(&key));
         assert_eq!(store.stats().estimated_bytes, 0);
         assert!(!store.remove(&key));
+    }
+
+    #[test]
+    fn a_larger_replacement_at_capacity_keeps_byte_accounting_exact() {
+        // Cloned first: the estimate counts allocated label capacity, and the
+        // cache stores clones.
+        let key = make_key("grow.example.").clone();
+        let small = make_entry("grow.example.", Ipv4Addr::new(192, 0, 2, 1), 300);
+        let mut large = make_entry("grow.example.", Ipv4Addr::new(192, 0, 2, 1), 300);
+        large.answers.push(large.answers[0].clone());
+        large.answers[1].rdata = RData::A(Ipv4Addr::new(192, 0, 2, 2));
+        let (small_bytes, large_bytes) = (
+            small.estimated_cache_bytes(&key),
+            large.estimated_cache_bytes(&key),
+        );
+        assert!(large_bytes > small_bytes);
+        // One entry fills the count limit, so the replacement takes the
+        // at-capacity path.
+        let store = FastCacheStore::with_memory_limit(1, small_bytes + large_bytes, 86400, 300);
+        store.insert(key.clone(), small);
+        store.insert(key.clone(), large);
+        assert_eq!(store.stats().entries, 1);
+        assert_eq!(store.lookup_internal(&key).unwrap().answers.len(), 2);
+        assert_eq!(store.stats().estimated_bytes, large_bytes);
+        assert!(store.remove(&key));
+        assert_eq!(store.stats().estimated_bytes, 0);
+    }
+
+    #[test]
+    fn a_full_cache_admits_a_new_name_by_evicting_the_oldest_one() {
+        let names: Vec<String> = (0..6).map(|i| format!("full-{i}.example.")).collect();
+        let bytes = make_entry(&names[0], Ipv4Addr::new(192, 0, 2, 1), 300)
+            .estimated_cache_bytes(&make_key(&names[0]));
+        // Room for five entries by bytes, while the entry limit is far away.
+        let store = FastCacheStore::with_memory_limit(1000, bytes * 5, 86400, 300);
+        for name in &names {
+            store.insert(
+                make_key(name),
+                make_entry(name, Ipv4Addr::new(192, 0, 2, 1), 300),
+            );
+        }
+        let stats = store.stats();
+        assert_eq!(stats.entries, 5);
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(stats.rejected_admissions, 0);
+        assert!(stats.estimated_bytes <= bytes * 5);
+        assert!(
+            store.lookup(&make_key(&names[5])).is_some(),
+            "the new name must be cached"
+        );
+        assert!(
+            store.lookup(&make_key(&names[0])).is_none(),
+            "the oldest name makes room"
+        );
+    }
+
+    #[test]
+    fn a_shard_evicts_in_insertion_order_and_skips_replaced_or_removed_keys() {
+        let mut shard = Shard::with_capacity(4);
+        let entry = |ip| Arc::new(make_entry("x.example.", Ipv4Addr::new(192, 0, 2, ip), 300));
+        for name in ["a.example.", "b.example.", "c.example.", "d.example."] {
+            assert!(shard.upsert(make_key(name), entry(1)).is_none());
+        }
+        // Replacing a makes it the newest; removing b leaves a stale element.
+        assert!(shard.upsert(make_key("a.example."), entry(2)).is_some());
+        assert!(shard.remove(&make_key("b.example.")).is_some());
+        let evicted: Vec<u8> = std::iter::from_fn(|| shard.pop_oldest())
+            .map(|e| match e.answers[0].rdata {
+                RData::A(ip) => ip.octets()[3],
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(evicted, vec![1, 1, 2]);
+        assert_eq!(shard.len(), 0);
+        assert!(shard.get(&make_key("a.example.")).is_none());
+    }
+
+    #[test]
+    fn a_shard_order_stays_bounded_when_one_key_is_replaced_many_times() {
+        let mut shard = Shard::with_capacity(4);
+        let entry = Arc::new(make_entry("hot.example.", Ipv4Addr::new(192, 0, 2, 1), 300));
+        for _ in 0..10_000 {
+            shard.upsert(make_key("hot.example."), entry.clone());
+            assert!(shard.order.len() <= 2 * shard.len() + 33);
+        }
+        assert_eq!(shard.len(), 1);
+        assert!(shard.pop_oldest().is_some());
+        assert!(shard.pop_oldest().is_none());
     }
 
     #[test]
@@ -965,7 +1110,7 @@ mod tests {
         assert!(stats.estimated_bytes <= budget);
         assert!(stats.entries > 0);
         assert!(stats.entries <= 31);
-        assert!(stats.rejected_admissions > 0);
+        assert!(stats.evictions > 0);
     }
 
     #[test]

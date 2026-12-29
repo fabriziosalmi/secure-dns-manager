@@ -6,6 +6,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Changed
+- **A full cache evicts its oldest entries to admit new answers, in constant time** (#208). Each shard keeps its entries in insertion order, so taking the oldest one no longer scans the shard. When the byte budget (`max_bytes`) is full, a new answer now evicts the oldest entries instead of being refused until older ones expire; with the defaults the byte budget binds first, at about 180,000 single-address answers. Measured on an Apple M4 Pro with the new `cache::eviction_scale_tests::eviction_at_capacity_report` (1,000,000 entries, median of three runs): inserts at capacity from 5,871 to 641,358 per second on one thread and from 5,557 to 404,234 on four, lookup p99.9 during evictions from 147 to 1.5 microseconds, peak RSS from about 1.33 to 1.22 GB (two runs each); filling an empty cache takes 1.04 s instead of 0.95 s.
+
+### Fixed
+- **Byte accounting stays exact when a cached answer is replaced by a larger one while the cache is full.** The replacement subtracted the old size twice, so the accounted total fell below the memory actually held.
+
 ### Added
 - **CI runs `cargo-deny` 0.22.3 against `deny.toml`** in the `supply-chain` job, as a blocking gate on licenses, sources, bans and advisories. `deny.toml` now bans `libsqlite3-sys`, which replaces the earlier `cargo tree` check that passed whenever `cargo tree` itself failed.
 - **CI runs two ignored unit tests that need no external service**: the RSA RRSIG serial-wrap test (OpenSSL generates the key) and the process-wide TCP admission stress test, each alone with `--exact` and required to report exactly one passed test.
