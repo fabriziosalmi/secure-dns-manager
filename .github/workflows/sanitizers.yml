@@ -22,6 +22,10 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: never
+      # rust-toolchain.toml pins the stable compiler for every other job, and
+      # it outranks `rustup default`. RUSTUP_TOOLCHAIN outranks the file, so
+      # this job gets the nightly that accepts -Z.
+      RUSTUP_TOOLCHAIN: nightly
       RUSTFLAGS: "-Z sanitizer=thread"
       TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
     steps:
@@ -29,7 +33,6 @@ jobs:
       - name: Install Rust nightly with rust-src
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src
-          rustup default nightly
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
