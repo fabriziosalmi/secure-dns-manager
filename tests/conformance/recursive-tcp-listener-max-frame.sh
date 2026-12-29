@@ -26,6 +26,8 @@ LISTENER_PEER="${RDNS_LISTENER_PEER:-bind}"
 LISTENER_MODE="${RDNS_LISTENER_MODE:-resolver}"
 POWERDNS_IMAGE="${RDNS_LISTENER_POWERDNS_IMAGE:-rdns-powerdns-recursor-stable:5.4.9}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-listener-max-frame.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 SERVER_PID=""
 FAULT_PROXY_PID=""
 FAULT_PLAN="${RDNS_LISTENER_FAULT_PLAN:-}"

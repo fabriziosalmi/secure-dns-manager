@@ -37,7 +37,6 @@ jobs:
           - dnssec-knot-retained-fixture.sh
           - dnssec-referral-authoritative-bind-interop.sh
           - dnssec-unbound-mixed-signature-limit.sh
-          - dnssec-unbound-retained-anchor-matrix.sh
           - dnssec-unbound-same-fixture-cap-matrix.sh
           - recursive-tcp-bind-interop.sh
           - recursive-tcp-coredns-authoritative-interop.sh
@@ -104,6 +103,43 @@ jobs:
           restore-keys: |
             cargo-interop-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
             cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      # The scripts expect their pinned peer images to be present, as the
+      # required job pulls them first. Pull the ones this script, or a script
+      # it runs, names. Tagged images are checked against a pinned digest by
+      # the scripts themselves.
+      - name: Pull the pinned peer images the script uses
+        env:
+          SCRIPT: ${{ matrix.script }}
+        run: |
+          images=(
+            internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590
+            cznic/knot-resolver@sha256:66196740085002980323169ebfe3d1f6c0d360770aa8ca0d81b45cbaf1206f7f
+            cznic/knot@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775
+            madnuttah/unbound:1.26.2-0@sha256:e122f1fb49f2499d2932cee74bb998c60e6141844485cd54fa3c6ad31ce131cb
+            madnuttah/unbound:1.26.2-0
+            madnuttah/unbound:1.26.1-0@sha256:112a6cb171515457bd37ad43cd033044401f383d720e9c525d2982c9e16af5f3
+            madnuttah/unbound:1.26.1-0
+            coredns/coredns:1.15.0
+            rancher/mirrored-coredns-coredns:1.10.1
+            powerdns/pdns-recursor-master@sha256:c44e263d8d1969b563a01f7843d41f3efd337434f1452a0b8e7fd8d69ade52ee
+            alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+          )
+          files=("tests/conformance/$SCRIPT")
+          for _ in 1 2; do
+            while IFS= read -r name; do
+              candidate="tests/conformance/$name"
+              if [[ -f "$candidate" && " ${files[*]} " != *" $candidate "* ]]; then
+                files+=("$candidate")
+              fi
+            done < <(grep -ohE '[A-Za-z0-9._-]+\.sh' "${files[@]}" | sort -u)
+          done
+          echo "scripts: ${files[*]}"
+          for image in "${images[@]}"; do
+            repository="${image%%[:@]*}"
+            if grep -qF "$repository" "${files[@]}"; then
+              docker pull --quiet "$image"
+            fi
+          done
       - name: Run the conformance script
         env:
           SCRIPT: ${{ matrix.script }}

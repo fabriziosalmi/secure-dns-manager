@@ -26,6 +26,8 @@ case "${RDNS_COREDNS_AUTHORITY_VERSION:-1.15.0}" in
 esac
 NAME="rdns-authoritative-coredns-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-authoritative-coredns.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 QUERY_COUNT="${RDNS_INTEROP_QUERY_COUNT:-2}"
 if [[ ! "$QUERY_COUNT" =~ ^[0-9]+$ ]] || (( QUERY_COUNT < 2 || QUERY_COUNT > 26 )); then
   echo "RDNS_INTEROP_QUERY_COUNT must be in [2, 26]" >&2

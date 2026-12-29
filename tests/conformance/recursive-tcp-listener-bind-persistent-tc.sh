@@ -9,6 +9,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-listener-persistent-tc-$$"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-listener-persistent-tc.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 SERVER_PID=""
 read -r BIND_PORT RDNS_PORT < <(python3 - <<'PORTS'
 import socket

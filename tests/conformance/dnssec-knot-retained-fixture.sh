@@ -17,6 +17,8 @@ NETWORK="rdns-dnssec-knot-replay-${SUFFIX}"
 BIND_NAME="rdns-dnssec-knot-replay-${SUFFIX}-bind"
 KNOT_NAME="rdns-dnssec-knot-replay-${SUFFIX}-resolver"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-knot-replay.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 
 cleanup() {
   local exit_code=$?

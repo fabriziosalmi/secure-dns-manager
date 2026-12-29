@@ -84,6 +84,8 @@ if [[ "$UPSTREAM_KIND" == unbound ]]; then AUTH_NAME="$NAME-bind"; fi
 if [[ "$UPSTREAM_KIND" == knot ]]; then AUTH_NAME="$NAME-bind"; fi
 if [[ "$UPSTREAM_KIND" == powerdns ]]; then AUTH_NAME="$NAME-bind"; fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-both-mode-bind.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 SERVER_PID=""
 FAULT_PROXY_PID=""
 FAULT_PLAN="${RDNS_BOTH_FAULT_PLAN:-}"

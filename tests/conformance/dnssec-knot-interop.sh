@@ -9,6 +9,8 @@ KNOT_IMAGE="cznic/knot-resolver@sha256:66196740085002980323169ebfe3d1f6c0d360770
 SUFFIX="$$-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
 NETWORK="rdns-dnssec-knot-${SUFFIX}-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-knot.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 BIND_NAME="rdns-dnssec-knot-${SUFFIX}-bind"
 KNOT_NAME="rdns-dnssec-knot-${SUFFIX}-resolver"
 SIGNING_ALGORITHMS="${RDNS_DNSSEC_ALGORITHMS:-8 10 13 14 15 16}"

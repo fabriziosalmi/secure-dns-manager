@@ -14,6 +14,8 @@ UNBOUND_IMAGE_DIGEST="${RDNS_UNBOUND_IMAGE_DIGEST:-sha256:e122f1fb49f2499d2932ce
 NAME="rdns-recursive-unbound-$$"
 NETWORK="$NAME-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-recursive-unbound.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 QUERY_COUNT="${RDNS_INTEROP_QUERY_COUNT:-2}"
 if [[ ! "$QUERY_COUNT" =~ ^[0-9]+$ ]] || (( QUERY_COUNT < 2 || QUERY_COUNT > 26 )); then
   echo "RDNS_INTEROP_QUERY_COUNT must be in [2, 26]" >&2

@@ -11,6 +11,8 @@ RUN_ID="rdns-qname-dnssec-delegation-$$"
 NETWORK="$RUN_ID-net"
 TEST_IMAGE="$RUN_ID-test:local"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-qname-dnssec-delegation.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 ROOT_CONTAINER="$RUN_ID-root"
 COM_CONTAINER="$RUN_ID-com"
 TEST_CONTAINER="$RUN_ID-test"

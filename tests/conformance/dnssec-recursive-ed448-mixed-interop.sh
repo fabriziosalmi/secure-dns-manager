@@ -15,6 +15,8 @@ TEST_IMAGE="$RUN_ID-test:local"
 BIND_NAME="$RUN_ID-bind"
 TEST_NAME="$RUN_ID-test"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-recursive-ed448.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 
 cleanup() {
   local exit_code=$?
