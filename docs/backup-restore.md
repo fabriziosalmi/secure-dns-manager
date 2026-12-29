@@ -90,6 +90,33 @@ answers with the expected owner, type, class, TTL, and RDATA. Confirm logs conta
 no migration, catalog-load, or listener errors before routing traffic. Keep the
 previous database untouched until the restored service has passed these checks.
 
+## DNSSEC keys and trust-anchor state
+
+PostgreSQL holds zones and records, not DNSSEC material. With
+`[authoritative.dnssec] enabled = true`, the signing keys of each zone are files
+in `key_directory` (default `/var/lib/rdns/keys`, one `*.keys.json` per zone).
+A server that finds no keys for a zone generates a new KSK and ZSK and signs with
+them. After a restore without that directory, the zone is served signed by keys
+that the DS record at the parent does not match, and validating resolvers reject
+its answers until the parent publishes a new DS.
+
+- Back up `key_directory` together with the database dump, under the same
+  protection: it holds private keys.
+- If `RDNS_DNSSEC_KEY_ENCRYPTION_KEY` is set, the files are encrypted
+  (`rdns-encrypted-key-bundle-v1`) and cannot be read without that key. Keep the
+  key in the secret manager, never in the same backup as the files.
+- Restore the directory before the first start. The server refuses a key
+  directory that is not owned by its effective user or is group- or
+  world-writable, and a key file that is a symlink or not mode `0600`, so
+  restore with permissions preserved (for example `tar --preserve-permissions`)
+  and `chown -R` to the service user.
+
+With `dnssec_trust_anchor_state_file` set, the resolver keeps its RFC 5011
+trust-anchor state in that file, and one more file next to it for each tracked
+zone below the root. Back these files up as well. If they are missing at
+startup, tracking starts again from the configured or packaged trust anchors;
+a file that cannot be decoded is refused, not replaced with those anchors.
+
 ## Automated regression
 
 `tests/parity/run.sh` exercises this recovery path on every full parity run. It

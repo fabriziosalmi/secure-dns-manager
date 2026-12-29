@@ -132,6 +132,14 @@ The audit trail is append-only at two levels: `rdns_app` has no `UPDATE`, `DELET
 
 Docker Compose runs these steps as the one-shot services `db-init` and `rdns-migrate`; `rdns` starts only after both completed successfully. The Helm chart runs step 2 as a `pre-install,pre-upgrade` hook Job from `migrations.existingSecret`; step 1 needs superuser access to the external database and stays an operator task. For systemd and FreeBSD rc.d, run steps 1 and 2 before `systemctl start rdns` or `service rdns start`, and again before starting an upgraded binary.
 
+### Rolling back an upgrade
+
+Migrations have no down scripts, and a server refuses a schema newer than its binary (step 3). Going back to an earlier release therefore means going back to the database as it was before the upgrade:
+
+1. Before every upgrade, back up the database with `deploy/scripts/backup-postgres.sh`, and the DNSSEC files if signing or RFC 5011 tracking is on ([Backup and restore](/backup-restore)). Record the image digest or release archive that is running.
+2. To roll back, stop `rdns`, restore that backup into an empty database with `deploy/scripts/restore-postgres.sh`, run `deploy/db-init.sql` on it, and start the recorded image or binary against it. Never run the newer release's `rdns --migrate-only` on the restored database.
+3. Changes committed after the backup are not in it: make them again after the rollback.
+
 ## Sign-in with an identity provider
 
 Register a client at the provider, of type *web* or *confidential*, with the authorization code flow and this redirect URI: the public address of the web UI followed by `/login/callback`. Then add to `rdns.toml`:
@@ -245,6 +253,7 @@ The signal must be the only record of its type at the apex. A zone file that als
   - Keep default pod/container security settings: `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, and `automountServiceAccountToken: false`.
   - Pin `image.digest` (`sha256:...`) from the GHCR release image and verify its SLSA provenance attestation (`gh attestation verify`).
   - Keep `podDisruptionBudget.enabled: true` and `networkPolicy.enabled: true` with explicit pod/namespace selectors for API (8080) and metrics (9153); terminate TLS in front of the Management API.
+  - The chart's `config` sets `[api] allow_plain_http_network = true` and `[metrics] allow_unauthenticated_network = true`: the Management API serves plain HTTP on the pod network, so its bearer token crosses that network in clear text, and metrics need no credential. With the default `networkPolicy`, no pod is admitted to ports 8080 and 9153, provided the cluster's CNI enforces NetworkPolicy. Before setting `allowApiFromPodLabels`, put TLS on the path to the API (a TLS-terminating sidecar or service-mesh mTLS), or bind the API to loopback behind such a sidecar and set `allow_plain_http_network = false`.
 - **Linux systemd (`dist/rdns.service`)**:
   - Run as dedicated `rdns:rdns` user with `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`.
   - Keep `/etc/rdns/rdns.toml` free of inline credentials and pass secrets through an `EnvironmentFile=` line added to the unit, pointing to a root-owned file with mode `0600` (the shipped unit has none).
@@ -255,7 +264,7 @@ The signal must be the only record of its type at the apex. A zone file that als
 
 - **Effective config inspection (`--print-config`)**: run `rdns -c /etc/rdns/rdns.toml --print-config` to emit the resolved effective configuration as JSON with database URI passwords redacted (`<redacted>`) and API token entries limited to env var names, IDs, and roles.
 - **Singleton lock path (`RDNS_LOCK_PATH`)**: overrides the default singleton lockfile path; otherwise `rdns` tries `<pidfile_dir>/rdns.lock` and falls back to `/var/run/rdns.lock`.
-- **Configurable listener ceilings (`[limits]`)**: `tcp_max_connections` (default `512`), `doh_max_connections` (default `256`), and `doq_max_connections` (default `256`), each validated in `1..=65535`.
+- **Configurable listener ceilings (`[limits]`)**: `tcp_max_connections` (default `512`), `doh_max_connections` (default `256`), and `doq_max_connections` (default `256`), each validated in `1..=65535`. `tcp_max_connections` applies to each TCP listener; on top of it, all TCP and DoT listeners together accept at most 768 connections (`MAX_DNS_STREAM_CONNECTIONS`), and each DoT listener at most 256 (`MAX_DOT_CONNECTIONS`). Both are fixed at build time, so a `tcp_max_connections` above 768 admits no more connections. DoH and DoQ are outside that shared budget.
 - **Optional DNSSEC key encryption at rest (`RDNS_DNSSEC_KEY_ENCRYPTION_KEY`)**: accepts a 64-hex-character (32-byte) AES-256 key to encrypt persisted authoritative DNSSEC key bundles (`rdns-encrypted-key-bundle-v1`, AES-256-GCM with per-write 12-byte CSPRNG nonce and zone-bound AAD). Legacy plaintext bundles remain readable for migration.
 - **Continuous verification workflows**: `.github/workflows/coverage.yml` publishes LCOV coverage (`cargo-llvm-cov 0.9.4`) on `main`, weekly schedule, and manual dispatch; `.github/workflows/sanitizers.yml` runs targeted concurrent unit tests under nightly ThreadSanitizer weekly and on manual dispatch.
 
