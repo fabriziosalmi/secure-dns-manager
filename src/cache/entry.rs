@@ -140,7 +140,9 @@ impl CacheEntry {
         let mut records = self.answers.len() + self.authority.len() + self.additional.len();
         let mut bytes = size_of::<CacheEntry>()
             .saturating_add(size_of::<CacheKey>())
-            .saturating_add(128) // Arc control block and hash-table node allowance
+            // Arc control blocks and the hash-table node, plus the shared key
+            // and its insertion-order element (up to two per live entry).
+            .saturating_add(192)
             .saturating_add(name_heap(&key.name));
         let mut wire_bytes = key.name.wire_len().saturating_add(4);
         let mut stripped_wire_bytes = wire_bytes;

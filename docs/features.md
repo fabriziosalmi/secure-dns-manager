@@ -102,6 +102,8 @@ DNS cookies (RFC 7873, RFC 9018), Extended DNS Errors (RFC 8914) and TCP keepali
 
 256-shard concurrent cache built on `parking_lot::RwLock`. Cache hits take read locks only. Supports negative caching (RFC 2308), TTL upper-bound clamping (received TTLs are never raised), and RFC 8767 serve-stale.
 
+When `max_entries` or `max_bytes` is reached, a new answer evicts the oldest entry of a shard, in constant time, so a full cache keeps admitting new names. With the defaults the byte budget is reached first: an answer with one address record is accounted at about 1.5 KB, so 256 MiB holds about 180,000 of them.
+
 ```toml
 [cache]
 max_entries = 1_000_000
