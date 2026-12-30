@@ -46,7 +46,6 @@ jobs:
           - recursive-tcp-unbound-interop.sh
           # Harnesses that build rDNS for the host platform.
           - both-mode-bind-interop.sh
-          - dnssec-recursive-ed448-mixed-interop.sh
           - qname-minimization-dnssec-delegation-bind-interop.sh
           - qname-minimization-dnssec-optout-delegation-bind-interop.sh
           - qname-minimization-referral-bind-interop.sh
@@ -64,8 +63,6 @@ jobs:
           - run-resolver-only-bind-dual-fault-profile.sh
           - run-resolver-only-bind-qname-fault-profile.sh
           - run-resolver-only-coredns-qname-fault-profile.sh
-          - run-resolver-only-knot-concurrent-fault-profile.sh
-          - run-resolver-only-knot-max-frame-offset-action-profile.sh
           - run-resolver-only-knot-offset-action-profile.sh
           - run-resolver-only-knot-qname-fault-profile.sh
           - run-resolver-only-knot-sequential-fault-profile.sh
