@@ -19,7 +19,7 @@ harness = [
   { suite = "deploy", pass = "PASS SYS-001 release artifacts generate and bundle validated release-evidence.json with increment and incomplete requirement dispositions" },
 ]
 gaps = '''
-Verified as written: scripts/build_release_manifest.py generates release-evidence.json and evidence-index.json (bound to candidate_commit, version, highest_fully_accepted_increment, SHA-256 artifact digest, and explicit dispositions for every incomplete requirement ID), .github/workflows/release.yml bundles and validates both inside every Linux release archive before upload, and tests/deploy/test_wave2_distribution.py verifies end-to-end generation and check_release_evidence.py validation on the live 142-requirement ledger.'''
+Verified as written: scripts/build_release_manifest.py generates release-evidence.json and evidence-index.json (bound to candidate_commit, version, highest_fully_accepted_increment, SHA-256 artifact digest, and explicit dispositions for every incomplete requirement ID), .github/workflows/release.yml bundles and validates both inside every Linux release archive before upload, and tests/deploy/test_wave2_distribution.py verifies end-to-end generation and check_release_evidence.py validation on the live 143-requirement ledger.'''
 
 [[requirement]]
 id = "SYS-002"
@@ -28,7 +28,7 @@ harness = [
   { suite = "deploy", pass = "PASS SYS-002 release gate fails closed on missing, failing, stale-commit, tampered-SHA256, or unwaived deferred required evidence" },
 ]
 gaps = '''
-Verified as written: scripts/check_release_evidence.py fails closed on the live 142-requirement SPECS.md ledger whenever a required requirement lacks passing candidate-scoped evidence, carries result != PASS, mismatches candidate_commit, has a tampered artifact SHA-256, or is deferred without a valid structured waiver (proven by five break-tests in tests/deploy/test_wave2_distribution.py and tests/release/test_check_release_evidence.py).'''
+Verified as written: scripts/check_release_evidence.py fails closed on the live 143-requirement SPECS.md ledger whenever a required requirement lacks passing candidate-scoped evidence, carries result != PASS, mismatches candidate_commit, has a tampered artifact SHA-256, or is deferred without a valid structured waiver (proven by five break-tests in tests/deploy/test_wave2_distribution.py and tests/release/test_check_release_evidence.py).'''
 
 [[requirement]]
 id = "ARCH-001"
@@ -2309,7 +2309,7 @@ state = "verified"
 harness = [
   { suite = "evidence", pass = "PASS VER-005 release evidence index maps every SPECS.md requirement with zero orphans or missing entries" },
 ]
-note = "Verified by scripts/requirements_gate.py (check, run, evidence-index), scripts/check_release_evidence.py, and tests/release/test_requirements_gate.py: maps all 142 SPECS.md requirements to source sections, RFC references (or non-applicable), implementation locations, candidate commit, tests/break_tests/harnesses, waivers, and open gaps."
+note = "Verified by scripts/requirements_gate.py (check, run, evidence-index), scripts/check_release_evidence.py, and tests/release/test_requirements_gate.py: maps all 143 SPECS.md requirements to source sections, RFC references (or non-applicable), implementation locations, candidate commit, tests/break_tests/harnesses, waivers, and open gaps."
 
 [[requirement]]
 id = "VER-006"
