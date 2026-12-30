@@ -58,7 +58,11 @@ for timeout_ms in 3000 6000 10000; do
       request_event="$(grep -F 'INJECTED direction=request ' "$log")"
       response_event="$(grep -F 'INJECTED direction=response ' "$log")"
       [[ "$request_event" == *'qname=fault-aaa.test.'* && "$response_event" == *'qname=fault-aaa.test.'* ]]
-      grep -Fq 'RECOVERED after_faults=2 connection=3' "$log"
+      # Recovery is on the connection after the last fault. The warm-up queries
+      # before the faults can use more than one connection: idle upstream TCP
+      # connections close after 10 s.
+      last_fault_connection="$(grep -oE '^INJECTED .* connection=[0-9]+$' "$log" | tail -n 1 | sed 's/.*connection=//')"
+      grep -Fq "RECOVERED after_faults=2 connection=$((last_fault_connection + 1))" "$log"
       if [[ "$transport" == udp ]]; then control_transport=tcp; else control_transport=udp; fi
       grep -Fq "PASS resolver-mode UDP/TCP client recovery after 2 upstream TCP faults; $control_transport controls passed" "$log"
       digest="$(python3 - "$log" <<'PY'

@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Exercise the recursive resolver and both client-facing listeners with the
 # largest legal DNS message returned over upstream TCP.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 NAME="rdns-listener-max-frame-$$"
 NETWORK="$NAME-net"
@@ -25,6 +26,8 @@ LISTENER_PEER="${RDNS_LISTENER_PEER:-bind}"
 LISTENER_MODE="${RDNS_LISTENER_MODE:-resolver}"
 POWERDNS_IMAGE="${RDNS_LISTENER_POWERDNS_IMAGE:-rdns-powerdns-recursor-stable:5.4.9}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-listener-max-frame.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 SERVER_PID=""
 FAULT_PROXY_PID=""
 FAULT_PLAN="${RDNS_LISTENER_FAULT_PLAN:-}"
@@ -425,7 +428,7 @@ else
     "${bind_mounts[@]}" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 fi
 if [[ "$LISTENER_PEER" == powerdns-5.4.9 ]]; then
-  docker build --platform linux/arm64 \
+  docker build --platform "$HOST_PLATFORM" \
     -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" \
     -t "$POWERDNS_IMAGE" "$ROOT_DIR"
   POWERDNS_AUTHORITY_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME")"
@@ -448,7 +451,7 @@ recursor:
       forwarders:
         - ${POWERDNS_AUTHORITY_IP}
 EOF
-  docker run --platform linux/arm64 -d --name "$POWERDNS_NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --name "$POWERDNS_NAME" --network "$NETWORK" \
     -p "127.0.0.1:${UNBOUND_PORT}:5053/udp" -p "127.0.0.1:${UNBOUND_PORT}:5053/tcp" \
     -v "$WORK_DIR/recursor.conf:/etc/powerdns/recursor.conf:ro" "$POWERDNS_IMAGE" >/dev/null
   UPSTREAM_PORT="$UNBOUND_PORT"
@@ -822,6 +825,11 @@ level = "$LOG_LEVEL"
 format = "text"
 [security]
 sandbox = false
+[edns]
+# The upstream answer is sized to the 65,535-byte TCP limit for a query
+# without cookies; a client cookie makes the peer add a server cookie and
+# truncate. This harness tests framing, not cookies.
+cookies_enabled = false
 EOF
 
 RDNS_LOCK_PATH="$WORK_DIR/rdns.lock" "$ROOT_DIR/target/release/rdns" \
@@ -848,7 +856,7 @@ if [[ "$LISTENER_PEER" == unbound ]]; then
   echo "bind_image=$BIND_IMAGE"
   echo "bind_version=$(docker exec "$NAME" named -V 2>&1 | head -1)"
   echo "unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST"
-  echo "unbound_version=$(docker logs "$UNBOUND_NAME" 2>&1 | rg -m1 'start of service \(unbound ' || true)"
+  echo "unbound_version=$(docker logs "$UNBOUND_NAME" 2>&1 | grep -m1 -F 'start of service (unbound ' || true)"
 elif [[ "$LISTENER_PEER" == coredns-* ]]; then
   echo "coredns_image=$COREDNS_IMAGE"
   echo "coredns_image_digest=$COREDNS_IMAGE_DIGEST"

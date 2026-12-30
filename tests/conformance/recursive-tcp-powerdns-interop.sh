@@ -15,6 +15,8 @@ PDNS_IMAGE="powerdns/pdns-recursor-master@${PDNS_IMAGE_DIGEST}"
 NAME="rdns-recursive-powerdns-$$"
 NETWORK="$NAME-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-recursive-powerdns.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 BIND_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 PDNS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 

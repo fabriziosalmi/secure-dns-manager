@@ -5,6 +5,7 @@ set -Eeuo pipefail
 # mixed RSA/ECDSA/Ed448 signatures and an Ed448 root trust anchor. BIND is the
 # only authority and all traffic remains on an internal Docker network.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 ALGORITHMS="${RDNS_DNSSEC_ALGORITHMS:-8 10 13 14 16}"
 ANCHOR_ALGORITHM="${RDNS_DNSSEC_ANCHOR_ALGORITHM:-16}"
@@ -14,6 +15,8 @@ TEST_IMAGE="$RUN_ID-test:local"
 BIND_NAME="$RUN_ID-bind"
 TEST_NAME="$RUN_ID-test"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-dnssec-recursive-ed448.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 
 cleanup() {
   local exit_code=$?
@@ -26,7 +29,12 @@ cleanup() {
   if [[ "${RDNS_KEEP_TEST_IMAGE:-0}" != "1" ]]; then
     docker image rm "$TEST_IMAGE" >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR"
+  # Peer containers write files as their own user; remove those as root.
+  rm -rf "$WORK_DIR" 2>/dev/null || {
+    docker run --rm --user 0 -v "$WORK_DIR:/work" --entrypoint /bin/sh "$BIND_IMAGE" \
+      -c 'rm -rf /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  }
   exit "$exit_code"
 }
 trap cleanup EXIT
@@ -103,7 +111,7 @@ docker network create --internal --subnet 198.19.0.0/24 "$NETWORK" >/dev/null
 docker run --platform linux/amd64 -d --name "$BIND_NAME" --network "$NETWORK" --ip 198.19.0.53 \
   -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/tests/conformance/dnssec-recursive-ed448-test.Dockerfile" \
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/tests/conformance/dnssec-recursive-ed448-test.Dockerfile" \
   -t "$TEST_IMAGE" "$ROOT_DIR"
 
 zone_sha256="$(shasum -a 256 "$WORK_DIR/root.signed" | awk '{print $1}')"

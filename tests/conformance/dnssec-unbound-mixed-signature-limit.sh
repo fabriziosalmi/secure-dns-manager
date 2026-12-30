@@ -14,6 +14,8 @@ BIND_NAME="rdns-unbound-signature-limit-${SUFFIX}-bind"
 UNBOUND_NAME="rdns-unbound-signature-limit-${SUFFIX}-resolver"
 KNOT_NAME="rdns-unbound-signature-limit-${SUFFIX}-knot"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-unbound-signature-limit.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 ARTIFACT_DIR="${RDNS_DNSSEC_ARTIFACT_DIR:-}"
 
 cleanup() {
@@ -62,7 +64,12 @@ cleanup() {
       exit_code=1
     fi
   fi
-  rm -rf "$WORK_DIR"
+  # Peer containers write files as their own user; remove those as root.
+  rm -rf "$WORK_DIR" 2>/dev/null || {
+    docker run --rm --user 0 -v "$WORK_DIR:/work" --entrypoint /bin/sh "$BIND_IMAGE" \
+      -c 'rm -rf /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  }
   exit "$exit_code"
 }
 trap cleanup EXIT

@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Run the real recursive listener against an internal-only root -> test.
 # hierarchy. The child authority persistently truncates an oversized TXT set.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 RUN_ID="rdns-iterative-persistent-tc-$$"
 NETWORK="$RUN_ID-net"
@@ -88,7 +89,7 @@ for control in "$control_udp" "$control_tcp"; do
   fi
 done
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/Dockerfile" -t "$TEST_IMAGE" "$ROOT_DIR"
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/Dockerfile" -t "$TEST_IMAGE" "$ROOT_DIR"
 cat > "$WORK_DIR/rdns.toml" <<'EOF'
 [server]
 mode = "resolver"
@@ -111,7 +112,7 @@ format = "text"
 sandbox = false
 allow_recursion = ["198.41.0.0/24"]
 EOF
-docker run --platform linux/arm64 -d --rm --name "$SERVER_CONTAINER" --network "$NETWORK" --ip 198.41.0.6 \
+docker run --platform "$HOST_PLATFORM" -d --rm --name "$SERVER_CONTAINER" --network "$NETWORK" --ip 198.41.0.6 \
   -v "$WORK_DIR/rdns.toml:/work/rdns.toml:ro" -e RDNS_LOCK_PATH=/tmp/rdns.lock \
   "$TEST_IMAGE" -c /work/rdns.toml >/dev/null
 

@@ -5,11 +5,14 @@ set -Eeuo pipefail
 # BIND authorities. All addresses live on a disposable Docker-only network.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 RUN_ID="rdns-qname-referral-$$"
 NETWORK="$RUN_ID-net"
 TEST_IMAGE="$RUN_ID-test:local"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-qname-referral.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 ROOT_CONTAINER="$RUN_ID-root"
 COM_CONTAINER="$RUN_ID-com"
 EXAMPLE_CONTAINER="$RUN_ID-example"
@@ -94,7 +97,7 @@ docker run --platform linux/amd64 -d --rm --name "$COM_CONTAINER" --network "$NE
 docker run --platform linux/amd64 -d --rm --name "$EXAMPLE_CONTAINER" --network "$NETWORK" --ip 198.18.0.55 \
   -v "$WORK_DIR/example:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/tests/conformance/qname-minimization-test.Dockerfile" \
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/tests/conformance/qname-minimization-test.Dockerfile" \
   -t "$TEST_IMAGE" "$ROOT_DIR"
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"

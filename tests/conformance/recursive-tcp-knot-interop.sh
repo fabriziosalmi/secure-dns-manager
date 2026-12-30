@@ -17,6 +17,8 @@ fi
 NAME="rdns-recursive-knot-$$"
 NETWORK="$NAME-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-recursive-knot.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 QUERY_COUNT="${RDNS_INTEROP_QUERY_COUNT:-2}"
 if [[ ! "$QUERY_COUNT" =~ ^[0-9]+$ ]] || (( QUERY_COUNT < 2 || QUERY_COUNT > 26 )); then
   echo "RDNS_INTEROP_QUERY_COUNT must be in [2, 26]" >&2
@@ -282,7 +284,7 @@ echo "working_tree_dirty=$(git -C "$ROOT_DIR" status --porcelain | wc -l | tr -d
 echo "knot_image=$KNOT_IMAGE"
 echo "knot_image_digest=$KNOT_IMAGE_DIGEST"
 echo "knot_image_arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$KNOT_IMAGE")"
-docker logs "$NAME-knot" 2>&1 | rg -m1 'Knot Resolver|knot-resolver' || true
+docker logs "$NAME-knot" 2>&1 | grep -m1 -E 'Knot Resolver|knot-resolver' || true
 RDNS_INTEROP_QUERY_COUNT="$QUERY_COUNT" \
 RDNS_INTEROP_POOL_COUNT="$POOL_COUNT" \
 RDNS_INTEROP_SERVER="127.0.0.1:$INTEROP_PORT" \

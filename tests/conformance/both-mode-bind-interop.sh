@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Verify that `both` mode serves its own authoritative zone and resolves a
 # separate forwarded zone over both client-facing UDP and TCP.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UPSTREAM_PEER="${RDNS_BOTH_UPSTREAM_PEER:-bind}"
 ANSWER_COUNT="${RDNS_BOTH_RR_COUNT:-245}"
@@ -83,6 +84,8 @@ if [[ "$UPSTREAM_KIND" == unbound ]]; then AUTH_NAME="$NAME-bind"; fi
 if [[ "$UPSTREAM_KIND" == knot ]]; then AUTH_NAME="$NAME-bind"; fi
 if [[ "$UPSTREAM_KIND" == powerdns ]]; then AUTH_NAME="$NAME-bind"; fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-both-mode-bind.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 SERVER_PID=""
 FAULT_PROXY_PID=""
 FAULT_PLAN="${RDNS_BOTH_FAULT_PLAN:-}"
@@ -324,10 +327,15 @@ level = "info"
 format = "text"
 [security]
 sandbox = false
+[edns]
+# The upstream answer is sized to the 65,535-byte TCP limit for a query
+# without cookies; a client cookie makes the peer add a server cookie and
+# truncate. This harness tests framing, not cookies.
+cookies_enabled = false
 EOF
 
 if [[ "$UPSTREAM_KIND" == powerdns ]]; then
-  docker build --platform linux/arm64 \
+  docker build --platform "$HOST_PLATFORM" \
     -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" \
     -t "$UPSTREAM_IMAGE" "$ROOT_DIR"
 else
@@ -345,7 +353,8 @@ if [[ "$UPSTREAM_KIND" == unbound ]]; then
     -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
   BIND_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$AUTH_NAME")"
   [[ -n "$BIND_IP" ]] || { echo "could not determine BIND container address" >&2; exit 1; }
-  sed -i '' "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/unbound.conf"
+  sed "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/unbound.conf" > "$WORK_DIR/unbound.conf.tmp"
+  mv "$WORK_DIR/unbound.conf.tmp" "$WORK_DIR/unbound.conf"
   bind_ready=0
   for _ in $(seq 1 50); do
     response="$(dig @127.0.0.1 -p "$BIND_PORT" host.forward.test A +norecurse +noall +comments +answer +time=1 +tries=1 2>&1 || true)"
@@ -378,7 +387,8 @@ elif [[ "$UPSTREAM_KIND" == knot ]]; then
     -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
   BIND_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$AUTH_NAME")"
   [[ -n "$BIND_IP" ]] || { echo "could not determine BIND container address" >&2; exit 1; }
-  sed -i '' "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/config.yaml"
+  sed "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/config.yaml" > "$WORK_DIR/config.yaml.tmp"
+  mv "$WORK_DIR/config.yaml.tmp" "$WORK_DIR/config.yaml"
   bind_ready=0
   for _ in $(seq 1 50); do
     response="$(dig @127.0.0.1 -p "$BIND_PORT" host.forward.test A +norecurse +noall +comments +answer +time=1 +tries=1 2>&1 || true)"
@@ -413,7 +423,7 @@ elif [[ "$UPSTREAM_KIND" == powerdns ]]; then
     sleep 0.2
   done
   [[ "$bind_ready" == 1 ]] || { docker logs "$AUTH_NAME" >&2; printf '%s\n' "$response" >&2; echo "BIND authority did not load the local forward zone" >&2; exit 1; }
-  docker run --platform linux/arm64 -d --rm --name "$NAME" --network "$NETWORK" \
+  docker run --platform "$HOST_PLATFORM" -d --rm --name "$NAME" --network "$NETWORK" \
     -p "127.0.0.1:$PEER_PORT:5053/udp" -p "127.0.0.1:$PEER_PORT:5053/tcp" \
     -v "$WORK_DIR/recursor.conf:/etc/powerdns/recursor.conf:ro" \
     "$UPSTREAM_IMAGE" >/dev/null

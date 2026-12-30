@@ -31,8 +31,9 @@ SPECS.md
 CHANGELOG.md
 BENCHMARKS.md
 
-# Rust unit tests embed the advertised UI record-type list at compile time.
-# Include only that source file in the minimal conformance-test build context.
+# Rust unit tests embed the advertised UI record-type list, the TXT
+# presentation vectors and the demo import fixture at compile time. Include
+# only those files in the minimal conformance-test build context.
 !ui/
 ui/*
 !ui/src/
@@ -40,6 +41,8 @@ ui/src/*
 !ui/src/lib/
 ui/src/lib/*
 !ui/src/lib/recordTypes.ts
+!ui/src/lib/txt-presentation-vectors.json
+!ui/src/lib/demo-fixture.json
 
 # Generated Python and local benchmark artifacts.
 **/__pycache__

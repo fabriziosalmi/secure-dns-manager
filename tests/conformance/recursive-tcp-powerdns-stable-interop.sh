@@ -2,10 +2,12 @@
 set -Eeuo pipefail
 
 # Verify rDNS forwarding against the upstream-signed stable PowerDNS
-# Recursor package, built from the pinned Debian ARM64 base image. It forwards
-# only test. to local BIND; no public DNS is used.
+# Recursor package, built for the host platform from the pinned multi-arch
+# Debian base image. It forwards only test. to local BIND; no public DNS is
+# used.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 source "$ROOT_DIR/tests/conformance/interop-timeout-validation.sh"
 validate_interop_timeout
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
@@ -14,6 +16,8 @@ PDNS_BASE_DIGEST="sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b
 NAME="rdns-recursive-powerdns-$$"
 NETWORK="$NAME-net"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rdns-recursive-powerdns.XXXXXX")"
+# Containers read the mounted files as their own user, not the runner's.
+chmod 0755 "$WORK_DIR"
 QUERY_COUNT="${RDNS_INTEROP_QUERY_COUNT:-2}"
 if [[ ! "$QUERY_COUNT" =~ ^[0-9]+$ ]] || (( QUERY_COUNT < 2 || QUERY_COUNT > 26 )); then
   echo "RDNS_INTEROP_QUERY_COUNT must be in [2, 26]" >&2
@@ -106,7 +110,7 @@ save_dnstap() {
 }
 trap cleanup EXIT
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" -t "$PDNS_IMAGE" "$ROOT_DIR"
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/tests/conformance/powerdns-recursor-stable.Dockerfile" -t "$PDNS_IMAGE" "$ROOT_DIR"
 
 if [[ -n "$DNSTAP_OUTPUT" ]]; then
   mkdir -p "$WORK_DIR/dnstap"
@@ -208,7 +212,7 @@ template = (root / "recursor.conf.template").read_text()
 (root / "recursor.conf").write_text(template.replace("BIND_IP", sys.argv[2]))
 PY
 
-docker run --platform linux/arm64 -d --name "$NAME-pdns" --network "$NETWORK" \
+docker run --platform "$HOST_PLATFORM" -d --name "$NAME-pdns" --network "$NETWORK" \
   -p "127.0.0.1:${PDNS_PORT}:5053/udp" -p "127.0.0.1:${PDNS_PORT}:5053/tcp" \
   -v "$WORK_DIR/recursor.conf:/etc/powerdns/recursor.conf:ro" \
   "$PDNS_IMAGE" >/dev/null

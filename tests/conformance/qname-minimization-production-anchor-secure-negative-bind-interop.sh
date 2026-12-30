@@ -7,6 +7,7 @@ set -Eeuo pipefail
 # is used only to capture the signed fixture; the resolver test is isolated.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HOST_PLATFORM="linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
 : "${RDNS_DNSSEC_FORWARDER:?Set RDNS_DNSSEC_FORWARDER to a reachable validating resolver, e.g. 100.100.100.100:53}"
 BIND_IMAGE="internetsystemsconsortium/bind9@sha256:66092edb53c081fa11b1fa8219e99065b0f497cb38f568ba789702a4c10e2590"
 UNBOUND_IMAGE="madnuttah/unbound:1.26.2-0"
@@ -300,7 +301,7 @@ for probe in \
   fi
 done
 
-docker build --platform linux/arm64 -f "$ROOT_DIR/tests/conformance/qname-minimization-dnssec-test.Dockerfile" \
+docker build --platform "$HOST_PLATFORM" -f "$ROOT_DIR/tests/conformance/qname-minimization-dnssec-test.Dockerfile" \
   -t "$TEST_IMAGE" "$ROOT_DIR"
 
 echo "source_commit=$(git -C "$ROOT_DIR" rev-parse HEAD)"
