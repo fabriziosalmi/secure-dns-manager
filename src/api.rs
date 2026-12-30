@@ -135,7 +135,17 @@ pub async fn serve(
         import_tasks: Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new())),
     };
     let import_tasks = state.import_tasks.clone();
-    settings::load_persisted_runtime_settings(&state).await;
+    if state.db_sync_health.awaiting_database() {
+        // Started from the catalog snapshot: the stored settings are read
+        // once PostgreSQL is verified.
+        let settings_state = state.clone();
+        tokio::spawn(async move {
+            settings_state.db_sync_health.wait_for_database().await;
+            settings::load_persisted_runtime_settings(&settings_state).await;
+        });
+    } else {
+        settings::load_persisted_runtime_settings(&state).await;
+    }
     let app = router(state, MAX_API_INFLIGHT_REQUESTS, API_BODY_READ_TIMEOUT);
     if let Some(started) = started {
         let _ = started.send(());
@@ -309,6 +319,12 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
             },
             extract::read_body_within,
         ))
+        // Inside authentication: a caller without the token learns nothing
+        // about the database from it.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_while_awaiting_database,
+        ))
         // A layer, not a route layer: an unknown path or method is answered
         // only after authentication, so it reveals nothing to a caller
         // without the token.
@@ -329,6 +345,20 @@ fn router(state: ApiState, max_inflight_requests: usize, body_read_timeout: Dura
         .layer(middleware::from_fn(request_id::assign))
         .layer(middleware::from_fn(no_store_cache_control))
         .with_state(state)
+}
+
+/// After a start from the catalog snapshot, every request except the
+/// health check is refused with 503 until PostgreSQL is reachable and its
+/// schema verified: no write reaches a database this binary has not checked.
+async fn refuse_while_awaiting_database(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if state.db_sync_health.awaiting_database() && request.uri().path() != "/api/v1/health" {
+        return error::ApiError::database_unavailable().into_response();
+    }
+    next.run(request).await
 }
 
 async fn no_store_cache_control(request: axum::extract::Request, next: Next) -> Response {

@@ -12,6 +12,9 @@ use super::error::{ApiError, ErrorCode};
 use super::extract::{ApiJson, ApiPath, ApiQuery};
 use super::models::DeleteQuery;
 use super::validation::canonical_dns_name;
+use crate::auth::catalog_snapshot::{
+    CatalogSnapshotState, SnapshotForwardZone, SnapshotForwardZones,
+};
 use crate::config::{
     DohForwarderConfig, DoqForwarderConfig, DotForwarderConfig, ForwardZoneConfig,
     ForwardZoneTransport,
@@ -134,6 +137,29 @@ const SELECT_STORED: &str = r#"SELECT name, transport, forwarders, dnssec,
     to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at
     FROM forward_zones ORDER BY name COLLATE "C""#;
 
+impl From<&StoredForwardZone> for SnapshotForwardZone {
+    fn from(row: &StoredForwardZone) -> Self {
+        Self {
+            name: row.name.clone(),
+            transport: row.transport.clone(),
+            forwarders: row.forwarders.clone(),
+            dnssec: row.dnssec,
+        }
+    }
+}
+
+impl From<&SnapshotForwardZone> for StoredForwardZone {
+    fn from(zone: &SnapshotForwardZone) -> Self {
+        Self {
+            name: zone.name.clone(),
+            transport: zone.transport.clone(),
+            forwarders: zone.forwarders.clone(),
+            dnssec: zone.dnssec,
+            updated_at: String::new(),
+        }
+    }
+}
+
 impl StoredForwardZone {
     fn config(&self) -> anyhow::Result<ForwardZoneConfig> {
         let transport: Transport = serde_json::from_value(json!(self.transport))?;
@@ -150,6 +176,8 @@ pub(crate) struct ForwardZoneControl {
     config_file: Arc<[ForwardZoneConfig]>,
     /// The revision in force. Held while a change is applied.
     applied: Arc<tokio::sync::Mutex<i64>>,
+    /// Where the stored rows in force are kept for the catalog snapshot.
+    snapshot: Option<Arc<CatalogSnapshotState>>,
 }
 
 impl ForwardZoneControl {
@@ -158,7 +186,33 @@ impl ForwardZoneControl {
             resolver,
             config_file: Arc::from(config_file),
             applied: Arc::new(tokio::sync::Mutex::new(0)),
+            snapshot: None,
         }
+    }
+
+    /// Keep the stored rows in force in `state` for the catalog snapshot.
+    pub(crate) fn with_snapshot(mut self, state: Arc<CatalogSnapshotState>) -> Self {
+        self.snapshot = Some(state);
+        self
+    }
+
+    /// Put the forward zones of a catalog snapshot in force, before any
+    /// listener answers, when PostgreSQL is unreachable at startup.
+    pub(crate) async fn apply_snapshot(
+        &self,
+        forward_zones: Option<&SnapshotForwardZones>,
+    ) -> anyhow::Result<()> {
+        let mut applied = self.applied.lock().await;
+        let stored: Vec<StoredForwardZone> = forward_zones
+            .map(|zones| zones.items.iter().map(StoredForwardZone::from).collect())
+            .unwrap_or_default();
+        if let Some(resolver) = &self.resolver {
+            resolver.set_forward_zones(&effective(&self.config_file, &stored)?)?;
+        }
+        // 0 is below every stored revision: the first sync with PostgreSQL
+        // applies the database rows whatever the snapshot held.
+        *applied = 0;
+        Ok(())
     }
 
     /// Apply the stored forward zones if their revision is not in force yet.
@@ -172,11 +226,19 @@ impl ForwardZoneControl {
         if *applied == revision {
             return Ok(());
         }
-        if let Some(resolver) = &self.resolver {
+        if self.resolver.is_some() || self.snapshot.is_some() {
             let stored = sqlx::query_as::<_, StoredForwardZone>(SELECT_STORED)
                 .fetch_all(pool)
                 .await?;
-            resolver.set_forward_zones(&effective(&self.config_file, &stored)?)?;
+            if let Some(resolver) = &self.resolver {
+                resolver.set_forward_zones(&effective(&self.config_file, &stored)?)?;
+            }
+            if let Some(state) = &self.snapshot {
+                state.record_forward_zones(SnapshotForwardZones {
+                    revision,
+                    items: stored.iter().map(SnapshotForwardZone::from).collect(),
+                });
+            }
         }
         *applied = revision;
         Ok(())

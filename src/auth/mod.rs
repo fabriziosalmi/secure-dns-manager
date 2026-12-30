@@ -1,4 +1,6 @@
 pub mod catalog;
+#[cfg(feature = "postgres")]
+pub mod catalog_snapshot;
 pub mod cds;
 #[cfg(feature = "postgres")]
 pub mod database;

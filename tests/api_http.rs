@@ -196,6 +196,25 @@ async fn start_listening_with(dns: bool, authoritative_extra: &str) -> (Api, u16
 }
 
 async fn start_server(mode: &str, dns: bool, authoritative_extra: &str) -> (Api, u16) {
+    start_server_with(
+        mode,
+        dns,
+        authoritative_extra,
+        &database_url(),
+        |status, _| status == StatusCode::OK,
+    )
+    .await
+}
+
+/// `start_server` against `database_url`, ready once a health reply passes
+/// `ready`.
+async fn start_server_with(
+    mode: &str,
+    dns: bool,
+    authoritative_extra: &str,
+    database_url: &str,
+    ready: fn(StatusCode, &Value) -> bool,
+) -> (Api, u16) {
     for _ in 0..3 {
         let dns_port = if dns {
             std::net::UdpSocket::bind("127.0.0.1:0")
@@ -279,7 +298,7 @@ sandbox = false
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rdns"));
         cmd.arg("-c")
             .arg(dir.join("rdns.toml"))
-            .env("RDNS_DATABASE_URL", database_url())
+            .env("RDNS_DATABASE_URL", database_url)
             .env("RDNS_TEST_API_TOKEN", TOKEN)
             .env("RDNS_TEST_RO_TOKEN", RO_TOKEN)
             .env("RDNS_TEST_DDNS_SECRET", DDNS_SECRET_B64)
@@ -307,9 +326,12 @@ sandbox = false
                 .bearer_auth(TOKEN)
                 .send()
                 .await
-                && response.status() == StatusCode::OK
             {
-                return (api, dns_port);
+                let status = response.status();
+                let body = response.json::<Value>().await.unwrap_or(Value::Null);
+                if ready(status, &body) {
+                    return (api, dns_port);
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -12465,4 +12487,368 @@ async fn sec015_a_stolen_code_and_a_malformed_sign_in_are_refused() {
         "oidc_not_configured",
         None,
     );
+}
+
+/// A TCP proxy in front of PostgreSQL that holds its port for the whole
+/// test: while `up` is false it closes every connection at once, as a
+/// database host whose PostgreSQL is down does.
+struct FlakyPostgres {
+    port: u16,
+    up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FlakyPostgres {
+    async fn start(upstream: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = up.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    continue;
+                };
+                if !flag.load(Ordering::SeqCst) {
+                    drop(client);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        Self { port, up }
+    }
+
+    fn url_for(&self, database_url: &str) -> String {
+        let mut url = reqwest::Url::parse(database_url).unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(self.port)).unwrap();
+        url.to_string()
+    }
+
+    fn come_back(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+}
+
+fn postgres_address(database_url: &str) -> std::net::SocketAddr {
+    let url = reqwest::Url::parse(database_url).unwrap();
+    let host = url.host_str().unwrap();
+    let port = url.port().unwrap_or(5432);
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+        .unwrap()
+        .next()
+        .unwrap()
+}
+
+fn snapshot_extra(path: &std::path::Path) -> String {
+    format!("snapshot_file = \"{}\"\n", path.display())
+}
+
+fn serving_snapshot(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["zone_sync"]["catalog_source"] == "snapshot"
+        && body["listeners"] == "ok"
+}
+
+async fn wait_for_file_containing(
+    api: &Api,
+    path: &std::path::Path,
+    needle: &str,
+    within: Duration,
+) {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let log = std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+    panic!(
+        "{} does not contain {needle} after {within:?}; rdns log:\n{log}",
+        path.display()
+    );
+}
+
+/// The log of a server that must refuse to start, once it has exited.
+async fn start_must_fail(api: &mut Api, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if let Some(status) = api.child.try_wait().unwrap() {
+            assert!(!status.success(), "rdns exited 0");
+            return std::fs::read_to_string(api.dir.join("rdns.log")).unwrap_or_default();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("rdns kept running");
+}
+
+/// Spawn rdns without waiting for it to be ready.
+fn spawn_rdns(authoritative_extra: &str, database_url: &str) -> Api {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rdns-snap-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = format!(
+        r#"[server]
+mode = "authoritative"
+user = "nobody"
+group = "{group}"
+pidfile = "{dir}/rdns.pid"
+
+[listeners]
+udp = []
+tcp = []
+
+[authoritative]
+source = "database"
+
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+{authoritative_extra}
+[api]
+enabled = true
+address = "127.0.0.1:{port}"
+token_env = "RDNS_TEST_API_TOKEN"
+
+[control]
+socket = "{dir}/c"
+
+[metrics]
+enabled = false
+
+[logging]
+level = "warn"
+format = "text"
+
+[security]
+sandbox = false
+"#,
+        group = primary_group_of_nobody(),
+        dir = dir.display(),
+    );
+    std::fs::write(dir.join("rdns.toml"), config).unwrap();
+    let log = std::fs::File::create(dir.join("rdns.log")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_rdns"))
+        .arg("-c")
+        .arg(dir.join("rdns.toml"))
+        .env("RDNS_DATABASE_URL", database_url)
+        .env("RDNS_TEST_API_TOKEN", TOKEN)
+        .env("RDNS_LOCK_PATH", dir.join("rdns.lock"))
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    Api {
+        child,
+        dir,
+        base: format!("http://127.0.0.1:{port}"),
+        client: Client::new(),
+    }
+}
+
+/// ARCH-009: with `snapshot_file` set, a server that cannot reach PostgreSQL
+/// at startup serves the last catalog it loaded, reports it, refuses every
+/// API request but the health check, and once PostgreSQL is back verifies
+/// it, follows it again and accepts writes.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_server_that_cannot_reach_postgres_at_startup_serves_its_catalog_snapshot_until_postgres_is_back()
+ {
+    let snapshot_dir = std::env::temp_dir().join(unique("rdns-catalog"));
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    let snapshot = snapshot_dir.join("catalog.snapshot.json");
+    let extra = snapshot_extra(&snapshot);
+    let zone = format!("{}.example.", unique("snap"));
+
+    // A normal start writes the snapshot, and writes it again with a new zone.
+    {
+        let (api, dns_port) = start_server("authoritative", true, &extra).await;
+        api.create_zone(&zone).await;
+        // An active zone needs an active apex NS.
+        api.add_record(
+            &zone,
+            json!({"name": zone, "rtype": "NS", "rclass": "IN", "ttl": 3600, "rdata": "ns1.example.net.", "active": true}),
+        )
+        .await;
+        let etag = api.zone(&zone).await.etag;
+        let activated = api
+            .call(
+                Method::PATCH,
+                &format!("/api/v1/zones/{}", zone.trim_end_matches('.')),
+                Some(json!({"active": true})),
+                etag.as_deref(),
+            )
+            .await;
+        assert_eq!(activated.status, StatusCode::OK, "{}", activated.text);
+        api.add_record(
+            &zone,
+            json!({"name": format!("www.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.10", "active": true}),
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while dns_answers(dns_port, &format!("www.{zone}"), 1).0.len() != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the record is not served from PostgreSQL"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        wait_for_file_containing(
+            &api,
+            &snapshot,
+            &format!("www.{zone}"),
+            Duration::from_secs(45),
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the snapshot is readable by its owner only");
+    }
+
+    let postgres = FlakyPostgres::start(postgres_address(&database_url())).await;
+    let unreachable = postgres.url_for(&database_url());
+    let (api, dns_port) = start_server_with(
+        "authoritative",
+        true,
+        &extra,
+        &unreachable,
+        serving_snapshot,
+    )
+    .await;
+
+    // The zone answers from the snapshot.
+    let (answers, rcode, _) = dns_answers(dns_port, &format!("www.{zone}"), 1);
+    assert_eq!(rcode, 0);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0].2, vec![192, 0, 2, 10]);
+
+    // Health says where the catalog comes from; no other request is served.
+    let health = api.call(Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(
+        health.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        health.text
+    );
+    assert_eq!(health.body["database"], "unavailable", "{}", health.text);
+    assert_eq!(health.body["zone_sync"]["catalog_source"], "snapshot");
+    assert!(
+        health.body["zone_sync"]["snapshot_confirmed_at_unix_ms"]
+            .as_u64()
+            .is_some(),
+        "{}",
+        health.text
+    );
+    let refused = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/zones/{}/records", zone.trim_end_matches('.')),
+            Some(json!({"name": format!("new.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.11", "active": true})),
+            None,
+        )
+        .await;
+    assert_error(
+        &refused,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "database_unavailable",
+        None,
+    );
+    let anonymous = api
+        .client
+        .get(format!("{}/api/v1/zones", api.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        anonymous.status(),
+        StatusCode::UNAUTHORIZED,
+        "the token is checked first"
+    );
+
+    // PostgreSQL comes back: the server verifies it and follows it again.
+    postgres.come_back();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let health = api.call(Method::GET, "/api/v1/health", None, None).await;
+        if health.status == StatusCode::OK {
+            assert_eq!(health.body["zone_sync"]["catalog_source"], "database");
+            break;
+        }
+        assert!(Instant::now() < deadline, "not recovered: {}", health.text);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    api.add_record(
+        &zone,
+        json!({"name": format!("new.{zone}"), "rtype": "A", "rclass": "IN", "ttl": 300, "rdata": "192.0.2.11", "active": true}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (answers, _, _) = dns_answers(dns_port, &format!("new.{zone}"), 1);
+        if answers.len() == 1 {
+            assert_eq!(answers[0].2, vec![192, 0, 2, 11]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the new record is not served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(api);
+    let _ = std::fs::remove_dir_all(snapshot_dir);
+}
+
+/// ARCH-009: the snapshot is used only when PostgreSQL is unreachable, and
+/// only if it is intact. A database that refuses the credentials, or a
+/// changed snapshot, still stops the start.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: run tests/api/run.sh"]
+async fn a_refused_login_or_a_changed_snapshot_still_stops_the_start() {
+    let snapshot_dir = std::env::temp_dir().join(unique("rdns-catalog"));
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    let snapshot = snapshot_dir.join("catalog.snapshot.json");
+    let extra = snapshot_extra(&snapshot);
+    {
+        let (api, _) = start_server("authoritative", false, &extra).await;
+        wait_for_file_containing(
+            &api,
+            &snapshot,
+            "secure-dns-manager.catalog-snapshot",
+            Duration::from_secs(45),
+        )
+        .await;
+    }
+
+    let mut wrong_password = reqwest::Url::parse(&database_url()).unwrap();
+    wrong_password
+        .set_password(Some("not-the-password"))
+        .unwrap();
+    let mut api = spawn_rdns(&extra, wrong_password.as_str());
+    let log = start_must_fail(&mut api, Duration::from_secs(30)).await;
+    assert!(!log.contains("serving the catalog snapshot"), "{log}");
+
+    let text = std::fs::read_to_string(&snapshot).unwrap();
+    let changed = text.replacen("\"confirmed_at_unix_ms\":", "\"confirmed_at_unix_ms\":1", 1);
+    assert_ne!(text, changed);
+    std::fs::write(&snapshot, changed).unwrap();
+    let postgres = FlakyPostgres::start(postgres_address(&database_url())).await;
+    let mut api = spawn_rdns(&extra, &postgres.url_for(&database_url()));
+    let log = start_must_fail(&mut api, Duration::from_secs(30)).await;
+    assert!(log.contains("checksum does not match"), "{log}");
+    drop(api);
+    let _ = std::fs::remove_dir_all(snapshot_dir);
 }

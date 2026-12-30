@@ -4,6 +4,9 @@
 #[cfg(feature = "postgres")]
 mod inner {
     use crate::auth::catalog::ZoneCatalog;
+    use crate::auth::catalog_snapshot::{
+        CatalogSnapshotState, SnapshotBody, SnapshotRecord, SnapshotSoa, SnapshotZone,
+    };
     use crate::auth::zone::Zone;
     use crate::config::DatabaseConfig;
     use crate::protocol::name::DnsName;
@@ -15,7 +18,7 @@ mod inner {
     use std::collections::{HashMap, HashSet};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::sync::Mutex;
 
@@ -45,6 +48,12 @@ mod inner {
     pub struct DatabaseSyncSnapshot {
         pub listener_connected: bool,
         pub errored_zones: usize,
+        /// `"snapshot"` while the server serves the local catalog snapshot
+        /// and waits for PostgreSQL, `"database"` otherwise.
+        pub catalog_source: &'static str,
+        /// When PostgreSQL last confirmed the snapshot being served.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub snapshot_confirmed_at_unix_ms: Option<u64>,
     }
 
     /// Shared per-zone load status and PostgreSQL LISTEN connection health.
@@ -52,6 +61,11 @@ mod inner {
     pub struct DatabaseSyncHealth {
         listener_connected: Arc<AtomicBool>,
         zones: Arc<RwLock<HashMap<String, ZoneLoadStatus>>>,
+        /// Set while the server serves a snapshot and PostgreSQL has not
+        /// yet been reached and verified. Writes are refused meanwhile.
+        awaiting_database: Arc<AtomicBool>,
+        snapshot_confirmed_at_unix_ms: Arc<AtomicU64>,
+        database_verified: Arc<tokio::sync::Notify>,
     }
 
     impl DatabaseSyncHealth {
@@ -96,9 +110,47 @@ mod inner {
                 .values()
                 .filter(|status| status.last_error.is_some())
                 .count();
+            let awaiting = self.awaiting_database();
             DatabaseSyncSnapshot {
                 listener_connected: self.listener_connected.load(Ordering::Relaxed),
                 errored_zones,
+                catalog_source: if awaiting { "snapshot" } else { "database" },
+                snapshot_confirmed_at_unix_ms: awaiting
+                    .then(|| self.snapshot_confirmed_at_unix_ms.load(Ordering::Acquire)),
+            }
+        }
+
+        /// The server serves a snapshot confirmed at `confirmed_at_unix_ms`
+        /// and has not verified PostgreSQL yet.
+        pub fn set_serving_snapshot(&self, confirmed_at_unix_ms: u64) {
+            self.snapshot_confirmed_at_unix_ms
+                .store(confirmed_at_unix_ms, Ordering::Release);
+            self.awaiting_database.store(true, Ordering::Release);
+        }
+
+        /// PostgreSQL is reachable, its schema verified, and the catalog
+        /// reconciled with it.
+        pub fn set_database_verified(&self) {
+            self.awaiting_database.store(false, Ordering::Release);
+            self.database_verified.notify_waiters();
+        }
+
+        /// True while writes must be refused: PostgreSQL has not been
+        /// verified since the server started from a snapshot.
+        pub fn awaiting_database(&self) -> bool {
+            self.awaiting_database.load(Ordering::Acquire)
+        }
+
+        /// Return once PostgreSQL is verified (at once if it already is).
+        pub async fn wait_for_database(&self) {
+            loop {
+                let notified = self.database_verified.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.awaiting_database() {
+                    return;
+                }
+                notified.await;
             }
         }
     }
@@ -110,6 +162,7 @@ mod inner {
         catalog_sync: Mutex<()>,
         reconcile_interval: Duration,
         sync_health: DatabaseSyncHealth,
+        snapshot: Option<Arc<CatalogSnapshotState>>,
     }
 
     impl DatabaseBackend {
@@ -118,9 +171,7 @@ mod inner {
             db_cfg: &DatabaseConfig,
             catalog: ZoneCatalog,
         ) -> anyhow::Result<Self> {
-            let pool = PgPoolOptions::new()
-                .max_connections(db_cfg.max_connections)
-                .acquire_timeout(Duration::from_millis(db_cfg.acquire_timeout_ms))
+            let pool = Self::pool_options(db_cfg)
                 .connect(&db_cfg.connection)
                 .await?;
 
@@ -131,13 +182,67 @@ mod inner {
                 "Connected to PostgreSQL"
             );
 
-            Ok(Self {
+            Ok(Self::with_pool(pool, db_cfg, catalog))
+        }
+
+        /// A backend whose pool connects on first use, for a server that
+        /// starts from a snapshot while PostgreSQL is unreachable.
+        pub fn connect_lazy_with_config(
+            db_cfg: &DatabaseConfig,
+            catalog: ZoneCatalog,
+        ) -> anyhow::Result<Self> {
+            let pool = Self::pool_options(db_cfg).connect_lazy(&db_cfg.connection)?;
+            Ok(Self::with_pool(pool, db_cfg, catalog))
+        }
+
+        fn pool_options(db_cfg: &DatabaseConfig) -> PgPoolOptions {
+            PgPoolOptions::new()
+                .max_connections(db_cfg.max_connections)
+                .acquire_timeout(Duration::from_millis(db_cfg.acquire_timeout_ms))
+        }
+
+        fn with_pool(pool: PgPool, db_cfg: &DatabaseConfig, catalog: ZoneCatalog) -> Self {
+            Self {
                 pool,
                 catalog,
                 catalog_sync: Mutex::new(()),
                 reconcile_interval: Duration::from_secs(db_cfg.reconcile_interval_secs),
                 sync_health: DatabaseSyncHealth::new(),
-            })
+                snapshot: None,
+            }
+        }
+
+        /// Keep the rows of every loaded zone in `state` for the snapshot file.
+        pub fn with_snapshot(mut self, state: Arc<CatalogSnapshotState>) -> Self {
+            self.snapshot = Some(state);
+            self
+        }
+
+        /// Serve the zones of a snapshot read at startup. Every zone goes
+        /// through the same parser and serving checks as a database load; one
+        /// that fails rejects the whole snapshot. Writes stay refused until
+        /// PostgreSQL is verified.
+        pub fn load_snapshot(&self, body: &SnapshotBody) -> anyhow::Result<usize> {
+            for snapshot_zone in &body.zones {
+                let (row, records) = rows_from_snapshot(snapshot_zone);
+                let zone = build_zone(&row, &records).map_err(|error| {
+                    anyhow::anyhow!("catalog snapshot zone '{}': {error}", snapshot_zone.name)
+                })?;
+                if !self.catalog.insert_versioned(zone, row.id, row.revision) {
+                    anyhow::bail!(
+                        "catalog snapshot zone '{}' could not be loaded (see the signing error above)",
+                        snapshot_zone.name
+                    );
+                }
+                self.sync_health
+                    .record_zone_loaded(&snapshot_zone.name, snapshot_zone.revision);
+            }
+            if let Some(state) = &self.snapshot {
+                state.seed(body);
+            }
+            self.sync_health
+                .set_serving_snapshot(body.confirmed_at_unix_ms);
+            Ok(body.zones.len())
         }
 
         /// Return a cheap clone of the pool for the HTTP management API.
@@ -318,7 +423,9 @@ mod inner {
                         tracing::error!(zone = %row.name, error = %error, "Zone reconciliation failed; keeping the last known-good catalog version");
                     }
                 } else {
-                    self.catalog.remove_versioned(&origin, row.id, row.revision);
+                    if self.catalog.remove_versioned(&origin, row.id, row.revision) {
+                        self.snapshot_removed(&row.name);
+                    }
                     self.sync_health.record_zone_inactive_or_removed(&row.name);
                 }
             }
@@ -333,7 +440,16 @@ mod inner {
                 }
             }
 
+            if let Some(state) = &self.snapshot {
+                state.confirm(crate::auth::catalog_snapshot::now_unix_ms());
+            }
             Ok(self.catalog.zone_count())
+        }
+
+        fn snapshot_removed(&self, zone_name: &str) {
+            if let Some(state) = &self.snapshot {
+                state.remove_zone(zone_name);
+            }
         }
 
         /// Load a single consistent snapshot and apply it in serialized order.
@@ -353,9 +469,12 @@ mod inner {
 
             match zone_row {
                 Some(row) if row.active => {
-                    let zone = self.load_zone(&mut tx, &row).await?;
+                    let (zone, records) = self.load_zone(&mut tx, &row).await?;
                     tx.commit().await?;
                     if self.catalog.insert_versioned(zone, row.id, row.revision) {
+                        if let Some(state) = &self.snapshot {
+                            state.record_zone(snapshot_from_rows(&row, records));
+                        }
                         self.sync_health.record_zone_loaded(&row.name, row.revision);
                         tracing::info!(
                             zone = zone_name,
@@ -373,7 +492,9 @@ mod inner {
                 Some(row) => {
                     tx.commit().await?;
                     let origin = DnsName::from_str(&row.name)?;
-                    self.catalog.remove_versioned(&origin, row.id, row.revision);
+                    if self.catalog.remove_versioned(&origin, row.id, row.revision) {
+                        self.snapshot_removed(&row.name);
+                    }
                     self.sync_health.record_zone_inactive_or_removed(&row.name);
                 }
                 None => {
@@ -381,6 +502,7 @@ mod inner {
                     if let Ok(origin) = DnsName::from_str(zone_name) {
                         self.catalog.remove_missing(&origin);
                     }
+                    self.snapshot_removed(zone_name);
                     self.sync_health.record_zone_inactive_or_removed(zone_name);
                 }
             }
@@ -460,14 +582,13 @@ mod inner {
             }))
         }
 
-        /// Load a zone's records from the same repeatable-read snapshot as its metadata.
+        /// Load a zone's records from the same repeatable-read snapshot as
+        /// its metadata. The rows come back too, for the snapshot file.
         async fn load_zone(
             &self,
             tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
             zone_row: &ZoneRow,
-        ) -> anyhow::Result<Zone> {
-            let mut zone = Self::empty_zone(zone_row)?;
-
+        ) -> anyhow::Result<(Zone, Vec<RecordRow>)> {
             let records = sqlx::query_as::<_, RecordRow>(
                 "SELECT name, rtype, rclass, ttl, rdata \
                  FROM records WHERE zone_id = $1 AND active = TRUE",
@@ -475,35 +596,8 @@ mod inner {
             .bind(zone_row.id)
             .fetch_all(&mut **tx)
             .await?;
-
-            for record in &records {
-                match parse_record_row(record) {
-                    Ok(rr) => {
-                        if !zone.contains_name(&rr.name) {
-                            anyhow::bail!(
-                                "record '{}' is outside zone '{}'",
-                                rr.name,
-                                zone_row.name
-                            );
-                        }
-                        zone.add_record(rr).map_err(|error| {
-                            anyhow::anyhow!("invalid zone data in '{}': {error}", zone_row.name)
-                        })?;
-                    }
-                    Err(e) => {
-                        anyhow::bail!("invalid {} record '{}': {e}", record.rtype, record.name)
-                    }
-                }
-            }
-
-            // The same serving rules as a zone file: a row written outside
-            // the API cannot put a zone the loader would refuse on the wire;
-            // the catalog keeps the last good version instead (ARCH-004).
-            zone.validate_for_serving().map_err(|error| {
-                anyhow::anyhow!("invalid zone data in '{}': {error}", zone_row.name)
-            })?;
-
-            Ok(zone)
+            let zone = build_zone(zone_row, &records)?;
+            Ok((zone, records))
         }
 
         /// Reload a specific zone from a fresh consistent PostgreSQL snapshot.
@@ -619,6 +713,95 @@ mod inner {
         rclass: String,
         ttl: i32,
         rdata: String,
+    }
+
+    /// A zone from its row and active record rows, under the serving rules
+    /// a zone file meets. Database loads and snapshot loads both use it.
+    fn build_zone(zone_row: &ZoneRow, records: &[RecordRow]) -> anyhow::Result<Zone> {
+        let mut zone = DatabaseBackend::empty_zone(zone_row)?;
+        for record in records {
+            match parse_record_row(record) {
+                Ok(rr) => {
+                    if !zone.contains_name(&rr.name) {
+                        anyhow::bail!("record '{}' is outside zone '{}'", rr.name, zone_row.name);
+                    }
+                    zone.add_record(rr).map_err(|error| {
+                        anyhow::anyhow!("invalid zone data in '{}': {error}", zone_row.name)
+                    })?;
+                }
+                Err(e) => {
+                    anyhow::bail!("invalid {} record '{}': {e}", record.rtype, record.name)
+                }
+            }
+        }
+
+        // The same serving rules as a zone file: a row written outside
+        // the API cannot put a zone the loader would refuse on the wire;
+        // the catalog keeps the last good version instead (ARCH-004).
+        zone.validate_for_serving().map_err(|error| {
+            anyhow::anyhow!("invalid zone data in '{}': {error}", zone_row.name)
+        })?;
+
+        Ok(zone)
+    }
+
+    /// The snapshot entry for a zone the catalog accepted.
+    fn snapshot_from_rows(row: &ZoneRow, records: Vec<RecordRow>) -> SnapshotZone {
+        SnapshotZone {
+            id: row.id,
+            revision: row.revision,
+            name: row.name.clone(),
+            soa: SnapshotSoa {
+                mname: row.soa_mname.clone(),
+                rname: row.soa_rname.clone(),
+                serial: row.soa_serial,
+                refresh: row.soa_refresh,
+                retry: row.soa_retry,
+                expire: row.soa_expire,
+                minimum: row.soa_minimum,
+                ttl: row.soa_ttl,
+            },
+            records: records
+                .into_iter()
+                .map(|record| SnapshotRecord {
+                    name: record.name,
+                    rtype: record.rtype,
+                    rclass: record.rclass,
+                    ttl: record.ttl,
+                    rdata: record.rdata,
+                })
+                .collect(),
+        }
+    }
+
+    /// The rows a snapshot entry was made from.
+    fn rows_from_snapshot(zone: &SnapshotZone) -> (ZoneRow, Vec<RecordRow>) {
+        let row = ZoneRow {
+            id: zone.id,
+            name: zone.name.clone(),
+            soa_mname: zone.soa.mname.clone(),
+            soa_rname: zone.soa.rname.clone(),
+            soa_serial: zone.soa.serial,
+            soa_refresh: zone.soa.refresh,
+            soa_retry: zone.soa.retry,
+            soa_expire: zone.soa.expire,
+            soa_minimum: zone.soa.minimum,
+            soa_ttl: zone.soa.ttl,
+            revision: zone.revision,
+            active: true,
+        };
+        let records = zone
+            .records
+            .iter()
+            .map(|record| RecordRow {
+                name: record.name.clone(),
+                rtype: record.rtype.clone(),
+                rclass: record.rclass.clone(),
+                ttl: record.ttl,
+                rdata: record.rdata.clone(),
+            })
+            .collect();
+        (row, records)
     }
 
     /// Parse a database record row into a ResourceRecord.
@@ -926,6 +1109,66 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn snapshot_zone(records: Vec<SnapshotRecord>) -> SnapshotZone {
+            SnapshotZone {
+                id: 41,
+                revision: 9,
+                name: "snap.example.".into(),
+                soa: SnapshotSoa {
+                    mname: "ns1.snap.example.".into(),
+                    rname: "hostmaster.snap.example.".into(),
+                    serial: 7,
+                    refresh: 3600,
+                    retry: 600,
+                    expire: 604800,
+                    minimum: 300,
+                    ttl: 3600,
+                },
+                records,
+            }
+        }
+
+        fn record(name: &str, rtype: &str, rdata: &str) -> SnapshotRecord {
+            SnapshotRecord {
+                name: name.into(),
+                rtype: rtype.into(),
+                rclass: "IN".into(),
+                ttl: 300,
+                rdata: rdata.into(),
+            }
+        }
+
+        #[test]
+        fn a_snapshot_zone_is_the_rows_it_was_made_from() {
+            let zone = snapshot_zone(vec![
+                record("snap.example.", "NS", "ns1.snap.example."),
+                record("ns1.snap.example.", "A", "192.0.2.53"),
+                record("www.snap.example.", "TXT", "\"v=1\""),
+            ]);
+            let (row, records) = rows_from_snapshot(&zone);
+            assert!(row.active);
+            let built = build_zone(&row, &records).unwrap();
+            assert_eq!(built.soa.serial, 7);
+            assert_eq!(snapshot_from_rows(&row, records), zone);
+        }
+
+        #[test]
+        fn a_snapshot_zone_meets_the_rules_of_a_database_load() {
+            for bad in [
+                record("www.other.example.", "A", "192.0.2.1"),
+                record("www.snap.example.", "A", "not-an-address"),
+                record("www.snap.example.", "NOPE", "1"),
+            ] {
+                let zone = snapshot_zone(vec![
+                    record("snap.example.", "NS", "ns1.snap.example."),
+                    record("ns1.snap.example.", "A", "192.0.2.53"),
+                    bad.clone(),
+                ]);
+                let (row, records) = rows_from_snapshot(&zone);
+                assert!(build_zone(&row, &records).is_err(), "{bad:?} was accepted");
+            }
+        }
 
         #[test]
         fn sanitize_db_error_redacts_multiple_urls_and_both_schemes() {
