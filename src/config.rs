@@ -2000,6 +2000,18 @@ pub struct DatabaseConfig {
     /// Periodic full-catalog reconciliation interval in seconds (`1..=300`, default `5`).
     #[serde(default = "default_db_reconcile_interval_secs")]
     pub reconcile_interval_secs: u64,
+
+    /// Local copy of the last catalog loaded from PostgreSQL. When set, the
+    /// server keeps it up to date, and serves it read-only if PostgreSQL is
+    /// unreachable at startup. Unset by default: without it, an unreachable
+    /// database stops the server from starting.
+    #[serde(default)]
+    pub snapshot_file: Option<PathBuf>,
+
+    /// Oldest snapshot the server serves at startup, counted from the last
+    /// time PostgreSQL confirmed it (`60..=31536000`, default `604800`, 7 days).
+    #[serde(default = "default_db_snapshot_max_age_secs")]
+    pub snapshot_max_age_secs: u64,
 }
 
 pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
@@ -2009,6 +2021,9 @@ pub const MIN_DB_ACQUIRE_TIMEOUT_MS: u64 = 100;
 pub const MAX_DB_ACQUIRE_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_DB_RECONCILE_INTERVAL_SECS: u64 = 5;
 pub const MAX_DB_RECONCILE_INTERVAL_SECS: u64 = 300;
+pub const DEFAULT_DB_SNAPSHOT_MAX_AGE_SECS: u64 = 7 * 86_400;
+pub const MIN_DB_SNAPSHOT_MAX_AGE_SECS: u64 = 60;
+pub const MAX_DB_SNAPSHOT_MAX_AGE_SECS: u64 = 365 * 86_400;
 
 fn default_db_max_connections() -> u32 {
     DEFAULT_DB_MAX_CONNECTIONS
@@ -2018,6 +2033,9 @@ fn default_db_acquire_timeout_ms() -> u64 {
 }
 fn default_db_reconcile_interval_secs() -> u64 {
     DEFAULT_DB_RECONCILE_INTERVAL_SECS
+}
+fn default_db_snapshot_max_age_secs() -> u64 {
+    DEFAULT_DB_SNAPSHOT_MAX_AGE_SECS
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2687,6 +2705,21 @@ impl DatabaseConfig {
         if !(1..=MAX_DB_RECONCILE_INTERVAL_SECS).contains(&self.reconcile_interval_secs) {
             anyhow::bail!(
                 "authoritative.database.reconcile_interval_secs must be between 1 and {MAX_DB_RECONCILE_INTERVAL_SECS}"
+            );
+        }
+        if !(MIN_DB_SNAPSHOT_MAX_AGE_SECS..=MAX_DB_SNAPSHOT_MAX_AGE_SECS)
+            .contains(&self.snapshot_max_age_secs)
+        {
+            anyhow::bail!(
+                "authoritative.database.snapshot_max_age_secs must be between {MIN_DB_SNAPSHOT_MAX_AGE_SECS} and {MAX_DB_SNAPSHOT_MAX_AGE_SECS}"
+            );
+        }
+        if let Some(path) = &self.snapshot_file
+            && path.file_name().is_none()
+        {
+            anyhow::bail!(
+                "authoritative.database.snapshot_file must name a file, got {}",
+                path.display()
             );
         }
         Ok(())

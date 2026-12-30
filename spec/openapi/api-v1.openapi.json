@@ -3081,7 +3081,8 @@
         "additionalProperties": false,
         "required": [
           "listener_connected",
-          "errored_zones"
+          "errored_zones",
+          "catalog_source"
         ],
         "properties": {
           "listener_connected": {
@@ -3090,6 +3091,19 @@
           "errored_zones": {
             "type": "integer",
             "minimum": 0
+          },
+          "catalog_source": {
+            "type": "string",
+            "enum": [
+              "database",
+              "snapshot"
+            ],
+            "description": "snapshot while the server serves its local catalog snapshot because PostgreSQL was unreachable at startup and has not been verified since; every other API request is then refused with 503 database_unavailable."
+          },
+          "snapshot_confirmed_at_unix_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "When PostgreSQL last confirmed the snapshot being served. Present only while catalog_source is snapshot."
           }
         }
       },

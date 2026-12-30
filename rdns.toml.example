@@ -129,6 +129,10 @@ any_hinfo_ttl = 3789
 # max_connections = 10            # 1..=200
 # acquire_timeout_ms = 5000       # 100..=60000
 # reconcile_interval_secs = 5     # 1..=300
+# Serve the last catalog PostgreSQL confirmed, read-only, when PostgreSQL is
+# unreachable at startup (docs/operations.md). Unset: the start fails instead.
+# snapshot_file = "/var/lib/rdns/catalog.snapshot.json"
+# snapshot_max_age_secs = 604800  # 60..=31536000
 
 # Opt-in authoritative zone transfers (AXFR RFC 5936, IXFR RFC 1995),
 # NOTIFY (RFC 1996), and TSIG (RFC 8945). Disabled by default (fail-closed).

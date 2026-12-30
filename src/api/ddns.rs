@@ -67,6 +67,14 @@ impl UpdateStore for PgUpdateStore {
     fn apply<'a>(&'a self, update: &'a PreparedUpdate) -> UpdateFuture<'a> {
         Box::pin(async move {
             let zone_name = update.origin().to_dotted();
+            if self.backend.sync_health().awaiting_database() {
+                tracing::warn!(
+                    zone = %zone_name,
+                    client = %update.client_ip(),
+                    "RFC 2136 UPDATE refused while serving the catalog snapshot; PostgreSQL is not verified yet; answering SERVFAIL"
+                );
+                return Rcode::ServFail;
+            }
             let outcome =
                 match tokio::time::timeout(UPDATE_DEADLINE, self.store(update, &zone_name)).await {
                     Ok(Ok(outcome)) => outcome,

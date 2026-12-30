@@ -29,19 +29,22 @@ async fn readiness(
     db_sync_health: &DatabaseSyncHealth,
     warnings: &[String],
 ) -> Response {
-    let database_ok = match sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(pool)
-        .await
-    {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(
-                cause = %super::error::internal_cause(&error),
-                "health: database is not ready"
-            );
-            false
-        }
-    };
+    // Reachable is not enough after a start from the snapshot: the database
+    // counts once its schema is verified and the catalog reconciled.
+    let database_ok = !db_sync_health.awaiting_database()
+        && match sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    cause = %super::error::internal_cause(&error),
+                    "health: database is not ready"
+                );
+                false
+            }
+        };
     let listeners_state = component_health.listeners_status();
     let listener_details = component_health.listener_snapshots();
     let zone_sync = db_sync_health.snapshot();
@@ -108,6 +111,8 @@ fn health_payload(warnings: &[String]) -> Value {
         &DatabaseSyncSnapshot {
             listener_connected: true,
             errored_zones: 0,
+            catalog_source: "database",
+            snapshot_confirmed_at_unix_ms: None,
         },
         &RpzHealthSnapshot::default(),
         warnings,
@@ -159,6 +164,8 @@ mod tests {
             &DatabaseSyncSnapshot {
                 listener_connected: true,
                 errored_zones: 0,
+                catalog_source: "database",
+                snapshot_confirmed_at_unix_ms: None,
             },
             &RpzHealthSnapshot::default(),
             &[],
@@ -222,6 +229,8 @@ mod tests {
             &DatabaseSyncSnapshot {
                 listener_connected: true,
                 errored_zones: 0,
+                catalog_source: "database",
+                snapshot_confirmed_at_unix_ms: None,
             },
             &rpz,
             &[],

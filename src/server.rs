@@ -446,8 +446,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Create authoritative engine (used in authoritative and both modes)
     #[cfg(feature = "postgres")]
     let mut bound_api: Option<BoundApi> = None;
+    // Started after the sandbox, like the other housekeeping tasks.
     #[cfg(feature = "postgres")]
-    let forward_zones = crate::api::forward_zones::ForwardZoneControl::new(
+    let mut snapshot_writer: Option<(
+        std::sync::Arc<crate::auth::catalog_snapshot::CatalogSnapshotState>,
+        std::path::PathBuf,
+    )> = None;
+    #[cfg(feature = "postgres")]
+    let mut forward_zones = crate::api::forward_zones::ForwardZoneControl::new(
         resolver.clone(),
         &cfg.resolver.forward_zones,
     );
@@ -482,6 +488,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
             #[cfg(feature = "postgres")]
             let mut database_backend = None;
+            // The forward zones of the snapshot the server started from,
+            // when PostgreSQL was unreachable.
+            #[cfg(feature = "postgres")]
+            let mut started_from_snapshot: Option<
+                Option<crate::auth::catalog_snapshot::SnapshotForwardZones>,
+            > = None;
 
             match cfg.authoritative.source {
                 AuthSource::ZoneFiles => {
@@ -494,17 +506,73 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     if let Some(ref db_cfg) = cfg.authoritative.database {
                         #[cfg(feature = "postgres")]
                         {
-                            let backend = std::sync::Arc::new(
-                                crate::auth::database::DatabaseBackend::connect_with_config(
-                                    db_cfg,
-                                    catalog.clone(),
+                            use crate::auth::catalog_snapshot;
+                            use crate::auth::database::DatabaseBackend;
+                            let snapshot_state = db_cfg.snapshot_file.as_ref().map(|path| {
+                                (
+                                    std::sync::Arc::new(
+                                        catalog_snapshot::CatalogSnapshotState::new(),
+                                    ),
+                                    path.clone(),
                                 )
-                                .await?,
-                            );
-                            backend.verify_migrations().await?;
-                            let loaded = backend.load_all_zones().await?;
-                            info!(zones = loaded, "Loaded PostgreSQL zones");
-                            database_backend = Some(backend);
+                            });
+                            let backend = match DatabaseBackend::connect_with_config(
+                                db_cfg,
+                                catalog.clone(),
+                            )
+                            .await
+                            {
+                                Ok(backend) => {
+                                    let backend = match &snapshot_state {
+                                        Some((state, _)) => backend.with_snapshot(state.clone()),
+                                        None => backend,
+                                    };
+                                    backend.verify_migrations().await?;
+                                    let loaded = backend.load_all_zones().await?;
+                                    info!(zones = loaded, "Loaded PostgreSQL zones");
+                                    backend
+                                }
+                                // Only an unreachable database falls back to the
+                                // snapshot; credentials, TLS or a missing database
+                                // stop the start as before.
+                                Err(error) => {
+                                    let Some((state, path)) = snapshot_state
+                                        .as_ref()
+                                        .filter(|_| catalog_snapshot::is_unreachable(&error))
+                                    else {
+                                        return Err(error);
+                                    };
+                                    let body = catalog_snapshot::read(
+                                        path,
+                                        Duration::from_secs(db_cfg.snapshot_max_age_secs),
+                                    )
+                                    .map_err(|snapshot_error| {
+                                        anyhow::anyhow!(
+                                            "PostgreSQL is unreachable ({error}), and {snapshot_error}"
+                                        )
+                                    })?;
+                                    let backend = DatabaseBackend::connect_lazy_with_config(
+                                        db_cfg,
+                                        catalog.clone(),
+                                    )?
+                                    .with_snapshot(state.clone());
+                                    let loaded = backend.load_snapshot(&body)?;
+                                    tracing::warn!(
+                                        zones = loaded,
+                                        path = %path.display(),
+                                        confirmed_at_unix_ms = body.confirmed_at_unix_ms,
+                                        error = %error,
+                                        "PostgreSQL is unreachable; serving the catalog snapshot read-only until it is back"
+                                    );
+                                    started_from_snapshot = Some(body.forward_zones);
+                                    backend
+                                }
+                            };
+                            if let Some((state, _)) = &snapshot_state {
+                                forward_zones = forward_zones.clone().with_snapshot(state.clone());
+                            }
+                            snapshot_writer = snapshot_state;
+                            database_backend = Some(std::sync::Arc::new(backend));
                         }
                         #[cfg(not(feature = "postgres"))]
                         {
@@ -533,17 +601,32 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             if let Some(backend) = database_backend.clone() {
                 // Before any listener answers: a query for a private zone
                 // must not go to the public DNS.
-                forward_zones.sync(&backend.pool()).await.map_err(|error| {
-                    anyhow::anyhow!("could not load the stored forward zones: {error}")
-                })?;
-                handles.push(tokio::spawn(forward_zones.clone().poll(backend.pool())));
+                if let Some(snapshot_forward_zones) = started_from_snapshot.take() {
+                    forward_zones
+                        .apply_snapshot(snapshot_forward_zones.as_ref())
+                        .await
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "could not apply the forward zones of the catalog snapshot: {error}"
+                            )
+                        })?;
+                    handles.push(tokio::spawn(recover_from_snapshot(
+                        backend.clone(),
+                        forward_zones.clone(),
+                    )));
+                } else {
+                    forward_zones.sync(&backend.pool()).await.map_err(|error| {
+                        anyhow::anyhow!("could not load the stored forward zones: {error}")
+                    })?;
+                    handles.push(tokio::spawn(forward_zones.clone().poll(backend.pool())));
 
-                let listener_backend = backend.clone();
-                handles.push(tokio::spawn(async move {
-                    if let Err(error) = listener_backend.listen_for_changes().await {
-                        tracing::error!(error = %error, "PostgreSQL zone listener stopped");
-                    }
-                }));
+                    let listener_backend = backend.clone();
+                    handles.push(tokio::spawn(async move {
+                        if let Err(error) = listener_backend.listen_for_changes().await {
+                            tracing::error!(error = %error, "PostgreSQL zone listener stopped");
+                        }
+                    }));
+                }
 
                 if let Some((principals, oidc)) = api_principals {
                     let address = cfg.api.address;
@@ -1024,7 +1107,25 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         {
             writable_paths.push(parent.to_path_buf());
         }
+        if let Some(snapshot_file) = cfg
+            .authoritative
+            .database
+            .as_ref()
+            .and_then(|db| db.snapshot_file.as_ref())
+            && let Some(parent) = snapshot_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            writable_paths.push(parent.to_path_buf());
+        }
         crate::security::sandbox::enter_sandbox_with_writable_paths(&writable_paths)?;
+    }
+
+    // After the privilege drop: the file belongs to the service user.
+    #[cfg(feature = "postgres")]
+    if let Some((state, path)) = snapshot_writer.take() {
+        handles.push(tokio::spawn(crate::auth::catalog_snapshot::run_writer(
+            state, path,
+        )));
     }
 
     // Spawn background resolver housekeeping tasks only after privileges are
@@ -1434,6 +1535,52 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     supervision_result
+}
+
+/// After a start from the catalog snapshot: reach PostgreSQL, verify its
+/// schema, apply its forward zones and reconcile the catalog with it, then
+/// follow it as a normal start does. Until then writes stay refused.
+#[cfg(feature = "postgres")]
+async fn recover_from_snapshot(
+    backend: std::sync::Arc<crate::auth::database::DatabaseBackend>,
+    forward_zones: crate::api::forward_zones::ForwardZoneControl,
+) {
+    const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+    let pool = backend.pool();
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let attempt = async {
+            backend.verify_migrations().await?;
+            forward_zones.sync(&pool).await?;
+            backend.load_all_zones().await
+        }
+        .await;
+        match attempt {
+            Ok(zones) => {
+                backend.sync_health().set_database_verified();
+                info!(
+                    zones,
+                    "PostgreSQL is reachable and verified; the catalog follows the database again"
+                );
+                break;
+            }
+            Err(error) => {
+                if crate::auth::catalog_snapshot::is_unreachable(&error) {
+                    tracing::warn!(error = %error, retry_in_secs = delay.as_secs(), "PostgreSQL is still unreachable; serving the catalog snapshot");
+                } else {
+                    tracing::error!(error = %error, retry_in_secs = delay.as_secs(), "PostgreSQL is reachable but cannot be used yet; serving the catalog snapshot and refusing writes");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
+        }
+    }
+    let listener_backend = backend.clone();
+    tokio::join!(forward_zones.poll(pool), async move {
+        if let Err(error) = listener_backend.listen_for_changes().await {
+            tracing::error!(error = %error, "PostgreSQL zone listener stopped");
+        }
+    });
 }
 
 async fn shutdown_signal() {

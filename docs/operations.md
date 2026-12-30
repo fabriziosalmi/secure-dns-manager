@@ -140,6 +140,24 @@ Migrations have no down scripts, and a server refuses a schema newer than its bi
 2. To roll back, stop `rdns`, restore that backup into an empty database with `deploy/scripts/restore-postgres.sh`, run `deploy/db-init.sql` on it, and start the recorded image or binary against it. Never run the newer release's `rdns --migrate-only` on the restored database.
 3. Changes committed after the backup are not in it: make them again after the rollback.
 
+### Starting while PostgreSQL is unreachable
+
+By default a server that cannot reach PostgreSQL at startup exits non-zero. With a snapshot file it starts from the last catalog PostgreSQL confirmed instead:
+
+```toml
+[authoritative.database]
+connection = "env:RDNS_DATABASE_URL"
+snapshot_file = "/var/lib/rdns/catalog.snapshot.json"
+snapshot_max_age_secs = 604800   # 60..=31536000, default 7 days
+```
+
+- **What the file holds.** The stored rows of every zone the server serves from PostgreSQL, at the revision it loaded, and the stored forward zones. No credential, token or DNSSEC key. Format `secure-dns-manager.catalog-snapshot` v1: JSON with a SHA-256 checksum of its contents.
+- **When it is written.** Within 30 seconds of a change to the served catalog or the forward zones, and at least once an hour while PostgreSQL keeps confirming the catalog. Each write creates a new file with mode 0600 in the same directory, syncs it, renames it over the old one and syncs the directory, so a crash leaves the old file or the new one. The directory must be writable by the service user; with `[security] sandbox = true` it is added to the writable paths.
+- **When it is used.** Only when the connection at startup fails because PostgreSQL cannot be reached: the connection is refused, closed or times out, or PostgreSQL answers with SQLSTATE class 08 or 57P01 to 57P03. A rejected login, a TLS failure, a missing database, a pending or failed migration, or a schema newer than the binary stop the start as without a snapshot. So does a file that fails its checksum, has another format, or was last confirmed more than `snapshot_max_age_secs` ago.
+- **While serving it.** Zones are loaded with the same checks as from PostgreSQL, and signed again with the keys in `key_directory` when online signing is on. The forward zones of the file are in force before any listener answers. `GET /api/v1/health` answers 503 with `"database": "unavailable"`, `zone_sync.catalog_source = "snapshot"` and `zone_sync.snapshot_confirmed_at_unix_ms`. Every other API request gets 503 `database_unavailable` after authentication, and RFC 2136 updates get SERVFAIL. The stored runtime settings are applied once PostgreSQL is back.
+- **Recovery.** The server retries PostgreSQL after 1, 2, 4 and more seconds, at most 30 seconds apart. Once it connects, it verifies the migrations, applies the stored forward zones and reconciles the catalog, then follows PostgreSQL as after a normal start and accepts writes again. If the schema check fails, it keeps serving the file, refuses writes and logs the reason at error level on every retry.
+- The file is one server's copy of what it serves. Keep it on local storage, one per server. It is not a backup: see [Backup and restore](/backup-restore).
+
 ## Sign-in with an identity provider
 
 Register a client at the provider, of type *web* or *confidential*, with the authorization code flow and this redirect URI: the public address of the web UI followed by `/login/callback`. Then add to `rdns.toml`:
