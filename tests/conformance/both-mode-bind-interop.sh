@@ -327,6 +327,11 @@ level = "info"
 format = "text"
 [security]
 sandbox = false
+[edns]
+# The upstream answer is sized to the 65,535-byte TCP limit for a query
+# without cookies; a client cookie makes the peer add a server cookie and
+# truncate. This harness tests framing, not cookies.
+cookies_enabled = false
 EOF
 
 if [[ "$UPSTREAM_KIND" == powerdns ]]; then

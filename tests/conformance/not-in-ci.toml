@@ -15,5 +15,6 @@
 "qname-minimization-production-anchor-secure-negative-bind-interop.sh" = "captures live data over public DNS"
 
 # Helpers and tools that need an argument.
+"dnssec-knot-retained-fixture.sh" = "replays a retained DNSSEC fixture directory, which it needs as its argument"
 "dnssec-unbound-retained-anchor-matrix.sh" = "diagnostic replay: needs a retained DNSSEC fixture directory as its argument, and by its own header is not a pass criterion"
 "interop-timeout-validation.sh" = "helper sourced by the recursive-tcp-* scripts; CI tests it through test_interop_timeout_validation.sh"

@@ -825,6 +825,11 @@ level = "$LOG_LEVEL"
 format = "text"
 [security]
 sandbox = false
+[edns]
+# The upstream answer is sized to the 65,535-byte TCP limit for a query
+# without cookies; a client cookie makes the peer add a server cookie and
+# truncate. This harness tests framing, not cookies.
+cookies_enabled = false
 EOF
 
 RDNS_LOCK_PATH="$WORK_DIR/rdns.lock" "$ROOT_DIR/target/release/rdns" \

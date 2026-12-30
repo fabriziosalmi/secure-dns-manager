@@ -34,7 +34,6 @@ jobs:
           # Docker interop and characterization runs.
           - dnssec-dname-bind-interop.sh
           - dnssec-knot-interop.sh
-          - dnssec-knot-retained-fixture.sh
           - dnssec-referral-authoritative-bind-interop.sh
           - dnssec-unbound-mixed-signature-limit.sh
           - dnssec-unbound-same-fixture-cap-matrix.sh
