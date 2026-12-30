@@ -29,7 +29,12 @@ cleanup() {
   if [[ "${RDNS_KEEP_TEST_IMAGE:-0}" != "1" ]]; then
     docker image rm "$TEST_IMAGE" >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR"
+  # Peer containers write files as their own user; remove those as root.
+  rm -rf "$WORK_DIR" 2>/dev/null || {
+    docker run --rm --user 0 -v "$WORK_DIR:/work" --entrypoint /bin/sh "$BIND_IMAGE" \
+      -c 'rm -rf /work/* /work/.[!.]* /work/..?*' >/dev/null 2>&1 || true
+    rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+  }
   exit "$exit_code"
 }
 trap cleanup EXIT
