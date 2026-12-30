@@ -353,7 +353,8 @@ if [[ "$UPSTREAM_KIND" == unbound ]]; then
     -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
   BIND_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$AUTH_NAME")"
   [[ -n "$BIND_IP" ]] || { echo "could not determine BIND container address" >&2; exit 1; }
-  sed -i '' "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/unbound.conf"
+  sed "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/unbound.conf" > "$WORK_DIR/unbound.conf.tmp"
+  mv "$WORK_DIR/unbound.conf.tmp" "$WORK_DIR/unbound.conf"
   bind_ready=0
   for _ in $(seq 1 50); do
     response="$(dig @127.0.0.1 -p "$BIND_PORT" host.forward.test A +norecurse +noall +comments +answer +time=1 +tries=1 2>&1 || true)"
@@ -386,7 +387,8 @@ elif [[ "$UPSTREAM_KIND" == knot ]]; then
     -v "$WORK_DIR:/work:ro" "$BIND_IMAGE" -g -c /work/named.conf >/dev/null
   BIND_IP="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$AUTH_NAME")"
   [[ -n "$BIND_IP" ]] || { echo "could not determine BIND container address" >&2; exit 1; }
-  sed -i '' "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/config.yaml"
+  sed "s/__BIND_IP__/$BIND_IP/" "$WORK_DIR/config.yaml" > "$WORK_DIR/config.yaml.tmp"
+  mv "$WORK_DIR/config.yaml.tmp" "$WORK_DIR/config.yaml"
   bind_ready=0
   for _ in $(seq 1 50); do
     response="$(dig @127.0.0.1 -p "$BIND_PORT" host.forward.test A +norecurse +noall +comments +answer +time=1 +tries=1 2>&1 || true)"

@@ -856,7 +856,7 @@ if [[ "$LISTENER_PEER" == unbound ]]; then
   echo "bind_image=$BIND_IMAGE"
   echo "bind_version=$(docker exec "$NAME" named -V 2>&1 | head -1)"
   echo "unbound_image=$UNBOUND_IMAGE@$UNBOUND_IMAGE_DIGEST"
-  echo "unbound_version=$(docker logs "$UNBOUND_NAME" 2>&1 | rg -m1 'start of service \(unbound ' || true)"
+  echo "unbound_version=$(docker logs "$UNBOUND_NAME" 2>&1 | grep -m1 -F 'start of service (unbound ' || true)"
 elif [[ "$LISTENER_PEER" == coredns-* ]]; then
   echo "coredns_image=$COREDNS_IMAGE"
   echo "coredns_image_digest=$COREDNS_IMAGE_DIGEST"

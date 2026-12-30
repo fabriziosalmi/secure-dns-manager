@@ -43,7 +43,11 @@ for transport in udp tcp; do
       grep -Fq 'INJECTED direction=request cut=21 action=rst ' "$log"
       grep -Fq 'INJECTED direction=response cut=16384 action=eof ' "$log"
       grep -Fq 'frame_bytes=65504' "$log"
-      grep -Fq 'RECOVERED after_faults=2 connection=3' "$log"
+      # Recovery is on the connection after the last fault. The warm-up queries
+      # before the faults can use more than one connection: idle upstream TCP
+      # connections close after 10 s.
+      last_fault_connection="$(grep -oE '^INJECTED .* connection=[0-9]+$' "$log" | tail -n 1 | sed 's/.*connection=//')"
+      grep -Fq "RECOVERED after_faults=2 connection=$((last_fault_connection + 1))" "$log"
       grep -Fq 'PASS resolver-mode UDP/TCP client recovery after 2 upstream TCP faults' "$log"
       digest="$(python3 - "$log" <<'PY'
 import hashlib

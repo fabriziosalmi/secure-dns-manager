@@ -67,7 +67,11 @@ for plan in "${plans[@]}"; do
       response_event="$(grep -F 'INJECTED direction=response ' "$log")"
       [[ "$request_event" == *'qname=large-a.forward.test.'*"frame_bytes=51"* ]]
       [[ "$response_event" == *"qname=large-b.forward.test."*"frame_bytes=$RESPONSE_FRAME_BYTES"* ]]
-      grep -Fq 'RECOVERED after_faults=2 connection=3' "$log"
+      # Recovery is on the connection after the last fault. The warm-up queries
+      # before the faults can use more than one connection: idle upstream TCP
+      # connections close after 10 s.
+      last_fault_connection="$(grep -oE '^INJECTED .* connection=[0-9]+$' "$log" | tail -n 1 | sed 's/.*connection=//')"
+      grep -Fq "RECOVERED after_faults=2 connection=$((last_fault_connection + 1))" "$log"
       grep -Fq "PASS both-mode $transport clients recovered after 2 upstream TCP faults" "$log"
       grep -Fq "PASS large-a.forward.test tcp: bytes=$ANSWER_BYTES answers=230" "$log"
       grep -Fq "PASS large-b.forward.test tcp: bytes=$ANSWER_BYTES answers=230" "$log"

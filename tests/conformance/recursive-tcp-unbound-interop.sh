@@ -219,7 +219,7 @@ echo "working_tree_dirty=$(git -C "$ROOT_DIR" status --porcelain | wc -l | tr -d
 echo "unbound_image=$UNBOUND_IMAGE"
 echo "unbound_image_digest=$UNBOUND_IMAGE_DIGEST"
 echo "unbound_image_arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$UNBOUND_IMAGE")"
-docker logs "$NAME-unbound" 2>&1 | rg -m1 'start of service \(unbound ' || true
+docker logs "$NAME-unbound" 2>&1 | grep -m1 -F 'start of service (unbound ' || true
 RDNS_INTEROP_QUERY_COUNT="$QUERY_COUNT" \
 RDNS_INTEROP_POOL_COUNT="$POOL_COUNT" \
 RDNS_INTEROP_SERVER="127.0.0.1:$INTEROP_PORT" \
